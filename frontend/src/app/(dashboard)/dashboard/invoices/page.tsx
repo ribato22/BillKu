@@ -66,15 +66,19 @@ function InvoiceArchive() {
   const router = useRouter();
   const params = useSearchParams();
   const currency = params.get("currencyCode") || "";
+  const initialSearch = params.get("q") || "";
   const requestedStatus = params.get("status") || "";
   const statusFilter = ["open", "overdue", "draft", "sent", "partial", "paid", "canceled"].includes(requestedStatus) ? requestedStatus : null;
-  function select(code: string) {
-    router.replace(invoiceListHref(statusFilter, code), { scroll: false });
+  function select(code: string, search: string) {
+    router.replace(invoiceListHref(statusFilter, code, search), { scroll: false });
   }
-  return business ? <InvoiceList key={business.id + currency} currency={currency} statusFilter={statusFilter} select={select} /> : null;
+  return business ? <InvoiceList key={JSON.stringify([business.id, currency, initialSearch])}
+    currency={currency} initialSearch={initialSearch} statusFilter={statusFilter} select={select} /> : null;
 }
 
-function InvoiceList({ currency, statusFilter, select }: { currency: string; statusFilter: string | null; select: (code: string) => void }) {
+function InvoiceList({ currency, initialSearch, statusFilter, select }: {
+  currency: string; initialSearch: string; statusFilter: string | null; select: (code: string, search: string) => void;
+}) {
   const { role } = useAuth();
   const owner = role === "owner";
   const tl = useTranslations("billingLedger");
@@ -89,7 +93,7 @@ function InvoiceList({ currency, statusFilter, select }: { currency: string; sta
   const [loading, setLoading] = useState(true);
   const [failed, setFailed] = useState(false);
   const [revision, setRevision] = useState(0);
-  const [searchQuery, setSearchQuery] = useState("");
+  const [searchQuery, setSearchQuery] = useState(initialSearch);
   const [stats, setStats] = useState({
     total: 0,
     totalAmount: 0,
@@ -110,7 +114,7 @@ function InvoiceList({ currency, statusFilter, select }: { currency: string; sta
     partial: t("statusPartial"),
   };
   const statusFilterLabel = statusFilter === "open" ? t("unpaid") : STATUS_LABELS[statusFilter ?? ""] ?? "";
-  const clearStatusHref = invoiceListHref(null, report?.currencyCode ?? currency);
+  const clearStatusHref = invoiceListHref(null, report?.currencyCode ?? currency, searchQuery);
 
   function loadData() {
     setLoading(true);
@@ -244,7 +248,7 @@ function InvoiceList({ currency, statusFilter, select }: { currency: string; sta
           <Input type="search" aria-label={t("searchPlaceholder")} placeholder={t("searchPlaceholder")}
             className="h-11 bg-card pl-9" value={searchQuery} onChange={e => handleSearch(e.target.value)} />
         </div>
-        {report && <CurrencyPicker value={report.currencyCode} options={report.availableCurrencies} onChange={select} />}
+        {report && <CurrencyPicker value={report.currencyCode} options={report.availableCurrencies} onChange={code => select(code, searchQuery)} />}
       </div>
 
       {!loading && !failed && <dl className="grid grid-cols-2 overflow-hidden rounded-lg border border-border bg-border gap-px @xl:grid-cols-4">
@@ -315,6 +319,7 @@ function InvoiceList({ currency, statusFilter, select }: { currency: string; sta
                   if (statusFilter === "overdue" && report) {
                     paymentParams.set("from", "overdue");
                     paymentParams.set("currencyCode", report.currencyCode);
+                    if (searchQuery) paymentParams.set("q", searchQuery);
                   }
                   const paymentHref = "/dashboard/payments/new?" + paymentParams;
                   const invoiceLinkId = "invoice-link-" + invoice.id;

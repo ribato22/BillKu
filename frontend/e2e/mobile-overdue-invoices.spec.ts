@@ -102,6 +102,7 @@ test("the mobile overdue link preserves currency and lets an owner record instal
   await page.getByRole("link", { name: /kembali/i }).click();
   await expect(page).toHaveURL(expectedUrl);
   await expect(item).toContainText(/100[.,]35/);
+  await search.fill("Nusa Reka");
 
   for (const [before, amount] of [["100.35", "20.25"], ["80.1", "80.1"]]) {
     await action.click();
@@ -112,13 +113,17 @@ test("the mobile overdue link preserves currency and lets an owner record instal
     const saved = page.waitForResponse(response => response.request().method() === "POST" && response.url().endsWith("/invoices/" + late.id + "/payments"));
     await page.getByRole("button", { name: /simpan pembayaran/i }).click();
     expect((await saved).ok()).toBe(true);
+    await expect(page.getByRole("heading", { name: "Pembayaran tercatat" })).toBeVisible();
+    await page.getByRole("link", { name: "Lanjut ke faktur terlambat" }).click();
     await expect(page).toHaveURL(expectedUrl);
+    await expect(search).toHaveValue("Nusa Reka");
     if (amount === "20.25") {
       await expect(item).toContainText(/80[.,]10/);
       await expect(item).toContainText(/sebagian/i);
     }
   }
   await expect(item).toHaveCount(0);
+  await search.fill("");
   await expect(page.getByRole("status").filter({ hasText: "Tidak ada faktur terlambat dalam USD." })).toBeVisible();
   await expect(page.getByRole("link", { name: recordPayment })).toHaveCount(0);
   const summary = await page.request.get("/api/v1/invoices/" + late.id + "/payments/summary", { headers: shop.headers });

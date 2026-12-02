@@ -18,10 +18,11 @@ export interface InvoiceListItem {
 
 export const payableStatuses = ["draft", "sent", "partial"];
 
-export function invoiceListHref(status: string | null, currency: string) {
+export function invoiceListHref(status: string | null, currency: string, searchQuery = "") {
   const query = new URLSearchParams();
   if (status) query.set("status", status);
   if (currency) query.set("currencyCode", currency);
+  if (searchQuery) query.set("q", searchQuery);
   const search = query.toString();
   return search ? "/dashboard/invoices?" + search : "/dashboard/invoices";
 }
