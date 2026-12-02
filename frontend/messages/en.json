@@ -379,7 +379,7 @@
     }
   },
   "nav": {
-    "dashboard": "Dashboard",
+    "dashboard": "Overview",
     "customers": "Customers",
     "products": "Products",
     "invoices": "Invoices",
@@ -388,7 +388,7 @@
     "deliveryNotes": "Delivery Notes",
     "expenses": "Expenses",
     "receivables": "Receivables",
-    "recurring": "Recurring",
+    "recurring": "Recurring invoices",
     "reminders": "Reminders",
     "reports": "Reports",
     "profitLoss": "Profit & Loss",
@@ -400,7 +400,20 @@
     "logout": "Sign Out",
     "main": "Main Menu",
     "finance": "Finance",
-    "management": "Management"
+    "management": "Management",
+    "sales": "Sales",
+    "operations": "Operations",
+    "templates": "Invoice templates",
+    "customFields": "Custom fields",
+    "reminderSchedule": "Reminder schedule",
+    "paymentGateway": "Payment gateway",
+    "search": "Search menu",
+    "invoiceSearchTerms": "billing bills",
+    "clearSearch": "Clear search",
+    "noResults": "No matching menu items. Try another word.",
+    "resultCount": "{count, plural, one {# menu item found} other {# menu items found}}",
+    "toggleMenu": "Toggle menu",
+    "closeMenu": "Close menu"
   },
   "dashboard": {
     "title": "Dashboard",
