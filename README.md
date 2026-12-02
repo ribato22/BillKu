@@ -31,7 +31,7 @@ BillKu is a comprehensive, self-hosted billing and business management platform 
 
 Anyone can create a business account, issue a sample invoice, record an installment and open the customer's receipt from a separate browser. Use the same account to review outstanding balances and import incoming transfers from a CSV. [Create a BillKu account](https://web-production-f92324ef.up.railway.app/register)
 
-The hosted pilot runs on Railway's trial. Use sample customer details while independent scheduled backups and email account recovery are being set up. For your own deployment, follow the [self-hosting instructions](#quick-start) and the [backup and restore guide](docs/pemulihan-cadangan.md).
+The hosted pilot runs on Railway's trial. Use sample customer details when evaluating the service. The pilot has daily encrypted database backups. Email account recovery still requires a verified sender. For your own deployment, follow the [self-hosting instructions](#quick-start) and the [backup and restore guide](docs/pemulihan-cadangan.md).
 
 ---
 
