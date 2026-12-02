@@ -37,7 +37,7 @@ jobs:
         run: npm run build
 
       - name: Restore an online SQLite backup into a fresh API installation
-        run: node --test tests/sqlite-snapshot.test.js
+        run: node --test tests/sqlite-snapshot.test.js tests/railway-backup.test.js tests/encrypted-railway-backup.test.js
 
       - name: Test SQLite startup and v1.1.1 upgrade
         run: sh tests/docker-migration.sh
