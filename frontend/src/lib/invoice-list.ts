@@ -18,6 +18,25 @@ export interface InvoiceListItem {
 
 export const payableStatuses = ["draft", "sent", "partial"];
 
+export function invoiceListHref(status: string | null, currency: string) {
+  const query = new URLSearchParams();
+  if (status) query.set("status", status);
+  if (currency) query.set("currencyCode", currency);
+  const search = query.toString();
+  return search ? "/dashboard/invoices?" + search : "/dashboard/invoices";
+}
+
+// Receivables are aged by UTC calendar date, using the server clock when available.
+export function reportUtcDay(response: Response) {
+  const timestamp = Date.parse(response.headers.get("Date") ?? "");
+  return Math.floor((Number.isFinite(timestamp) ? timestamp : Date.now()) / 86_400_000);
+}
+
+export function calendarDaysPastDue(dueDate: string, today: number) {
+  const dueDay = Math.floor(Date.parse(dueDate) / 86_400_000);
+  return Math.max(0, today - dueDay);
+}
+
 export async function getInvoiceList(statuses: string[] = [], signal?: AbortSignal) {
   const query = new URLSearchParams({ pageSize: "100" });
   statuses.forEach((status) => query.append("status", status));
