@@ -1,0 +1,16 @@
+@import "../src/app/globals.css";
+@source "../src/components/landing-page.tsx";
+@source "../src/components/ui/button.tsx";
+
+.install-guide { line-height: 1.7; overflow-wrap: anywhere; }
+.install-guide h1 { font-size: clamp(2.25rem, 4.5vw, 3.6rem); line-height: 1.06; font-weight: 650; letter-spacing: -.035em; text-wrap: balance; }
+.install-guide h2 { border-top: 1px solid var(--border); margin-top: 2.5rem; padding-top: 1.4rem; scroll-margin-top: 1.5rem; font-size: 1.5rem; font-weight: 620; letter-spacing: -.02em; }
+.install-guide h3 { margin-top: 1.5rem; font-size: 1.12rem; font-weight: 650; }
+.install-guide p, .install-guide ul, .install-guide ol, .install-guide pre { margin-block: .8rem; }
+.install-guide ul, .install-guide ol { padding-inline-start: 1.45rem; list-style: disc; }
+.install-guide ol { list-style: decimal; }
+.install-guide li + li { margin-top: .35rem; }
+.install-guide a { color: var(--primary); text-decoration: underline; text-underline-offset: .2em; }
+.install-guide pre { max-width: 100%; overflow-x: auto; border-radius: .6rem; background: #123f38; color: #faf9f3; padding: .9rem 1rem; }
+.install-guide code { font-family: var(--font-mono); font-size: .875em; }
+.install-guide :not(pre) > code { background: var(--secondary); color: var(--secondary-foreground); border-radius: .2rem; padding: .1em .28em; }

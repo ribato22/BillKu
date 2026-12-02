@@ -253,6 +253,8 @@
       "selfHost": "Pasang di server sendiri",
       "selfHostDetails": "Simpan data usaha di komputer atau server yang Anda kelola dengan Docker Compose.",
       "demo": "Coba versi demo",
+      "demoLogin": "Masuk demo",
+      "demoSignup": "Daftar demo",
       "demoDetails": "Demo publik menyimpan data di server BillKu. Gunakan data contoh.",
       "cta": "Daftar",
       "login": "Masuk"

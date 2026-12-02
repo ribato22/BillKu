@@ -253,6 +253,8 @@
       "selfHost": "Install on your own server",
       "selfHostDetails": "Keep your business data on a computer or server you manage with Docker Compose.",
       "demo": "Try the demo",
+      "demoLogin": "Demo login",
+      "demoSignup": "Demo sign-up",
       "demoDetails": "The public demo stores data on BillKu’s server. Use sample data.",
       "cta": "Sign up",
       "login": "Sign In"

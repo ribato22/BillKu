@@ -47,12 +47,14 @@ jobs:
         run: |
           npm ci --legacy-peer-deps
           npm run build
+          npm run build:site
 
       - name: Test account and invoice payment flows in Chromium
         working-directory: ./frontend
         run: |
           npx --no-install playwright install --with-deps --only-shell chromium
           npm run test:registration
+          npm run test:site
 
   docker:
     runs-on: ubuntu-latest
@@ -61,11 +63,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Build Docker image
-        run: docker build -t billku-api .
+      - name: Test self-host installer configuration
+        run: node --test tests/self-host-installer.test.js
+
+      - name: Install BillKu into fresh Compose volumes
+        run: sh ./install.sh
+
+      - name: Reinstall and recover a self-hosted invoice
+        run: sh tests/self-host-recovery.sh
 
       - name: Start Docker API with no network or existing database
-        run: sh tests/docker-offline-startup.sh billku-api
-
-      - name: Build Frontend Docker image
-        run: docker build -t billku-frontend ./frontend
+        run: sh tests/docker-offline-startup.sh "$(docker compose images -q api)"
