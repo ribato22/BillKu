@@ -2,7 +2,7 @@
 # Run only against a newly installed disposable Compose project.
 set -eu
 umask 077
-scratch=$(mktemp -d)
+scratch=$(mktemp -d ./.billku-restore-test.XXXXXXXX)
 restored=
 cleanup() {
   if [ -n "$restored" ]; then docker rm -f "$restored" >/dev/null; fi
