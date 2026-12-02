@@ -21,18 +21,22 @@ import { toast } from "sonner";
 import { authService } from "@/lib/auth";
 import { generateId } from "@/lib/id";
 import { formatMoney, minorUnits, toMinorUnits } from "@/lib/money";
-import { getInvoiceList, payableStatuses, type InvoiceListItem } from "@/lib/invoice-list";
+import { getInvoiceList, invoiceListHref, payableStatuses, type InvoiceListItem } from "@/lib/invoice-list";
 import { useAuth } from "@/components/auth-provider";
 
 function NewPaymentPageContent() {
   const { business } = useAuth();
-  const preselectedInvoiceId = useSearchParams().get("invoiceId") ?? "";
+  const params = useSearchParams();
+  const preselectedInvoiceId = params.get("invoiceId") ?? "";
+  const currency = params.get("currencyCode") ?? "";
+  const overdueList = preselectedInvoiceId && params.get("from") === "overdue" && /^[A-Z]{3}$/.test(currency)
+    ? invoiceListHref("overdue", currency) : undefined;
   return business ? (
-    <PaymentForm key={`${business.id}:${preselectedInvoiceId}`} preselectedInvoiceId={preselectedInvoiceId} />
+    <PaymentForm key={`${business.id}:${preselectedInvoiceId}`} preselectedInvoiceId={preselectedInvoiceId} overdueList={overdueList} />
   ) : null;
 }
 
-function PaymentForm({ preselectedInvoiceId }: { preselectedInvoiceId: string }) {
+function PaymentForm({ preselectedInvoiceId, overdueList }: { preselectedInvoiceId: string; overdueList?: string }) {
   const t = useTranslations("paymentNew");
   const tc = useTranslations("common");
   const router = useRouter();
@@ -148,7 +152,8 @@ function PaymentForm({ preselectedInvoiceId }: { preselectedInvoiceId: string })
 
       clearAttempt();
       toast.success(t("paymentRecorded"));
-      router.push("/dashboard/payments");
+      if (overdueList) router.replace(overdueList);
+      else router.push("/dashboard/payments");
     } catch (error) {
       console.error("Failed to create payment:", error);
       const msg = error instanceof Error ? error.message : t("failedRecord");
@@ -180,11 +185,11 @@ function PaymentForm({ preselectedInvoiceId }: { preselectedInvoiceId: string })
     <div className="space-y-6">
       {/* Header */}
       <div className="flex items-center gap-4">
-        <Link href="/dashboard/payments">
-          <Button variant="ghost" size="icon">
-            <ArrowLeft className="h-4 w-4" />
-          </Button>
-        </Link>
+        <Button asChild variant="ghost" size="icon" className="size-11 shrink-0">
+          <Link href={overdueList ?? "/dashboard/payments"} aria-label={tc("back")}>
+            <ArrowLeft aria-hidden className="h-4 w-4" />
+          </Link>
+        </Button>
         <div>
           <h1 className="text-2xl font-bold tracking-tight">
             {t("title")}
@@ -195,9 +200,9 @@ function PaymentForm({ preselectedInvoiceId }: { preselectedInvoiceId: string })
         </div>
       </div>
 
-      <div className="grid gap-6 lg:grid-cols-3">
+      <div className="grid grid-cols-1 gap-6 lg:grid-cols-3">
         {/* Main Form */}
-        <div className="lg:col-span-2 space-y-6">
+        <div className="min-w-0 space-y-6 lg:col-span-2">
           <Card>
             <CardHeader>
               <CardTitle>{t("paymentDetails")}</CardTitle>
@@ -207,17 +212,17 @@ function PaymentForm({ preselectedInvoiceId }: { preselectedInvoiceId: string })
               <div className="space-y-2">
                 <Label htmlFor="invoice">{t("invoiceLabel")}</Label>
                 <Select value={selectedId ?? ""} onValueChange={handleInvoiceChange} disabled={saving}>
-                  <SelectTrigger id="invoice">
+                  <SelectTrigger id="invoice" className="w-full min-w-0 *:data-[slot=select-value]:block *:data-[slot=select-value]:truncate">
                     <SelectValue placeholder={t("invoicePlaceholder")} />
                   </SelectTrigger>
-                  <SelectContent>
+                  <SelectContent position="popper" className="w-(--radix-select-trigger-width)">
                     {invoices.length === 0 ? (
                       <div className="p-4 text-center text-muted-foreground">
                         {t("noUnpaidInvoices")}
                       </div>
                     ) : (
                       invoices.map((invoice) => (
-                        <SelectItem key={invoice.id} value={invoice.id}>
+                        <SelectItem key={invoice.id} value={invoice.id} className="whitespace-normal break-words">
                           {invoice.invoiceNumber} - {invoice.customer?.name || "—"} (
                           {formatMoney(invoice.total, invoice.currencyCode, invoice.currencyMinorUnit)})
                         </SelectItem>

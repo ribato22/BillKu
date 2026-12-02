@@ -44,7 +44,7 @@ test("a seller finds the 21st invoice and a guest can check credit, installments
   const credited = await page.request.post(`/api/v1/credit-notes/${(await credit.json()).data.id}/apply/${id}`, { headers });
   expect(credited.ok()).toBeTruthy();
   await page.goto("/dashboard/invoices");
-  await page.getByRole("textbox").fill(invoiceNumber);
+  await page.getByRole("searchbox", { name: /faktur|invoice|pelanggan|customer/i }).fill(invoiceNumber);
   await page.getByRole("row").filter({ hasText: invoiceNumber }).getByRole("button").click();
   await page.getByRole("menuitem", { name: /lihat|view/i }).click();
   const share = page.getByRole("link", { name: /buka faktur pelanggan|open customer invoice/i });

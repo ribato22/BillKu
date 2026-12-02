@@ -1,9 +1,9 @@
 "use client";
 
 import { Suspense, useEffect, useState } from "react";
-import { useSearchParams } from "next/navigation";
+import { useRouter, useSearchParams } from "next/navigation";
 import Link from "next/link";
-import { useTranslations } from "next-intl";
+import { useFormatter, useTranslations } from "next-intl";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import {
@@ -15,7 +15,7 @@ import {
   TableRow,
 } from "@/components/ui/table";
 import { Badge } from "@/components/ui/badge";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Card, CardContent } from "@/components/ui/card";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -32,7 +32,7 @@ import {
   Pencil,
   Trash2,
   Wallet,
-  AlertTriangle,
+  X,
   CheckCircle,
 } from "lucide-react";
 import { toast } from "sonner";
@@ -40,7 +40,7 @@ import { CurrencyPicker, type ReportCurrency } from "@/components/report-currenc
 import { formatMoney } from "@/lib/money";
 import { authService } from "@/lib/auth";
 import { useAuth } from "@/components/auth-provider";
-import { getInvoiceList, payableStatuses, type InvoiceListItem } from "@/lib/invoice-list";
+import { calendarDaysPastDue, getInvoiceList, invoiceListHref, payableStatuses, reportUtcDay, type InvoiceListItem } from "@/lib/invoice-list";
 
 function getStatusVariant(
   status: string
@@ -57,33 +57,38 @@ function getStatusVariant(
   }
 }
 
-function formatDate(date: string): string {
-  return new Intl.DateTimeFormat("id-ID", {
-    day: "numeric",
-    month: "long",
-    year: "numeric",
-  }).format(new Date(date));
-}
-
 export default function InvoicesPage() {
-  const { business } = useAuth();
-  const [currency, setCurrency] = useState("");
-  return business ? <Suspense><InvoiceList key={business.id + currency} currency={currency} select={setCurrency} /></Suspense> : null;
+  return <Suspense><InvoiceArchive /></Suspense>;
 }
 
-function InvoiceList({ currency, select }: { currency: string; select: (code: string) => void }) {
+function InvoiceArchive() {
+  const { business } = useAuth();
+  const router = useRouter();
+  const params = useSearchParams();
+  const currency = params.get("currencyCode") || "";
+  const requestedStatus = params.get("status") || "";
+  const statusFilter = ["open", "overdue", "draft", "sent", "partial", "paid", "canceled"].includes(requestedStatus) ? requestedStatus : null;
+  function select(code: string) {
+    router.replace(invoiceListHref(statusFilter, code), { scroll: false });
+  }
+  return business ? <InvoiceList key={business.id + currency} currency={currency} statusFilter={statusFilter} select={select} /> : null;
+}
+
+function InvoiceList({ currency, statusFilter, select }: { currency: string; statusFilter: string | null; select: (code: string) => void }) {
   const { role } = useAuth();
   const owner = role === "owner";
   const tl = useTranslations("billingLedger");
-  const [report, setReport] = useState<ReportCurrency>();
+  const [report, setReport] = useState<ReportCurrency & { today: number }>();
   const formatCurrency = (value: number) => formatMoney(value, report?.currencyCode, report?.currencyMinorUnit);
-  const statusFilter = useSearchParams().get("status");
   const t = useTranslations("invoices");
+  const formatter = useFormatter();
+  const formatDate = (date: string) => formatter.dateTime(new Date(date), { dateStyle: "long", timeZone: "UTC" });
   const tDetail = useTranslations("invoiceDetail");
   const tc = useTranslations("common");
   const [invoices, setInvoices] = useState<InvoiceListItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [failed, setFailed] = useState(false);
+  const [revision, setRevision] = useState(0);
   const [searchQuery, setSearchQuery] = useState("");
   const [stats, setStats] = useState({
     total: 0,
@@ -104,57 +109,76 @@ function InvoiceList({ currency, select }: { currency: string; select: (code: st
     canceled: t("statusCanceled"),
     partial: t("statusPartial"),
   };
+  const statusFilterLabel = statusFilter === "open" ? t("unpaid") : STATUS_LABELS[statusFilter ?? ""] ?? "";
+  const clearStatusHref = invoiceListHref(null, report?.currencyCode ?? currency);
+
+  function loadData() {
+    setLoading(true);
+    setFailed(false);
+    setRevision(value => value + 1);
+  }
 
   useEffect(() => {
-    void loadData();
-  }, []);
-
-  async function loadData() {
-    try {
-      setLoading(true);
-      setFailed(false);
-      const [rows, receivablesRes] = await Promise.all([
-        getInvoiceList(),
-        authService.fetchWithAuth("/receivables/summary" + (currency ? "?currencyCode=" + currency : "")),
-      ]);
-      if (!receivablesRes.ok) throw new Error("Failed to load receivables");
-      const { data: receivables } = await receivablesRes.json();
-      setReport(receivables);
-      const allInvoices = rows.filter(row => row.currencyCode === receivables.currencyCode);
-      setInvoices(allInvoices);
-      const paidInvoices = allInvoices.filter((invoice) => invoice.status === "paid");
-      setStats({
-        total: allInvoices.length,
-        totalAmount: allInvoices.reduce((sum, invoice) => sum + Number(invoice.total), 0),
-        paid: paidInvoices.length,
-        paidAmount: paidInvoices.reduce((sum, invoice) => sum + Number(invoice.total), 0),
-        unpaid: receivables.invoiceCount,
-        unpaidAmount: receivables.totalOutstanding,
-        overdue: receivables.overdueCount,
-        overdueAmount: receivables.totalOverdue,
-      });
-    } catch (error) {
-      console.error("Failed to load data:", error);
-      setFailed(true);
-    } finally {
-      setLoading(false);
+    const controller = new AbortController();
+    const { signal } = controller;
+    async function read() {
+      try {
+        const query = currency ? "?" + new URLSearchParams({ currencyCode: currency }) : "";
+        const [rows, receivablesRes] = await Promise.all([
+          getInvoiceList([], signal),
+          authService.fetchWithAuth("/receivables/summary" + query, { signal }),
+        ]);
+        if (!receivablesRes.ok) throw new Error("Failed to load receivables");
+        const { data: receivables } = await receivablesRes.json();
+        if (signal.aborted) return;
+        setReport({ ...receivables, today: reportUtcDay(receivablesRes) });
+        const allInvoices = rows.filter(row => row.currencyCode === receivables.currencyCode);
+        setInvoices(allInvoices);
+        const paidInvoices = allInvoices.filter(invoice => invoice.status === "paid");
+        setStats({
+          total: allInvoices.length,
+          totalAmount: allInvoices.reduce((sum, invoice) => sum + Number(invoice.total), 0),
+          paid: paidInvoices.length,
+          paidAmount: paidInvoices.reduce((sum, invoice) => sum + Number(invoice.total), 0),
+          unpaid: receivables.invoiceCount,
+          unpaidAmount: receivables.totalOutstanding,
+          overdue: receivables.overdueCount,
+          overdueAmount: receivables.totalOverdue,
+        });
+      } catch (error) {
+        if (signal.aborted) return;
+        console.error("Failed to load data:", error);
+        setFailed(true);
+      } finally {
+        if (!signal.aborted) setLoading(false);
+      }
     }
-  }
+    void read();
+    return () => controller.abort();
+  }, [currency, revision]);
 
   function handleSearch(query: string) {
     setSearchQuery(query);
   }
 
-  const filteredInvoices = invoices.filter(
-    (inv) => {
-      const matchesStatus = !statusFilter || (statusFilter === "open"
-        ? ["sent", "partial"].includes(inv.status) && Number(inv.remaining) > 0
-        : inv.status === statusFilter);
-      return matchesStatus && (!searchQuery ||
-        inv.invoiceNumber.toLowerCase().includes(searchQuery.toLowerCase()) ||
-        inv.customer?.name?.toLowerCase().includes(searchQuery.toLowerCase()));
-    }
-  );
+  function isOpen(invoice: InvoiceListItem) {
+    return (invoice.status === "sent" || invoice.status === "partial") && invoice.remaining > 0;
+  }
+
+  function daysOverdue(invoice: InvoiceListItem) {
+    return report && isOpen(invoice) ? calendarDaysPastDue(invoice.dueDate, report.today) : 0;
+  }
+
+  const needle = searchQuery.trim().toLowerCase();
+  const filteredInvoices = invoices.filter(invoice => {
+    if (statusFilter === "overdue" && daysOverdue(invoice) <= 0) return false;
+    if (statusFilter === "open" && !isOpen(invoice)) return false;
+    if (statusFilter && statusFilter !== "overdue" && statusFilter !== "open" && invoice.status !== statusFilter) return false;
+    return invoice.invoiceNumber.toLowerCase().includes(needle) || invoice.customer?.name?.toLowerCase().includes(needle);
+  });
+  if (statusFilter === "overdue") {
+    filteredInvoices.sort((a, b) => a.dueDate.localeCompare(b.dueDate) || a.invoiceNumber.localeCompare(b.invoiceNumber));
+  }
 
   async function handleDelete(invoice: InvoiceListItem) {
     if (!confirm(t("deleteConfirm", { number: invoice.invoiceNumber }))) return;
@@ -198,106 +222,47 @@ function InvoiceList({ currency, select }: { currency: string; select: (code: st
     }
   }
 
+  const summary = [
+    { label: t("totalInvoice"), count: stats.total, amount: stats.totalAmount },
+    { label: t("paid"), count: stats.paid, amount: stats.paidAmount },
+    { label: t("unpaid"), count: stats.unpaid, amount: stats.unpaidAmount },
+    { label: t("overdue"), count: stats.overdue, amount: stats.overdueAmount },
+  ];
+
   return (
-    <div className="space-y-6">
-      {report && <CurrencyPicker value={report.currencyCode} options={report.availableCurrencies} onChange={select} />}
-      {/* Header */}
-      <div className="flex items-center justify-between">
-        <div>
-          <h1 className="text-2xl font-bold tracking-tight">{t("title")}</h1>
-          <p className="text-muted-foreground">
-            {t("subtitle")}
-          </p>
+    <div className="@container min-w-0 space-y-4">
+      <header className="flex flex-wrap items-center justify-between gap-2">
+        <h1 className="text-2xl font-bold tracking-tight">{t("title")}</h1>
+        {owner && <Button asChild className="min-h-11">
+          <Link href="/dashboard/invoices/new"><Plus aria-hidden />{t("createInvoice")}</Link>
+        </Button>}
+      </header>
+
+      <div className="flex flex-wrap items-center gap-2">
+        <div className="relative min-w-0 flex-[1_1_13rem] @xl:max-w-sm">
+          <Search aria-hidden className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" />
+          <Input type="search" aria-label={t("searchPlaceholder")} placeholder={t("searchPlaceholder")}
+            className="h-11 bg-card pl-9" value={searchQuery} onChange={e => handleSearch(e.target.value)} />
         </div>
-        {owner && <Link href="/dashboard/invoices/new">
-          <Button>
-            <Plus className="mr-2 h-4 w-4" /> {t("createInvoice")}
-          </Button>
-        </Link>}
+        {report && <CurrencyPicker value={report.currencyCode} options={report.availableCurrencies} onChange={select} />}
       </div>
 
-      {/* Stats */}
-      {!loading && !failed && <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
-        <Card>
-          <CardHeader className="flex flex-row items-center justify-between pb-2">
-            <CardTitle className="text-sm font-medium text-muted-foreground">
-              {t("totalInvoice")}
-            </CardTitle>
-            <FileText className="h-4 w-4 text-muted-foreground" />
-          </CardHeader>
-          <CardContent>
-            <div className="text-2xl font-bold">{stats.total}</div>
-            <p className="text-xs text-muted-foreground">
-              {formatCurrency(stats.totalAmount)}
-            </p>
-          </CardContent>
-        </Card>
+      {!loading && !failed && <dl className="grid grid-cols-2 overflow-hidden rounded-lg border border-border bg-border gap-px @xl:grid-cols-4">
+        {summary.map(item => <div key={item.label} className="min-w-0 bg-card px-3 py-2 @xl:px-4 @xl:py-3">
+          <dt className="text-xs text-muted-foreground">{item.label} ({item.count})</dt>
+          <dd className="mt-0.5 break-words text-sm font-semibold tabular-nums @xl:text-lg">{formatCurrency(item.amount)}</dd>
+        </div>)}
+      </dl>}
 
-        <Card>
-          <CardHeader className="flex flex-row items-center justify-between pb-2">
-            <CardTitle className="text-sm font-medium text-muted-foreground">
-              {t("paid")}
-            </CardTitle>
-            <CheckCircle className="h-4 w-4 text-green-600" />
-          </CardHeader>
-          <CardContent>
-            <div className="text-2xl font-bold text-green-600">
-              {stats.paid}
-            </div>
-            <p className="text-xs text-muted-foreground">
-              {formatCurrency(stats.paidAmount)}
-            </p>
-          </CardContent>
-        </Card>
-
-        <Card>
-          <CardHeader className="flex flex-row items-center justify-between pb-2">
-            <CardTitle className="text-sm font-medium text-muted-foreground">
-              {t("unpaid")}
-            </CardTitle>
-            <Wallet className="h-4 w-4 text-yellow-600" />
-          </CardHeader>
-          <CardContent>
-            <div className="text-2xl font-bold text-yellow-600">
-              {stats.unpaid}
-            </div>
-            <p className="text-xs text-muted-foreground">
-              {formatCurrency(stats.unpaidAmount)}
-            </p>
-          </CardContent>
-        </Card>
-
-        <Card>
-          <CardHeader className="flex flex-row items-center justify-between pb-2">
-            <CardTitle className="text-sm font-medium text-muted-foreground">
-              {t("overdue")}
-            </CardTitle>
-            <AlertTriangle className="h-4 w-4 text-red-600" />
-          </CardHeader>
-          <CardContent>
-            <div className="text-2xl font-bold text-red-600">
-              {stats.overdue}
-            </div>
-            <p className="text-xs text-muted-foreground">
-              {formatCurrency(stats.overdueAmount)}
-            </p>
-          </CardContent>
-        </Card>
+      {statusFilter && <div className="flex flex-wrap items-center gap-2">
+        <Badge variant="secondary">{statusFilterLabel}</Badge>
+        <Link href={clearStatusHref} className="inline-flex min-h-11 items-center gap-1.5 rounded px-2 text-sm text-primary hover:underline focus-visible:outline-2">
+          <X aria-hidden className="size-3.5" />{t("clearFilter")}
+        </Link>
       </div>}
 
-      {/* Search */}
-      <div className="relative max-w-sm">
-        <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
-        <Input
-          placeholder={t("searchPlaceholder")}
-          className="pl-10"
-          value={searchQuery}
-          onChange={(e) => handleSearch(e.target.value)}
-        />
-      </div>
-
       {/* Table */}
-      <Card>
+      <Card className="gap-0 py-0 shadow-none">
         <CardContent className="p-0">
           {loading ? (
             <div className="flex items-center justify-center py-12">
@@ -308,6 +273,8 @@ function InvoiceList({ currency, select }: { currency: string; select: (code: st
               <p>{t("loadError")}</p>
               <Button variant="outline" onClick={loadData}>{tc("tryAgain")}</Button>
             </div>
+          ) : filteredInvoices.length === 0 && statusFilter === "overdue" && !searchQuery && report ? (
+            <p role="status" className="p-6 text-center text-muted-foreground">{t("noOverdue", { currency: report.currencyCode })}</p>
           ) : filteredInvoices.length === 0 && (statusFilter || searchQuery) ? (
             <p className="p-6 text-center text-muted-foreground">{tc("noResults")}</p>
           ) : filteredInvoices.length === 0 ? (
@@ -319,98 +286,127 @@ function InvoiceList({ currency, select }: { currency: string; select: (code: st
               {owner && <><p className="text-muted-foreground">
                 {t("createFirst")}
               </p>
-              <Link href="/dashboard/invoices/new">
-                <Button className="mt-4">
-                  <Plus className="mr-2 h-4 w-4" /> {t("createInvoice")}
-                </Button>
-              </Link></>}
+              <Button asChild className="mt-4 min-h-11">
+                <Link href="/dashboard/invoices/new"><Plus aria-hidden />{t("createInvoice")}</Link>
+              </Button></>}
             </div>
           ) : (
-            <Table>
-              <TableHeader>
+            <Table role="table" aria-label={t("title")} className="block @4xl:table">
+              <TableHeader className="sr-only @4xl:not-sr-only">
                 <TableRow>
                   <TableHead>{t("invoiceNumber")}</TableHead>
                   <TableHead>{t("customer")}</TableHead>
-                  <TableHead>{t("issueDate")}</TableHead>
-                  <TableHead>{t("dueDate")}</TableHead>
-                  <TableHead className="text-right">{tc("total")}</TableHead>
+                  <TableHead className="hidden @4xl:table-cell">{t("issueDate")}</TableHead>
+                  <TableHead className="hidden @4xl:table-cell">{t("dueDate")}</TableHead>
+                  <TableHead className="hidden text-right @4xl:table-cell">{tc("total")}</TableHead>
                   <TableHead className="text-right">{tl("remaining")}</TableHead>
                   <TableHead>{tc("status")}</TableHead>
-                  <TableHead className="w-[80px]">{tc("actions")}</TableHead>
+                  <TableHead className={`w-[80px] @4xl:table-cell ${owner ? "" : "hidden"}`}>{tc("actions")}</TableHead>
                 </TableRow>
               </TableHeader>
-              <TableBody>
-                {filteredInvoices.map((invoice) => (
-                  <TableRow key={invoice.id}>
-                    <TableCell className="font-medium">
-                      <Link className="underline-offset-4 hover:underline" href={`/dashboard/invoices/${invoice.id}`}>{invoice.invoiceNumber}</Link>
-                    </TableCell>
-                    <TableCell>
-                      {invoice.customer?.name || "-"}
-                    </TableCell>
-                    <TableCell>
-                      {formatDate(invoice.issueDate)}
-                    </TableCell>
-                    <TableCell>
-                      {formatDate(invoice.dueDate)}
-                    </TableCell>
-                    <TableCell className="text-right font-medium">
-                      {formatCurrency(Number(invoice.total))}
-                    </TableCell>
-                    <TableCell className="text-right">{formatCurrency(invoice.remaining)}</TableCell>
-                    <TableCell>
-                      <Badge variant={getStatusVariant(invoice.status)}>
-                        {STATUS_LABELS[invoice.status] || invoice.status}
-                      </Badge>
-                    </TableCell>
-                    <TableCell>
-                      {owner ? <DropdownMenu>
-                        <DropdownMenuTrigger asChild>
-                          <Button variant="ghost" size="icon">
-                            <MoreHorizontal className="h-4 w-4" />
-                          </Button>
-                        </DropdownMenuTrigger>
-                        <DropdownMenuContent align="end">
-                          <DropdownMenuItem asChild>
-                            <Link href={`/dashboard/invoices/${invoice.id}`}>
-                              <Eye className="mr-2 h-4 w-4" /> {t("view")}
+              <TableBody role="rowgroup" className="block @4xl:table-row-group">
+                {filteredInvoices.map(invoice => {
+                  const lateDays = daysOverdue(invoice);
+                  const canRecord = payableStatuses.includes(invoice.status) && invoice.remaining > 0;
+                  const directPayment = canRecord && invoice.status !== "draft";
+                  const canSettle = payableStatuses.includes(invoice.status) && Number(invoice.total) === 0;
+                  const mobileMenu = invoice.status === "draft" || canSettle;
+                  const paymentParams = new URLSearchParams({ invoiceId: invoice.id });
+                  if (statusFilter === "overdue" && report) {
+                    paymentParams.set("from", "overdue");
+                    paymentParams.set("currencyCode", report.currencyCode);
+                  }
+                  const paymentHref = "/dashboard/payments/new?" + paymentParams;
+                  const invoiceLinkId = "invoice-link-" + invoice.id;
+                  return (
+                    <TableRow key={invoice.id} role="row"
+                      className="grid grid-cols-[minmax(0,1.15fr)_minmax(0,1fr)] items-start gap-x-3 px-3 py-3 hover:bg-transparent @4xl:table-row @4xl:hover:bg-muted/50">
+                      <TableCell role="cell" className="col-start-1 row-start-2 min-w-0 p-0 whitespace-normal @4xl:p-2">
+                        <Link id={invoiceLinkId} className="inline-flex min-h-11 max-w-full items-center break-all rounded text-sm font-medium text-primary underline-offset-4 hover:underline focus-visible:outline-2"
+                          href={`/dashboard/invoices/${invoice.id}`}>{invoice.invoiceNumber}</Link>
+                      </TableCell>
+                      <TableCell role="cell" className="col-start-1 row-start-1 min-w-0 break-words p-0 text-base font-semibold whitespace-normal @4xl:p-2 @4xl:text-sm @4xl:font-normal">
+                        {invoice.customer?.name || "-"}
+                      </TableCell>
+                      <TableCell className="hidden @4xl:table-cell">
+                        {formatDate(invoice.issueDate)}
+                      </TableCell>
+                      <TableCell className="hidden @4xl:table-cell">
+                        {formatDate(invoice.dueDate)}
+                      </TableCell>
+                      <TableCell className="hidden text-right font-medium tabular-nums @4xl:table-cell">
+                        {formatCurrency(Number(invoice.total))}
+                      </TableCell>
+                      <TableCell role="cell" className="col-start-2 row-span-2 row-start-1 min-w-0 p-0 text-right whitespace-normal @4xl:p-2">
+                        <span aria-hidden className="block text-xs text-muted-foreground @4xl:hidden">{tl("remaining")}</span>
+                        <span className="break-words text-base font-semibold tabular-nums @4xl:text-sm">{formatCurrency(invoice.remaining)}</span>
+                      </TableCell>
+                      <TableCell role="cell" className="col-span-2 row-start-3 p-0 @4xl:p-2">
+                        <div className="flex flex-wrap items-center gap-2 @4xl:flex-col @4xl:items-start @4xl:gap-1">
+                          <Badge variant={getStatusVariant(invoice.status)}>
+                            {STATUS_LABELS[invoice.status] || invoice.status}
+                          </Badge>
+                          {lateDays > 0 && <span className="text-xs font-medium text-destructive">{t("lateDays", { days: lateDays })}</span>}
+                          {lateDays === 0 && directPayment &&
+                            <span className="text-xs text-muted-foreground @4xl:hidden">{t("dueOn", { date: formatDate(invoice.dueDate) })}</span>}
+                        </div>
+                      </TableCell>
+                      <TableCell role="cell" className={`col-span-2 row-start-4 p-0 @4xl:table-cell @4xl:p-2 ${owner ? "" : "hidden"}`}>
+                        <div className={`mt-2 flex-wrap items-center gap-2 @4xl:mt-0 @4xl:flex ${directPayment || mobileMenu ? "flex" : "hidden"}`}>
+                          {owner && directPayment && <Button variant="secondary" asChild className="min-h-11 @4xl:hidden">
+                            <Link href={paymentHref} aria-describedby={invoiceLinkId}>
+                              <Wallet aria-hidden />{tDetail("recordPayment")}
                             </Link>
-                          </DropdownMenuItem>
-                          {invoice.status === "draft" && (
-                            <DropdownMenuItem asChild>
-                              <Link
-                                href={`/dashboard/invoices/${invoice.id}/edit`}
-                              >
-                                <Pencil className="mr-2 h-4 w-4" /> {t("edit")}
-                              </Link>
-                            </DropdownMenuItem>
-                          )}
-                          {payableStatuses.includes(invoice.status) && (
-                            Number(invoice.total) === 0 ? (
-                              <DropdownMenuItem onClick={() => settleZeroTotal(invoice)}>
-                                <CheckCircle className="mr-2 h-4 w-4" /> {t("markPaid")}
-                              </DropdownMenuItem>
-                            ) : (
+                          </Button>}
+                          {owner ? <DropdownMenu>
+                            <DropdownMenuTrigger asChild>
+                              <Button variant="ghost" size="icon" aria-label={tc("actions")} aria-describedby={invoiceLinkId}
+                                className={`ml-auto size-11 @4xl:ml-0 @4xl:inline-flex ${mobileMenu ? "" : "hidden"}`}>
+                                <MoreHorizontal aria-hidden />
+                              </Button>
+                            </DropdownMenuTrigger>
+                            <DropdownMenuContent align="end">
                               <DropdownMenuItem asChild>
-                                <Link href={`/dashboard/payments/new?invoiceId=${invoice.id}`}>
-                                  <Wallet className="mr-2 h-4 w-4" /> {tDetail("recordPayment")}
+                                <Link href={`/dashboard/invoices/${invoice.id}`}>
+                                  <Eye className="mr-2 h-4 w-4" /> {t("view")}
                                 </Link>
                               </DropdownMenuItem>
-                            )
-                          )}
-                          {invoice.status === "draft" && (
-                            <DropdownMenuItem
-                              className="text-destructive"
-                              onClick={() => handleDelete(invoice)}
-                            >
-                              <Trash2 className="mr-2 h-4 w-4" /> {tc("delete")}
-                            </DropdownMenuItem>
-                          )}
-                        </DropdownMenuContent>
-                      </DropdownMenu> : <Button variant="ghost" size="sm" asChild><Link href={`/dashboard/invoices/${invoice.id}`}>{t("view")}</Link></Button>}
-                    </TableCell>
-                  </TableRow>
-                ))}
+                              {invoice.status === "draft" && (
+                                <DropdownMenuItem asChild>
+                                  <Link
+                                    href={`/dashboard/invoices/${invoice.id}/edit`}
+                                  >
+                                    <Pencil className="mr-2 h-4 w-4" /> {t("edit")}
+                                  </Link>
+                                </DropdownMenuItem>
+                              )}
+                              {canSettle && (
+                                <DropdownMenuItem onClick={() => settleZeroTotal(invoice)}>
+                                  <CheckCircle className="mr-2 h-4 w-4" /> {t("markPaid")}
+                                </DropdownMenuItem>
+                              )}
+                              {canRecord && (
+                                <DropdownMenuItem asChild>
+                                  <Link href={paymentHref}>
+                                    <Wallet className="mr-2 h-4 w-4" /> {tDetail("recordPayment")}
+                                  </Link>
+                                </DropdownMenuItem>
+                              )}
+                              {invoice.status === "draft" && (
+                                <DropdownMenuItem
+                                  className="text-destructive"
+                                  onClick={() => handleDelete(invoice)}
+                                >
+                                  <Trash2 className="mr-2 h-4 w-4" /> {tc("delete")}
+                                </DropdownMenuItem>
+                              )}
+                            </DropdownMenuContent>
+                          </DropdownMenu> : <Button variant="ghost" size="sm" asChild><Link href={`/dashboard/invoices/${invoice.id}`}>{t("view")}</Link></Button>}
+                        </div>
+                      </TableCell>
+                    </TableRow>
+                  );
+                })}
               </TableBody>
             </Table>
           )}

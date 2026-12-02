@@ -1,13 +1,15 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { Suspense, useEffect, useState } from "react";
 import Link from "next/link";
+import { useRouter, useSearchParams } from "next/navigation";
 import { useTranslations } from "next-intl";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { ArrowRight, FilePlus2, FileText, Plus, RefreshCw, TrendingUp, Users, Wallet } from "lucide-react";
 import { CurrencyPicker, type ReportCurrency } from "@/components/report-currency";
 import { formatMoney } from "@/lib/money";
+import { calendarDaysPastDue, invoiceListHref, reportUtcDay } from "@/lib/invoice-list";
 import { authService } from "@/lib/auth";
 import { useAuth } from "@/components/auth-provider";
 import {
@@ -88,15 +90,16 @@ function getStatusColor(status: string) {
   }
 }
 
-function isOverdue(status: string, dueDate: string): boolean {
-  return (
-    (status === "sent" || status === "partial") &&
-    new Date(dueDate) < new Date()
-  );
+export default function DashboardPage() {
+  return <Suspense><DashboardCurrency /></Suspense>;
 }
 
-export default function DashboardPage() {
-  const [currency, setCurrency] = useState("");
+function DashboardCurrency() {
+  const router = useRouter();
+  const currency = useSearchParams().get("currencyCode") || "";
+  function setCurrency(code: string) {
+    router.replace("/dashboard?" + new URLSearchParams({ currencyCode: code }), { scroll: false });
+  }
   return <Report key={currency} currency={currency} setCurrency={setCurrency} />;
 }
 
@@ -107,6 +110,7 @@ function Report({ currency, setCurrency }: { currency: string; setCurrency: (cod
   const [dashboard, setDashboard] = useState<DashboardData | null>(null);
   const [chartData, setChartData] = useState<ChartData | null>(null);
   const [recentInvoices, setRecentInvoices] = useState<RecentInvoice[]>([]);
+  const [today, setToday] = useState(0);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
@@ -124,10 +128,11 @@ function Report({ currency, setCurrency }: { currency: string; setCurrency: (cod
     const controller = new AbortController();
     async function read() {
       try {
+        const currencyQuery = currency ? new URLSearchParams({ currencyCode: currency }).toString() : "";
         const routes = [
-          "/reports/dashboard" + (currency ? "?currencyCode=" + currency : ""),
-          "/reports/chart-data?months=6" + (currency ? "&currencyCode=" + currency : ""),
-          "/reports/recent-invoices?limit=5" + (currency ? "&currencyCode=" + currency : ""),
+          "/reports/dashboard" + (currencyQuery ? "?" + currencyQuery : ""),
+          "/reports/chart-data?months=6" + (currencyQuery ? "&" + currencyQuery : ""),
+          "/reports/recent-invoices?limit=5" + (currencyQuery ? "&" + currencyQuery : ""),
         ];
         const responses = await Promise.all(routes.map(route => authService.fetchWithAuth(route, { signal: controller.signal })));
         if (!responses.every(response => response.ok)) throw new Error();
@@ -136,6 +141,7 @@ function Report({ currency, setCurrency }: { currency: string; setCurrency: (cod
           setDashboard(summary.data);
           setChartData(charts.data);
           setRecentInvoices(recent.data);
+          setToday(reportUtcDay(responses[0]));
         }
       } catch {
         if (!controller.signal.aborted) setError(t("loadError"));
@@ -204,7 +210,13 @@ function Report({ currency, setCurrency }: { currency: string; setCurrency: (cod
         <div className="col-span-2 min-w-0 border-b bg-primary px-5 py-5 text-primary-foreground sm:col-span-1 sm:border-r lg:border-b-0">
           <dt className="flex items-center gap-2 text-sm font-medium"><Wallet aria-hidden className="size-4" />{t("outstandingReceivables")}</dt>
           <dd className="mt-3 break-words text-3xl font-semibold tracking-tight tabular-nums">{formatFullCurrency(dashboard.revenue.outstanding)}</dd>
-          <dd className="mt-1 text-sm">{dashboard.invoices.overdue > 0 ? t("overdueCount", { count: dashboard.invoices.overdue }) : t("noOverdue")}</dd>
+          <dd className="mt-1 text-sm">{dashboard.invoices.overdue > 0 ? (
+            <Link href={invoiceListHref("overdue", dashboard.currencyCode)}
+              className="inline-flex min-h-11 items-center gap-2 rounded-sm font-medium underline underline-offset-4 focus-visible:outline-2 focus-visible:outline-offset-2">
+              {t("overdueCount", { count: dashboard.invoices.overdue })}
+              <ArrowRight aria-hidden className="size-4 shrink-0" />
+            </Link>
+          ) : t("noOverdue")}</dd>
         </div>
         {stats.map(({ title, value, icon: Icon, note }, index) => (
           <div key={title} className={`min-w-0 px-5 py-5 ${index === 0 ? "col-span-2 border-b sm:col-span-1" : index === 1 ? "border-r" : ""} lg:border-b-0 lg:border-r last:lg:border-r-0`}>
@@ -220,12 +232,12 @@ function Report({ currency, setCurrency }: { currency: string; setCurrency: (cod
           <Card className="min-w-0 gap-3 shadow-none">
             <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-2">
               <CardTitle>{t("recentInvoices")}</CardTitle>
-              <Link href="/dashboard/invoices" className="inline-flex min-h-9 items-center gap-1 text-sm font-medium text-primary hover:underline">{t("allInvoices")}<ArrowRight aria-hidden className="size-4" /></Link>
+              <Link href={invoiceListHref(null, dashboard.currencyCode)} className="inline-flex min-h-9 items-center gap-1 text-sm font-medium text-primary hover:underline">{t("allInvoices")}<ArrowRight aria-hidden className="size-4" /></Link>
             </CardHeader>
             <CardContent>
               {recentInvoices.length === 0 ? <p className="py-4 text-sm text-muted-foreground">{t("noInvoices")}</p> :
                 <ul className="divide-y">{recentInvoices.map(invoice => {
-                  const overdue = isOverdue(invoice.status, invoice.dueDate);
+                  const overdue = (invoice.status === "sent" || invoice.status === "partial") && invoice.total > 0 && calendarDaysPastDue(invoice.dueDate, today) > 0;
                   return <li key={invoice.id}>
                     <Link href={`/dashboard/invoices/${encodeURIComponent(invoice.id)}`} className="group flex items-center justify-between gap-3 rounded-sm py-3 hover:bg-muted/40 focus-visible:outline-2 focus-visible:outline-ring">
                       <span className="min-w-0"><span className="block break-all text-sm font-semibold group-hover:text-primary">{invoice.invoiceNumber}</span>
