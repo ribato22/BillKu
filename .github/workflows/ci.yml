@@ -45,7 +45,7 @@ jobs:
       - name: Build Frontend
         working-directory: ./frontend
         run: |
-          npm install --legacy-peer-deps
+          npm ci --legacy-peer-deps
           npm run build
 
       - name: Test account and invoice payment flows in Chromium

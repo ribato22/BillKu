@@ -1,15 +1,16 @@
 import { escapeHtml } from "./escape-html";
 import { Injectable, Logger } from '@nestjs/common';
-import * as puppeteer from 'puppeteer';
+import type { Browser } from 'puppeteer';
 
 @Injectable()
 export class PdfService {
   private readonly logger = new Logger(PdfService.name);
-  private browser: puppeteer.Browser | null = null;
+  private browser: Browser | null = null;
 
-  async getBrowser(): Promise<puppeteer.Browser> {
+  async getBrowser(): Promise<Browser> {
     if (!this.browser) {
-      this.browser = await puppeteer.launch({
+      const { launch } = await import('puppeteer');
+      this.browser = await launch({
         headless: true,
         args: ['--no-sandbox', '--disable-setuid-sandbox'],
       });
@@ -25,7 +26,8 @@ export class PdfService {
     const page = await browser.newPage();
 
     try {
-      await page.setContent(html, { waitUntil: 'networkidle0' });
+      await page.setContent(html, { waitUntil: 'load' });
+      await page.waitForNetworkIdle();
 
       const pdfBuffer = await page.pdf({
         format: 'A4',
