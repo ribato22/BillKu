@@ -23,10 +23,11 @@ test("catalog prices follow the business currency and a foreign draft requires i
   await page.getByRole("dialog").getByRole("button", { name: /Catalog item.*12[.,]50/ }).click();
   await page.locator("textarea").fill("Bayar sebelum jatuh tempo");
   const createdResponse = page.waitForResponse(response => response.request().method() === "POST" && response.url().endsWith("/invoices"));
-  await page.getByRole("button", { name: /simpan invoice|save invoice/i }).click();
+  await page.getByRole("button", { name: /simpan draf|save draft/i }).click();
   const created = await createdResponse;
   expect(created.ok()).toBe(true);
-  await expect(page).toHaveURL(/\/dashboard\/invoices$/);
+  const { data: newInvoice } = await created.json();
+  await expect(page).toHaveURL(url => url.pathname === "/dashboard/invoices/" + newInvoice.id);
   const stored = await page.request.get("/api/v1/invoices", { headers });
   expect((await stored.json()).data).toEqual([expect.objectContaining({ currencyCode: "USD", currencyMinorUnit: 2, total: 1250, notes: "Bayar sebelum jatuh tempo" })]);
 
@@ -44,9 +45,8 @@ test("catalog prices follow the business currency and a foreign draft requires i
   const price = row.getByRole("spinbutton", { name: /EUR/ });
   await expect(price).toHaveValue("");
   await price.fill("9.99");
-  await page.getByRole("button", { name: /update invoice|perbarui/i }).click();
-  await expect(page).toHaveURL(/\/dashboard\/invoices$/);
-  await page.goto(`/dashboard/invoices/${id}`);
+  await page.getByRole("button", { name: /simpan perubahan|save changes/i }).click();
+  await expect(page).toHaveURL(url => url.pathname === "/dashboard/invoices/" + id);
   await page.getByRole("button", { name: /terbitkan faktur|issue invoice/i }).click();
   await expect(page.getByRole("button", { name: /terbitkan faktur|issue invoice/i })).toHaveCount(0);
   const saved = await page.request.get(`/api/v1/invoices/${id}`, { headers });

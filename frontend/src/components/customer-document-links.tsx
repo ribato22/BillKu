@@ -1,13 +1,13 @@
 "use client";
 
-import { useState } from "react";
+import { useRef, useState } from "react";
 import Link from "next/link";
 import { useTranslations } from "next-intl";
-import { Check, Copy } from "lucide-react";
+import { Check, Copy, ExternalLink } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { receiptPath } from "@/lib/receipts";
 
-export function CustomerDocumentLinks({ publicId, kind }: { publicId: string; kind: "invoice" | "receipt" }) {
+export function CustomerDocumentLinks({ publicId, kind, focusCopy = false }: { publicId: string; kind: "invoice" | "receipt"; focusCopy?: boolean }) {
   const invoice = useTranslations("customerInvoice");
   const receipt = useTranslations("paymentReceipt");
   const compact = kind === "receipt";
@@ -16,6 +16,7 @@ export function CustomerDocumentLinks({ publicId, kind }: { publicId: string; ki
   const copy = compact ? receipt("copy") : invoice("copy");
   const [manualCopy, setManualCopy] = useState("");
   const [copied, setCopied] = useState(false);
+  const manualInput = useRef<HTMLInputElement>(null);
 
   async function copyLink() {
     const url = new URL(path, window.location.origin).href;
@@ -24,21 +25,37 @@ export function CustomerDocumentLinks({ publicId, kind }: { publicId: string; ki
       setCopied(true);
       setManualCopy("");
     } catch {
+      setCopied(false);
       setManualCopy(url);
+      manualInput.current?.focus();
+      manualInput.current?.select();
     }
   }
 
-  return <div className="flex flex-wrap items-center gap-2">
-    <Button variant={compact ? "link" : "outline"} size={compact ? "sm" : "default"} asChild>
-      <Link target="_blank" rel="noopener noreferrer" prefetch={false} href={path}>{open}</Link>
+  const openLink = (
+    <Button variant={compact ? "link" : "ghost"} size={compact ? "sm" : "default"} className={compact ? undefined : "min-h-11"} asChild>
+      <Link target="_blank" rel="noopener noreferrer" prefetch={false} href={path}>
+        {open}
+        {!compact && <ExternalLink aria-hidden="true" />}
+      </Link>
     </Button>
-    <Button variant="outline" type="button" size={compact ? "icon-sm" : "default"} onClick={copyLink}
-      aria-label={copy} title={copy}>
-      {compact ? (copied ? <Check aria-hidden="true" /> : <Copy aria-hidden="true" />)
-        : copied ? invoice("copied") : copy}
+  );
+  const copyButton = (
+    <Button variant={compact ? "outline" : "default"} type="button" size={compact ? "icon-sm" : "lg"}
+      className={compact ? undefined : "min-h-11 w-full sm:w-auto"} onClick={copyLink}
+      autoFocus={focusCopy} aria-label={copy} title={copy}>
+      {copied ? <Check aria-hidden="true" /> : <Copy aria-hidden="true" />}
+      {!compact && (copied ? invoice("copied") : copy)}
     </Button>
-    {compact && copied && <span role="status" className="sr-only">{invoice("copied")}</span>}
-    {manualCopy && <input aria-label={copy} className="w-full min-w-32 rounded border px-2 py-1"
-      readOnly value={manualCopy} onFocus={event => event.target.select()} autoFocus />}
+  );
+
+  return <div className={compact ? "flex flex-wrap items-center gap-2" : "flex min-w-0 flex-col items-center gap-1 sm:flex-row sm:flex-wrap sm:gap-2"}>
+    {compact ? <>{openLink}{copyButton}</> : <>{copyButton}{openLink}</>}
+    <span role="status" className="sr-only">{copied ? invoice("copied") : ""}</span>
+    {manualCopy && <div className="w-full min-w-0 space-y-1">
+      <p role="status" className="text-sm text-muted-foreground">{invoice("copyManually")}</p>
+      <input ref={manualInput} aria-label={copy} className="w-full min-w-0 rounded-md border bg-background px-3 py-2 text-base"
+        readOnly value={manualCopy} onFocus={event => event.target.select()} autoFocus />
+    </div>}
   </div>;
 }

@@ -49,6 +49,8 @@ export default function EditInvoicePage({
 }) {
   const { id } = use(params);
   const t = useTranslations("invoiceEdit");
+  const common = useTranslations("common");
+  const detailHref = `/dashboard/invoices/${encodeURIComponent(id)}`;
   const router = useRouter();
   const catalog = useBusinessCurrency();
   const [currency, setCurrency] = useState<InvoiceCurrency | null>(null);
@@ -198,7 +200,7 @@ export default function EditInvoicePage({
   }
 
   async function handleSubmit() {
-    if (!currency || !catalog) return;
+    if (saving || !currency || !catalog) return;
     if (separatePrices && items.some(item => !Number.isFinite(toMinorUnits(item.priceInput, currency.minorUnit)))) {
       toast.error(t("completeAllItems"));
       return;
@@ -240,17 +242,17 @@ export default function EditInvoicePage({
         body: JSON.stringify(payload),
       });
 
-      if (res.ok) {
-        toast.success(t("invoiceUpdated"));
-        router.push("/dashboard/invoices");
-      } else {
-        const data = await res.json();
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
         toast.error(data.message || t("failedUpdate"));
+        setSaving(false);
+        return;
       }
+      toast.success(t("invoiceUpdated"));
+      router.replace(detailHref);
     } catch (error) {
       console.error("Failed to update invoice:", error);
       toast.error(t("failedUpdate"));
-    } finally {
       setSaving(false);
     }
   }
@@ -267,11 +269,11 @@ export default function EditInvoicePage({
     <div className="space-y-6">
       {/* Header */}
       <div className="flex items-center gap-4">
-        <Link href="/dashboard/invoices">
-          <Button variant="ghost" size="icon">
-            <ArrowLeft className="h-4 w-4" />
-          </Button>
-        </Link>
+        <Button asChild variant="ghost" size="icon" className="size-11">
+          <Link href={detailHref} aria-label={common("back")}>
+            <ArrowLeft aria-hidden="true" className="h-4 w-4" />
+          </Link>
+        </Button>
         <div>
           <h1 className="text-2xl font-bold tracking-tight">
             {t("editTitle", { invoiceNumber })}
@@ -464,10 +466,11 @@ export default function EditInvoicePage({
               </div>
 
               <Button
-                className="w-full"
+                className="min-h-11 w-full"
                 size="lg"
                 onClick={handleSubmit}
                 disabled={saving || !currency || !catalog}
+                aria-busy={saving}
               >
                 <Save className="mr-2 h-4 w-4" />
                 {saving ? t("saving") : t("updateInvoice")}

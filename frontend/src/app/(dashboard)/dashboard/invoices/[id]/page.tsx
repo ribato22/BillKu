@@ -1,7 +1,6 @@
 "use client";
 
 import { useEffect, useState, useRef, use } from "react";
-import { useRouter } from "next/navigation";
 import Link from "next/link";
 import { useTranslations } from "next-intl";
 import { Button } from "@/components/ui/button";
@@ -20,6 +19,7 @@ import {
   Printer,
   Download,
   Edit,
+  FileCheck2,
   CheckCircle,
   Loader2,
   CreditCard,
@@ -174,14 +174,19 @@ export default function InvoiceDetailPage({
 }) {
   const { id } = use(params);
   const owner = useAuth().role === "owner";
+  return <InvoiceDetail key={id + ":" + owner} id={id} owner={owner} />;
+}
+
+function InvoiceDetail({ id, owner }: { id: string; owner: boolean }) {
   const [downloading, setDownloading] = useState(false);
   const t = useTranslations("invoiceDetail");
   const tLedger = useTranslations("billingLedger");
   const tReceipt = useTranslations("paymentReceipt");
   const tInvoice = useTranslations("invoices");
-  const router = useRouter();
   const printRef = useRef<HTMLDivElement>(null);
+  const detailRequest = useRef<AbortController | null>(null);
   const [loading, setLoading] = useState(true);
+  const [notFound, setNotFound] = useState(false);
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const [invoice, setInvoice] = useState<any>(null);
   const [templateHtml, setTemplateHtml] = useState<string | null>(null);
@@ -189,48 +194,63 @@ export default function InvoiceDetailPage({
   const [historyOpen, setHistoryOpen] = useState(false);
   const [historyRevision, setHistoryRevision] = useState(0);
   const [sendingReminder, setSendingReminder] = useState(false);
-  const [markingPaid, setMarkingPaid] = useState(false);
+  const [changingStatus, setChangingStatus] = useState(false);
+  const [justIssued, setJustIssued] = useState(false);
 
   useEffect(() => {
-    loadData();
+    void loadData();
+    return () => detailRequest.current?.abort();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [id, owner]);
+  }, [id]);
+
+  useEffect(() => {
+    if (!owner) return;
+    const controller = new AbortController();
+    async function loadTemplate() {
+      try {
+        const res = await authService.fetchWithAuth("/invoice-templates/default", { signal: controller.signal });
+        if (res.ok) {
+          const template = await res.json();
+          if (!controller.signal.aborted) setTemplateHtml(template.data?.htmlBody || null);
+        }
+      } catch {
+        // The standard invoice layout is available without a custom template.
+      }
+    }
+    void loadTemplate();
+    return () => controller.abort();
+  }, [owner]);
 
   async function loadData() {
+    detailRequest.current?.abort();
+    const controller = new AbortController();
+    detailRequest.current = controller;
     try {
-      // Fetch invoice and template in parallel
-      const [invoiceRes, templateRes] = await Promise.all([
-        authService.fetchWithAuth(`/invoices/${id}`),
-        owner ? authService.fetchWithAuth("/invoice-templates/default") : Promise.resolve(null),
-      ]);
-
+      const invoiceRes = await authService.fetchWithAuth(`/invoices/${id}`, { signal: controller.signal });
       if (!invoiceRes.ok) {
-        toast.error(t("invoiceNotFound"));
-        router.push("/dashboard/invoices");
-        return;
+        if ([403, 404, 410].includes(invoiceRes.status)) {
+          setNotFound(true);
+          setInvoice(null);
+          return;
+        }
+        throw new Error("Invoice unavailable");
       }
       const invoiceData = await invoiceRes.json();
-      setInvoice(invoiceData.data || invoiceData);
-
-      // Load template (may fail if no templates exist yet)
-      if (templateRes?.ok) {
-        const templateData = await templateRes.json();
-        if (templateData.data?.htmlBody) {
-          setTemplateHtml(templateData.data.htmlBody);
-        }
-      }
-    } catch (error) {
-      console.error("Failed to load invoice:", error);
-      toast.error(t("failedLoadInvoice"));
+      const detail = invoiceData.data || invoiceData;
+      if (detail.id !== id) throw new Error("Unexpected invoice");
+      setInvoice(detail);
+      setNotFound(false);
+    } catch {
+      if (invoice && !controller.signal.aborted) toast.error(t("failedLoadInvoice"));
     } finally {
-      setLoading(false);
+      if (!controller.signal.aborted) setLoading(false);
     }
   }
 
   function getStatusBadge(status: string) {
     const styles: Record<string, { variant: "default" | "secondary" | "destructive" | "outline"; label: string }> = {
-      draft: { variant: "secondary", label: t("statusDraft") },
-      sent: { variant: "default", label: t("statusSent") },
+      draft: { variant: "secondary", label: tLedger("draft") },
+      sent: { variant: "default", label: tLedger("issued") },
       partial: { variant: "outline", label: tInvoice("statusPartial") },
       paid: { variant: "outline", label: t("statusPaid") },
       overdue: { variant: "destructive", label: t("statusOverdue") },
@@ -241,26 +261,31 @@ export default function InvoiceDetailPage({
   }
 
   async function changeStatus(status: "paid" | "sent") {
-    if (!invoice || (status === "paid" && Number(invoice.total) !== 0)) return;
+    if (!owner || !invoice || changingStatus || (status === "paid" && Number(invoice.total) !== 0)) return;
 
     try {
-      setMarkingPaid(true);
+      setChangingStatus(true);
       const res = await authService.fetchWithAuth(`/invoices/${id}/status`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ status }),
       });
       if (res.ok) {
+        const body = await res.json().catch(() => null);
+        const updated = body?.data;
+        if (updated?.id === id && updated.status === status) {
+          setInvoice({ ...invoice, status: updated.status, publicId: updated.publicId ?? invoice.publicId });
+        }
+        if (status === "sent") setJustIssued(true);
         toast.success(status === "paid" ? t("markedPaid") : tLedger("issuedInvoice"));
-        loadData();
       } else {
         toast.error(t("failedChangeStatus"));
       }
-    } catch (error) {
-      console.error("Failed to mark as paid:", error);
+    } catch {
       toast.error(t("failedChangeStatus"));
     } finally {
-      setMarkingPaid(false);
+      await loadData();
+      setChangingStatus(false);
     }
   }
 
@@ -313,7 +338,13 @@ export default function InvoiceDetailPage({
   }
 
   if (!invoice) {
-    return null;
+    return <div className="space-y-4 py-8">
+      <p role="alert">{t(notFound ? "invoiceNotFound" : "failedLoadInvoice")}</p>
+      <div className="flex flex-wrap gap-2">
+        {!notFound && <Button onClick={() => { setLoading(true); void loadData(); }}>{t("retry")}</Button>}
+        <Button variant="outline" asChild><Link href="/dashboard/invoices">{t("backToInvoices")}</Link></Button>
+      </div>
+    </div>;
   }
 
   const customer = invoice.customer;
@@ -334,33 +365,41 @@ export default function InvoiceDetailPage({
     : null;
 
   return (
-    <div className="space-y-6">
+    <div className="min-w-0 space-y-6">
       {/* Header - Hidden on print */}
-      <div className="flex flex-wrap items-center justify-between gap-3 print:hidden">
-        <div className="flex items-center gap-4">
-          <Link href="/dashboard/invoices">
-            <Button variant="ghost" size="icon">
-              <ArrowLeft className="h-4 w-4" />
+      <header className="space-y-4 print:hidden">
+        <div className="flex flex-col gap-4 md:flex-row md:flex-wrap md:items-center md:justify-between">
+          <div className="flex min-w-0 items-start gap-2">
+            <Button variant="ghost" size="icon" className="size-11" asChild>
+              <Link href="/dashboard/invoices" aria-label={t("backToInvoices")}>
+                <ArrowLeft aria-hidden="true" />
+              </Link>
             </Button>
-          </Link>
-          <div>
-            <h1 className="text-2xl font-bold tracking-tight">
-              {invoice.invoiceNumber}
-            </h1>
-            <p className="text-muted-foreground">{t("detailTitle")}</p>
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                <h1 className="min-w-0 wrap-anywhere text-2xl font-bold tracking-tight">{invoice.invoiceNumber}</h1>
+                {getStatusBadge(invoice.status)}
+              </div>
+              <p className="mt-1 wrap-anywhere text-sm text-muted-foreground">{customer?.name || t("detailTitle")}</p>
+            </div>
           </div>
+          {owner && invoice.status === "draft" && Number(invoice.total) > 0 && (
+            <Button size="lg" className="min-h-11 w-full sm:w-auto sm:self-start" disabled={changingStatus} onClick={() => changeStatus("sent")}>
+              {changingStatus ? <Loader2 className="animate-spin" /> : <FileCheck2 />}
+              {tLedger("issue")}
+            </Button>
+          )}
+          {owner && invoice.publicId && ["sent", "partial", "paid"].includes(invoice.status) &&
+            <CustomerDocumentLinks key={invoice.publicId} publicId={invoice.publicId} kind="invoice" focusCopy={justIssued} />}
         </div>
 
-        <div className="flex flex-wrap gap-2">
+        <div className="flex flex-wrap gap-2 border-t pt-3">
           <Button variant="outline" onClick={handlePrint}>
             <Printer className="mr-2 h-4 w-4" /> {t("print")}
           </Button>
           <Button variant="outline" disabled={downloading} onClick={downloadPdf}><Download className="mr-2 h-4 w-4" />{t("downloadPdf")}</Button>
-          {owner && invoice.publicId && ["sent", "partial", "paid"].includes(invoice.status) &&
-            <CustomerDocumentLinks key={invoice.publicId} publicId={invoice.publicId} kind="invoice" />}
           {owner && isOpen && (
             <>
-              {invoice.status === "draft" && Number(invoice.total) > 0 && <Button variant="outline" disabled={markingPaid} onClick={() => changeStatus("sent")}>{tLedger("issue")}</Button>}
               {invoice.status === "draft" && (
                 <Button variant="outline" asChild>
                   <Link href={`/dashboard/invoices/${id}/edit`}>
@@ -385,21 +424,21 @@ export default function InvoiceDetailPage({
                 <InvoiceCheckout key={id} invoiceId={id} />
               )}
               {canRecordPayment && (
-                <Button asChild>
+                <Button variant="outline" asChild>
                   <Link href={`/dashboard/payments/new?invoiceId=${id}`}>
                     <CreditCard className="mr-2 h-4 w-4" /> {t("recordPayment")}
                   </Link>
                 </Button>
               )}
               {Number(invoice.total) === 0 && (
-                <Button onClick={() => changeStatus("paid")} disabled={markingPaid}>
+                <Button onClick={() => changeStatus("paid")} disabled={changingStatus}>
                   <CheckCircle className="mr-2 h-4 w-4" /> {t("markPaid")}
                 </Button>
               )}
             </>
           )}
         </div>
-      </div>
+      </header>
 
       {/* Print styles to preserve backgrounds/colors */}
       {owner && <div className="print:hidden">
@@ -415,7 +454,7 @@ export default function InvoiceDetailPage({
       `}} />
 
       {/* Invoice Content - Printable */}
-      <div ref={printRef} id="printable-area">
+      <div ref={printRef} id="printable-area" className="min-w-0 max-w-full overflow-x-auto print:overflow-visible">
         {renderedInvoiceHtml ? (
           /* ── Template-based rendering ── */
           <div style={{ maxWidth: 800, margin: '0 auto' }}>
@@ -489,7 +528,7 @@ export default function InvoiceDetailPage({
             </div>
 
             {/* Body */}
-            <div style={{ background: '#ffffff', border: '1px solid #e5e7eb', borderTop: 'none', borderRadius: '0 0 12px 12px', padding: '32px 40px' }}>
+            <div className="px-4 py-6 sm:px-10 sm:py-8 print:px-10 print:py-8" style={{ background: '#ffffff', border: '1px solid #e5e7eb', borderTop: 'none', borderRadius: '0 0 12px 12px' }}>
               {/* Status + Dates Row */}
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: 32 }}>
                 <div>
@@ -515,28 +554,33 @@ export default function InvoiceDetailPage({
               </div>
 
               {/* Items Table */}
-              <table style={{ width: '100%', borderCollapse: 'collapse', marginBottom: 24 }}>
+              <div className="mb-6 max-w-full overflow-x-auto print:overflow-visible">
+              <table className="w-full border-collapse">
                 <thead>
                   <tr style={{ background: '#f1f5f9' }}>
-                    <th style={{ padding: '10px 12px', textAlign: 'left', fontSize: 11, textTransform: 'uppercase', letterSpacing: 1, color: '#64748b', fontWeight: 600, borderBottom: '2px solid #e2e8f0' }}>#</th>
+                    <th className="hidden sm:table-cell print:table-cell" style={{ padding: '10px 12px', textAlign: 'left', fontSize: 11, textTransform: 'uppercase', letterSpacing: 1, color: '#64748b', fontWeight: 600, borderBottom: '2px solid #e2e8f0' }}>#</th>
                     <th style={{ padding: '10px 12px', textAlign: 'left', fontSize: 11, textTransform: 'uppercase', letterSpacing: 1, color: '#64748b', fontWeight: 600, borderBottom: '2px solid #e2e8f0' }}>{t("descriptionCol")}</th>
-                    <th style={{ padding: '10px 12px', textAlign: 'center', fontSize: 11, textTransform: 'uppercase', letterSpacing: 1, color: '#64748b', fontWeight: 600, borderBottom: '2px solid #e2e8f0' }}>{t("qtyCol")}</th>
-                    <th style={{ padding: '10px 12px', textAlign: 'right', fontSize: 11, textTransform: 'uppercase', letterSpacing: 1, color: '#64748b', fontWeight: 600, borderBottom: '2px solid #e2e8f0' }}>{t("unitPriceCol")}</th>
+                    <th className="hidden sm:table-cell print:table-cell" style={{ padding: '10px 12px', textAlign: 'center', fontSize: 11, textTransform: 'uppercase', letterSpacing: 1, color: '#64748b', fontWeight: 600, borderBottom: '2px solid #e2e8f0' }}>{t("qtyCol")}</th>
+                    <th className="hidden sm:table-cell print:table-cell" style={{ padding: '10px 12px', textAlign: 'right', fontSize: 11, textTransform: 'uppercase', letterSpacing: 1, color: '#64748b', fontWeight: 600, borderBottom: '2px solid #e2e8f0' }}>{t("unitPriceCol")}</th>
                     <th style={{ padding: '10px 12px', textAlign: 'right', fontSize: 11, textTransform: 'uppercase', letterSpacing: 1, color: '#64748b', fontWeight: 600, borderBottom: '2px solid #e2e8f0' }}>{t("amountCol")}</th>
                   </tr>
                 </thead>
                 <tbody>
                   {items.map((item: { id?: string; description: string; product?: { name: string }; qty: number; unitPrice: number; total: number }, index: number) => (
                     <tr key={item.id || index} style={{ background: index % 2 === 1 ? '#f8fafc' : 'transparent' }}>
-                      <td style={{ padding: '10px 12px', borderBottom: '1px solid #f1f5f9', fontSize: 13, color: '#94a3b8' }}>{index + 1}</td>
-                      <td style={{ padding: '10px 12px', borderBottom: '1px solid #f1f5f9', fontSize: 13, fontWeight: 500 }}>{item.description || item.product?.name || '—'}</td>
-                      <td style={{ padding: '10px 12px', borderBottom: '1px solid #f1f5f9', fontSize: 13, textAlign: 'center' }}>{item.qty}</td>
-                      <td style={{ padding: '10px 12px', borderBottom: '1px solid #f1f5f9', fontSize: 13, textAlign: 'right' }}>{money(item.unitPrice)}</td>
-                      <td style={{ padding: '10px 12px', borderBottom: '1px solid #f1f5f9', fontSize: 13, textAlign: 'right', fontWeight: 600 }}>{money(item.total)}</td>
+                      <td className="hidden sm:table-cell print:table-cell" style={{ padding: '10px 12px', borderBottom: '1px solid #f1f5f9', fontSize: 13, color: '#94a3b8' }}>{index + 1}</td>
+                      <td style={{ padding: '10px 12px', borderBottom: '1px solid #f1f5f9', fontSize: 13, fontWeight: 500 }}>
+                        <span className="wrap-anywhere">{item.description || item.product?.name || '—'}</span>
+                        <span className="mt-1 block text-xs font-normal text-slate-600 tabular-nums sm:hidden print:hidden">{item.qty} × {money(item.unitPrice)}</span>
+                      </td>
+                      <td className="hidden sm:table-cell print:table-cell" style={{ padding: '10px 12px', borderBottom: '1px solid #f1f5f9', fontSize: 13, textAlign: 'center' }}>{item.qty}</td>
+                      <td className="hidden sm:table-cell print:table-cell" style={{ padding: '10px 12px', borderBottom: '1px solid #f1f5f9', fontSize: 13, textAlign: 'right' }}>{money(item.unitPrice)}</td>
+                      <td className="whitespace-nowrap tabular-nums" style={{ padding: '10px 12px', borderBottom: '1px solid #f1f5f9', fontSize: 13, textAlign: 'right', fontWeight: 600 }}>{money(item.total)}</td>
                     </tr>
                   ))}
                 </tbody>
               </table>
+              </div>
 
               {/* Totals */}
               <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
@@ -642,7 +686,7 @@ export default function InvoiceDetailPage({
 
       {/* Payment History - Hidden on print */}
       <Card className="print:hidden">
-        <CardHeader className="flex flex-row items-center justify-between">
+        <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-2">
           <CardTitle className="flex items-center gap-2">
             <CreditCard className="h-5 w-5" />
             {t("paymentHistory")}

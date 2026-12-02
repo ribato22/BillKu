@@ -43,10 +43,12 @@ interface LineItem {
 
 export default function NewInvoicePage() {
   const t = useTranslations("invoiceNew");
+  const common = useTranslations("common");
   const router = useRouter();
   const currency = useBusinessCurrency();
   const formatCurrency = (amount: number) => currency ? formatMoney(amount, currency.code, currency.minorUnit) : "—";
   const [loading, setLoading] = useState(false);
+  const [saveUnconfirmed, setSaveUnconfirmed] = useState(false);
 
   const [customer, setCustomer] = useState<CatalogCustomer | null>(null);
   const [issueDate, setIssueDate] = useState(() =>
@@ -101,7 +103,7 @@ export default function NewInvoicePage() {
 
   async function handleSubmit() {
     // Validation
-    if (!currency) return;
+    if (loading || !currency) return;
     if (!customer) {
       toast.error(t("selectCustomer"));
       return;
@@ -117,6 +119,7 @@ export default function NewInvoicePage() {
 
     try {
       setLoading(true);
+      setSaveUnconfirmed(false);
 
       // Build server API payload
       const payload = {
@@ -142,16 +145,27 @@ export default function NewInvoicePage() {
       });
 
       if (!res.ok) {
-        const err = await res.json().catch(() => ({}));
-        throw new Error(err.message || "Failed to create invoice");
+        if (res.status >= 500 || res.status === 408) {
+          setSaveUnconfirmed(true);
+        } else {
+          toast.error(t("failedCreate"));
+        }
+        setLoading(false);
+        return;
+      }
+
+      const result = await res.json().catch(() => null);
+      const id = result?.data?.id ?? result?.id;
+      if (typeof id !== "string" || !id.trim()) {
+        toast.warning(t("openDraftInList"));
+        router.replace("/dashboard/invoices");
+        return;
       }
 
       toast.success(t("invoiceCreated"));
-      router.push("/dashboard/invoices");
-    } catch (error) {
-      console.error("Failed to create invoice:", error);
-      toast.error(t("failedCreate"));
-    } finally {
+      router.replace(`/dashboard/invoices/${encodeURIComponent(id)}`);
+    } catch {
+      setSaveUnconfirmed(true);
       setLoading(false);
     }
   }
@@ -160,11 +174,11 @@ export default function NewInvoicePage() {
     <div className="space-y-6">
       {/* Header */}
       <div className="flex items-center gap-4">
-        <Link href="/dashboard/invoices">
-          <Button variant="ghost" size="icon">
-            <ArrowLeft className="h-4 w-4" />
-          </Button>
-        </Link>
+        <Button asChild variant="ghost" size="icon" className="size-11">
+          <Link href="/dashboard/invoices" aria-label={common("back")}>
+            <ArrowLeft aria-hidden="true" className="h-4 w-4" />
+          </Link>
+        </Button>
         <div>
           <h1 className="text-2xl font-bold tracking-tight">{t("title")}</h1>
           <p className="text-muted-foreground">
@@ -334,11 +348,20 @@ export default function NewInvoicePage() {
                 </span>
               </div>
 
+              {saveUnconfirmed && (
+                <div role="alert" className="space-y-1 text-sm">
+                  <p>{t("saveUnconfirmed")}</p>
+                  <Link href="/dashboard/invoices" target="_blank" rel="noopener" className="inline-flex min-h-11 items-center font-medium text-primary underline">
+                    {t("checkInvoices")}
+                  </Link>
+                </div>
+              )}
               <Button
-                className="w-full"
+                className="min-h-11 w-full"
                 size="lg"
                 onClick={handleSubmit}
                 disabled={loading || !currency}
+                aria-busy={loading}
               >
                 <Save className="mr-2 h-4 w-4" />
                 {loading ? t("saving") : t("saveInvoice")}

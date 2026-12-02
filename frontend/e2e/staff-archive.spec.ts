@@ -57,6 +57,15 @@ test("a new staff member accepts an invitation, sees the issuer's archive and lo
     await page.goto("/dashboard/invoices/" + shop.invoice.id);
     await expect(page.getByRole("heading", { name: shop.invoice.invoiceNumber })).toBeVisible();
     await expect(page.getByText(/450[.,]000/).first()).toBeVisible();
+    await expect(page.getByRole("button", { name: /terbitkan faktur|issue invoice/i })).toHaveCount(0);
+    const published = await owner.request.patch("/api/v1/invoices/" + shop.invoice.id + "/status", {
+      headers: shop.headers, data: { status: "sent" },
+    });
+    expect(published.ok()).toBe(true);
+    await page.reload();
+    await expect(page.getByRole("heading", { name: shop.invoice.invoiceNumber })).toBeVisible();
+    await expect(page.getByRole("button", { name: /salin tautan pelanggan|copy customer link/i })).toHaveCount(0);
+    await expect(page.getByRole("link", { name: /buka faktur pelanggan|open customer invoice/i })).toHaveCount(0);
     const list = await owner.request.get("/api/v1/team", { headers: shop.headers });
     expect(list.ok()).toBe(true);
     const member = (await list.json()).data.find((item: { user: { email: string } }) => item.user.email === email);

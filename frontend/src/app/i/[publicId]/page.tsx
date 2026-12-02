@@ -70,6 +70,7 @@ function PublicInvoice({ publicId }: { publicId: string }) {
   const receipts = useTranslations("paymentReceipt");
   const p = useTranslations("payLink");
   const statuses = useTranslations("invoices");
+  const ledger = useTranslations("billingLedger");
   const common = useTranslations("common");
   const locale = useLocale();
   const [invoice, setInvoice] = useState<CustomerInvoice | null>(null);
@@ -120,7 +121,7 @@ function PublicInvoice({ publicId }: { publicId: string }) {
           <h1 className="min-w-0 [overflow-wrap:anywhere] text-2xl font-semibold tracking-tight sm:text-3xl">{invoice.invoiceNumber}</h1>
           <Badge variant="secondary" className="gap-1.5 px-2.5 py-1 print:border-current print:bg-transparent">
             {invoice.status === "paid" ? <CheckCircle2 aria-hidden="true" /> : <Clock3 aria-hidden="true" />}
-            {statuses({ sent: "statusSent", partial: "statusPartial", paid: "statusPaid" }[invoice.status])}
+            {invoice.status === "sent" ? ledger("issued") : statuses(invoice.status === "partial" ? "statusPartial" : "statusPaid")}
           </Badge>
         </div>
       </header>
