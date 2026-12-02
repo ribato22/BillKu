@@ -1,16 +1,24 @@
 "use client";
 
-import { useRef, useState } from "react";
+import { useRef, useState, useSyncExternalStore } from "react";
 import Link from "next/link";
 import { useTranslations } from "next-intl";
 import { Check, Copy, ExternalLink } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { InvoiceShareButton } from "@/components/invoice-share-button";
 import { receiptPath } from "@/lib/receipts";
 
-export function CustomerDocumentLinks({ publicId, kind, focusCopy = false }: { publicId: string; kind: "invoice" | "receipt"; focusCopy?: boolean }) {
+const subscribe = () => () => {};
+function supportsSharing() {
+  return window.isSecureContext && typeof navigator.share === "function" &&
+    (!navigator.canShare || navigator.canShare({ title: "BillKu", text: "BillKu", url: window.location.origin }));
+}
+
+export function CustomerDocumentLinks({ publicId, kind, focusPrimary = false }: { publicId: string; kind: "invoice" | "receipt"; focusPrimary?: boolean }) {
   const invoice = useTranslations("customerInvoice");
   const receipt = useTranslations("paymentReceipt");
   const compact = kind === "receipt";
+  const nativeShare = useSyncExternalStore(subscribe, supportsSharing, () => false) && !compact;
   const path = compact ? receiptPath(publicId) : "/i/" + encodeURIComponent(publicId);
   const open = compact ? receipt("open") : invoice("open");
   const copy = compact ? receipt("copy") : invoice("copy");
@@ -41,15 +49,16 @@ export function CustomerDocumentLinks({ publicId, kind, focusCopy = false }: { p
     </Button>
   );
   const copyButton = (
-    <Button variant={compact ? "outline" : "default"} type="button" size={compact ? "icon-sm" : "lg"}
+    <Button variant={compact || nativeShare ? "outline" : "default"} type="button" size={compact ? "icon-sm" : "lg"}
       className={compact ? undefined : "min-h-11 w-full sm:w-auto"} onClick={copyLink}
-      autoFocus={focusCopy} aria-label={copy} title={copy}>
+      autoFocus={focusPrimary && !nativeShare} aria-label={copy} title={copy}>
       {copied ? <Check aria-hidden="true" /> : <Copy aria-hidden="true" />}
       {!compact && (copied ? invoice("copied") : copy)}
     </Button>
   );
 
   return <div className={compact ? "flex flex-wrap items-center gap-2" : "flex min-w-0 flex-col items-center gap-1 sm:flex-row sm:flex-wrap sm:gap-2"}>
+    {nativeShare && <InvoiceShareButton publicId={publicId} path={path} autoFocus={focusPrimary} />}
     {compact ? <>{openLink}{copyButton}</> : <>{copyButton}{openLink}</>}
     <span role="status" className="sr-only">{copied ? invoice("copied") : ""}</span>
     {manualCopy && <div className="w-full min-w-0 space-y-1">

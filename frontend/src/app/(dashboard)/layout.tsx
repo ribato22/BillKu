@@ -144,7 +144,7 @@ export default function DashboardLayout({
     <>
       <SidebarProvider>
         <AppSidebar />
-        <SidebarInset>
+        <SidebarInset className="min-w-0">
           <header className="flex h-14 items-center gap-2 border-b px-4">
             <SidebarTrigger aria-label={nav("toggleMenu")} className="size-11" />
             <Separator orientation="vertical" className="h-6" />
