@@ -1,14 +1,6 @@
-/**
- * Auth service for handling authentication with backend API
- */
+import { generateId } from "./id";
 
-const API_BASE_URL = process.env.NEXT_PUBLIC_API_URL || "/api/v1";
-
-// Store access token in memory (not localStorage for security)
-let accessToken: string | null = null;
-
-// Track if a refresh is in progress to prevent race conditions
-let refreshPromise: Promise<string | null> | null = null;
+export const API_BASE_URL = process.env.NEXT_PUBLIC_API_URL || "/api/v1";
 
 export interface User {
   id: string;
@@ -19,11 +11,19 @@ export interface User {
 export interface Business {
   id: string;
   name: string;
+  defaultCurrencyCode?: string;
 }
 
-export interface AuthResponse {
+export type BusinessRole = "owner" | "admin" | "staff";
+export interface Membership extends Business { role: BusinessRole }
+export interface SessionIdentity {
   user: User;
   business: Business;
+  role: BusinessRole;
+  memberships: Membership[];
+}
+
+export interface AuthResponse extends SessionIdentity {
   accessToken: string;
 }
 
@@ -32,225 +32,195 @@ export interface LoginCredentials {
   password: string;
 }
 
-export interface RegisterData {
-  email: string;
-  password: string;
+export interface RegisterData extends LoginCredentials {
   businessName: string;
 }
 
-export const authService = {
-  /**
-   * Get current access token
-   */
-  getAccessToken(): string | null {
-    return accessToken;
-  },
+// Shared only for invalidation. Never put credentials or cached identities here.
+export const SESSION_CHANGE_KEY = "billku-session-change";
+const SIGNED_OUT = "signed-out";
+let session: AuthResponse | null = null;
+let sessionMarker: string | null = null;
+let revision = 0;
+let leaving = false;
+let refreshPromise: Promise<AuthResponse | null> | null = null;
 
-  /**
-   * Set access token (used after login/refresh)
-   */
-  setAccessToken(token: string | null): void {
-    accessToken = token;
-  },
+function readMarker() {
+  return window.localStorage.getItem(SESSION_CHANGE_KEY);
+}
 
-  /**
-   * Login with email and password
-   */
-  async login(credentials: LoginCredentials): Promise<AuthResponse> {
-    const response = await fetch(`${API_BASE_URL}/auth/login`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-      },
-      credentials: "include", // Important for cookies
-      body: JSON.stringify(credentials),
-    });
+function currentSession() {
+  return session && sessionMarker === readMarker() ? session : null;
+}
 
-    if (!response.ok) {
-      const error = await response.json().catch(() => ({}));
-      throw new Error(error.message || "Login gagal");
+async function authenticate(path: "login" | "register" | "accept-invite", body: LoginCredentials | RegisterData | (LoginCredentials & { token: string })) {
+  const requestRevision = ++revision;
+  const response = await fetch(`${API_BASE_URL}/auth/${path}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    credentials: "include",
+    body: JSON.stringify(body),
+  });
+  const result = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    throw new Error(result.message || (path === "login" ? "Login gagal" : "Registrasi gagal"));
+  }
+  if (requestRevision !== revision) throw new Error("Sesi telah berubah");
+  const data: AuthResponse = result.data;
+  if (!data?.user?.id || !data.business?.id || !data.accessToken) throw new Error("Sesi tidak valid");
+
+  // The provider opens the dashboard in a fresh document after a successful login.
+  // Old async work cannot gain access to a new identity in this document.
+  leaveDocument();
+  return data;
+}
+
+function leaveDocument() {
+  ++revision;
+  leaving = true;
+  session = null;
+  window.localStorage.setItem(SESSION_CHANGE_KEY, generateId());
+}
+
+function refreshSession(): Promise<AuthResponse | null> {
+  if (leaving) return Promise.resolve(null);
+  if (refreshPromise) return refreshPromise;
+  const marker = readMarker();
+  const requestRevision = revision;
+  const previous = session;
+  if (marker === SIGNED_OUT || (previous && marker !== sessionMarker)) return Promise.resolve(null);
+
+  function expireSession() {
+    if (!previous || revision !== requestRevision || marker !== readMarker()) return;
+    ++revision;
+    leaving = true;
+    session = null;
+    window.localStorage.setItem(SESSION_CHANGE_KEY, SIGNED_OUT);
+    window.location.replace("/login");
+  }
+
+  refreshPromise = (async () => {
+    try {
+      const renewed = await fetch(`${API_BASE_URL}/auth/refresh`, {
+        method: "POST", credentials: "include", cache: "no-store",
+      });
+      if (!renewed.ok) {
+        if ([401, 403].includes(renewed.status)) expireSession();
+        return null;
+      }
+      const payload = await renewed.json();
+      if (payload.error?.code === "NO_REFRESH_TOKEN") expireSession();
+      const token = payload.data?.accessToken;
+      if (!token) return null;
+      const me = await fetch(`${API_BASE_URL}/auth/me`, {
+        headers: { Authorization: `Bearer ${token}` },
+        credentials: "include", cache: "no-store",
+      });
+      if (!me.ok) {
+        if ([401, 403].includes(me.status)) expireSession();
+        return null;
+      }
+      const identity = (await me.json()).data;
+      if (!identity?.business?.id || !identity.user?.id ||
+          revision !== requestRevision || marker !== readMarker()) return null;
+      if (previous && (previous.business.id !== identity.business.id || previous.user.id !== identity.user.id || previous.role !== identity.role)) {
+        leaveDocument();
+        window.location.reload();
+        return null;
+      }
+      sessionMarker = marker;
+      if (!Array.isArray(identity.memberships) || !identity.role) return null;
+      session = { ...identity, accessToken: token };
+      return session;
+    } catch {
+      return null;
+    } finally {
+      refreshPromise = null;
     }
+  })();
+  return refreshPromise;
+}
 
-    const result = await response.json();
-    const data = result.data as AuthResponse;
-    
-    // Store access token in memory
-    accessToken = data.accessToken;
-    
+export const authService = {
+  getAccessToken(): string | null {
+    return currentSession()?.accessToken ?? null;
+  },
+
+  getBusinessId(): string | null {
+    return currentSession()?.business.id ?? null;
+  },
+
+  getBusinessName(): string {
+    return currentSession()?.business.name ?? "";
+  },
+
+  login(credentials: LoginCredentials): Promise<AuthResponse> {
+    return authenticate("login", credentials);
+  },
+
+  register(data: RegisterData): Promise<AuthResponse> {
+    return authenticate("register", data);
+  },
+
+  acceptInvite(token: string, email: string, password: string) {
+    return authenticate("accept-invite", { token, email, password });
+  },
+
+  async switchBusiness(businessId: string): Promise<AuthResponse> {
+    const response = await this.fetchWithAuth("/auth/switch-business", {
+      method: "POST", body: JSON.stringify({ businessId }),
+    });
+    if (!response.ok) throw new Error("Pergantian usaha gagal");
+    const { data } = await response.json();
+    if (data?.business?.id !== businessId || !data.role || !data.accessToken) throw new Error("Sesi usaha tidak valid");
+    leaveDocument();
     return data;
   },
 
-  /**
-   * Register new user with business
-   */
-  async register(data: RegisterData): Promise<AuthResponse> {
-    const response = await fetch(`${API_BASE_URL}/auth/register`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-      },
-      credentials: "include",
-      body: JSON.stringify(data),
-    });
-
-    if (!response.ok) {
-      const error = await response.json().catch(() => ({}));
-      throw new Error(error.message || "Registrasi gagal");
-    }
-
-    const result = await response.json();
-    const authData = result.data as AuthResponse;
-    
-    // Store access token in memory
-    accessToken = authData.accessToken;
-    
-    return authData;
+  getCacheScope(): string | null {
+    const active = currentSession();
+    if (!active) return null;
+    return active.role === "owner" ? active.business.id : [active.business.id, active.user.id, active.role].join(":");
   },
 
-  /**
-   * Refresh access token using HttpOnly cookie.
-   * Uses deduplication to prevent multiple concurrent refresh calls.
-   * Does NOT clear a valid accessToken on failure — only clears if there was no token before.
-   */
-  async refreshToken(): Promise<string | null> {
-    // If a refresh is already in progress, reuse the same promise
-    if (refreshPromise) {
-      return refreshPromise;
-    }
-
-    const hadTokenBefore = !!accessToken;
-
-    refreshPromise = (async () => {
-      try {
-        const response = await fetch(`${API_BASE_URL}/auth/refresh`, {
-          method: "POST",
-          credentials: "include", // Send cookies
-        });
-
-        if (!response.ok) {
-          // Only clear token if we didn't have one before the refresh attempt
-          // This prevents wiping a valid login token during background checks
-          if (!hadTokenBefore) {
-            accessToken = null;
-          }
-          return null;
-        }
-
-        const result = await response.json();
-        if (result.data?.accessToken) {
-          accessToken = result.data.accessToken;
-          return accessToken;
-        }
-
-        return null;
-      } catch {
-        if (!hadTokenBefore) {
-          accessToken = null;
-        }
-        return null;
-      } finally {
-        refreshPromise = null;
-      }
-    })();
-
-    return refreshPromise;
-  },
-
-  /**
-   * Logout - clear token and cookie
-   */
   async logout(): Promise<void> {
+    ++revision;
+    leaving = true;
+    session = null;
+    // Enforce logout locally even if the network cannot clear the HttpOnly cookie.
+    window.localStorage.setItem(SESSION_CHANGE_KEY, SIGNED_OUT);
     try {
-      await fetch(`${API_BASE_URL}/auth/logout`, {
-        method: "POST",
-        credentials: "include",
-      });
+      await fetch(`${API_BASE_URL}/auth/logout`, { method: "POST", credentials: "include" });
     } catch {
-      // Ignore errors on logout
-    }
-    
-    accessToken = null;
-  },
-
-  /**
-   * Get current user info
-   */
-  async getMe(): Promise<{ user: User; business: Business } | null> {
-    if (!accessToken) {
-      // Try to refresh token first
-      const token = await this.refreshToken();
-      if (!token) return null;
-    }
-
-    try {
-      const response = await fetch(`${API_BASE_URL}/auth/me`, {
-        headers: {
-          Authorization: `Bearer ${accessToken}`,
-        },
-        credentials: "include",
-      });
-
-      if (!response.ok) {
-        if (response.status === 401) {
-          // Token might be expired, try refresh
-          const newToken = await this.refreshToken();
-          if (newToken) {
-            // Retry with new token
-            const retryResponse = await fetch(`${API_BASE_URL}/auth/me`, {
-              headers: {
-                Authorization: `Bearer ${newToken}`,
-              },
-              credentials: "include",
-            });
-            if (retryResponse.ok) {
-              const retryResult = await retryResponse.json();
-              return retryResult.data;
-            }
-          }
-        }
-        return null;
-      }
-
-      const result = await response.json();
-      return result.data;
-    } catch {
-      return null;
+      // A later explicit login replaces the cookie and the logout marker.
     }
   },
 
-  /**
-   * Make authenticated API request
-   */
+  async getMe(): Promise<SessionIdentity | null> {
+    return currentSession() ?? await refreshSession();
+  },
+
+  async checkMembership(): Promise<void> {
+    if (currentSession() && navigator.onLine) await refreshSession();
+  },
+
   async fetchWithAuth(url: string, options: RequestInit = {}): Promise<Response> {
+    const active = currentSession();
+    if (!active) throw new Error("Sesi tidak aktif");
+    const requestRevision = revision;
     const headers = new Headers(options.headers);
-    
-    if (accessToken) {
-      headers.set("Authorization", `Bearer ${accessToken}`);
+    if (!headers.has("Content-Type") && options.body) headers.set("Content-Type", "application/json");
+
+    const send = (token: string) => {
+      headers.set("Authorization", `Bearer ${token}`);
+      return fetch(`${API_BASE_URL}${url}`, { ...options, headers, credentials: "include" });
+    };
+    let response = await send(active.accessToken);
+    if ((response.status === 401 || response.status === 403) && revision === requestRevision && currentSession()) {
+      const renewed = await refreshSession();
+      if (response.status === 401 && renewed && revision === requestRevision && currentSession()) response = await send(renewed.accessToken);
     }
-
-    if (!headers.has("Content-Type") && options.body) {
-      headers.set("Content-Type", "application/json");
-    }
-
-    const response = await fetch(`${API_BASE_URL}${url}`, {
-      ...options,
-      headers,
-      credentials: "include",
-    });
-
-    // If unauthorized, try to refresh and retry
-    if (response.status === 401) {
-      const newToken = await this.refreshToken();
-      if (newToken) {
-        headers.set("Authorization", `Bearer ${newToken}`);
-        return fetch(`${API_BASE_URL}${url}`, {
-          ...options,
-          headers,
-          credentials: "include",
-        });
-      }
-    }
-
+    if (revision !== requestRevision || !currentSession()) throw new Error("Sesi telah berubah");
     return response;
   },
 };

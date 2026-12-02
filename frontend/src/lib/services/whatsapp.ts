@@ -56,6 +56,7 @@ class WhatsAppServiceClass {
     }
 
     this.socket = io(`${wsUrl}/whatsapp`, {
+      auth: done => done({ token: authService.getAccessToken() }),
       transports: ['websocket', 'polling'],
       reconnection: true,
       reconnectionAttempts: 5,
@@ -115,8 +116,7 @@ class WhatsAppServiceClass {
   async getStatus(): Promise<WhatsAppStatus> {
     const response = await authService.fetchWithAuth('/whatsapp/status');
     if (!response.ok) {
-      // Return default status on error instead of crashing
-      return { isConnected: false, phoneNumber: null, provider: 'BAILEYS' };
+      throw new Error('Status koneksi WhatsApp belum dapat diperiksa.');
     }
     const data = await response.json();
     return data.data;
@@ -147,10 +147,17 @@ class WhatsAppServiceClass {
   }
 
   // Invoice reminder
-  async sendInvoiceReminder(invoiceId: string, template?: string): Promise<{ success: boolean; error?: string }> {
+  async previewInvoiceReminder(invoiceId: string, template?: string): Promise<{ message: string; remaining: number; phoneNumber: string }> {
+    const response = await authService.fetchWithAuth(`/whatsapp/invoices/${invoiceId}/reminder-preview`, { method: "POST", body: JSON.stringify({ template }) });
+    const result = await response.json();
+    if (!response.ok) throw new Error(result.message || "Gagal memuat pratinjau");
+    return result.data;
+  }
+
+  async sendInvoiceReminder(invoiceId: string, template?: string, expectedRemaining?: number): Promise<{ success: boolean; error?: string }> {
     const response = await authService.fetchWithAuth(`/whatsapp/invoices/${invoiceId}/remind`, {
       method: 'POST',
-      body: JSON.stringify({ template }),
+      body: JSON.stringify({ template, expectedRemaining }),
     });
     if (!response.ok) {
       const error = await response.json().catch(() => ({}));
@@ -162,7 +169,7 @@ class WhatsAppServiceClass {
 
   async getReminderLogs(invoiceId: string): Promise<ReminderLog[]> {
     const response = await authService.fetchWithAuth(`/whatsapp/invoices/${invoiceId}/reminder-logs`);
-    if (!response.ok) return [];
+    if (!response.ok) throw new Error('Gagal memuat riwayat pengiriman');
     const data = await response.json();
     return data.data || [];
   }
@@ -170,15 +177,15 @@ class WhatsAppServiceClass {
   // Reminder schedules
   async listSchedules(): Promise<ReminderSchedule[]> {
     const response = await authService.fetchWithAuth('/whatsapp/reminder-schedules');
-    if (!response.ok) return [];
+    if (!response.ok) throw new Error('Gagal memuat jadwal pengingat');
     const data = await response.json();
     return data.data || [];
   }
 
-  async createSchedule(triggerDays: number, template: string): Promise<ReminderSchedule> {
+  async createSchedule(triggerDays: number, template: string, isActive = true): Promise<ReminderSchedule> {
     const response = await authService.fetchWithAuth('/whatsapp/reminder-schedules', {
       method: 'POST',
-      body: JSON.stringify({ triggerDays, template }),
+      body: JSON.stringify({ triggerDays, template, isActive }),
     });
     if (!response.ok) {
       const error = await response.json().catch(() => ({}));
@@ -188,7 +195,7 @@ class WhatsAppServiceClass {
     return data.data;
   }
 
-  async updateSchedule(id: string, data: { template?: string; isActive?: boolean }): Promise<ReminderSchedule> {
+  async updateSchedule(id: string, data: { triggerDays?: number; template?: string; isActive?: boolean }): Promise<ReminderSchedule> {
     const response = await authService.fetchWithAuth(`/whatsapp/reminder-schedules/${id}`, {
       method: 'PATCH',
       body: JSON.stringify(data),

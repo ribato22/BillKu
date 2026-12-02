@@ -1,4 +1,8 @@
-import { db, type Invoice } from "./index";
+import { syncService } from "./sync";
+import { formatMoney } from "../money";
+import { getBusinessDb, type Invoice } from "./index";
+import { authService } from "../auth";
+import { refreshReminderLedger } from "./remote-cache";
 import { customerService } from "./customers";
 import { paymentService } from "./payments";
 
@@ -22,6 +26,7 @@ export interface ReminderVariable {
 
 // Available template variables
 export const REMINDER_VARIABLES: ReminderVariable[] = [
+  { key: "{{invoice_url}}", label: "Tautan faktur", description: "Halaman pelanggan", example: "/i/…" },
   { key: "{{customer_name}}", label: "Nama Pelanggan", description: "Nama lengkap pelanggan", example: "CV Maju Bersama" },
   { key: "{{invoice_number}}", label: "Nomor Invoice", description: "Nomor invoice", example: "INV-202602-0001" },
   { key: "{{invoice_amount}}", label: "Total Invoice", description: "Total tagihan invoice", example: "Rp 15.000.000" },
@@ -39,10 +44,11 @@ export const DEFAULT_TEMPLATES: Omit<ReminderTemplate, "id" | "createdAt" | "upd
     type: "whatsapp",
     body: `Yth. {{customer_name}},
 
-Kami ingin mengingatkan bahwa invoice *{{invoice_number}}* dengan total *{{invoice_amount}}* akan jatuh tempo pada *{{due_date}}*.
+Kami ingin mengingatkan bahwa invoice *{{invoice_number}}* dengan sisa tagihan *{{remaining_amount}}* jatuh tempo pada *{{due_date}}*.
 
-Mohon untuk segera melakukan pembayaran ke:
+Mohon untuk segera melakukan pembayaran.
 {{bank_account}}
+{{invoice_url}}
 
 Terima kasih atas kerjasamanya.
 
@@ -57,8 +63,9 @@ Salam,
 
 Invoice *{{invoice_number}}* dengan sisa tagihan *{{remaining_amount}}* telah melewati tanggal jatuh tempo selama *{{days_overdue}} hari*.
 
-Mohon segera lakukan pembayaran ke:
+Mohon segera lakukan pembayaran.
 {{bank_account}}
+{{invoice_url}}
 
 Jika sudah melakukan pembayaran, mohon abaikan pesan ini.
 
@@ -90,32 +97,36 @@ interface BusinessSettings {
   whatsappNumber?: string;
 }
 
+function calendarDay(date: Date) {
+  return Math.floor((date.getTime() + 7 * 3600000) / 86400000);
+}
+
 export const reminderService = {
   // Get business settings
   getBusinessSettings(): BusinessSettings {
     if (typeof window === "undefined") {
       return { companyName: "", bankAccount: "" };
     }
-    const stored = localStorage.getItem("billku-business-settings");
+    const stored = localStorage.getItem(`billku-business-settings:${getBusinessDb().businessId}`);
     if (stored) {
       return JSON.parse(stored);
     }
     return {
-      companyName: "Toko Maju Jaya",
-      bankAccount: "BCA 1234567890 a.n. Toko Maju Jaya",
+      companyName: authService.getBusinessName(),
+      bankAccount: "",
     };
   },
 
   // Save business settings
   saveBusinessSettings(settings: BusinessSettings): void {
     if (typeof window === "undefined") return;
-    localStorage.setItem("billku-business-settings", JSON.stringify(settings));
+    localStorage.setItem(`billku-business-settings:${getBusinessDb().businessId}`, JSON.stringify(settings));
   },
 
   // Get all templates
   getTemplates(): ReminderTemplate[] {
     if (typeof window === "undefined") return [];
-    const stored = localStorage.getItem("billku-reminder-templates");
+    const stored = localStorage.getItem(`billku-reminder-templates:${getBusinessDb().businessId}`);
     if (stored) {
       return JSON.parse(stored);
     }
@@ -131,7 +142,7 @@ export const reminderService = {
   // Save templates
   saveTemplates(templates: ReminderTemplate[]): void {
     if (typeof window === "undefined") return;
-    localStorage.setItem("billku-reminder-templates", JSON.stringify(templates));
+    localStorage.setItem(`billku-reminder-templates:${getBusinessDb().businessId}`, JSON.stringify(templates));
   },
 
   // Get template by ID
@@ -145,7 +156,7 @@ export const reminderService = {
     template: ReminderTemplate,
     invoiceId: string
   ): Promise<string> {
-    const invoice = await db.invoices.get(invoiceId);
+    const invoice = await getBusinessDb().invoices.get(invoiceId);
     if (!invoice) throw new Error("Invoice not found");
 
     const customer = await customerService.getById(invoice.customerId);
@@ -155,14 +166,12 @@ export const reminderService = {
     // Calculate days overdue
     const today = new Date();
     const dueDate = new Date(invoice.dueDate);
-    const daysOverdue = Math.max(
-      0,
-      Math.ceil((today.getTime() - dueDate.getTime()) / (1000 * 60 * 60 * 24))
-    );
+    const daysOverdue = Math.max(0, calendarDay(today) - calendarDay(dueDate));
 
     // Format date
     const formatDate = (date: Date) => {
       return date.toLocaleDateString("id-ID", {
+        timeZone: "Asia/Jakarta",
         day: "numeric",
         month: "long",
         year: "numeric",
@@ -170,15 +179,10 @@ export const reminderService = {
     };
 
     // Format currency
-    const formatCurrency = (amount: number) => {
-      return new Intl.NumberFormat("id-ID", {
-        style: "currency",
-        currency: "IDR",
-        minimumFractionDigits: 0,
-      }).format(amount);
-    };
+    const formatCurrency = (amount: number) => formatMoney(amount, invoice.currencyCode, invoice.currencyMinorUnit);
 
     let text = template.body;
+    if (!settings.bankAccount.trim()) text = text.replace(/^\{\{bank_account\}\}\r?\n/gm, "");
 
     // Replace variables
     text = text.replace(/{{customer_name}}/g, customer?.name || "Pelanggan");
@@ -190,6 +194,7 @@ export const reminderService = {
     text = text.replace(/{{company_name}}/g, settings.companyName);
     text = text.replace(/{{bank_account}}/g, settings.bankAccount);
 
+    text = text.replace(/\{\{invoice_url\}\}/g, invoice.publicId ? new URL("/i/" + encodeURIComponent(invoice.publicId), window.location.origin).href : "");
     return text;
   },
 
@@ -201,7 +206,7 @@ export const reminderService = {
     const template = this.getTemplateById(templateId);
     if (!template) throw new Error("Template not found");
 
-    const invoice = await db.invoices.get(invoiceId);
+    const invoice = await getBusinessDb().invoices.get(invoiceId);
     if (!invoice) throw new Error("Invoice not found");
 
     const customer = await customerService.getById(invoice.customerId);
@@ -225,18 +230,19 @@ export const reminderService = {
   async getInvoicesNeedingReminders(): Promise<
     Array<{
       invoice: Invoice;
+      serverId?: string;
       customerName: string;
       remaining: number;
       daysOverdue: number;
     }>
   > {
-    const invoices = await db.invoices
+    await refreshReminderLedger();
+    const invoices = await getBusinessDb().invoices
       .where("status")
-      .anyOf(["draft", "sent"])
+      .anyOf(["sent", "partial"])
       .toArray();
 
     const today = new Date();
-    today.setHours(0, 0, 0, 0);
 
     const results = [];
 
@@ -246,14 +252,11 @@ export const reminderService = {
 
       const customer = await customerService.getById(invoice.customerId);
       const dueDate = new Date(invoice.dueDate);
-      dueDate.setHours(0, 0, 0, 0);
+      const daysOverdue = calendarDay(today) - calendarDay(dueDate);
 
-      const daysOverdue = Math.ceil(
-        (today.getTime() - dueDate.getTime()) / (1000 * 60 * 60 * 24)
-      );
-
+      const mapped = await syncService.resolveBackendId(getBusinessDb(), "invoice", invoice.id!);
       results.push({
-        invoice,
+        invoice, serverId: mapped ?? (invoice.syncStatus === "synced" ? invoice.id : undefined),
         customerName: customer?.name || "Unknown",
         remaining,
         daysOverdue,

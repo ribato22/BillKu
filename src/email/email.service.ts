@@ -1,166 +1,145 @@
 import { Injectable, Logger } from '@nestjs/common';
+import { isEmail } from 'class-validator';
+import { escapeHtml } from '../pdf/escape-html';
 import * as nodemailer from 'nodemailer';
 
 export interface EmailOptions {
   to: string;
   subject: string;
   html: string;
+  text?: string;
   attachments?: { filename: string; content: Buffer; contentType?: string }[];
+}
+
+export interface SmtpConfig { host: string; port: number; user: string; pass: string; from: string }
+interface BusinessSmtp { smtpHost: string | null; smtpPort: number | null; smtpUser: string | null; smtpPass: string | null; smtpFrom: string | null }
+export interface DeliveryResult { success: boolean; messageId?: string; error?: string }
+
+function isLoopback(hostname: string): boolean {
+  return ['localhost', '127.0.0.1', '[::1]', '::1'].includes(hostname.toLowerCase());
 }
 
 @Injectable()
 export class EmailService {
   private readonly logger = new Logger(EmailService.name);
-  private transporter: nodemailer.Transporter | null = null;
 
-  private getTransporter(): nodemailer.Transporter {
-    if (!this.transporter) {
-      const host = process.env.SMTP_HOST;
-      const port = parseInt(process.env.SMTP_PORT || '587', 10);
-      const user = process.env.SMTP_USER;
-      const pass = process.env.SMTP_PASS;
+  private getServerSmtpOptions() {
+    const port = Number(process.env.SMTP_PORT || '587');
+    return {
+      host: process.env.SMTP_HOST,
+      port,
+      secure: port === 465,
+      auth: { user: process.env.SMTP_USER, pass: process.env.SMTP_PASS },
+    };
+  }
 
-      if (!host || !user) {
-        this.logger.warn('SMTP not configured — emails will be logged only');
-        // Create a preview-only transporter using Ethereal
-        this.transporter = nodemailer.createTransport({
-          jsonTransport: true,
+  async sendPasswordResetEmail(email: string, resetToken: string): Promise<boolean> {
+    try {
+      const frontend = new URL(process.env.FRONTEND_URL || '');
+      const localHttp = frontend.protocol === 'http:' && isLoopback(frontend.hostname);
+      if (frontend.protocol !== 'https:' && !localHttp) {
+        this.logger.warn('Password reset email requires a secure frontend URL');
+        return false;
+      }
+      const link = new URL('/reset-password', frontend.origin);
+      link.hash = new URLSearchParams({ token: resetToken }).toString();
+      const message = {
+        subject: 'Atur ulang kata sandi BillKu',
+        text: `Gunakan tautan berikut untuk mengatur ulang kata sandi BillKu Anda.\n\n${link.href}\n\nJika Anda tidak meminta perubahan ini, abaikan email ini.`,
+      };
+      if (process.env.RESEND_API_KEY) {
+        if (!process.env.RECOVERY_EMAIL_FROM?.trim()) {
+          this.logger.warn('Password reset email requires a verified sender');
+          return false;
+        }
+        const response = await fetch('https://api.resend.com/emails', {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${process.env.RESEND_API_KEY}`,
+            'Content-Type': 'application/json',
+          },
+          redirect: 'error',
+          signal: AbortSignal.timeout(10000),
+          body: JSON.stringify({ ...message, from: process.env.RECOVERY_EMAIL_FROM, to: [email] }),
         });
-        return this.transporter;
+        if (!response.ok) {
+          this.logger.warn(`Recovery email provider returned HTTP ${response.status}`);
+        }
+        return response.ok;
       }
-
-      this.transporter = nodemailer.createTransport({
-        host,
-        port,
-        secure: port === 465,
-        auth: { user, pass },
-      });
-    }
-    return this.transporter;
-  }
-
-  /**
-   * Send an email with html content and optional attachments
-   */
-  async send(options: EmailOptions): Promise<{ success: boolean; messageId?: string }> {
-    try {
-      const transport = this.getTransporter();
-      const from = process.env.SMTP_FROM || process.env.SMTP_USER || 'noreply@billku.id';
-
-      const info = await transport.sendMail({
-        from,
-        to: options.to,
-        subject: options.subject,
-        html: options.html,
-        attachments: options.attachments?.map((a) => ({
-          filename: a.filename,
-          content: a.content,
-          contentType: a.contentType,
-        })),
-      });
-
-      // If using jsonTransport (no SMTP), log the email
-      if (!process.env.SMTP_HOST) {
-        this.logger.log(`📧 Email logged (no SMTP): To=${options.to} Subject="${options.subject}"`);
-      } else {
-        this.logger.log(`📧 Email sent: ${info.messageId}`);
+      const smtp = this.getServerSmtpOptions();
+      if (!smtp.host || !smtp.auth.user || !smtp.auth.pass ||
+          !Number.isInteger(smtp.port) || smtp.port < 1 || smtp.port > 65535) {
+        this.logger.warn('Password reset email requires a configured mail provider');
+        return false;
       }
-
-      return { success: true, messageId: info.messageId };
-    } catch (error) {
-      this.logger.error(`Failed to send email to ${options.to}:`, error);
-      return { success: false };
-    }
-  }
-
-  /**
-   * Send an email using explicit SMTP config (from DB)
-   */
-  async sendWithConfig(
-    options: EmailOptions,
-    config: { host: string; port: number; user: string; pass: string; from: string },
-  ): Promise<{ success: boolean; messageId?: string; error?: string }> {
-    try {
       const transport = nodemailer.createTransport({
-        host: config.host,
-        port: config.port,
-        secure: config.port === 465,
-        auth: { user: config.user, pass: config.pass },
+        ...smtp,
+        requireTLS: !smtp.secure && !isLoopback(smtp.host),
       });
-
-      const info = await transport.sendMail({
-        from: config.from,
-        to: options.to,
-        subject: options.subject,
-        html: options.html,
-        attachments: options.attachments?.map((a) => ({
-          filename: a.filename,
-          content: a.content,
-          contentType: a.contentType,
-        })),
+      const result = await transport.sendMail({
+        ...message,
+        from: process.env.SMTP_FROM || smtp.auth.user,
+        to: email,
       });
-
-      this.logger.log(`📧 Email sent via DB config: ${info.messageId}`);
-      return { success: true, messageId: info.messageId };
-    } catch (error) {
-      this.logger.error(`Failed to send email (DB config) to ${options.to}:`, error);
-    const errMsg = error instanceof Error ? error.message : String(error);
-    return { success: false, error: errMsg };
+      return result.accepted.length === 1;
+    } catch {
+      this.logger.warn('Password reset email could not be sent');
+      return false;
     }
   }
 
-  /**
-   * Send invoice email with PDF attachment
-   */
-  async sendInvoiceEmail(params: {
-    to: string;
-    businessName: string;
-    customerName: string;
-    invoiceNumber: string;
-    amount: string;
-    dueDate: string;
-    pdfBuffer?: Buffer;
-    paymentLink?: string;
-  }): Promise<{ success: boolean; messageId?: string }> {
-    const html = `
-      <div style="font-family:'Segoe UI',sans-serif;max-width:600px;margin:0 auto;padding:20px">
-        <div style="background:linear-gradient(135deg,#667eea 0%,#764ba2 100%);color:white;padding:30px;border-radius:12px 12px 0 0">
-          <h1 style="margin:0;font-size:20px">${params.businessName}</h1>
-          <p style="opacity:0.8;margin:5px 0 0">Invoice Baru</p>
-        </div>
-        <div style="padding:30px;border:1px solid #eee;border-top:none;border-radius:0 0 12px 12px">
-          <p>Halo <strong>${params.customerName}</strong>,</p>
-          <p>Berikut adalah invoice dari <strong>${params.businessName}</strong>:</p>
-          <div style="background:#f8f9ff;border-radius:8px;padding:20px;margin:20px 0;border-left:4px solid #667eea">
-            <p style="margin:0"><strong>No. Invoice:</strong> ${params.invoiceNumber}</p>
-            <p style="margin:8px 0 0"><strong>Total:</strong> ${params.amount}</p>
-            <p style="margin:8px 0 0"><strong>Jatuh Tempo:</strong> ${params.dueDate}</p>
-          </div>
-          ${params.paymentLink ? `
-          <div style="text-align:center;margin:25px 0">
-            <a href="${params.paymentLink}" style="background:#667eea;color:white;padding:12px 30px;border-radius:8px;text-decoration:none;font-weight:bold;display:inline-block">
-              Bayar Sekarang
-            </a>
-          </div>` : ''}
-          <p style="color:#666;font-size:14px;margin-top:20px">
-            ${params.pdfBuffer ? 'Invoice terlampir dalam format PDF.' : 'Silakan hubungi kami jika ada pertanyaan.'}
-          </p>
-          <hr style="border:none;border-top:1px solid #eee;margin:20px 0">
-          <p style="color:#999;font-size:12px;text-align:center">Dikirim melalui BillKu</p>
-        </div>
-      </div>
-    `;
+  billingConfig(business?: BusinessSmtp): SmtpConfig | undefined {
+    const useBusiness = business && (business.smtpHost || business.smtpUser || business.smtpPass);
+    const host = useBusiness ? business.smtpHost : process.env.SMTP_HOST;
+    const user = useBusiness ? business.smtpUser : process.env.SMTP_USER;
+    const pass = useBusiness ? business.smtpPass : process.env.SMTP_PASS;
+    const port = useBusiness ? business.smtpPort ?? 587 : Number(process.env.SMTP_PORT || 587);
+    const from = (useBusiness ? business.smtpFrom : process.env.SMTP_FROM) || user;
+    if (!host || !user || !pass || !from || !Number.isInteger(port) || port < 1 || port > 65535) return undefined;
+    return { host, user, pass, port, from };
+  }
 
-    const attachments = params.pdfBuffer
-      ? [{ filename: `Invoice-${params.invoiceNumber}.pdf`, content: params.pdfBuffer, contentType: 'application/pdf' }]
-      : [];
+  async send(options: EmailOptions, config = this.billingConfig()): Promise<DeliveryResult> {
+    if (!config) return { success: false, error: 'SMTP belum dikonfigurasi.' };
+    return this.sendWithConfig(options, config);
+  }
 
-    return this.send({
-      to: params.to,
-      subject: `Invoice ${params.invoiceNumber} dari ${params.businessName}`,
-      html,
-      attachments,
-    });
+  async sendWithConfig(options: EmailOptions, config: SmtpConfig): Promise<DeliveryResult> {
+    if (!isEmail(options.to)) return { success: false, error: 'Alamat email penerima tidak valid.' };
+    try {
+      const secure = config.port === 465;
+      const transport = nodemailer.createTransport({ host: config.host, port: config.port, secure,
+        requireTLS: !secure && !(process.env.NODE_ENV !== 'production' && isLoopback(config.host)),
+        auth: { user: config.user, pass: config.pass }, connectionTimeout: 10000, greetingTimeout: 10000, socketTimeout: 20000,
+      });
+      const result = await transport.sendMail({ ...options, from: config.from });
+      if (result.accepted.length === 1) return { success: true, messageId: result.messageId };
+    } catch {
+      this.logger.warn('Billing SMTP delivery failed.');
+    }
+    return { success: false, error: 'Server SMTP belum menerima email. Periksa konfigurasi pengiriman.' };
+  }
+
+  async sendBillingEmail(params: {
+    to: string; customerName: string; businessName: string; invoiceNumber: string;
+    total: string; remaining: string; dueDate: string; invoiceUrl: string; daysOverdue?: number; pdfBuffer?: Buffer;
+  }, config: SmtpConfig): Promise<DeliveryResult> {
+    const subject = params.daysOverdue === undefined ? 'Faktur ' + params.invoiceNumber : 'Pengingat faktur ' + params.invoiceNumber;
+    const lines = [
+      'Halo ' + params.customerName + ',',
+      subject + ' dari ' + params.businessName,
+      'Total faktur: ' + params.total,
+      'Sisa tagihan: ' + params.remaining,
+      'Jatuh tempo: ' + params.dueDate,
+    ];
+    if (params.daysOverdue !== undefined) lines.push('Keterlambatan: ' + params.daysOverdue + ' hari');
+    return this.sendWithConfig({
+      to: params.to, subject: subject + ' — ' + params.businessName,
+      text: lines.join('\n') + '\n\nLihat faktur: ' + params.invoiceUrl,
+      html: lines.map(line => '<p>' + escapeHtml(line) + '</p>').join('') + '<p><a href="' + escapeHtml(params.invoiceUrl) + '">Lihat faktur</a></p>',
+      attachments: params.pdfBuffer ? [{ filename: 'Invoice-' + params.invoiceNumber + '.pdf', content: params.pdfBuffer, contentType: 'application/pdf' }] : undefined,
+    }, config);
   }
 
   /**
@@ -207,51 +186,4 @@ export class EmailService {
     });
   }
 
-  /**
-   * Send overdue reminder email
-   */
-  async sendOverdueReminderEmail(params: {
-    to: string;
-    businessName: string;
-    customerName: string;
-    invoiceNumber: string;
-    amount: string;
-    dueDate: string;
-    daysOverdue: number;
-    paymentLink?: string;
-  }): Promise<{ success: boolean; messageId?: string }> {
-    const html = `
-      <div style="font-family:'Segoe UI',sans-serif;max-width:600px;margin:0 auto;padding:20px">
-        <div style="background:linear-gradient(135deg,#f5222d 0%,#ff6b6b 100%);color:white;padding:30px;border-radius:12px 12px 0 0">
-          <h1 style="margin:0;font-size:20px">${params.businessName}</h1>
-          <p style="opacity:0.8;margin:5px 0 0">Pengingat Pembayaran</p>
-        </div>
-        <div style="padding:30px;border:1px solid #eee;border-top:none;border-radius:0 0 12px 12px">
-          <p>Halo <strong>${params.customerName}</strong>,</p>
-          <p>Invoice berikut telah melewati jatuh tempo selama <strong>${params.daysOverdue} hari</strong>:</p>
-          <div style="background:#fff2f0;border-radius:8px;padding:20px;margin:20px 0;border-left:4px solid #f5222d">
-            <p style="margin:0"><strong>No. Invoice:</strong> ${params.invoiceNumber}</p>
-            <p style="margin:8px 0 0"><strong>Total:</strong> ${params.amount}</p>
-            <p style="margin:8px 0 0"><strong>Jatuh Tempo:</strong> ${params.dueDate}</p>
-            <p style="margin:8px 0 0;color:#f5222d"><strong>Keterlambatan:</strong> ${params.daysOverdue} hari</p>
-          </div>
-          ${params.paymentLink ? `
-          <div style="text-align:center;margin:25px 0">
-            <a href="${params.paymentLink}" style="background:#f5222d;color:white;padding:12px 30px;border-radius:8px;text-decoration:none;font-weight:bold;display:inline-block">
-              Bayar Sekarang
-            </a>
-          </div>` : ''}
-          <p style="color:#666;font-size:14px">Mohon segera lakukan pembayaran. Abaikan pesan ini jika sudah melakukan pembayaran.</p>
-          <hr style="border:none;border-top:1px solid #eee;margin:20px 0">
-          <p style="color:#999;font-size:12px;text-align:center">Dikirim melalui BillKu</p>
-        </div>
-      </div>
-    `;
-
-    return this.send({
-      to: params.to,
-      subject: `⚠️ Pengingat: Invoice ${params.invoiceNumber} - ${params.daysOverdue} hari lewat jatuh tempo`,
-      html,
-    });
-  }
 }

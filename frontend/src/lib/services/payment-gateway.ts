@@ -7,9 +7,8 @@ interface PaymentGatewayConfig {
   id: string;
   businessId: string;
   provider: 'MIDTRANS' | 'XENDIT' | 'DOKU' | 'IPAYMU' | 'TRIPAY';
-  serverKey: string;
-  clientKey?: string;
-  merchantId?: string;
+  clientKey: string | null;
+  merchantId: string | null;
   isActive: boolean;
   isSandbox: boolean;
   createdAt: string;
@@ -31,6 +30,7 @@ interface PaymentLink {
 interface CreateConfigDto {
   provider: PaymentGatewayConfig['provider'];
   serverKey: string;
+  signatureSecretKey?: string;
   clientKey?: string;
   merchantId?: string;
   isActive?: boolean;

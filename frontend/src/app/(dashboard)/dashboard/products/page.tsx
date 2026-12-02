@@ -1,6 +1,9 @@
 "use client";
 
 import { useEffect, useState } from "react";
+import { useAuth } from "@/components/auth-provider";
+import { useBusinessCurrency } from "@/components/use-business-currency";
+import { formatMoney, toMinorUnits } from "@/lib/money";
 import { useTranslations } from "next-intl";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -41,7 +44,10 @@ import type { Product } from "@/lib/db";
 export default function ProductsPage() {
   const t = useTranslations("products");
   const tc = useTranslations("common");
+  const { role } = useAuth();
+  const currency = useBusinessCurrency();
   const [products, setProducts] = useState<Product[]>([]);
+  const canEdit = role === "owner" || role === "admin";
   const [loading, setLoading] = useState(true);
   const [searchQuery, setSearchQuery] = useState("");
   const [isDialogOpen, setIsDialogOpen] = useState(false);
@@ -106,7 +112,7 @@ export default function ProductsPage() {
     setFormData({
       name: product.name,
       description: product.description || "",
-      price: product.price.toString(),
+      price: currency ? String(product.price / 10 ** currency.minorUnit) : "",
       unit: product.unit,
       sku: product.sku || "",
       isActive: product.isActive,
@@ -122,7 +128,8 @@ export default function ProductsPage() {
       toast.error(t("nameRequired"));
       return;
     }
-    if (!formData.price || isNaN(Number(formData.price))) {
+    const price = currency ? toMinorUnits(formData.price, currency.minorUnit) : NaN;
+    if (!Number.isSafeInteger(price)) {
       toast.error(t("priceRequired"));
       return;
     }
@@ -130,7 +137,7 @@ export default function ProductsPage() {
     try {
       const productData = {
         ...formData,
-        price: Number(formData.price),
+        price,
         lowStockAlert: formData.lowStockAlert ? Number(formData.lowStockAlert) : null,
       };
 
@@ -191,7 +198,7 @@ export default function ProductsPage() {
             {t("subtitle")}
           </p>
         </div>
-        <Dialog open={isDialogOpen} onOpenChange={setIsDialogOpen}>
+        {canEdit && <Dialog open={isDialogOpen} onOpenChange={setIsDialogOpen}>
           <DialogTrigger asChild>
             <Button onClick={openCreateDialog}>
               <Plus className="mr-2 h-4 w-4" /> {t("addProduct")}
@@ -233,17 +240,16 @@ export default function ProductsPage() {
               </div>
               <div className="grid grid-cols-2 gap-4">
                 <div className="space-y-2">
-                  <Label htmlFor="price">{t("priceLabel")}</Label>
+                  <Label htmlFor="price">{tc("price")} ({currency?.code ?? "…"}) *</Label>
                   <Input
                     id="price"
-                    type="text"
-                    inputMode="numeric"
+                    type="number"
+                    min={0}
+                    disabled={!currency}
+                    step={currency ? 10 ** -currency.minorUnit : 1}
                     placeholder="0"
-                    value={formData.price ? Number(formData.price.toString().replace(/\./g, '')).toLocaleString('id-ID') : ''}
-                    onChange={(e) => {
-                      const raw = e.target.value.replace(/\D/g, '');
-                      setFormData({ ...formData, price: raw });
-                    }}
+                    value={formData.price}
+                    onChange={e => setFormData({ ...formData, price: e.target.value })}
                   />
                 </div>
                 <div className="space-y-2">
@@ -325,7 +331,7 @@ export default function ProductsPage() {
               </Button>
             </DialogFooter>
           </DialogContent>
-        </Dialog>
+        </Dialog>}
       </div>
 
       {/* Stats */}
@@ -365,12 +371,12 @@ export default function ProductsPage() {
             <div className="flex flex-col items-center justify-center py-12 text-center">
               <Package className="h-12 w-12 text-muted-foreground/50" />
               <h3 className="mt-4 text-lg font-semibold">{t("noProducts")}</h3>
-              <p className="text-muted-foreground">
+              {canEdit && <><p className="text-muted-foreground">
                 {t("addFirst")}
               </p>
               <Button className="mt-4" onClick={openCreateDialog}>
                 <Plus className="mr-2 h-4 w-4" /> {t("addProduct")}
-              </Button>
+              </Button></>}
             </div>
           ) : (
             <Table>
@@ -381,7 +387,7 @@ export default function ProductsPage() {
                   <TableHead className="text-right">{tc("price")}</TableHead>
                   <TableHead>{tc("unit")}</TableHead>
                   <TableHead>{t("syncStatus")}</TableHead>
-                  <TableHead className="w-[100px]">{tc("actions")}</TableHead>
+                  {canEdit && <TableHead className="w-[100px]">{tc("actions")}</TableHead>}
                 </TableRow>
               </TableHeader>
               <TableBody>
@@ -399,29 +405,31 @@ export default function ProductsPage() {
                     </TableCell>
                     <TableCell>{product.sku || "-"}</TableCell>
                     <TableCell className="text-right font-medium">
-                      {productService.formatPrice(product.price)}
+                      {currency ? formatMoney(product.price, currency.code, currency.minorUnit) : "—"}
                     </TableCell>
                     <TableCell>{product.unit}</TableCell>
                     <TableCell>{getSyncBadge(product.syncStatus)}</TableCell>
-                    <TableCell>
+                    {canEdit && <TableCell>
                       <div className="flex items-center gap-2">
                         <Button
                           variant="ghost"
                           size="icon"
+                          aria-label={tc("edit")}
                           onClick={() => openEditDialog(product)}
                         >
                           <Pencil className="h-4 w-4" />
                         </Button>
-                        <Button
+                        {role === "owner" && <Button
+                          aria-label={tc("delete")}
                           variant="ghost"
                           size="icon"
                           className="text-destructive"
                           onClick={() => handleDelete(product)}
                         >
                           <Trash2 className="h-4 w-4" />
-                        </Button>
+                        </Button>}
                       </div>
-                    </TableCell>
+                    </TableCell>}
                   </TableRow>
                 ))}
               </TableBody>

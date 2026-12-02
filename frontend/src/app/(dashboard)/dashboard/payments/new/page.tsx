@@ -1,6 +1,6 @@
 "use client";
 
-import { Suspense, useEffect, useState } from "react";
+import { Suspense, useEffect, useRef, useState } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
 import Link from "next/link";
 import { useTranslations } from "next-intl";
@@ -19,172 +19,110 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { ArrowLeft, Save, Loader2, Receipt } from "lucide-react";
 import { toast } from "sonner";
 import { authService } from "@/lib/auth";
-import { paymentService } from "@/lib/db/payments";
-import { invoiceService } from "@/lib/db/invoices";
-import { customerService } from "@/lib/db/customers";
-import type { Invoice, Customer } from "@/lib/db";
+import { generateId } from "@/lib/id";
+import { formatMoney, minorUnits, toMinorUnits } from "@/lib/money";
+import { getInvoiceList, payableStatuses, type InvoiceListItem } from "@/lib/invoice-list";
+import { useAuth } from "@/components/auth-provider";
 
 function NewPaymentPageContent() {
-  const t = useTranslations("paymentNew");
-  const router = useRouter();
-  const searchParams = useSearchParams();
-  const preselectedInvoiceId = searchParams.get("invoiceId");
-  
-  const [invoices, setInvoices] = useState<Invoice[]>([]);
-  const [customers, setCustomers] = useState<Map<string, Customer>>(new Map());
-  const [loading, setLoading] = useState(true);
-  const [saving, setSaving] = useState(false);
+  const { business } = useAuth();
+  const preselectedInvoiceId = useSearchParams().get("invoiceId") ?? "";
+  return business ? (
+    <PaymentForm key={`${business.id}:${preselectedInvoiceId}`} preselectedInvoiceId={preselectedInvoiceId} />
+  ) : null;
+}
 
-  const [invoiceId, setInvoiceId] = useState("");
-  const [amount, setAmount] = useState("");
-  const [paymentDate, setPaymentDate] = useState(
-    new Date().toISOString().split("T")[0]
-  );
-  const [paymentMethod, setPaymentMethod] = useState<
-    "cash" | "transfer" | "qris" | "other"
-  >("transfer");
+function PaymentForm({ preselectedInvoiceId }: { preselectedInvoiceId: string }) {
+  const t = useTranslations("paymentNew");
+  const tc = useTranslations("common");
+  const router = useRouter();
+  const [invoices, setInvoices] = useState<InvoiceListItem[] | null>(null);
+  const [listError, setListError] = useState(false);
+  const [reloadList, setReloadList] = useState(0);
+  const [invoiceId, setInvoiceId] = useState(preselectedInvoiceId);
+  const [balance, setBalance] = useState<{ id: string; remaining: number; amount: string } | null>(null);
+  const [balanceError, setBalanceError] = useState(false);
+  const [reloadBalance, setReloadBalance] = useState(0);
+  const [saving, setSaving] = useState(false);
+  const pendingAttempts = useRef(new Map<string, string>());
+  const [paymentDate, setPaymentDate] = useState(() => {
+    const today = new Date();
+    return `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, "0")}-${String(today.getDate()).padStart(2, "0")}`;
+  });
+  const [paymentMethod, setPaymentMethod] = useState("transfer");
   const [notes, setNotes] = useState("");
 
-  // Selected invoice details
-  const [selectedInvoice, setSelectedInvoice] = useState<Invoice | null>(null);
-  const [remainingBalance, setRemainingBalance] = useState(0);
-
   useEffect(() => {
-    loadData();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+    const controller = new AbortController();
+    getInvoiceList(payableStatuses, controller.signal)
+      .then((data) => {
+        if (!controller.signal.aborted) setInvoices(data.filter((invoice) => Number(invoice.remaining) > 0));
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) setListError(true);
+      });
+    return () => controller.abort();
+  }, [reloadList]);
 
-  async function loadData() {
-    try {
-      // Try backend API first for accurate data
-      let unpaidInvoices: Invoice[] = [];
-      const customerMap = new Map<string, Customer>();
-
+  const selectedInvoice = invoices?.find((invoice) => invoice.id === invoiceId);
+  const currency = selectedInvoice?.currencyCode ?? "IDR";
+  const digits = selectedInvoice?.currencyMinorUnit ?? minorUnits(currency);
+  const money = (value: number) => formatMoney(value, currency, digits);
+  const selectedId = selectedInvoice?.id;
+  useEffect(() => {
+    if (!selectedId) return;
+    const controller = new AbortController();
+    async function loadBalance(id: string) {
       try {
-        const [invRes, custRes] = await Promise.all([
-          authService.fetchWithAuth("/invoices?status=sent"),
-          authService.fetchWithAuth("/customers"),
-        ]);
-
-        if (invRes.ok && custRes.ok) {
-          const invData = await invRes.json();
-          const custData = await custRes.json();
-          // Also fetch partial invoices
-          const partialRes = await authService.fetchWithAuth("/invoices?status=partial");
-          const partialData = partialRes.ok ? await partialRes.json() : { data: [] };
-          // Also fetch draft invoices (user may want to record payment for draft too)
-          const draftRes = await authService.fetchWithAuth("/invoices?status=draft");
-          const draftData = draftRes.ok ? await draftRes.json() : { data: [] };
-
-          unpaidInvoices = [
-            ...(invData.data || []),
-            ...(partialData.data || []),
-            ...(draftData.data || []),
-          ];
-
-          const customers = custData.data || [];
-          // eslint-disable-next-line @typescript-eslint/no-explicit-any
-          customers.forEach((c: any) => customerMap.set(c.id, c));
-        } else {
-          throw new Error("API unavailable");
+        const response = await authService.fetchWithAuth(`/invoices/${id}/payments/summary`, {
+          signal: controller.signal,
+        });
+        if (!response.ok) throw new Error("Failed to load balance");
+        const { data } = await response.json();
+        if (!Number.isSafeInteger(data?.remaining) || data.remaining < 0) throw new Error("Invalid balance");
+        if (!controller.signal.aborted) {
+          setBalance({ id, remaining: data.remaining, amount: String(data.remaining / 10 ** digits) });
         }
       } catch {
-        // Fallback to Dexie offline data
-        const [invoicesData, customersData] = await Promise.all([
-          invoiceService.getAll(),
-          customerService.getAll(),
-        ]);
-        unpaidInvoices = invoicesData.filter(
-          (inv) => inv.status !== "paid" && inv.status !== "cancelled"
-        );
-        customersData.forEach((c) => customerMap.set(c.id!, c));
+        if (!controller.signal.aborted) setBalanceError(true);
       }
-
-      setInvoices(unpaidInvoices);
-      setCustomers(customerMap);
-
-      // Pre-select invoice from URL if provided
-      if (preselectedInvoiceId) {
-        const invoice = unpaidInvoices.find((inv) => inv.id === preselectedInvoiceId);
-        if (invoice) {
-          setInvoiceId(preselectedInvoiceId);
-          setSelectedInvoice(invoice);
-          // Calculate remaining from payments data
-          try {
-            const summaryRes = await authService.fetchWithAuth(`/invoices/${preselectedInvoiceId}/payments/summary`);
-            if (summaryRes.ok) {
-              const summaryData = await summaryRes.json();
-              const remaining = summaryData.remaining ?? (Number(invoice.total) - (summaryData.totalPaid || 0));
-              setRemainingBalance(remaining);
-              setAmount(String(remaining));
-            } else {
-              setRemainingBalance(Number(invoice.total));
-              setAmount(String(Number(invoice.total)));
-            }
-          } catch {
-            setRemainingBalance(Number(invoice.total));
-            setAmount(String(Number(invoice.total)));
-          }
-        }
-      }
-    } catch (error) {
-      console.error("Failed to load data:", error);
-      toast.error(t("failedLoadData"));
-    } finally {
-      setLoading(false);
     }
-  }
+    void loadBalance(selectedId);
+    return () => controller.abort();
+  }, [selectedId, digits, reloadBalance]);
 
-  async function handleInvoiceChange(id: string) {
+  function handleInvoiceChange(id: string) {
+    setBalance(null);
+    setBalanceError(false);
     setInvoiceId(id);
-    const invoice = invoices.find((inv) => inv.id === id);
-    setSelectedInvoice(invoice || null);
-
-    if (invoice) {
-      try {
-        const summaryRes = await authService.fetchWithAuth(`/invoices/${id}/payments/summary`);
-        if (summaryRes.ok) {
-          const summaryData = await summaryRes.json();
-          const remaining = summaryData.remaining ?? (Number(invoice.total) - (summaryData.totalPaid || 0));
-          setRemainingBalance(remaining);
-          setAmount(String(remaining));
-        } else {
-          // Fallback: use invoice total
-          setRemainingBalance(Number(invoice.total));
-          setAmount(String(Number(invoice.total)));
-        }
-      } catch {
-        // Fallback to local
-        const remaining = await paymentService.getRemainingBalance(id);
-        setRemainingBalance(remaining);
-        setAmount(String(remaining));
-      }
-    }
   }
+
+  const remainingBalance = balance?.id === selectedId ? balance?.remaining : undefined;
+  const amount = balance?.id === selectedId ? balance?.amount ?? "" : "";
+  const amountNum = toMinorUnits(amount, digits);
+  const canSave = remainingBalance !== undefined && Number.isSafeInteger(amountNum)
+    && amountNum > 0 && amountNum <= remainingBalance && Boolean(paymentDate);
 
   async function handleSubmit() {
-    if (!invoiceId) {
-      toast.error(t("selectInvoice"));
-      return;
-    }
-    if (!amount || parseFloat(amount) <= 0) {
-      toast.error(t("enterValidAmount"));
-      return;
-    }
+    if (!canSave || saving) return;
 
-    const amountNum = parseFloat(amount);
-    if (amountNum > remainingBalance) {
-      toast.error(
-        t("exceedsRemaining", { amount: paymentService.formatCurrency(remainingBalance) })
-      );
-      return;
+    const storageKey = `billku:payment-attempt:${authService.getCacheScope()}:${invoiceId}`;
+    // A lost response can leave a committed installment on the server. Keep its key across retries and reloads.
+    let idempotencyKey = pendingAttempts.current.get(storageKey);
+    try { idempotencyKey ??= sessionStorage.getItem(storageKey) || undefined; } catch { /* Private storage may be unavailable. */ }
+    idempotencyKey ??= generateId();
+    pendingAttempts.current.set(storageKey, idempotencyKey);
+    try { sessionStorage.setItem(storageKey, idempotencyKey); } catch { /* The current form can still retry. */ }
+    function clearAttempt() {
+      pendingAttempts.current.delete(storageKey);
+      try { sessionStorage.removeItem(storageKey); } catch { /* No persisted attempt. */ }
     }
-
     try {
       setSaving(true);
 
       // Map frontend field names to backend field names
       const paymentPayload = {
+        idempotencyKey,
         date: paymentDate,
         amount: amountNum,
         method: paymentMethod,
@@ -199,22 +137,38 @@ function NewPaymentPageContent() {
       });
 
       if (!res.ok) {
+        if (res.status === 400 || res.status === 409) {
+          clearAttempt();
+          setBalance(null);
+          setReloadBalance((n) => n + 1);
+        }
         const err = await res.json().catch(() => ({}));
         throw new Error(err.message || t("failedRecord"));
       }
 
+      clearAttempt();
       toast.success(t("paymentRecorded"));
       router.push("/dashboard/payments");
     } catch (error) {
       console.error("Failed to create payment:", error);
       const msg = error instanceof Error ? error.message : t("failedRecord");
       toast.error(msg);
-    } finally {
       setSaving(false);
     }
   }
 
-  if (loading) {
+  if (listError) {
+    return (
+      <div role="alert" className="space-y-3">
+        <p>{t("failedLoadData")}</p>
+        <Button variant="outline" onClick={() => { setListError(false); setReloadList((n) => n + 1); }}>
+          {tc("tryAgain")}
+        </Button>
+      </div>
+    );
+  }
+
+  if (!invoices) {
     return (
       <div className="flex items-center justify-center min-h-[400px]">
         <Loader2 className="h-8 w-8 animate-spin text-muted-foreground" />
@@ -252,8 +206,8 @@ function NewPaymentPageContent() {
               {/* Invoice Selection */}
               <div className="space-y-2">
                 <Label htmlFor="invoice">{t("invoiceLabel")}</Label>
-                <Select value={invoiceId} onValueChange={handleInvoiceChange}>
-                  <SelectTrigger>
+                <Select value={selectedId ?? ""} onValueChange={handleInvoiceChange} disabled={saving}>
+                  <SelectTrigger id="invoice">
                     <SelectValue placeholder={t("invoicePlaceholder")} />
                   </SelectTrigger>
                   <SelectContent>
@@ -262,15 +216,12 @@ function NewPaymentPageContent() {
                         {t("noUnpaidInvoices")}
                       </div>
                     ) : (
-                      invoices.map((invoice) => {
-                        const customer = customers.get(invoice.customerId);
-                        return (
-                          <SelectItem key={invoice.id} value={invoice.id!}>
-                            {invoice.invoiceNumber} - {customer?.name || "—"} (
-                            {invoiceService.formatCurrency(invoice.total)})
-                          </SelectItem>
-                        );
-                      })
+                      invoices.map((invoice) => (
+                        <SelectItem key={invoice.id} value={invoice.id}>
+                          {invoice.invoiceNumber} - {invoice.customer?.name || "—"} (
+                          {formatMoney(invoice.total, invoice.currencyCode, invoice.currencyMinorUnit)})
+                        </SelectItem>
+                      ))
                     )}
                   </SelectContent>
                 </Select>
@@ -281,19 +232,34 @@ function NewPaymentPageContent() {
                 <Label htmlFor="amount">{t("amountLabel")}</Label>
                 <div className="relative">
                   <span className="absolute left-3 top-1/2 -translate-y-1/2 text-muted-foreground">
-                    Rp
+                    {currency}
                   </span>
                   <Input
                     id="amount"
                     type="number"
-                    min={0}
-                    step={1000}
+                    min={10 ** -digits}
+                    max={remainingBalance === undefined ? undefined : remainingBalance / 10 ** digits}
+                    step={10 ** -digits}
+                    disabled={remainingBalance === undefined || saving}
                     value={amount}
-                    onChange={(e) => setAmount(e.target.value)}
-                    className="pl-10"
+                    onChange={(e) => { if (balance) setBalance({ ...balance, amount: e.target.value }); }}
+                    className="pl-14"
                     placeholder="0"
                   />
                 </div>
+                {balanceError && (
+                  <div role="alert" className="flex items-center gap-2 text-sm">
+                    {t("balanceUnavailable")}
+                    <Button variant="outline" size="sm" onClick={() => { setBalanceError(false); setReloadBalance((n) => n + 1); }}>
+                      {tc("tryAgain")}
+                    </Button>
+                  </div>
+                )}
+                {remainingBalance !== undefined && amountNum > remainingBalance && (
+                  <p role="alert" className="text-sm text-destructive">
+                    {t("exceedsRemaining", { amount: money(remainingBalance) })}
+                  </p>
+                )}
               </div>
 
               {/* Payment Date */}
@@ -312,13 +278,9 @@ function NewPaymentPageContent() {
                 <Label htmlFor="method">{t("paymentMethod")}</Label>
                 <Select
                   value={paymentMethod}
-                  onValueChange={(val) =>
-                    setPaymentMethod(
-                      val as "cash" | "transfer" | "qris" | "other"
-                    )
-                  }
+                  onValueChange={setPaymentMethod}
                 >
-                  <SelectTrigger>
+                  <SelectTrigger id="method">
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent>
@@ -359,28 +321,28 @@ function NewPaymentPageContent() {
                 <div className="flex justify-between">
                   <span className="text-muted-foreground">{t("totalBill")}</span>
                   <span className="font-medium">
-                    {invoiceService.formatCurrency(selectedInvoice.total)}
+                    {money(selectedInvoice.total)}
                   </span>
                 </div>
                 <div className="flex justify-between">
                   <span className="text-muted-foreground">{t("remainingBill")}</span>
                   <span className="font-bold text-primary">
-                    {paymentService.formatCurrency(remainingBalance)}
+                    {remainingBalance !== undefined ? money(remainingBalance) : "—"}
                   </span>
                 </div>
-                {amount && (
+                {amountNum > 0 && remainingBalance !== undefined && (
                   <>
                     <div className="border-t pt-4 flex justify-between">
                       <span className="text-muted-foreground">{t("paymentAmount")}</span>
                       <span className="font-medium text-green-600">
-                        - {paymentService.formatCurrency(parseFloat(amount) || 0)}
+                        - {money(amountNum)}
                       </span>
                     </div>
                     <div className="flex justify-between font-bold">
                       <span>{t("remainingAfter")}</span>
                       <span>
-                        {paymentService.formatCurrency(
-                          Math.max(0, remainingBalance - (parseFloat(amount) || 0))
+                        {money(
+                          Math.max(0, remainingBalance - amountNum)
                         )}
                       </span>
                     </div>
@@ -391,7 +353,7 @@ function NewPaymentPageContent() {
                   className="w-full"
                   size="lg"
                   onClick={handleSubmit}
-                  disabled={saving}
+                  disabled={saving || !canSave}
                 >
                   <Save className="mr-2 h-4 w-4" />
                   {saving ? t("saving") : t("savePayment")}

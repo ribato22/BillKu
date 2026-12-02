@@ -1,4 +1,4 @@
-import { IsString, IsOptional, IsDateString, IsArray, ValidateNested, IsNumber } from 'class-validator';
+import { IsString, IsOptional, IsDateString, IsArray, ValidateNested, IsNumber, IsInt, Min, IsIn, ArrayMinSize, Max, Matches } from 'class-validator';
 import { Type } from 'class-transformer';
 
 export class QuotationItemDto {
@@ -10,9 +10,12 @@ export class QuotationItemDto {
   description!: string;
 
   @IsNumber()
+  @Min(0.01)
   qty!: number;
 
-  @IsNumber()
+  @IsInt()
+  @Min(0)
+  @Max(Number.MAX_SAFE_INTEGER)
   unitPrice!: number;
 }
 
@@ -32,9 +35,11 @@ export class CreateQuotationDto {
 
   @IsOptional()
   @IsString()
+  @Matches(/^[A-Z]{3}$/)
   currencyCode?: string;
 
   @IsArray()
+  @ArrayMinSize(1)
   @ValidateNested({ each: true })
   @Type(() => QuotationItemDto)
   items!: QuotationItemDto[];
@@ -59,10 +64,12 @@ export class UpdateQuotationDto {
 
   @IsOptional()
   @IsString()
+  @IsIn(['draft', 'sent', 'accepted', 'rejected'])
   status?: string;
 
   @IsOptional()
   @IsArray()
+  @ArrayMinSize(1)
   @ValidateNested({ each: true })
   @Type(() => QuotationItemDto)
   items?: QuotationItemDto[];

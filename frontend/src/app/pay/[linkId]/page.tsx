@@ -1,24 +1,35 @@
 'use client';
 
-import { useEffect, useState, use } from 'react';
+import { useCallback, useEffect, useState, use } from 'react';
+import Link from 'next/link';
+import { API_BASE_URL } from '@/lib/auth';
+import { formatMoney } from '@/lib/money';
+import { receiptPath } from '@/lib/receipts';
 import { useTranslations } from 'next-intl';
 import { CreditCard, Clock, CheckCircle, XCircle, Loader2, Building2, FileText, AlertCircle, ExternalLink } from 'lucide-react';
 
 interface PaymentLinkData {
   id: string;
-  paymentUrl: string;
+  paymentUrl: string | null;
   amount: string;
   status: 'ACTIVE' | 'PAID' | 'EXPIRED' | 'CANCELLED';
   expiresAt: string;
   paidAt?: string;
+  receiptPublicId?: string | null;
   provider: string;
   isSandbox: boolean;
   invoice: {
+    publicId?: string | null;
     invoiceNumber: string;
     issueDate: string;
     dueDate: string;
     subtotal: string;
     total: string;
+    status: string;
+    totalPaid: string;
+    totalCredited: string;
+    remaining: string;
+    currencyMinorUnit: number;
     currencyCode: string;
     items: Array<{
       description: string;
@@ -36,7 +47,9 @@ interface PaymentLinkData {
   };
 }
 
-const API_BASE = process.env.NEXT_PUBLIC_API_URL || '';
+function checkoutUrl(link: PaymentLinkData) {
+  return link.status === 'ACTIVE' && new Date(link.expiresAt).getTime() > Date.now() ? link.paymentUrl : null;
+}
 
 export default function PaymentPage({
   params,
@@ -44,44 +57,69 @@ export default function PaymentPage({
   params: Promise<{ linkId: string }>;
 }) {
   const { linkId } = use(params);
+  return <PublicPayment key={linkId} linkId={linkId} />;
+}
+
+function PublicPayment({ linkId }: { linkId: string }) {
   const t = useTranslations('payLink');
-  const [loading, setLoading] = useState(true);
+  const bill = useTranslations('customerInvoice');
+  const receipt = useTranslations('paymentReceipt');
+
   const [data, setData] = useState<PaymentLinkData | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  useEffect(() => {
-    loadPaymentLink();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [linkId]);
+  const [checking, setChecking] = useState(false);
+  const [refreshCount, setRefreshCount] = useState(0);
+  const [awaiting, setAwaiting] = useState(false);
 
-  async function loadPaymentLink() {
-    try {
-      const response = await fetch(`${API_BASE}/pay/${linkId}`);
-      if (!response.ok) {
-        if (response.status === 404) {
-          setError(t('linkNotFound'));
-        } else {
-          setError(t('generalError'));
+  const loadPaymentLink = useCallback(async (signal?: AbortSignal): Promise<PaymentLinkData> => {
+    const response = await fetch(`${API_BASE_URL}/pay/${encodeURIComponent(linkId)}`, { cache: 'no-store', credentials: 'omit', signal });
+    if (!response.ok) throw new Error(t(response.status === 404 ? 'linkNotFound' : 'generalError'));
+    return response.json();
+  }, [linkId, t]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    const returned = new URLSearchParams(window.location.search).get('return') === '1';
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let attempts = 0;
+    async function refresh() {
+      try {
+        const result = await loadPaymentLink(controller.signal);
+        if (controller.signal.aborted) return;
+        setData(result);
+        setError(null);
+        const waiting = returned && result.status === 'ACTIVE';
+        setAwaiting(waiting);
+        if (waiting && ++attempts < 12) timer = setTimeout(refresh, 5000);
+      } catch (err) {
+        if (!controller.signal.aborted) {
+          setData(null);
+          setError(err instanceof Error ? err.message : t('failedLoadPayment'));
         }
-        return;
       }
-      const result = await response.json();
-      setData(result);
-    } catch (err) {
-      console.error('Failed to load payment link:', err);
+    }
+    void refresh();
+    return () => { controller.abort(); clearTimeout(timer); };
+  }, [loadPaymentLink, t, refreshCount]);
+
+  async function startCheckout() {
+    setChecking(true);
+    try {
+      const current = await loadPaymentLink();
+      setData(current);
+      setError(null);
+      const url = checkoutUrl(current);
+      if (url) window.location.assign(url);
+    } catch {
       setError(t('failedLoadPayment'));
     } finally {
-      setLoading(false);
+      setChecking(false);
     }
   }
 
   function formatCurrency(amount: string, currencyCode: string = 'IDR'): string {
-    const num = parseFloat(amount);
-    return new Intl.NumberFormat('id-ID', {
-      style: 'currency',
-      currency: currencyCode,
-      minimumFractionDigits: 0,
-    }).format(num);
+    return formatMoney(Number(amount), currencyCode, data?.invoice.currencyMinorUnit);
   }
 
   function formatDate(date: string): string {
@@ -109,7 +147,7 @@ export default function PaymentPage({
     return t('hoursMinutesRemaining', { hours, minutes });
   }
 
-  if (loading) {
+  if (!data && !error) {
     return (
       <div className="min-h-screen bg-linear-to-br from-gray-50 to-gray-100 flex items-center justify-center">
         <div className="text-center">
@@ -120,7 +158,7 @@ export default function PaymentPage({
     );
   }
 
-  if (error || !data) {
+  if (!data) {
     return (
       <div className="min-h-screen bg-linear-to-br from-gray-50 to-gray-100 flex items-center justify-center p-4">
         <div className="bg-white rounded-2xl shadow-xl p-8 max-w-md w-full text-center">
@@ -131,15 +169,17 @@ export default function PaymentPage({
           <p className="text-gray-600">
             {error || t('linkNotFoundOrExpired')}
           </p>
+          {error !== t('linkNotFound') && <button type="button" className="mt-4 underline"
+            onClick={() => setRefreshCount(n => n + 1)}>{bill('refresh')}</button>}
         </div>
       </div>
     );
   }
 
-  const isExpired = data.status === 'EXPIRED' || new Date(data.expiresAt) < new Date();
+  const isExpired = data.status === 'EXPIRED' || (data.status === 'ACTIVE' && new Date(data.expiresAt) < new Date());
   const isPaid = data.status === 'PAID';
   const isCancelled = data.status === 'CANCELLED';
-  const isActive = data.status === 'ACTIVE' && !isExpired;
+  const isActive = data.status === 'ACTIVE' && !isExpired && Boolean(data.paymentUrl);
 
   return (
     <div className="min-h-screen bg-linear-to-br from-blue-50 via-white to-purple-50">
@@ -165,6 +205,9 @@ export default function PaymentPage({
 
       <div className="max-w-4xl mx-auto px-4 py-8">
         {/* Status Banner */}
+        {isActive && awaiting && <div role="status" className="mb-6 rounded-xl border bg-white p-4">
+          <p className="font-semibold">{bill('checking')}</p><p>{bill('checkHint')}</p>
+        </div>}
         {isPaid && (
           <div className="mb-6 bg-green-50 border border-green-200 rounded-xl p-4 flex items-center gap-3">
             <CheckCircle className="h-6 w-6 text-green-600" />
@@ -173,6 +216,15 @@ export default function PaymentPage({
               <p className="text-sm text-green-600">
                 {t('paidOn', { date: data.paidAt ? formatDate(data.paidAt) : 'N/A' })}
               </p>
+              {data.receiptPublicId ? (
+                <Link href={receiptPath(data.receiptPublicId)} prefetch={false} className="mt-2 inline-block font-medium text-green-800 underline underline-offset-4">
+                  {receipt('open')}
+                </Link>
+              ) : data.invoice.publicId && (
+                <Link href={'/i/' + encodeURIComponent(data.invoice.publicId)} prefetch={false} className="mt-2 inline-block font-medium text-green-800 underline underline-offset-4">
+                  {receipt('viewInvoice')}
+                </Link>
+              )}
             </div>
           </div>
         )}
@@ -289,11 +341,21 @@ export default function PaymentPage({
               
               <div className="space-y-3 mb-6">
                 <div className="flex justify-between text-sm">
-                  <span className="text-gray-600">{t('totalBill')}</span>
+                  <span className="text-gray-600">{bill('linkAmount')}</span>
                   <span className="font-semibold text-gray-900">
                     {formatCurrency(data.amount, data.invoice.currencyCode)}
                   </span>
                 </div>
+                {data.invoice.totalPaid !== undefined && <div className="flex justify-between text-sm">
+                  <span>{bill('cash')}</span><span>{formatCurrency(data.invoice.totalPaid, data.invoice.currencyCode)}</span>
+                </div>}
+                {Number(data.invoice.totalCredited) > 0 && <div className="flex justify-between text-sm">
+                  <span>{bill('credit')}</span><span>{formatCurrency(data.invoice.totalCredited, data.invoice.currencyCode)}</span>
+                </div>}
+                {data.invoice.remaining !== undefined && !(data.invoice.status === 'paid' && Number(data.invoice.remaining) > 0) &&
+                  <div className="flex justify-between text-sm font-semibold">
+                    <span>{bill('due')}</span><span>{formatCurrency(data.invoice.remaining, data.invoice.currencyCode)}</span>
+                  </div>}
                 <div className="flex justify-between text-sm">
                   <span className="text-gray-600">{t('method')}</span>
                   <span className="text-gray-900">{data.provider}</span>
@@ -307,15 +369,15 @@ export default function PaymentPage({
               </div>
 
               {isActive && (
-                <a
-                  href={data.paymentUrl}
-                  target="_blank"
-                  rel="noopener noreferrer"
+                <button
+                  type="button"
+                  onClick={startCheckout}
+                  disabled={checking}
                   className="w-full flex items-center justify-center gap-2 px-6 py-3 bg-linear-to-r from-primary-600 to-primary-700 text-white font-semibold rounded-xl hover:from-primary-700 hover:to-primary-800 transition-all shadow-lg hover:shadow-xl"
                 >
                   {t('payNow')}
-                  <ExternalLink className="h-4 w-4" />
-                </a>
+                  {checking ? <Loader2 className="h-4 w-4 animate-spin" /> : <ExternalLink className="h-4 w-4" />}
+                </button>
               )}
 
               {isPaid && (
@@ -325,7 +387,12 @@ export default function PaymentPage({
                 </div>
               )}
 
-              {(isExpired || isCancelled) && !isPaid && (
+              {error && <p role="alert" className="mt-2 text-sm text-red-700">{error}</p>}
+              <button type="button" className="mt-3 text-sm underline" onClick={() => setRefreshCount(n => n + 1)}>
+                {bill('refresh')}
+              </button>
+
+              {!isActive && !isPaid && (
                 <div className="text-center py-3 bg-gray-50 rounded-xl">
                   <XCircle className="h-8 w-8 text-gray-400 mx-auto mb-2" />
                   <p className="text-gray-600">{t('linkInactive')}</p>

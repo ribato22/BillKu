@@ -110,6 +110,10 @@ model User {
   id           String   @id @default(cuid())
   email        String   @unique
   passwordHash String   @map("password_hash")
+  needsInvitePassword Boolean @default(false) @map("needs_invite_password")
+  passwordResetTokenHash String?   @unique @map("password_reset_token_hash")
+  passwordResetExpiresAt DateTime? @map("password_reset_expires_at")
+  sessionVersion         Int       @default(0) @map("session_version")
   createdAt    DateTime @default(now()) @map("created_at")
   updatedAt    DateTime @updatedAt @map("updated_at")
 
@@ -164,6 +168,7 @@ model Business {
   reminderSchedules    ReminderSchedule[]
   paymentGatewayConfigs PaymentGatewayConfig[]
   members              BusinessMember[]
+  bankEntries          BankStatementEntry[]
   recurringInvoices    RecurringInvoice[]
   auditLogs            AuditLog[]
   quotations           Quotation[]
@@ -224,9 +229,18 @@ model Customer {
   deals              Deal[]
   activities         Activity[]
   tags               CustomerTag[]
+  statementLink      CustomerStatementLink?
 
   @@index([businessId, name])
   @@map("customers")
+}
+
+model CustomerStatementLink {
+  customerId String   @id @map("customer_id")
+  publicId   String   @unique @map("public_id")
+  customer   Customer @relation(fields: [customerId], references: [id], onDelete: Cascade)
+
+  @@map("customer_statement_links")
 }
 
 model Product {
@@ -265,8 +279,19 @@ model InvoiceNumberRule {
   updatedAt     DateTime   @updatedAt @map("updated_at")
 
   business      Business   @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  periods       InvoiceNumberPeriod[]
 
   @@map("invoice_number_rules")
+}
+
+model InvoiceNumberPeriod {
+  businessId   String            @map("business_id")
+  periodKey    String            @map("period_key")
+  lastSequence Int               @map("last_sequence")
+  rule         InvoiceNumberRule @relation(fields: [businessId], references: [businessId], onDelete: Cascade)
+
+  @@id([businessId, periodKey])
+  @@map("invoice_number_periods")
 }
 
 model Invoice {
@@ -275,6 +300,7 @@ model Invoice {
   customerId        String        @map("customer_id")
   invoiceNumber     String        @map("invoice_number")
   publicId          String        @unique @map("public_id")
+  notes             String?
   issueDate         DateTime      @map("issue_date")
   dueDate           DateTime      @map("due_date")
   status            InvoiceStatus
@@ -296,6 +322,7 @@ model Invoice {
   currency          Currency      @relation(fields: [currencyCode], references: [code])
   items             InvoiceItem[]
   payments          Payment[]
+  reversedPaymentRequests ReversedPaymentRequest[]
   reminderLogs      ReminderLog[]
   paymentLinks      PaymentLink[]
   deliveryNotes     DeliveryNote[]
@@ -332,13 +359,58 @@ model Payment {
   currencyCode String        @map("currency_code")
   method       PaymentMethod
   note         String?
+  gatewayLinkId String?       @unique @map("gateway_link_id")
+  receiptPublicId String      @unique @default(dbgenerated("(lower(hex(randomblob(16))))")) @map("receipt_public_id")
+  receiptRemainingAfter BigInt? @map("receipt_remaining_after")
+  receiptInvoiceTotal BigInt? @map("receipt_invoice_total")
+  receiptInvoiceNumber String? @map("receipt_invoice_number")
+  receiptBusinessName String? @map("receipt_business_name")
+  receiptCustomerName String? @map("receipt_customer_name")
+  idempotencyKey String? @map("idempotency_key")
   createdAt    DateTime      @default(now()) @map("created_at")
 
   invoice      Invoice       @relation(fields: [invoiceId], references: [id], onDelete: Cascade)
   currency     Currency      @relation(fields: [currencyCode], references: [code])
+  gatewayLink  PaymentLink?  @relation(fields: [gatewayLinkId], references: [id], onDelete: SetNull)
+  bankEntry    BankStatementEntry?
 
   @@index([invoiceId, date])
+  @@unique([invoiceId, idempotencyKey])
   @@map("payments")
+}
+
+// The matched invoice snapshot survives a payment reversal, preventing accidental rebooking.
+model BankStatementEntry {
+  id                String   @id @default(cuid())
+  businessId        String   @map("business_id")
+  account           String
+  accountKey        String   @map("account_key")
+  reference         String
+  description       String
+  date              DateTime
+  amount            BigInt
+  currencyCode      String   @map("currency_code")
+  currencyMinorUnit Int      @map("currency_minor_unit")
+  invoiceId         String?  @map("invoice_id")
+  invoiceNumber     String?  @map("invoice_number")
+  paymentId         String?  @unique @map("payment_id")
+  createdPayment    Boolean  @default(false) @map("created_payment")
+  business          Business @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  payment           Payment? @relation(fields: [paymentId], references: [id], onDelete: SetNull)
+
+  @@unique([businessId, accountKey, reference])
+  @@index([businessId, date, id])
+  @@map("bank_statement_entries")
+}
+
+// Keep a reversed offline operation from being booked again when its original request is retried.
+model ReversedPaymentRequest {
+  invoiceId String @map("invoice_id")
+  idempotencyKey String @map("idempotency_key")
+  invoice Invoice @relation(fields: [invoiceId], references: [id], onDelete: Cascade)
+
+  @@id([invoiceId, idempotencyKey])
+  @@map("reversed_payment_requests")
 }
 
 model ReminderTemplate {
@@ -468,6 +540,9 @@ model ReminderLog {
   scheduleId  String?  @map("schedule_id")
   invoiceId   String   @map("invoice_id")
   
+  occurrenceKey     String?  @unique @map("occurrence_key")
+  providerMessageId String?  @unique @map("provider_message_id")
+  retryable         Boolean  @default(false)
   phoneNumber String   @map("phone_number")
   message     String
   status      ReminderLogStatus @default(PENDING)
@@ -493,8 +568,9 @@ model PaymentGatewayConfig {
   businessId    String                 @map("business_id")
   provider      PaymentGatewayProvider
   
-  // Credentials (encrypted in application layer)
+  // Private merchant credentials used by the backend.
   serverKey     String                 @map("server_key")
+  signatureSecretKey String?           @map("signature_secret_key")
   clientKey     String?                @map("client_key")
   merchantId    String?                @map("merchant_id")
   
@@ -530,6 +606,7 @@ model PaymentLink {
 
   invoice       Invoice                @relation(fields: [invoiceId], references: [id], onDelete: Cascade)
   config        PaymentGatewayConfig   @relation(fields: [configId], references: [id])
+  receipt       Payment?
 
   @@index([invoiceId])
   @@index([externalId])
@@ -545,6 +622,9 @@ model BusinessMember {
   userId     String   @map("user_id")
   role       UserRole @default(staff)
   invitedBy  String?  @map("invited_by")
+  acceptedAt DateTime? @map("accepted_at")
+  inviteTokenHash String? @unique @map("invite_token_hash")
+  inviteExpiresAt DateTime? @map("invite_expires_at")
   createdAt  DateTime @default(now()) @map("created_at")
   updatedAt  DateTime @updatedAt @map("updated_at")
 
@@ -834,6 +914,9 @@ model CreditNote {
   taxAmount       BigInt           @default(0) @map("tax_amount")
   total           BigInt           @default(0)
   appliedAmount   BigInt           @default(0) @map("applied_amount")
+  currencyCode    String           @default("IDR") @map("currency_code")
+  appliedAt       DateTime?        @map("applied_at")
+  cancelledAt     DateTime?        @map("cancelled_at")
   createdAt       DateTime         @default(now()) @map("created_at")
   updatedAt       DateTime         @updatedAt @map("updated_at")
 
@@ -1234,6 +1317,7 @@ model MarketplaceOrder {
   status          MarketplaceOrderStatus @default(new_order)
   subtotal        BigInt                 @default(0)
   shippingCost    BigInt                 @default(0) @map("shipping_cost")
+  currencyCode    String                 @default("IDR") @map("currency_code")
   total           BigInt                 @default(0)
   invoiceId       String?                @map("invoice_id") // linked BillKu invoice
   syncedAt        DateTime               @default(now()) @map("synced_at")

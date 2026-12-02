@@ -17,7 +17,7 @@
 
 **Free & Open Source • Self-Hosted • Offline-Ready • WhatsApp Integrated**
 
-[Live Demo](https://billku.id) · [Documentation](#documentation) · [Quick Start](#quick-start) · [Contributing](CONTRIBUTING.md) · [Sponsor 💖](https://github.com/sponsors/ribato22) · [Report Bug](https://github.com/ribato22/BillKu/issues)
+[Public pilot](https://web-production-f92324ef.up.railway.app) · [Documentation](#documentation) · [Quick Start](#quick-start) · [Contributing](CONTRIBUTING.md) · [Sponsor 💖](https://github.com/sponsors/ribato22) · [Report Bug](https://github.com/ribato22/BillKu/issues)
 
 </div>
 
@@ -27,17 +27,11 @@
 
 BillKu is a comprehensive, self-hosted billing and business management platform designed for small and medium enterprises (SMEs). Built with modern technologies, it provides enterprise-grade features including invoicing, CRM, POS, HR & payroll, inventory management, and financial reporting — all in a single, unified platform.
 
-### Why BillKu?
+## Try the public pilot
 
-| Feature | BillKu | Traditional SaaS |
-|---------|:------:|:-----------------:|
-| **Free forever** | ✅ | ❌ $15–50/mo |
-| **Self-hosted** | ✅ | ❌ Vendor lock-in |
-| **Offline-first (PWA)** | ✅ | ❌ |
-| **Full source access** | ✅ | ❌ |
-| **CRM + POS + HR** | ✅ | Pay extra |
-| **WhatsApp integration** | ✅ | ❌ |
-| **GDPR compliant** | ✅ | Varies |
+Anyone can create a business account, issue a sample invoice, record an installment and open the customer's receipt from a separate browser. Use the same account to review outstanding balances and import incoming transfers from a CSV. [Create a BillKu account](https://web-production-f92324ef.up.railway.app/register)
+
+The hosted pilot runs on Railway's trial. Use sample customer details when evaluating the service. The pilot has daily encrypted database backups. Email account recovery still requires a verified sender. For your own deployment, follow the [self-hosting instructions](#quick-start) and the [backup and restore guide](docs/pemulihan-cadangan.md).
 
 ---
 
@@ -50,7 +44,7 @@ BillKu is a comprehensive, self-hosted billing and business management platform 
 - Credit notes and delivery notes
 - Recurring invoices with automated generation (cron-based)
 - Customizable invoice templates with PDF export
-- Multi-currency support (10+ currencies)
+- Invoices and outstanding balances grouped by currency
 - Flexible invoice numbering with customizable patterns
 
 ### 📊 Financial Reporting
@@ -82,15 +76,17 @@ BillKu is a comprehensive, self-hosted billing and business management platform 
 
 ### 🔌 Integrations
 - **WhatsApp** — Send invoices and payment reminders automatically
-- **Payment Gateways** — Midtrans, Xendit, DOKU, iPaymu, Tripay
+- **Payment gateway** — Midtrans Snap checkout for IDR invoices.
 - **E-commerce** — Tokopedia, Shopee, Lazada, Bukalapak marketplace sync
 - **Email** — SMTP-based notifications
 - **PDF** — Server-side PDF generation via Puppeteer
 
 ### 🛡️ Platform & Security
-- Multi-user with role-based access control (Owner, Admin, Staff, Viewer)
+- Staff can read the active business's invoice archive, individual invoice PDFs, payments and balances, customers, and product catalog.
+- Admins can also add or edit customers and products and invite staff. Owners manage financial transactions, sender and gateway settings, team roles, and other business operations.
+- In **Team**, enter the recipient's email and copy their private invitation link. It is valid for three days and can be accepted once. Reissue pending invitations created before this release. An existing user signs in with their own password and can switch businesses from the dashboard header. A new user sets a password when accepting.
 - Comprehensive audit logging
-- GDPR compliance (data deletion requests, legal holds)
+- Data deletion requests and legal holds
 - Custom fields for extensible data models
 - Interactive API documentation (Swagger/OpenAPI)
 - Docker-ready deployment
@@ -127,7 +123,8 @@ cd BillKu
 
 # Configure environment
 cp .env.example .env
-# Edit .env with your settings (JWT_SECRET, etc.)
+# Generate a secret and set JWT_SECRET in .env to the output
+node -p "require('node:crypto').randomBytes(32).toString('hex')"
 
 # Start all services
 docker compose up -d
@@ -163,6 +160,8 @@ npm install
 
 # Configure environment
 cp .env.example .env
+# Generate a secret and set JWT_SECRET in .env to the output
+node -p "require('node:crypto').randomBytes(32).toString('hex')"
 
 # Initialize database
 npx prisma generate
@@ -170,7 +169,7 @@ npx prisma db push
 npx prisma db seed
 
 # Start backend (port 4000)
-npm run start:dev
+npm run start:dev -- --env-file .env
 ```
 
 In a separate terminal:
@@ -181,7 +180,7 @@ cd frontend
 npm install
 
 # Start frontend (port 4001)
-npm run dev
+npm run dev -- --port 4001
 ```
 
 ---
@@ -229,20 +228,41 @@ BillKu/
 | `JWT_SECRET` | Secret key for JWT signing | — (required) |
 | `JWT_ACCESS_EXPIRES_IN` | Access token TTL | `15m` |
 | `JWT_REFRESH_EXPIRES_IN` | Refresh token TTL | `7d` |
-| `PORT` | Backend server port | `3000` |
+| `PORT` | Backend server port | `3000` (`4000` in the example file) |
 | `NODE_ENV` | Environment mode | `development` |
-| `FRONTEND_URL` | Frontend URL (CORS) | `http://localhost:3001` |
+| `FRONTEND_URL` | Public browser origin for customer invoices, checkout returns, and account recovery | `http://localhost:4001` in the example file |
+| `WHATSAPP_SESSION_DIR` | Private device credentials directory. The Railway pilot uses `/app/data/.wa-sessions` on its mounted volume. | `.wa-sessions` in the API working directory |
+| `BILLKU_BACKUP_DRILL` | Set to `1` for a deployment to verify a temporary restoration of the mounted SQLite database during startup. | `0` |
 | `SMTP_HOST` | SMTP server host | — (optional) |
 | `SMTP_PORT` | SMTP server port | `587` |
+| `SMTP_USER`, `SMTP_PASS` | Server SMTP credentials for account recovery | — |
+| `SMTP_FROM` | Sender address authorized by your SMTP provider | `SMTP_USER` |
+| `RESEND_API_KEY`, `RECOVERY_EMAIL_FROM` | HTTPS delivery for password recovery. Use a Resend sending key and verified sender address on Railway Free or Trial. When configured, recovery uses this provider. | — |
 | `WA_ENABLED` | Enable WhatsApp integration | `false` |
 
 See [`.env.example`](.env.example) for the complete configuration reference.
+
+### Password recovery
+
+Set `FRONTEND_URL` in the backend environment to the public HTTPS origin users visit, such as `https://billing.example.com`. Use the origin alone. The API adds the reset page and one-time token to each link.
+
+On Railway Free or Trial, set `RESEND_API_KEY` and `RECOVERY_EMAIL_FROM` on the API service for HTTPS delivery. The sender must be authorized by your Resend account. See [Railway outbound networking](https://docs.railway.com/networking/outbound-networking).
+
+For SMTP installations, set `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER` and `SMTP_PASS` on the API. Use STARTTLS on port 587 or implicit TLS on port 465. Store credentials in the deployment's secret settings or the untracked root `.env`. After editing the file, run `docker compose up -d api` to apply the settings.
+
+Recovery links expire after 15 minutes. Users can request a replacement after one minute, including after a mail delivery failure. The latest link replaces the previous one. After a successful reset, sign in again on each device. Users with recovery links issued before this upgrade should request a new link.
+
+For local testing, set `FRONTEND_URL=http://localhost:4001` explicitly and use a development SMTP mailbox. This loopback address also works with the local Compose setup when you open the email on the same machine. The form shows the same acknowledgement for every submitted email. Check the test mailbox to confirm delivery.
 
 ---
 
 ## Deployment
 
 ### Production with Docker
+
+Use a generated `JWT_SECRET` unique to the installation and keep it stable across restarts. Production startup requires a configured secret and rejects the public example values. When upgrading a deployment that used an example value, replace it in the API environment and have users sign in again.
+
+The API includes a command for online SQLite snapshots, checksum verification and recovery into an empty volume. The operator guide covers Railway and Docker Compose. [Panduan cadangan dan pemulihan](docs/pemulihan-cadangan.md)
 
 #### Upgrading a v1.1.1 SQLite volume
 
@@ -278,6 +298,15 @@ docker compose up -d --build
 docker compose ps
 curl http://localhost:4000/health
 ```
+
+### Pilot with Cloudflare Tunnel
+
+Run both Compose services on an always-on PC, mini PC or VPS with persistent storage. SQLite and WhatsApp sessions live in Docker volumes on that host. If the machine loses power or Internet access, the public application is unavailable.
+
+1. On the host, follow the Docker installation steps above. Set `BILLKU_BIND_ADDRESS=127.0.0.1` and `FRONTEND_URL` to your public HTTPS address in the root `.env`. For example, use `https://pilot.billku.id` if you control that hostname.
+2. Start both services with `docker compose up -d --build`. Check the API at `http://127.0.0.1:4000/health` and the frontend at `http://127.0.0.1:4001/login` from the host.
+3. Install `cloudflared` as a service on that same host. In Cloudflare, create a named tunnel and publish the pilot hostname with service URL `http://127.0.0.1:4001`. The frontend already forwards `/api/*` to the API over the Compose network. [Cloudflare Tunnel setup](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/get-started/create-remote-tunnel/)
+4. Verify sign-in, create a test invoice, record a partial payment and check the balance through the public hostname before directing customers there. Back up the database to a separate device and verify a restore before relying on it for customer records.
 
 ### Cloudflare Workers frontend
 
@@ -334,7 +363,7 @@ server {
 | [API Specification](docs/api-spec.md) | REST API endpoints and request/response formats |
 | [Technical Design](docs/technical-design.md) | Architecture decisions and system design |
 | [Invoice Numbering](docs/invoice-numbering-spec.md) | Customizable invoice number pattern specification |
-| [Deletion & Retention](docs/deletion-retention-policy.md) | GDPR-compliant data lifecycle policies |
+| [Deletion & Retention](docs/deletion-retention-policy.md) | Draft retention and deletion policy |
 | [Testing Guide](TESTING_GUIDE.md) | How to run and write tests |
 | [Changelog](CHANGELOG.md) | Version history and release notes |
 
@@ -375,6 +404,6 @@ This project is licensed under the [MIT License](LICENSE) — free for personal 
 
 **Built with ❤️ for small businesses everywhere**
 
-[Website](https://billku.id) · [Report Bug](https://github.com/ribato22/BillKu/issues) · [Request Feature](https://github.com/ribato22/BillKu/issues)
+[Open BillKu](https://web-production-f92324ef.up.railway.app) · [Report Bug](https://github.com/ribato22/BillKu/issues) · [Request Feature](https://github.com/ribato22/BillKu/issues)
 
 </div>

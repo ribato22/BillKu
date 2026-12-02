@@ -2,13 +2,17 @@
 
 import { createContext, useContext, useEffect, useState, useCallback, type ReactNode } from "react";
 import { useRouter, usePathname } from "next/navigation";
-import { authService, type User, type Business } from "@/lib/auth";
+import { useTranslations } from "next-intl";
+import { authService, SESSION_CHANGE_KEY, type User, type Business, type Membership, type SessionIdentity } from "@/lib/auth";
 
 interface AuthContextType {
   isAuthenticated: boolean;
   isLoading: boolean;
   user: User | null;
   business: Business | null;
+  role: SessionIdentity["role"] | null;
+  memberships: Membership[];
+  switchBusiness: (businessId: string) => Promise<void>;
   login: (email: string, password: string) => Promise<void>;
   register: (email: string, password: string, businessName: string) => Promise<void>;
   logout: () => Promise<void>;
@@ -17,73 +21,99 @@ interface AuthContextType {
 const AuthContext = createContext<AuthContextType | undefined>(undefined);
 
 // Routes that don't require authentication
-const PUBLIC_ROUTES = ["/login", "/register", "/", "/forgot-password", "/reset-password"];
+const PUBLIC_ROUTES = ["/login", "/register", "/", "/forgot-password", "/reset-password", "/accept-invite"];
 
 export function AuthProvider({ children }: { children: ReactNode }) {
-  const [user, setUser] = useState<User | null>(null);
-  const [business, setBusiness] = useState<Business | null>(null);
+  const [identity, setIdentity] = useState<SessionIdentity | null>(null);
+  const user = identity?.user ?? null;
+  const business = identity?.business ?? null;
   const [isLoading, setIsLoading] = useState(true);
   const router = useRouter();
   const pathname = usePathname();
+  const t = useTranslations("common");
 
   const isAuthenticated = !!user;
+  const isPublicRoute = PUBLIC_ROUTES.includes(pathname) || /^\/(pay|i|r|s)\/[^/]+\/?$/.test(pathname);
 
   // Check auth on mount
   useEffect(() => {
+    let mounted = true;
+    const initialMarker = localStorage.getItem(SESSION_CHANGE_KEY);
+    function checkOtherTabs(event: StorageEvent | PageTransitionEvent) {
+      if (event instanceof StorageEvent && event.key !== null && event.key !== SESSION_CHANGE_KEY) return;
+      if (initialMarker !== localStorage.getItem(SESSION_CHANGE_KEY)) window.location.reload();
+    }
+    window.addEventListener("storage", checkOtherTabs);
+    window.addEventListener("pageshow", checkOtherTabs);
     async function checkAuth() {
       try {
         const result = await authService.getMe();
-        if (result) {
-          setUser(result.user);
-          setBusiness(result.business);
+        if (mounted && result) {
+          setIdentity(result);
         }
       } catch (error) {
         console.error("Auth check failed:", error);
       } finally {
-        setIsLoading(false);
+        if (mounted) setIsLoading(false);
       }
     }
 
     checkAuth();
+    return () => {
+      mounted = false;
+      window.removeEventListener("storage", checkOtherTabs);
+      window.removeEventListener("pageshow", checkOtherTabs);
+    };
   }, []);
+
+  useEffect(() => {
+    if (!identity?.role || identity.role === "owner") return;
+    const recheck = () => {
+      if (document.visibilityState === "visible") void authService.checkMembership();
+    };
+    document.addEventListener("visibilitychange", recheck);
+    window.addEventListener("online", recheck);
+    const timer = window.setInterval(recheck, 60_000);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", recheck);
+      window.removeEventListener("online", recheck);
+    };
+  }, [identity?.role]);
 
   // Redirect logic
   useEffect(() => {
     if (isLoading) return;
-
-    const isPublicRoute = PUBLIC_ROUTES.some((route) => 
-      pathname === route || pathname.startsWith("/login") || pathname.startsWith("/register") || pathname.startsWith("/forgot-password") || pathname.startsWith("/reset-password")
-    );
 
     if (!isAuthenticated && !isPublicRoute) {
       // Redirect to login if not authenticated and on protected route
       router.push("/login");
     } else if (isAuthenticated && (pathname === "/login" || pathname === "/register")) {
       // Redirect to dashboard if authenticated and on auth pages
-      router.push("/dashboard");
+      router.replace(identity?.role === "owner" ? "/dashboard" : "/dashboard/invoices");
     }
-  }, [isAuthenticated, isLoading, pathname, router]);
+  }, [isAuthenticated, isLoading, isPublicRoute, pathname, router, identity?.role]);
 
   const login = useCallback(async (email: string, password: string) => {
     const result = await authService.login({ email, password });
-    setUser(result.user);
-    setBusiness(result.business);
-    router.push("/dashboard");
-  }, [router]);
+    window.location.replace(result.role === "owner" ? "/dashboard" : "/dashboard/invoices");
+  }, []);
 
   const register = useCallback(async (email: string, password: string, businessName: string) => {
-    const result = await authService.register({ email, password, businessName });
-    setUser(result.user);
-    setBusiness(result.business);
-    router.push("/dashboard");
-  }, [router]);
+    await authService.register({ email, password, businessName });
+    window.location.replace("/dashboard");
+  }, []);
+
+  const switchBusiness = useCallback(async (businessId: string) => {
+    const result = await authService.switchBusiness(businessId);
+    window.location.replace(result.role === "owner" ? "/dashboard" : "/dashboard/invoices");
+  }, []);
 
   const logout = useCallback(async () => {
+    setIdentity(null);
     await authService.logout();
-    setUser(null);
-    setBusiness(null);
-    router.push("/login");
-  }, [router]);
+    window.location.replace("/login");
+  }, []);
 
   return (
     <AuthContext.Provider
@@ -92,12 +122,17 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         isLoading,
         user,
         business,
+        role: identity?.role ?? null,
+        memberships: identity?.memberships ?? [],
+        switchBusiness,
         login,
         register,
         logout,
       }}
     >
-      {children}
+      {isPublicRoute || (!isLoading && isAuthenticated)
+        ? children
+        : <p role="status" className="p-6">{t("loading")}</p>}
     </AuthContext.Provider>
   );
 }

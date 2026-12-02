@@ -35,7 +35,7 @@ export class CustomersService {
         where,
         skip,
         take: pageSize,
-        orderBy: { name: 'asc' },
+        orderBy: [{ name: 'asc' }, { id: 'asc' }],
       }),
       this.prisma.customer.count({ where }),
     ]);
@@ -117,10 +117,10 @@ export class CustomersService {
       throw new NotFoundException('Customer not found');
     }
 
-    // Soft delete
-    return this.prisma.customer.update({
-      where: { id },
-      data: { deletedAt: new Date() },
-    });
+    const [, removed] = await this.prisma.$transaction([
+      this.prisma.customerStatementLink.deleteMany({ where: { customerId: id, customer: { businessId } } }),
+      this.prisma.customer.update({ where: { id, businessId }, data: { deletedAt: new Date() } }),
+    ]);
+    return removed;
   }
 }

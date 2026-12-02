@@ -2,11 +2,10 @@
 
 # Dependencies
 node_modules
-frontend/node_modules
+frontend
 
-# Build output (frontend only, backend builds inside Docker)
-frontend/.next
-frontend/out
+# The API builds from source.
+dist
 
 # Development
 .git
@@ -14,10 +13,15 @@ frontend/out
 *.log
 .DS_Store
 
-# Environment files (handled separately)
-.env
-.env.local
-.env.*.local
+# Configuration and operator-only material
+**/.env*
+!/.env.example
+**/.npmrc
+**/*.key
+**/*.pem
+**/*.p12
+**/*.pfx
+/data
 
 # Test files
 tests
@@ -37,10 +41,12 @@ docs
 *.swo
 
 # Database (development)
-*.db
-*.db-journal
-prisma/dev.db
-prisma/dev.db-journal
+**/*.db
+**/*.db-*
+**/*.sqlite
+**/*.sqlite-*
+**/*.sqlite3
+**/*.sqlite3-*
 
 # WhatsApp sessions (development)
 .wa-sessions

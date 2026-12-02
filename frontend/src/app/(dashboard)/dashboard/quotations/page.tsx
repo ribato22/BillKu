@@ -1,5 +1,7 @@
 "use client";
 
+import { useRouter } from "next/navigation";
+import { formatMoney, minorUnits, toMinorUnits } from "@/lib/money";
 import { useEffect, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -37,9 +39,13 @@ interface QuotationItem {
   productId?: string;
 }
 
+type DraftItem = Omit<QuotationItem, "unitPrice"> & { priceText: string };
+interface Currency { code: string; minorUnit: number }
+
 interface Quotation {
   id: string;
   quotationNumber: string;
+  convertedInvoiceId?: string;
   status: string;
   issueDate: string;
   validUntil: string;
@@ -115,6 +121,11 @@ function isExpired(validUntil: string, status: string): boolean {
 }
 
 export default function QuotationsPage() {
+  const router = useRouter();
+  const [converting, setConverting] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [currencies, setCurrencies] = useState<Currency[]>([]);
+  const [defaultCurrency, setDefaultCurrency] = useState("IDR");
   const { isAuthenticated, isLoading: authLoading } = useAuth();
   const t = useTranslations('quotations');
   const tc = useTranslations('common');
@@ -128,12 +139,20 @@ export default function QuotationsPage() {
   const [sendDialogOpen, setSendDialogOpen] = useState(false);
   const [sendingQuotation, setSendingQuotation] = useState<Quotation | null>(null);
   const [formData, setFormData] = useState({
+    currencyCode: "IDR",
     customerId: "",
     issueDate: new Date().toISOString().split("T")[0],
     validUntil: "",
     notes: "",
-    items: [{ description: "", qty: 1, unitPrice: 0 }] as QuotationItem[],
+    items: [{ description: "", qty: 1, priceText: "" }] as DraftItem[],
   });
+
+  const digitsFor = (code: string) => currencies.find(c => c.code === code)?.minorUnit ?? minorUnits(code);
+  const formDigits = digitsFor(formData.currencyCode);
+  const formPrices = formData.items.map(item => toMinorUnits(item.priceText.replace(",", "."), formDigits));
+  const formTotal = formData.items.reduce((sum, item, idx) =>
+    sum + Math.round(item.qty * (Number.isFinite(formPrices[idx]) ? formPrices[idx] : 0)), 0);
+  const money = (value: number, code: string) => formatMoney(value, code, digitsFor(code));
 
   useEffect(() => {
     if (!authLoading && isAuthenticated) loadData();
@@ -143,11 +162,16 @@ export default function QuotationsPage() {
   async function loadData() {
     try {
       setLoading(true);
-      const [qRes, cRes, pRes] = await Promise.all([
+      const [qRes, cRes, pRes, currencyRes, businessRes] = await Promise.all([
         authService.fetchWithAuth("/quotations"),
         authService.fetchWithAuth("/customers"),
         authService.fetchWithAuth("/products"),
+        authService.fetchWithAuth("/business/currencies"),
+        authService.fetchWithAuth("/business"),
       ]);
+      if (![qRes, cRes, pRes, currencyRes, businessRes].every(res => res.ok)) throw new Error("Load failed");
+      setCurrencies((await currencyRes.json()).data);
+      setDefaultCurrency((await businessRes.json()).data.defaultCurrencyCode);
       const qData = await qRes.json();
       const cData = await cRes.json();
       const pData = await pRes.json();
@@ -172,11 +196,12 @@ export default function QuotationsPage() {
 
   function openCreateDialog() {
     setFormData({
+      currencyCode: defaultCurrency,
       customerId: "",
       issueDate: new Date().toISOString().split("T")[0],
       validUntil: new Date(Date.now() + 30 * 86400000).toISOString().split("T")[0],
       notes: "",
-      items: [{ description: "", qty: 1, unitPrice: 0 }],
+      items: [{ description: "", qty: 1, priceText: "" }],
     });
     setIsDialogOpen(true);
   }
@@ -184,7 +209,7 @@ export default function QuotationsPage() {
   function addItem() {
     setFormData({
       ...formData,
-      items: [...formData.items, { description: "", qty: 1, unitPrice: 0 }],
+      items: [...formData.items, { description: "", qty: 1, priceText: "" }],
     });
   }
 
@@ -195,7 +220,7 @@ export default function QuotationsPage() {
     });
   }
 
-  function updateItem(idx: number, field: keyof QuotationItem, value: string | number) {
+  function updateItem(idx: number, field: keyof DraftItem, value: string | number) {
     const items = [...formData.items];
     items[idx] = { ...items[idx], [field]: value };
     setFormData({ ...formData, items });
@@ -204,7 +229,7 @@ export default function QuotationsPage() {
   function selectProduct(idx: number, productId: string) {
     if (productId === "__custom") {
       const items = [...formData.items];
-      items[idx] = { ...items[idx], productId: undefined, description: "", unitPrice: 0 };
+      items[idx] = { ...items[idx], productId: undefined, description: "", priceText: "" };
       setFormData({ ...formData, items });
       return;
     }
@@ -215,7 +240,7 @@ export default function QuotationsPage() {
       ...items[idx],
       productId: product.id,
       description: product.name,
-      unitPrice: product.price,
+      priceText: String(Number(product.price) / 10 ** formDigits),
     };
     setFormData({ ...formData, items });
   }
@@ -230,11 +255,17 @@ export default function QuotationsPage() {
       return;
     }
 
+    if (formPrices.some(price => !Number.isSafeInteger(price)) || formData.items.some(i => i.qty < 0.01 || !Number.isFinite(i.qty))) {
+      toast.error(t('invalidAmount'));
+      return;
+    }
+    if (saving) return;
+    setSaving(true);
     try {
       const payload = {
         ...formData,
-        items: formData.items.map(({ productId, ...rest }) => ({
-          ...rest,
+        items: formData.items.map(({ productId, description, qty }, idx) => ({
+          description, qty, unitPrice: formPrices[idx],
           ...(productId && productId !== "__custom" ? { productId } : {}),
         })),
       };
@@ -250,6 +281,8 @@ export default function QuotationsPage() {
     } catch (error) {
       console.error(error);
       toast.error(t('createError'));
+    } finally {
+      setSaving(false);
     }
   }
 
@@ -306,6 +339,8 @@ export default function QuotationsPage() {
         const err = await res.json().catch(() => ({}));
         throw new Error(err.message || "Failed");
       }
+      const result = (await res.json()).data;
+      if (!result?.success) throw new Error(result?.error || t('sendDialog.sendError'));
       toast.success(t('sendDialog.emailSuccess'));
       setSendDialogOpen(false);
       loadData();
@@ -376,21 +411,26 @@ export default function QuotationsPage() {
   }
 
   async function handleConvert(q: Quotation) {
-    if (!confirm(t('convertConfirm', { number: q.quotationNumber }))) return;
+    if (converting || !confirm(t('convertConfirm', { number: q.quotationNumber }))) return;
+    setConverting(q.id);
     try {
       const res = await authService.fetchWithAuth(`/quotations/${q.id}/convert`, {
         method: "POST",
       });
       if (!res.ok) throw new Error("Failed");
+      const { data } = await res.json();
+      setQuotations(rows => rows.map(row => row.id === q.id ? { ...row, status: "converted", convertedInvoiceId: data.id } : row));
       toast.success(t('convertSuccess'));
-      loadData();
+      router.push(`/dashboard/invoices/${data.id}`);
     } catch {
       toast.error(t('convertError'));
+    } finally {
+      setConverting(null);
     }
   }
 
   function calcTotal(items: QuotationItem[]) {
-    return items.reduce((sum, i) => sum + i.qty * i.unitPrice, 0);
+    return items.reduce((sum, i) => sum + Math.round(i.qty * i.unitPrice), 0);
   }
 
   function getStatusBadge(status: string) {
@@ -414,10 +454,14 @@ export default function QuotationsPage() {
   });
 
   // Stats
-  const totalValue = quotations.reduce((sum, q) => sum + calcTotal(q.items), 0);
-  const acceptedValue = quotations
-    .filter((q) => q.status === "accepted" || q.status === "converted")
-    .reduce((sum, q) => sum + calcTotal(q.items), 0);
+  function totalsByCurrency(rows: Quotation[]) {
+    const totals = new Map<string, number>();
+    for (const q of rows) totals.set(q.currencyCode, (totals.get(q.currencyCode) ?? 0) + calcTotal(q.items));
+    if (!totals.size) totals.set(defaultCurrency, 0);
+    return [...totals].sort(([a], [b]) => a.localeCompare(b)).map(([code, total]) => money(total, code)).join(" · ");
+  }
+  const totalValue = totalsByCurrency(quotations);
+  const acceptedValue = totalsByCurrency(quotations.filter(q => q.status === "accepted" || q.status === "converted"));
   const conversionRate = quotations.length > 0
     ? Math.round(
         (quotations.filter((q) => q.status === "accepted" || q.status === "converted").length /
@@ -468,6 +512,15 @@ export default function QuotationsPage() {
                   </SelectContent>
                 </Select>
               </div>
+              <div className="space-y-2">
+                <Label htmlFor="quotation-currency">{t('currency')}</Label>
+                <Select value={formData.currencyCode} onValueChange={code => setFormData({
+                  ...formData, currencyCode: code, items: formData.items.map(item => ({ ...item, priceText: "", productId: undefined })),
+                })}>
+                  <SelectTrigger id="quotation-currency"><SelectValue /></SelectTrigger>
+                  <SelectContent>{currencies.map(c => <SelectItem key={c.code} value={c.code}>{c.code}</SelectItem>)}</SelectContent>
+                </Select>
+              </div>
               <div className="grid grid-cols-2 gap-4">
                 <div className="space-y-2">
                   <Label>{t('dateLabel')}</Label>
@@ -501,7 +554,7 @@ export default function QuotationsPage() {
                         <SelectTrigger><SelectValue placeholder={t('selectProductPlaceholder')} /></SelectTrigger>
                         <SelectContent>
                           <SelectItem value="__custom">{t('manualInput')}</SelectItem>
-                          {products
+                          {(formData.currencyCode === defaultCurrency ? products : [])
                             .filter((p) => {
                               const usedIds = formData.items
                                 .filter((_, i) => i !== idx)
@@ -511,7 +564,7 @@ export default function QuotationsPage() {
                             })
                             .map((p) => (
                             <SelectItem key={p.id} value={p.id}>
-                              {p.name} — Rp {p.price.toLocaleString("id-ID")}
+                              {p.name} — {money(Number(p.price), defaultCurrency)}
                             </SelectItem>
                           ))}
                         </SelectContent>
@@ -527,9 +580,9 @@ export default function QuotationsPage() {
                           onChange={(e) => updateItem(idx, "qty", Number(e.target.value))} />
                       </div>
                       <div className="col-span-4">
-                        <Input type="text" inputMode="numeric" placeholder={t('unitPricePlaceholder')}
-                          value={item.unitPrice ? item.unitPrice.toLocaleString('id-ID') : ''}
-                          onChange={(e) => updateItem(idx, "unitPrice", Number(e.target.value.replace(/\D/g, '')))} />
+                        <Input type="text" inputMode="decimal" placeholder={t('unitPricePlaceholder')}
+                          value={item.priceText}
+                          onChange={(e) => updateItem(idx, "priceText", e.target.value)} />
                       </div>
                       <div className="col-span-1">
                         <Button type="button" variant="ghost" size="icon" onClick={() => removeItem(idx)}
@@ -538,9 +591,9 @@ export default function QuotationsPage() {
                         </Button>
                       </div>
                     </div>
-                    {item.qty > 0 && item.unitPrice > 0 && (
+                    {item.qty > 0 && formPrices[idx] > 0 && (
                       <div className="text-xs text-muted-foreground text-right">
-                        {t('subtotal')}: Rp {(item.qty * item.unitPrice).toLocaleString("id-ID")}
+                        {t('subtotal')}: {money(Math.round(item.qty * formPrices[idx]), formData.currencyCode)}
                       </div>
                     )}
                   </div>
@@ -548,14 +601,14 @@ export default function QuotationsPage() {
                 <div className="flex items-center justify-between pt-2 border-t">
                   <span className="font-semibold">{t('totalQuotation')}</span>
                   <span className="text-xl font-bold">
-                    Rp {calcTotal(formData.items).toLocaleString("id-ID")}
+                    {money(formTotal, formData.currencyCode)}
                   </span>
                 </div>
               </div>
             </div>
             <DialogFooter>
               <Button variant="outline" onClick={() => setIsDialogOpen(false)}>{tc('cancel')}</Button>
-              <Button onClick={handleSubmit}>{t('createQuotation')}</Button>
+              <Button disabled={saving} onClick={handleSubmit}>{t('createQuotation')}</Button>
             </DialogFooter>
           </DialogContent>
         </Dialog>
@@ -583,7 +636,7 @@ export default function QuotationsPage() {
             <DollarSign className="h-4 w-4 text-emerald-500" />
           </CardHeader>
           <CardContent>
-            <div className="text-2xl font-bold">Rp {totalValue.toLocaleString("id-ID")}</div>
+            <div className="text-2xl font-bold">{totalValue}</div>
             <p className="text-xs text-muted-foreground mt-1">{t('allActive')}</p>
           </CardContent>
         </Card>
@@ -594,7 +647,7 @@ export default function QuotationsPage() {
             <CheckCircle2 className="h-4 w-4 text-green-500" />
           </CardHeader>
           <CardContent>
-            <div className="text-2xl font-bold text-green-600">Rp {acceptedValue.toLocaleString("id-ID")}</div>
+            <div className="text-2xl font-bold text-green-600">{acceptedValue}</div>
             <p className="text-xs text-muted-foreground mt-1">
               {quotations.filter((q) => q.status === "accepted" || q.status === "converted").length} penawaran
             </p>
@@ -706,7 +759,7 @@ export default function QuotationsPage() {
                       <TableCell>{getStatusBadge(q.status)}</TableCell>
                       <TableCell className="text-right">
                         <span className="font-mono font-medium">
-                          Rp {total.toLocaleString("id-ID")}
+                          {money(total, q.currencyCode)}
                         </span>
                       </TableCell>
                       <TableCell>
@@ -717,6 +770,11 @@ export default function QuotationsPage() {
                             </Button>
                           </DropdownMenuTrigger>
                           <DropdownMenuContent align="end" className="w-48">
+                            {q.convertedInvoiceId && (
+                              <DropdownMenuItem onClick={() => router.push(`/dashboard/invoices/${q.convertedInvoiceId}`)}>
+                                <FileText className="mr-2 h-4 w-4" /> {t('openInvoice')}
+                              </DropdownMenuItem>
+                            )}
                             {/* Status transitions based on current status */}
                             {q.status === "draft" && (
                               <DropdownMenuItem onClick={() => openSendDialog(q)}>
@@ -736,7 +794,7 @@ export default function QuotationsPage() {
                             {(q.status === "accepted" || q.status === "sent" || q.status === "draft") && (
                               <>
                                 <DropdownMenuSeparator />
-                                <DropdownMenuItem onClick={() => handleConvert(q)}>
+                                <DropdownMenuItem disabled={Boolean(converting)} onClick={() => handleConvert(q)}>
                                   <ArrowRightLeft className="mr-2 h-4 w-4 text-purple-600" /> {t('convertToInvoice')}
                                 </DropdownMenuItem>
                               </>
@@ -779,7 +837,7 @@ export default function QuotationsPage() {
                 </div>
                 <div className="flex justify-between text-sm">
                   <span className="text-muted-foreground">{t('sendDialog.totalLabel')}</span>
-                  <span className="font-bold">Rp {calcTotal(sendingQuotation.items).toLocaleString("id-ID")}</span>
+                  <span className="font-bold">{money(calcTotal(sendingQuotation.items), sendingQuotation.currencyCode)}</span>
                 </div>
                 <div className="flex justify-between text-sm">
                   <span className="text-muted-foreground">{t('sendDialog.validUntilLabel')}</span>

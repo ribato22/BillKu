@@ -1,89 +1,66 @@
-import { Injectable } from '@nestjs/common';
+import { BadRequestException, Injectable } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
+import { ReceivablesService } from '../receivables/receivables.service';
+import { getInvoiceBalance, invoiceBalanceRelations } from '../invoices/invoice-balance';
+import { reportCurrency } from './report-currency';
+
+interface Period { from?: string; to?: string; currencyCode?: string }
+
+// Calendar dates are inclusive, including payments posted later on the final day.
+function dateRange(from?: string, to?: string) {
+  const date = (value: string) => {
+    const parsed = new Date(value);
+    if (!Number.isFinite(parsed.getTime())) throw new BadRequestException('Tanggal laporan tidak valid.');
+    return parsed;
+  };
+  const gte = from ? date(from) : undefined;
+  const end = to ? date(to) : undefined;
+  const lt = end && to?.length === 10 ? new Date(end.getTime() + 86_400_000) : undefined;
+  if (gte && (lt ? gte >= lt : end && gte > end)) throw new BadRequestException('Rentang tanggal tidak valid.');
+  return { gte, ...(lt ? { lt } : { lte: end }) };
+}
+
+// Allocate integer minor units cumulatively so reporting across two periods
+// produces the same tax and revenue as reporting both periods together.
+function recognised(invoice: { total: bigint; taxAmount: bigint }, received: bigint) {
+  const gross = received < invoice.total ? received : invoice.total;
+  const tax = invoice.total > 0n ? gross * invoice.taxAmount / invoice.total : 0n;
+  return { tax, net: gross - tax };
+}
 
 @Injectable()
 export class ReportsService {
-  constructor(private prisma: PrismaService) {}
+  constructor(
+    private prisma: PrismaService,
+    private receivables: ReceivablesService,
+  ) {}
 
   /**
    * Get dashboard summary
    */
-  async getDashboard(businessId: string) {
-    const today = new Date();
-    const startOfMonth = new Date(today.getFullYear(), today.getMonth(), 1);
-
-    // Get invoice stats (using valid InvoiceStatus: draft, sent, partial, paid)
-    const [
-      totalInvoices,
-      draftCount,
-      sentCount,
-      partialCount,
-      paidCount,
-    ] = await Promise.all([
-      this.prisma.invoice.count({ where: { businessId } }),
-      this.prisma.invoice.count({ where: { businessId, status: 'draft' } }),
-      this.prisma.invoice.count({ where: { businessId, status: 'sent' } }),
-      this.prisma.invoice.count({ where: { businessId, status: 'partial' } }),
-      this.prisma.invoice.count({ where: { businessId, status: 'paid' } }),
+  async getDashboard(businessId: string, requested?: string) {
+    const summary = await this.receivables.getSummary(businessId, requested);
+    const { currencyCode, currencyMinorUnit, availableCurrencies } = summary;
+    const now = new Date();
+    const from = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1));
+    const next = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1));
+    const scope = { currencyCode, invoice: { businessId, currencyCode } };
+    const [counts, all, month, customerCount] = await Promise.all([
+      this.prisma.invoice.groupBy({ by: ['status'], where: { businessId, currencyCode }, _count: true }),
+      this.prisma.payment.aggregate({ where: scope, _sum: { amount: true } }),
+      this.prisma.payment.aggregate({ where: { ...scope, date: { gte: from, lt: next } }, _sum: { amount: true } }),
+      this.prisma.customer.count({ where: { businessId, deletedAt: null } }),
     ]);
-
-    // Count overdue (sent/partial past due date)
-    const overdueCount = await this.prisma.invoice.count({
-      where: {
-        businessId,
-        status: { in: ['sent', 'partial'] },
-        dueDate: { lt: today },
-      },
-    });
-
-    // Get revenue stats
-    const paidInvoices = await this.prisma.invoice.findMany({
-      where: { businessId, status: 'paid' },
-      select: { total: true, createdAt: true },
-    });
-
-    const totalRevenue = paidInvoices.reduce(
-      (sum, inv) => sum + Number(inv.total),
-      0,
-    );
-
-    const monthlyRevenue = paidInvoices
-      .filter((inv) => inv.createdAt >= startOfMonth)
-      .reduce((sum, inv) => sum + Number(inv.total), 0);
-
-    // Get outstanding (sent + partial)
-    const outstandingInvoices = await this.prisma.invoice.findMany({
-      where: { businessId, status: { in: ['sent', 'partial'] } },
-      select: { total: true },
-    });
-
-    const totalOutstanding = outstandingInvoices.reduce(
-      (sum, inv) => sum + Number(inv.total),
-      0,
-    );
-
-    // Customer count
-    const customerCount = await this.prisma.customer.count({
-      where: { businessId, deletedAt: null },
-    });
-
+    const invoices = { total: 0, draft: 0, sent: 0, partial: 0, paid: 0, overdue: summary.overdueCount };
+    for (const row of counts) {
+      invoices.total += row._count;
+      invoices[row.status] = row._count;
+    }
     return {
-      invoices: {
-        total: totalInvoices,
-        draft: draftCount,
-        sent: sentCount,
-        partial: partialCount,
-        paid: paidCount,
-        overdue: overdueCount, // calculated based on due date
-      },
-      revenue: {
-        total: totalRevenue,
-        thisMonth: monthlyRevenue,
-        outstanding: totalOutstanding,
-      },
-      customers: {
-        total: customerCount,
-      },
+      currencyCode, currencyMinorUnit, availableCurrencies, invoices,
+      revenue: { total: Number(all._sum.amount ?? 0n), thisMonth: Number(month._sum.amount ?? 0n),
+        outstanding: summary.totalOutstanding },
+      customers: { total: customerCount },
     };
   }
 
@@ -91,90 +68,66 @@ export class ReportsService {
    * Get revenue report by period
    */
   async getRevenueReport(
-    businessId: string,
-    options: { startDate?: string; endDate?: string } = {},
+    businessId: string, options: { startDate?: string; endDate?: string; currencyCode?: string } = {},
   ) {
-    const where: any = { businessId, status: 'paid' };
-
-    if (options.startDate) {
-      where.createdAt = { ...where.createdAt, gte: new Date(options.startDate) };
-    }
-    if (options.endDate) {
-      where.createdAt = { ...where.createdAt, lte: new Date(options.endDate) };
-    }
-
+    const currency = await reportCurrency(this.prisma, businessId, options.currencyCode);
+    const currencyCode = currency.currencyCode;
+    const paymentScope = { currencyCode, date: dateRange(options.startDate, options.endDate) };
     const invoices = await this.prisma.invoice.findMany({
-      where,
-      include: { customer: { select: { id: true, name: true } } },
-      orderBy: { createdAt: 'desc' },
+      where: { businessId, currencyCode, payments: { some: paymentScope } },
+      select: { id: true, invoiceNumber: true, customer: { select: { id: true, name: true } },
+        total: true, payments: { where: paymentScope, select: { amount: true, date: true }, orderBy: { date: 'desc' } } },
     });
-
-    const total = invoices.reduce((sum, inv) => sum + Number(inv.total), 0);
-
-    return {
-      invoices: invoices.map((inv) => ({
-        id: inv.id,
-        invoiceNumber: inv.invoiceNumber,
-        customer: inv.customer,
-        total: Number(inv.total),
-        paidAt: inv.updatedAt,
-      })),
-      summary: {
-        count: invoices.length,
-        total,
-      },
-    };
+    const rows = invoices.map(invoice => ({
+      id: invoice.id, invoiceNumber: invoice.invoiceNumber, customer: invoice.customer,
+      invoiceTotal: Number(invoice.total), total: Number(invoice.payments.reduce((a, p) => a + p.amount, 0n)),
+      paidAt: invoice.payments[0].date,
+    })).sort((a,b) => b.paidAt.getTime() - a.paidAt.getTime());
+    return { ...currency, invoices: rows, summary: { count: rows.length, total: rows.reduce((s,r) => s + r.total, 0) } };
   }
 
   /**
    * Get aging report (outstanding invoices by age)
    */
-  async getAgingReport(businessId: string) {
-    const today = new Date();
-
-    const invoices = await this.prisma.invoice.findMany({
-      where: { businessId, status: { in: ['sent', 'partial'] } },
-      include: { customer: { select: { id: true, name: true } } },
-    });
+  async getAgingReport(businessId: string, requested?: string) {
+    const currency = await reportCurrency(this.prisma, businessId, requested);
+    const invoices = await this.receivables.getOpenInvoices(businessId, currency.currencyCode);
+    type AgingItem = Omit<(typeof invoices)[number], 'taxAmount'>;
 
     const aging = {
-      current: [] as any[],      // not yet due
-      days1_30: [] as any[],     // 1-30 days overdue
-      days31_60: [] as any[],    // 31-60 days
-      days61_90: [] as any[],    // 61-90 days
-      over90: [] as any[],       // 90+ days
+      current: [] as AgingItem[],
+      days1_30: [] as AgingItem[],
+      days31_60: [] as AgingItem[],
+      days61_90: [] as AgingItem[],
+      over90: [] as AgingItem[],
     };
 
     invoices.forEach((inv) => {
-      const dueDate = new Date(inv.dueDate);
-      const daysDiff = Math.floor(
-        (today.getTime() - dueDate.getTime()) / (1000 * 60 * 60 * 24),
-      );
-
       const item = {
         id: inv.id,
         invoiceNumber: inv.invoiceNumber,
         customer: inv.customer,
         dueDate: inv.dueDate,
-        total: Number(inv.total),
-        daysOverdue: daysDiff > 0 ? daysDiff : 0,
+        total: inv.total,
+        remaining: inv.remaining,
+        daysOverdue: inv.daysOverdue,
       };
 
-      if (daysDiff <= 0) aging.current.push(item);
-      else if (daysDiff <= 30) aging.days1_30.push(item);
-      else if (daysDiff <= 60) aging.days31_60.push(item);
-      else if (daysDiff <= 90) aging.days61_90.push(item);
+      if (inv.daysOverdue === 0) aging.current.push(item);
+      else if (inv.daysOverdue <= 30) aging.days1_30.push(item);
+      else if (inv.daysOverdue <= 60) aging.days31_60.push(item);
+      else if (inv.daysOverdue <= 90) aging.days61_90.push(item);
       else aging.over90.push(item);
     });
 
     return {
-      aging,
+      ...currency, aging,
       summary: {
-        current: aging.current.reduce((s, i) => s + i.total, 0),
-        days1_30: aging.days1_30.reduce((s, i) => s + i.total, 0),
-        days31_60: aging.days31_60.reduce((s, i) => s + i.total, 0),
-        days61_90: aging.days61_90.reduce((s, i) => s + i.total, 0),
-        over90: aging.over90.reduce((s, i) => s + i.total, 0),
+        current: aging.current.reduce((s, i) => s + i.remaining, 0),
+        days1_30: aging.days1_30.reduce((s, i) => s + i.remaining, 0),
+        days31_60: aging.days31_60.reduce((s, i) => s + i.remaining, 0),
+        days61_90: aging.days61_90.reduce((s, i) => s + i.remaining, 0),
+        over90: aging.over90.reduce((s, i) => s + i.remaining, 0),
       },
     };
   }
@@ -184,23 +137,16 @@ export class ReportsService {
    */
   async exportInvoicesCSV(
     businessId: string,
-    options: { startDate?: string; endDate?: string; status?: string } = {},
+    options: { startDate?: string; endDate?: string; status?: string; currencyCode?: string } = {},
   ) {
-    const where: any = { businessId };
-
-    if (options.startDate) {
-      where.issueDate = { ...where.issueDate, gte: new Date(options.startDate) };
-    }
-    if (options.endDate) {
-      where.issueDate = { ...where.issueDate, lte: new Date(options.endDate) };
-    }
+    const where: any = { businessId, currencyCode: options.currencyCode, issueDate: dateRange(options.startDate, options.endDate) };
     if (options.status) {
       where.status = options.status;
     }
 
     const invoices = await this.prisma.invoice.findMany({
       where,
-      include: { customer: true },
+      include: { customer: true, ...invoiceBalanceRelations },
       orderBy: { issueDate: 'desc' },
     });
 
@@ -213,10 +159,12 @@ export class ReportsService {
       'Status',
       'Subtotal',
       'Tax',
-      'Total',
+      'Total', 'Currency', 'Minor Unit', 'Paid', 'Applied Credit', 'Remaining',
     ];
 
-    const rows = invoices.map((inv) => [
+    const rows = invoices.map((inv) => {
+      const balance = getInvoiceBalance(inv);
+      return [
       inv.invoiceNumber,
       inv.customer.name,
       inv.issueDate.toISOString().split('T')[0],
@@ -224,12 +172,13 @@ export class ReportsService {
       inv.status,
       Number(inv.subtotal),
       Number(inv.taxAmount),
-      Number(inv.total),
-    ]);
+      Number(inv.total), inv.currencyCode, inv.currencyMinorUnit, balance.totalPaid.toString(), balance.totalCredited.toString(), balance.remaining.toString(),
+      ];
+    });
 
     const csv = [
       headers.join(','),
-      ...rows.map((row) => row.join(',')),
+      ...rows.map(row => row.map(value => '"' + String(value).replaceAll('"', '""') + '"').join(',')),
     ].join('\n');
 
     return { csv, count: invoices.length };
@@ -238,89 +187,44 @@ export class ReportsService {
   /**
    * Get chart data for dashboard visualization
    */
-  async getChartData(businessId: string, months = 6) {
+  async getChartData(businessId: string, months = 6, requested?: string) {
+    if (!Number.isInteger(months) || months < 1 || months > 120) throw new BadRequestException('Rentang bulan tidak valid.');
+    const summary = await this.receivables.getSummary(businessId, requested);
+    const { currencyCode, currencyMinorUnit, availableCurrencies } = summary;
     const today = new Date();
-
-    // Build monthly buckets for the last N months
-    const monthlyData: {
-      month: string;
-      revenue: number;
-      invoiceCount: number;
-      paidCount: number;
-    }[] = [];
-
-    for (let i = months - 1; i >= 0; i--) {
-      const start = new Date(today.getFullYear(), today.getMonth() - i, 1);
-      const end = new Date(today.getFullYear(), today.getMonth() - i + 1, 0, 23, 59, 59);
-      const monthLabel = start.toLocaleDateString('id-ID', {
-        month: 'short',
-        year: 'numeric',
-      });
-
-      const invoices = await this.prisma.invoice.findMany({
-        where: {
-          businessId,
-          issueDate: { gte: start, lte: end },
-        },
-        select: { total: true, status: true },
-      });
-
-      const revenue = invoices
-        .filter((inv) => inv.status === 'paid')
-        .reduce((sum, inv) => sum + Number(inv.total), 0);
-      const paidCount = invoices.filter((inv) => inv.status === 'paid').length;
-
-      monthlyData.push({
-        month: monthLabel,
-        revenue,
-        invoiceCount: invoices.length,
-        paidCount,
-      });
-    }
-
-    // Invoice status distribution (all time)
-    const [draft, sent, partial, paid] = await Promise.all([
-      this.prisma.invoice.count({ where: { businessId, status: 'draft' } }),
-      this.prisma.invoice.count({ where: { businessId, status: 'sent' } }),
-      this.prisma.invoice.count({ where: { businessId, status: 'partial' } }),
-      this.prisma.invoice.count({ where: { businessId, status: 'paid' } }),
+    const monthlyRevenue = Array.from({ length: months }, (_, i) => {
+      const start = new Date(Date.UTC(today.getUTCFullYear(), today.getUTCMonth() - months + i + 1, 1));
+      return { start, month: start.toLocaleDateString('id-ID', { month: 'short', year: 'numeric', timeZone: 'UTC' }),
+        revenue: 0, invoiceCount: 0, paidCount: 0 };
+    });
+    const date = { gte: monthlyRevenue[0].start, lt: new Date(Date.UTC(today.getUTCFullYear(), today.getUTCMonth() + 1, 1)) };
+    const [invoices, payments, statuses] = await Promise.all([
+      this.prisma.invoice.findMany({ where: { businessId, currencyCode, issueDate: date }, select: { issueDate: true, status: true } }),
+      this.prisma.payment.findMany({ where: { invoice: { businessId, currencyCode }, currencyCode, date }, select: { amount: true, date: true } }),
+      this.prisma.invoice.groupBy({ by: ['status'], where: { businessId, currencyCode }, _count: true }),
     ]);
-
-    // Top 5 debtors (customers with highest outstanding)
-    const outstandingInvoices = await this.prisma.invoice.findMany({
-      where: { businessId, status: { in: ['sent', 'partial'] } },
-      include: { customer: { select: { id: true, name: true } } },
-    });
-
-    const debtorMap = new Map<string, { name: string; total: number }>();
-    outstandingInvoices.forEach((inv) => {
-      const key = inv.customer.id;
-      const existing = debtorMap.get(key) || {
-        name: inv.customer.name,
-        total: 0,
-      };
-      existing.total += Number(inv.total);
-      debtorMap.set(key, existing);
-    });
-
-    const topDebtors = Array.from(debtorMap.entries())
-      .map(([id, data]) => ({ id, ...data }))
-      .sort((a, b) => b.total - a.total)
-      .slice(0, 5);
-
+    const byMonth = new Map(monthlyRevenue.map(bucket => [bucket.start.toISOString().slice(0, 7), bucket]));
+    for (const invoice of invoices) {
+      const bucket = byMonth.get(invoice.issueDate.toISOString().slice(0, 7))!;
+      bucket.invoiceCount++;
+      if (invoice.status === 'paid') bucket.paidCount++;
+    }
+    for (const payment of payments) byMonth.get(payment.date.toISOString().slice(0, 7))!.revenue += Number(payment.amount);
+    const statusDistribution = { draft: 0, sent: 0, partial: 0, paid: 0 };
+    for (const row of statuses) statusDistribution[row.status] = row._count;
     return {
-      monthlyRevenue: monthlyData,
-      statusDistribution: { draft, sent, partial, paid },
-      topDebtors,
+      currencyCode, currencyMinorUnit, availableCurrencies,
+      monthlyRevenue: monthlyRevenue.map(({ start, ...row }) => row), statusDistribution,
+      topDebtors: summary.topDebtors.map(d => ({ id: d.customerId, name: d.customerName, total: d.remainingAmount })),
     };
   }
 
   /**
    * Get recent invoices for dashboard
    */
-  async getRecentInvoices(businessId: string, limit = 5) {
+  async getRecentInvoices(businessId: string, limit = 5, currencyCode?: string) {
     const invoices = await this.prisma.invoice.findMany({
-      where: { businessId },
+      where: { businessId, currencyCode },
       include: { customer: { select: { id: true, name: true } } },
       orderBy: { createdAt: 'desc' },
       take: limit,
@@ -330,7 +234,7 @@ export class ReportsService {
       id: inv.id,
       invoiceNumber: inv.invoiceNumber,
       customer: inv.customer.name,
-      total: Number(inv.total),
+      total: Number(inv.total), currencyCode: inv.currencyCode, currencyMinorUnit: inv.currencyMinorUnit,
       status: inv.status,
       dueDate: inv.dueDate,
     }));
@@ -339,157 +243,73 @@ export class ReportsService {
   /**
    * Profit & Loss report
    */
-  async getProfitLoss(
-    businessId: string,
-    options: { from?: string; to?: string } = {},
-  ) {
-    const dateFilter: Record<string, unknown> = {};
-    if (options.from) dateFilter.gte = new Date(options.from);
-    if (options.to) dateFilter.lte = new Date(options.to);
-
-    // Revenue: sum of paid invoice items
-    const paidInvoices = await this.prisma.invoice.findMany({
-      where: {
-        businessId,
-        status: 'paid',
-        ...(Object.keys(dateFilter).length > 0 && { issueDate: dateFilter }),
-      },
-      include: { items: true },
-    });
-
-    const revenue = paidInvoices.reduce((sum, inv) => {
-      const invoiceTotal = inv.items.reduce(
-        (s, item) => s + Number(item.unitPrice) * Number(item.qty),
-        0,
-      );
-      return sum + invoiceTotal;
-    }, 0);
-
-    // Expenses by category
-    const expenses = await this.prisma.expense.groupBy({
-      by: ['categoryType'],
-      where: {
-        businessId,
-        ...(Object.keys(dateFilter).length > 0 && { date: dateFilter }),
-      },
-      _sum: { amount: true },
-    });
-
-    const totalExpenses = expenses.reduce(
-      (sum, e) => sum + (e._sum.amount ? Number(e._sum.amount) : 0),
-      0,
-    );
-
-    const expenseBreakdown = expenses.map((e) => ({
-      category: e.categoryType,
-      amount: e._sum.amount ? Number(e._sum.amount) : 0,
-    }));
-
-    // Tax: sum of PPN from paid invoices
-    const taxCollected = paidInvoices.reduce((sum, inv) => {
-      return sum + Number(inv.taxAmount || 0);
-    }, 0);
-
+  async getProfitLoss(businessId: string, options: Period = {}) {
+    const scope = await reportCurrency(this.prisma, businessId, options.currencyCode);
+    const { currencyCode } = scope;
+    const date = dateRange(options.from, options.to);
+    const [invoices, expenses] = await Promise.all([
+      this.prisma.invoice.findMany({
+        where: { businessId, currencyCode, payments: { some: { currencyCode, date } } },
+        select: { total: true, taxAmount: true,
+          payments: { where: { currencyCode, date: { ...date, gte: undefined } }, select: { date: true, amount: true } } },
+      }),
+      this.prisma.expense.groupBy({ by: ['categoryType'], where: { businessId, currencyCode, date }, _sum: { amount: true } }),
+    ]);
+    let revenue = 0n, taxCollected = 0n;
+    for (const invoice of invoices) {
+      let before = 0n, closing = 0n;
+      for (const payment of invoice.payments) {
+        closing += payment.amount;
+        if (date.gte && payment.date < date.gte) before += payment.amount;
+      }
+      const start = recognised(invoice, before), end = recognised(invoice, closing);
+      revenue += end.net - start.net;
+      taxCollected += end.tax - start.tax;
+    }
+    const expenseBreakdown = expenses.map(e => ({ category: e.categoryType, amount: Number(e._sum.amount ?? 0n) }));
+    const totalExpenses = expenseBreakdown.reduce((sum, e) => sum + e.amount, 0);
     return {
-      revenue,
-      totalExpenses,
-      netProfit: revenue - totalExpenses,
-      expenseBreakdown,
-      invoiceCount: paidInvoices.length,
-      taxCollected,
-      period: {
-        from: options.from || null,
-        to: options.to || null,
-      },
+      ...scope, revenue: Number(revenue), totalExpenses, netProfit: Number(revenue) - totalExpenses, expenseBreakdown,
+      taxCollected: Number(taxCollected), invoiceCount: invoices.length, basis: 'cash',
+      period: { from: options.from ?? null, to: options.to ?? null },
     };
   }
 
-  /**
-   * Simplified Balance Sheet for UMKM
-   * Includes tax liability calculation based on invoice taxAmount
-   */
-  async getBalanceSheet(businessId: string) {
-    // Assets: outstanding receivables (unpaid invoices)
-    const receivables = await this.prisma.invoice.findMany({
-      where: {
-        businessId,
-        status: { in: ['sent', 'partial'] },
-      },
-      include: { items: true },
-    });
-
-    const totalReceivables = receivables.reduce((sum: number, inv) => {
-      return sum + Number(inv.total);
-    }, 0);
-
-    // Tax from outstanding invoices (pajak dari piutang)
-    const taxFromReceivables = receivables.reduce((sum: number, inv) => {
-      return sum + Number(inv.taxAmount || 0);
-    }, 0);
-
-    // Cash received (from paid invoices)
-    const paidInvoices = await this.prisma.invoice.findMany({
-      where: {
-        businessId,
-        status: 'paid',
-      },
-      include: { items: true },
-    });
-
-    const totalCashReceived = paidInvoices.reduce((sum: number, inv) => {
-      return sum + Number(inv.total);
-    }, 0);
-
-    // Tax collected from paid invoices (pajak terkumpul - harus disetor)
-    const taxCollected = paidInvoices.reduce((sum: number, inv) => {
-      return sum + Number(inv.taxAmount || 0);
-    }, 0);
-
-    // Total expenses (liabilities equivalent for simplified view)
-    const expenses = await this.prisma.expense.findMany({
-      where: { businessId },
-    });
-    const totalExpenses = expenses.reduce(
-      (sum: number, e) => sum + Number(e.amount),
-      0,
-    );
-
-    // Inventory value (stock × price for tracked products)
-    const stockProducts = await this.prisma.product.findMany({
-      where: { businessId, trackStock: true },
-    });
-    const inventoryValue = stockProducts.reduce(
-      (sum: number, p) => sum + p.currentStock * Number(p.price),
-      0,
-    );
-
-    const totalAssets = totalCashReceived + totalReceivables + inventoryValue;
-    const totalLiabilities = totalExpenses + taxCollected;
-    const equity = totalAssets - totalLiabilities;
-
+  async getBalanceSheet(businessId: string, requested?: string) {
+    const scope = await reportCurrency(this.prisma, businessId, requested);
+    const { currencyCode } = scope;
+    const [invoices, spent, products] = await Promise.all([
+      this.prisma.invoice.findMany({
+        where: { businessId, currencyCode }, select: { businessId: true, customerId: true, currencyCode: true,
+          total: true, taxAmount: true, status: true, ...invoiceBalanceRelations },
+      }),
+      this.prisma.expense.aggregate({ where: { businessId, currencyCode }, _sum: { amount: true } }),
+      scope.defaultCurrencyCode === currencyCode ? this.prisma.product.findMany({
+        where: { businessId, trackStock: true }, select: { currentStock: true, price: true },
+      }) : Promise.resolve<Array<{ currentStock: number; price: bigint }>>([]),
+    ]);
+    let receipts = 0n, open = 0n, collectedTax = 0n, openTax = 0n;
+    let outstanding = 0, paid = 0;
+    for (const invoice of invoices) {
+      const { totalPaid, remaining } = getInvoiceBalance(invoice);
+      receipts += totalPaid;
+      collectedTax += recognised(invoice, totalPaid).tax;
+      if (invoice.status === 'paid' && remaining === 0n) paid++;
+      if ((invoice.status === 'sent' || invoice.status === 'partial') && remaining > 0n) {
+        outstanding++;
+        open += remaining;
+        openTax += recognised(invoice, remaining).tax;
+      }
+    }
+    const expenses = Number(spent._sum.amount ?? 0n);
+    const cash = Number(receipts) - expenses;
+    const inventory = Number(products.reduce((sum, row) => sum + BigInt(row.currentStock) * row.price, 0n));
+    const total = cash + Number(open) + inventory, tax = Number(collectedTax);
     return {
-      assets: {
-        cash: totalCashReceived,
-        receivables: totalReceivables,
-        inventory: inventoryValue,
-        total: totalAssets,
-      },
-      liabilities: {
-        expenses: totalExpenses,
-        taxCollected,        // PPN yang sudah dikumpulkan dari invoice lunas
-        taxFromReceivables,  // PPN dari piutang yang belum terbayar
-        total: totalLiabilities,
-      },
-      equity,
-      tax: {
-        collected: taxCollected,           // Pajak sudah terkumpul (dari invoice lunas)
-        outstanding: taxFromReceivables,   // Pajak masih dalam piutang
-        totalTaxLiability: taxCollected,   // Yang harus disetor ke negara
-      },
-      invoiceCounts: {
-        paid: paidInvoices.length,
-        outstanding: receivables.length,
-      },
+      ...scope, asOf: new Date(), assets: { cash, receivables: Number(open), inventory, total },
+      liabilities: { expenses, taxCollected: tax, taxFromReceivables: Number(openTax), total: tax },
+      equity: total - tax, tax: { collected: tax, outstanding: Number(openTax), totalTaxLiability: tax },
+      invoiceCounts: { paid, outstanding },
     };
   }
 
@@ -499,18 +319,16 @@ export class ReportsService {
    */
   async getCashFlowStatement(
     businessId: string,
-    options: { from?: string; to?: string } = {},
+    options: Period = {},
   ) {
-    const dateFilter: Record<string, unknown> = {};
-    if (options.from) dateFilter.gte = new Date(options.from);
-    if (options.to) dateFilter.lte = new Date(options.to);
-    const hasDateFilter = Object.keys(dateFilter).length > 0;
+    const currency = await reportCurrency(this.prisma, businessId, options.currencyCode);
+    const { currencyCode } = currency;
+    const dateFilter = dateRange(options.from, options.to);
 
     // Operating Activities - Cash Inflows (payments received)
     const payments = await this.prisma.payment.findMany({
       where: {
-        invoice: { businessId },
-        ...(hasDateFilter && { date: dateFilter }),
+        invoice: { businessId, currencyCode }, currencyCode, date: dateFilter,
       },
       include: {
         invoice: { select: { invoiceNumber: true, customerId: true, customer: { select: { name: true } } } },
@@ -529,8 +347,7 @@ export class ReportsService {
     // Operating Activities - Cash Outflows (expenses)
     const expenses = await this.prisma.expense.findMany({
       where: {
-        businessId,
-        ...(hasDateFilter && { date: dateFilter }),
+        businessId, currencyCode, date: dateFilter,
       },
       orderBy: { date: 'desc' },
     });
@@ -546,13 +363,13 @@ export class ReportsService {
     // Monthly breakdown
     const monthlyMap = new Map<string, { inflow: number; outflow: number }>();
     payments.forEach((p) => {
-      const key = `${p.date.getFullYear()}-${String(p.date.getMonth() + 1).padStart(2, '0')}`;
+      const key = `${p.date.getUTCFullYear()}-${String(p.date.getUTCMonth() + 1).padStart(2, '0')}`;
       const entry = monthlyMap.get(key) || { inflow: 0, outflow: 0 };
       entry.inflow += Number(p.amount);
       monthlyMap.set(key, entry);
     });
     expenses.forEach((e) => {
-      const key = `${e.date.getFullYear()}-${String(e.date.getMonth() + 1).padStart(2, '0')}`;
+      const key = `${e.date.getUTCFullYear()}-${String(e.date.getUTCMonth() + 1).padStart(2, '0')}`;
       const entry = monthlyMap.get(key) || { inflow: 0, outflow: 0 };
       entry.outflow += Number(e.amount);
       monthlyMap.set(key, entry);
@@ -570,6 +387,7 @@ export class ReportsService {
     const netCashFlow = cashInflows - cashOutflows;
 
     return {
+      ...currency,
       operatingActivities: {
         inflows: {
           total: cashInflows,
@@ -598,13 +416,12 @@ export class ReportsService {
    */
   async getGeneralLedger(
     businessId: string,
-    options: { from?: string; to?: string; page?: number; limit?: number } = {},
+    options: Period & { page?: number; limit?: number } = {},
   ) {
     const { page = 1, limit = 50 } = options;
-    const dateFilter: Record<string, unknown> = {};
-    if (options.from) dateFilter.gte = new Date(options.from);
-    if (options.to) dateFilter.lte = new Date(options.to);
-    const hasDateFilter = Object.keys(dateFilter).length > 0;
+    const currency = await reportCurrency(this.prisma, businessId, options.currencyCode);
+    const { currencyCode } = currency;
+    const dateFilter = dateRange(options.from, options.to);
 
     // Collect all financial transactions
     const entries: Array<{
@@ -619,9 +436,7 @@ export class ReportsService {
     // 1. Invoices created (Debit: Receivables, Credit: Revenue)
     const invoices = await this.prisma.invoice.findMany({
       where: {
-        businessId,
-        status: { not: 'draft' },
-        ...(hasDateFilter && { issueDate: dateFilter }),
+        businessId, currencyCode, status: { not: 'draft' }, issueDate: dateFilter,
       },
       include: { customer: { select: { name: true } } },
     });
@@ -640,8 +455,7 @@ export class ReportsService {
     // 2. Payments received (Debit: Cash, Credit: Receivables)
     const payments = await this.prisma.payment.findMany({
       where: {
-        invoice: { businessId },
-        ...(hasDateFilter && { date: dateFilter }),
+        invoice: { businessId, currencyCode }, currencyCode, date: dateFilter,
       },
       include: {
         invoice: { select: { invoiceNumber: true, customer: { select: { name: true } } } },
@@ -662,8 +476,7 @@ export class ReportsService {
     // 3. Expenses recorded (Debit: Expense, Credit: Cash)
     const expenses = await this.prisma.expense.findMany({
       where: {
-        businessId,
-        ...(hasDateFilter && { date: dateFilter }),
+        businessId, currencyCode, date: dateFilter,
       },
     });
 
@@ -678,15 +491,31 @@ export class ReportsService {
       });
     });
 
-    // Sort by date descending
-    entries.sort((a, b) => b.date.getTime() - a.date.getTime());
-
-    // Running balance
-    let runningBalance = 0;
-    const sortedAsc = [...entries].reverse();
-    sortedAsc.forEach((e) => {
-      runningBalance += e.credit - e.debit;
+    // Credits reduce receivables when applied. A reversal restores the amount.
+    const credits = await this.prisma.creditNote.findMany({
+      where: { businessId, currencyCode, appliedAmount: { gt: 0 },
+        invoice: { businessId, currencyCode }, status: { in: ['applied', 'cancelled'] } },
+      select: { customerId: true, appliedAmount: true, appliedAt: true, cancelledAt: true, status: true,
+        creditNoteNumber: true, invoice: { select: { invoiceNumber: true, customerId: true } } },
     });
+    const inPeriod = (date: Date) => (!dateFilter.gte || date >= dateFilter.gte) &&
+      (!('lt' in dateFilter) || !dateFilter.lt || date < dateFilter.lt) &&
+      (!('lte' in dateFilter) || !dateFilter.lte || date <= dateFilter.lte);
+    const undatedCredits = { count: 0, total: 0 };
+    for (const credit of credits) {
+      if (!credit.invoice || credit.customerId !== credit.invoice.customerId) continue;
+      const amount = Number(credit.appliedAmount);
+      if (!credit.appliedAt) { undatedCredits.count++; undatedCredits.total += amount; }
+      else if (inPeriod(credit.appliedAt)) entries.push({
+        date: credit.appliedAt, type: 'CREDIT_NOTE', reference: credit.creditNoteNumber,
+        description: `Kredit untuk ${credit.invoice.invoiceNumber}`, debit: 0, credit: amount,
+      });
+      if (credit.cancelledAt && inPeriod(credit.cancelledAt)) entries.push({
+        date: credit.cancelledAt, type: 'CREDIT_REVERSAL', reference: credit.creditNoteNumber,
+        description: `Pembalikan kredit untuk ${credit.invoice.invoiceNumber}`, debit: amount, credit: 0,
+      });
+    }
+    entries.sort((a, b) => b.date.getTime() - a.date.getTime() || a.reference.localeCompare(b.reference));
 
     // Paginate
     const total = entries.length;
@@ -697,6 +526,7 @@ export class ReportsService {
     const totalCredit = entries.reduce((sum, e) => sum + e.credit, 0);
 
     return {
+      ...currency, undatedCredits,
       entries: paginatedEntries.map((e) => ({
         ...e,
         date: e.date.toISOString(),

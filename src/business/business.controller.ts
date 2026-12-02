@@ -1,3 +1,4 @@
+import { Roles } from '../roles/decorators/roles.decorator';
 import { Controller, Get, Patch, Post, Body, UseGuards, Param, Res } from '@nestjs/common';
 import { BusinessService } from './business.service';
 import { UpdateBusinessDto } from './dto';
@@ -18,8 +19,11 @@ export class BusinessController {
    * Get current user's business
    */
   @Get()
+  @Roles('admin', 'staff')
   async getBusiness(@CurrentUser() user: CurrentUserData) {
-    const business = await this.businessService.findOne(user.businessId);
+    const business = user.role === 'owner'
+      ? await this.businessService.findOne(user.businessId)
+      : await this.businessService.getMemberProfile(user.businessId);
     return { data: business };
   }
 
@@ -88,6 +92,7 @@ export class BusinessController {
    * Get available currencies
    */
   @Get('currencies')
+  @Roles('admin', 'staff')
   async getCurrencies() {
     const currencies = await this.businessService.getCurrencies();
     return { data: currencies };

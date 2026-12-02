@@ -13,6 +13,8 @@ import {
   BarChart3,
   RefreshCw,
 } from "lucide-react";
+import { CurrencyPicker, type ReportCurrency } from "@/components/report-currency";
+import { formatMoney } from "@/lib/money";
 import { authService } from "@/lib/auth";
 import { useAuth } from "@/components/auth-provider";
 import {
@@ -30,7 +32,7 @@ import {
 } from "recharts";
 
 // Types
-interface DashboardData {
+interface DashboardData extends ReportCurrency {
   invoices: {
     total: number;
     draft: number;
@@ -88,17 +90,6 @@ const STATUS_COLORS = {
 
 // STATUS_LABELS moved into component to use translations
 
-function formatCurrency(value: number): string {
-  if (value >= 1_000_000_000) return `Rp ${(value / 1_000_000_000).toFixed(1)} M`;
-  if (value >= 1_000_000) return `Rp ${(value / 1_000_000).toFixed(1)} jt`;
-  if (value >= 1_000) return `Rp ${(value / 1_000).toFixed(0)} rb`;
-  return `Rp ${value.toLocaleString("id-ID")}`;
-}
-
-function formatFullCurrency(value: number): string {
-  return `Rp ${value.toLocaleString("id-ID")}`;
-}
-
 function getStatusColor(status: string) {
   switch (status) {
     case "paid":
@@ -122,6 +113,11 @@ function isOverdue(status: string, dueDate: string): boolean {
 }
 
 export default function DashboardPage() {
+  const [currency, setCurrency] = useState("");
+  return <Report key={currency} currency={currency} setCurrency={setCurrency} />;
+}
+
+function Report({ currency, setCurrency }: { currency: string; setCurrency: (code: string) => void }) {
   const t = useTranslations("dashboard");
   const tc = useTranslations("common");
   const { isAuthenticated, isLoading: authLoading } = useAuth();
@@ -143,11 +139,12 @@ export default function DashboardPage() {
     setError(null);
     try {
       const [dashRes, chartRes, recentRes] = await Promise.all([
-        authService.fetchWithAuth("/reports/dashboard"),
-        authService.fetchWithAuth("/reports/chart-data?months=6"),
-        authService.fetchWithAuth("/reports/recent-invoices?limit=5"),
+        authService.fetchWithAuth("/reports/dashboard" + (currency ? "?currencyCode=" + currency : "")),
+        authService.fetchWithAuth("/reports/chart-data?months=6" + (currency ? "&currencyCode=" + currency : "")),
+        authService.fetchWithAuth("/reports/recent-invoices?limit=5" + (currency ? "&currencyCode=" + currency : "")),
       ]);
 
+      if (![dashRes, chartRes, recentRes].every(result => result.ok)) throw new Error(t("loadError"));
       if (dashRes.ok) {
         const d = await dashRes.json();
         setDashboard(d.data);
@@ -175,6 +172,8 @@ export default function DashboardPage() {
     }
   }, [authLoading, isAuthenticated]);
 
+  const formatFullCurrency = (value: number) => formatMoney(value, dashboard?.currencyCode, dashboard?.currencyMinorUnit);
+  const formatCurrency = (value: number) => new Intl.NumberFormat("id-ID", { style: "currency", currency: dashboard?.currencyCode ?? "IDR", notation: "compact", maximumFractionDigits: 1 }).format(value / 10 ** (dashboard?.currencyMinorUnit ?? 0));
   const stats = dashboard
     ? [
         {
@@ -254,6 +253,7 @@ export default function DashboardPage() {
       <div className="flex items-center justify-between">
         <div>
           <h1 className="text-2xl font-bold tracking-tight">{t("title")}</h1>
+          {dashboard && <CurrencyPicker value={dashboard.currencyCode} options={dashboard.availableCurrencies} onChange={setCurrency} />}
           <p className="text-muted-foreground">
             {t("welcome")}
           </p>

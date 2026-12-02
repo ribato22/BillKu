@@ -1,5 +1,5 @@
 import { Module } from '@nestjs/common';
-import { ScheduleModule } from '@nestjs/schedule';
+import { AuthModule } from '../auth/auth.module';
 import { PrismaModule } from '../prisma/prisma.module';
 import { WhatsAppController } from './whatsapp.controller';
 import { WhatsAppService } from './whatsapp.service';
@@ -8,7 +8,7 @@ import { BaileysAdapter } from './adapters/baileys.adapter';
 import { ReminderSchedulerService } from './reminder.scheduler';
 
 @Module({
-  imports: [PrismaModule, ScheduleModule.forRoot()],
+  imports: [PrismaModule, AuthModule],
   controllers: [WhatsAppController],
   providers: [WhatsAppService, WhatsAppGateway, BaileysAdapter, ReminderSchedulerService],
   exports: [WhatsAppService],

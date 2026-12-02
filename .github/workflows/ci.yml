@@ -27,8 +27,17 @@ jobs:
       - name: Generate Prisma client
         run: npx prisma generate
 
+      - name: Test numbering and SQLite data upgrades
+        run: node --test tests/invoice-numbering.test.js tests/billing-stage2-migration.test.js tests/staff-migration.test.js tests/payment-receipts-migration.test.js tests/customer-statements-migration.test.js tests/bank-reconciliation-migration.test.js
+
+      - name: Run backend tests
+        run: npm test -- --runInBand
+
       - name: Build
         run: npm run build
+
+      - name: Restore an online SQLite backup into a fresh API installation
+        run: node --test tests/sqlite-snapshot.test.js tests/railway-backup.test.js tests/encrypted-railway-backup.test.js
 
       - name: Test SQLite startup and v1.1.1 upgrade
         run: sh tests/docker-migration.sh
@@ -36,10 +45,10 @@ jobs:
       - name: Build Frontend
         working-directory: ./frontend
         run: |
-          npm install --legacy-peer-deps
+          npm ci --legacy-peer-deps
           npm run build
 
-      - name: Test registration and login in Chromium
+      - name: Test account and invoice payment flows in Chromium
         working-directory: ./frontend
         run: |
           npx --no-install playwright install --with-deps --only-shell chromium

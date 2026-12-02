@@ -1,31 +1,30 @@
-import { db, generateId, type Invoice, type InvoiceItem } from "./index";
-import { customerService } from "./customers";
+import { getBusinessDb, generateId, type Invoice } from "./index";
 
 export const invoiceService = {
   // Get all invoices
   async getAll(): Promise<Invoice[]> {
-    return db.invoices.orderBy("issueDate").reverse().toArray();
+    return getBusinessDb().invoices.orderBy("issueDate").reverse().toArray();
   },
 
   // Get invoices by status
   async getByStatus(status: Invoice["status"]): Promise<Invoice[]> {
-    return db.invoices.where("status").equals(status).toArray();
+    return getBusinessDb().invoices.where("status").equals(status).toArray();
   },
 
   // Get invoice by ID
   async getById(id: string): Promise<Invoice | undefined> {
-    return db.invoices.get(id);
+    return getBusinessDb().invoices.get(id);
   },
 
   // Get invoices for a customer
   async getByCustomerId(customerId: string): Promise<Invoice[]> {
-    return db.invoices.where("customerId").equals(customerId).toArray();
+    return getBusinessDb().invoices.where("customerId").equals(customerId).toArray();
   },
 
   // Search invoices
   async search(query: string): Promise<Invoice[]> {
     const lowerQuery = query.toLowerCase();
-    return db.invoices
+    return getBusinessDb().invoices
       .filter((inv) => inv.invoiceNumber.toLowerCase().includes(lowerQuery))
       .toArray();
   },
@@ -38,7 +37,7 @@ export const invoiceService = {
 
     // Count invoices this month
     const prefix = `INV-${year}${month}`;
-    const existing = await db.invoices
+    const existing = await getBusinessDb().invoices
       .filter((inv) => inv.invoiceNumber.startsWith(prefix))
       .count();
 
@@ -60,40 +59,43 @@ export const invoiceService = {
       | "syncStatus"
     > & { taxRate?: number }
   ): Promise<Invoice> {
-    const now = new Date();
-    const invoiceNumber = await this.generateInvoiceNumber();
+    const db = getBusinessDb();
+    return db.transaction("rw", db.invoices, db.syncQueue, async () => {
+      const now = new Date();
+      const invoiceNumber = await this.generateInvoiceNumber();
 
-    // Calculate totals
-    const subtotal = data.items.reduce((sum, item) => sum + item.total, 0);
-    const taxRate = data.taxRate ?? 0; // Default no tax, can be 11 for PPN
-    const tax = Math.round(subtotal * (taxRate / 100));
-    const total = subtotal + tax;
+      // Calculate totals
+      const subtotal = data.items.reduce((sum, item) => sum + item.total, 0);
+      const taxRate = data.taxRate ?? 0; // Default no tax, can be 11 for PPN
+      const tax = Math.round(subtotal * (taxRate / 100));
+      const total = subtotal + tax;
 
-    const invoice: Invoice = {
-      ...data,
-      id: generateId(),
-      invoiceNumber,
-      subtotal,
-      tax,
-      total,
-      createdAt: now,
-      updatedAt: now,
-      syncStatus: "pending",
-    };
+      const invoice: Invoice = {
+        ...data,
+        id: generateId(),
+        invoiceNumber,
+        subtotal,
+        tax,
+        total,
+        createdAt: now,
+        updatedAt: now,
+        syncStatus: "pending",
+      };
 
-    await db.invoices.add(invoice);
+      await db.invoices.add(invoice);
 
-    // Add to sync queue
-    await db.syncQueue.add({
-      entityType: "invoice",
-      entityId: invoice.id!,
-      operation: "create",
-      data: invoice,
-      createdAt: now,
-      attempts: 0,
+      // Add to sync queue
+      await db.syncQueue.add({
+        entityType: "invoice",
+        entityId: invoice.id!,
+        operation: "create",
+        data: invoice,
+        createdAt: now,
+        attempts: 0,
+      });
+
+      return invoice;
     });
-
-    return invoice;
   },
 
   // Update invoice
@@ -103,82 +105,91 @@ export const invoiceService = {
       Omit<Invoice, "id" | "invoiceNumber" | "createdAt" | "syncStatus">
     > & { taxRate?: number }
   ): Promise<Invoice | undefined> {
-    const now = new Date();
-    const existing = await db.invoices.get(id);
-    if (!existing) return undefined;
+    const db = getBusinessDb();
+    return db.transaction("rw", db.invoices, db.syncQueue, async () => {
+      const now = new Date();
+      const existing = await db.invoices.get(id);
+      if (!existing) return undefined;
 
-    // Recalculate if items changed
-    let subtotal = existing.subtotal;
-    let tax = existing.tax;
-    let total = existing.total;
+      // Recalculate if items changed
+      let subtotal = existing.subtotal;
+      let tax = existing.tax;
+      let total = existing.total;
 
-    if (data.items) {
-      subtotal = data.items.reduce((sum, item) => sum + item.total, 0);
-      const taxRate = data.taxRate ?? (existing.tax / existing.subtotal) * 100;
-      tax = Math.round(subtotal * (taxRate / 100));
-      total = subtotal + tax;
-    }
+      if (data.items) {
+        subtotal = data.items.reduce((sum, item) => sum + item.total, 0);
+        const taxRate = data.taxRate ?? (existing.tax / existing.subtotal) * 100;
+        tax = Math.round(subtotal * (taxRate / 100));
+        total = subtotal + tax;
+      }
 
-    const updateData = {
-      ...data,
-      subtotal,
-      tax,
-      total,
-      updatedAt: now,
-      syncStatus: "pending" as const,
-    };
+      const updateData = {
+        ...data,
+        subtotal,
+        tax,
+        total,
+        updatedAt: now,
+        syncStatus: "pending" as const,
+      };
 
-    await db.invoices.update(id, updateData);
+      await db.invoices.update(id, updateData);
 
-    // Add to sync queue
-    await db.syncQueue.add({
-      entityType: "invoice",
-      entityId: id,
-      operation: "update",
-      data: updateData,
-      createdAt: now,
-      attempts: 0,
+      // Add to sync queue
+      await db.syncQueue.add({
+        entityType: "invoice",
+        entityId: id,
+        operation: "update",
+        data: updateData,
+        createdAt: now,
+        attempts: 0,
+      });
+
+      return db.invoices.get(id);
     });
-
-    return db.invoices.get(id);
   },
 
   // Delete invoice
   async delete(id: string): Promise<void> {
-    await db.syncQueue.add({
-      entityType: "invoice",
-      entityId: id,
-      operation: "delete",
-      data: null,
-      createdAt: new Date(),
-      attempts: 0,
-    });
+    const db = getBusinessDb();
+    return db.transaction("rw", db.invoices, db.syncQueue, async () => {
+      await db.syncQueue.add({
+        entityType: "invoice",
+        entityId: id,
+        operation: "delete",
+        data: null,
+        createdAt: new Date(),
+        attempts: 0,
+      });
 
-    await db.invoices.delete(id);
+      await db.invoices.delete(id);
+    });
   },
 
   // Mark invoice as paid
   async markPaid(id: string): Promise<Invoice | undefined> {
-    const now = new Date();
-    const existing = await db.invoices.get(id);
-    if (!existing) return undefined;
+    const db = getBusinessDb();
+    return db.transaction("rw", db.invoices, db.syncQueue, async () => {
+      const now = new Date();
+      const existing = await db.invoices.get(id);
+      if (!existing) return undefined;
 
-    await db.invoices.update(id, {
-      status: "paid",
-      updatedAt: now,
-      syncStatus: "pending",
+      await db.invoices.update(id, {
+        status: "paid",
+        updatedAt: now,
+        syncStatus: "pending",
+      });
+
+      await db.syncQueue.add({
+        entityType: "invoice",
+        entityId: id,
+        operation: "update",
+        data: { status: "paid" },
+        createdAt: now,
+        attempts: 0,
+      });
+
+      return db.invoices.get(id);
     });
-
-    await db.syncQueue.add({
-      entityType: "invoice",
-      entityId: id,
-      operation: "update",
-      data: { status: "paid" },
-      createdAt: now,
-      attempts: 0,
-    });
-
-    return db.invoices.get(id);
   },
 
   // Get overdue invoices
@@ -186,7 +197,7 @@ export const invoiceService = {
     const today = new Date();
     today.setHours(0, 0, 0, 0);
 
-    return db.invoices
+    return getBusinessDb().invoices
       .filter(
         (inv) =>
           inv.status !== "paid" &&

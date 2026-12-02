@@ -26,18 +26,17 @@ export interface PaymentStatus {
   status: 'pending' | 'paid' | 'expired' | 'cancelled' | 'failed';
   paidAt?: Date;
   paidAmount?: number;
+  currency?: string;
   paymentMethod?: string;
 }
 
 export interface WebhookResult {
   isValid: boolean;
   externalId?: string;
-  status?: 'pending' | 'paid' | 'expired' | 'cancelled' | 'failed';
-  paidAt?: Date;
   paidAmount?: number;
-  paymentMethod?: string;
-  rawData?: unknown;
 }
+
+export type CancelOutcome = 'cancelled' | 'in_progress' | 'not_found';
 
 export interface PaymentAdapter {
   /**
@@ -53,21 +52,26 @@ export interface PaymentAdapter {
     credentials: { serverKey: string; clientKey?: string; merchantId?: string; isSandbox: boolean },
   ): Promise<PaymentLinkResult>;
 
+  cancelPaymentLink(
+    paymentUrl: string,
+    credentials: { serverKey: string; isSandbox: boolean },
+  ): Promise<CancelOutcome>;
+
   /**
    * Get the current status of a payment
    */
   getPaymentStatus(
     externalId: string,
     credentials: { serverKey: string; isSandbox: boolean },
-  ): Promise<PaymentStatus>;
+  ): Promise<PaymentStatus | null>;
 
   /**
    * Validate webhook signature
    */
   validateWebhook(
     payload: unknown,
-    signature: string,
-    credentials: { serverKey: string },
+    signature: string | undefined,
+    credentials: { serverKey: string; signatureSecretKey?: string | null },
   ): boolean;
 
   /**

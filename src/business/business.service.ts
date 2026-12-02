@@ -6,6 +6,13 @@ import { UpdateBusinessDto } from './dto';
 export class BusinessService {
   constructor(private prisma: PrismaService) {}
 
+  async getMemberProfile(businessId: string) {
+    return this.prisma.business.findUniqueOrThrow({
+      where: { id: businessId },
+      select: { id: true, name: true, logoUrl: true, defaultCurrencyCode: true, defaultCurrency: true },
+    });
+  }
+
   /**
    * Get business by ID
    */
@@ -44,6 +51,7 @@ export class BusinessService {
             code: business.defaultCurrency.code,
             name: business.defaultCurrency.name,
             symbol: business.defaultCurrency.symbol,
+            minorUnit: business.defaultCurrency.minorUnit,
           }
         : null,
       invoiceNumbering: business.invoiceNumberRule

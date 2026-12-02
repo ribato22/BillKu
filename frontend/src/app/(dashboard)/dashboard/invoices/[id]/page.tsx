@@ -18,6 +18,7 @@ import { Badge } from "@/components/ui/badge";
 import {
   ArrowLeft,
   Printer,
+  Download,
   Edit,
   CheckCircle,
   Loader2,
@@ -26,23 +27,55 @@ import {
   MessageCircle,
 } from "lucide-react";
 import { toast } from "sonner";
+import { ReminderHistory } from "@/components/reminder-preview";
+import { whatsappService } from "@/lib/services/whatsapp";
 import { authService } from "@/lib/auth";
+import { useAuth } from "@/components/auth-provider";
+import { paymentGatewayService } from "@/lib/services/payment-gateway";
 
-function formatRupiah(amount: number): string {
-  return new Intl.NumberFormat("id-ID", {
-    style: "currency",
-    currency: "IDR",
-    minimumFractionDigits: 0,
-    maximumFractionDigits: 0,
-  }).format(amount);
+import { formatMoney, minorUnits } from "@/lib/money";
+import { InvoiceCreditNotes } from "@/components/invoice-credit-notes";
+import { InvoiceEmailActions } from "@/components/invoice-email-actions";
+import { CustomerDocumentLinks } from "@/components/customer-document-links";
+
+function InvoiceCheckout({ invoiceId }: { invoiceId: string }) {
+  const t = useTranslations("invoiceDetail");
+  const [linkId, setLinkId] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [failed, setFailed] = useState(false);
+
+  async function createLink() {
+    setBusy(true);
+    setFailed(false);
+    try {
+      const link = await paymentGatewayService.createPaymentLink(invoiceId, { provider: "MIDTRANS" });
+      setLinkId(link.id);
+    } catch {
+      setFailed(true);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  if (linkId) {
+    return <Button variant="outline" asChild>
+      <Link href={`/pay/${encodeURIComponent(linkId)}`} target="_blank" rel="noopener noreferrer">
+        {t("openCustomerLink")}
+      </Link>
+    </Button>;
+  }
+  return <div>
+    <Button variant="outline" onClick={createLink} disabled={busy}>
+      {busy && <Loader2 className="h-4 w-4 animate-spin" />}
+      {t("createPaymentLink")}
+    </Button>
+    {failed && <p role="alert" className="mt-1 text-sm">
+      {t("checkoutUnavailable")}{" "}
+      <Link className="underline" href="/dashboard/settings/payment-gateway">{t("gatewaySettings")}</Link>
+    </p>}
+  </div>;
 }
 
-function formatRupiahPlain(amount: number): string {
-  return new Intl.NumberFormat("id-ID", {
-    minimumFractionDigits: 0,
-    maximumFractionDigits: 0,
-  }).format(amount);
-}
 
 function formatDate(date: Date | string | undefined | null): string {
   if (!date) return "—";
@@ -70,6 +103,10 @@ function interpolateTemplate(
   const items = invoice.items || [];
   const currency = invoice.currency || { symbol: "Rp", symbolPosition: "before" };
 
+  const digits = invoice.currencyMinorUnit ?? invoice.currency?.minorUnit ?? minorUnits(invoice.currencyCode);
+  const formatPlain = (value: number) => (value / 10 ** digits).toLocaleString("id-ID", { minimumFractionDigits: digits, maximumFractionDigits: digits });
+
+  const escape = (value: string) => String(value).replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;").replaceAll("'", "&#39;");
   // Build variable map
   const vars: Record<string, string> = {
     "{{businessName}}": business.name || "—",
@@ -85,10 +122,13 @@ function interpolateTemplate(
     "{{customerEmail}}": customer?.email || "",
     "{{customerPhone}}": customer?.phone || "",
     "{{currencySymbol}}": currency.symbol || "Rp",
-    "{{grandTotal}}": formatRupiahPlain(Number(invoice.total || 0)),
-    "{{subtotal}}": formatRupiahPlain(Number(invoice.subtotal || 0)),
-    "{{taxAmount}}": formatRupiahPlain(Number(invoice.taxAmount || 0)),
-    "{{discount}}": formatRupiahPlain(Number(invoice.discountAmount || 0)),
+    "{{totalPaid}}": formatPlain(Number(invoice.totalPaid)),
+    "{{totalCredited}}": formatPlain(Number(invoice.totalCredited)),
+    "{{remaining}}": formatPlain(Number(invoice.remaining)),
+    "{{grandTotal}}": formatPlain(Number(invoice.total || 0)),
+    "{{subtotal}}": formatPlain(Number(invoice.subtotal || 0)),
+    "{{taxAmount}}": formatPlain(Number(invoice.taxAmount || 0)),
+    "{{discount}}": formatPlain(Number(invoice.discountAmount || 0)),
     "{{bankName}}": business.bankName || "",
     "{{bankAccountNumber}}": business.bankAccountNumber || "",
     "{{bankAccountName}}": business.bankAccountName || "",
@@ -105,10 +145,10 @@ function interpolateTemplate(
     const renderedItems = items
       .map((item: { description?: string; product?: { name: string }; qty: number; unitPrice: number; total: number }) => {
         let itemHtml = itemTemplate;
-        itemHtml = itemHtml.replace(/\{\{description\}\}/g, item.description || item.product?.name || "—");
+        itemHtml = itemHtml.replace(/\{\{description\}\}/g, () => escape(item.description || item.product?.name || "—"));
         itemHtml = itemHtml.replace(/\{\{qty\}\}/g, String(item.qty || 0));
-        itemHtml = itemHtml.replace(/\{\{unitPrice\}\}/g, formatRupiahPlain(Number(item.unitPrice || 0)));
-        itemHtml = itemHtml.replace(/\{\{total\}\}/g, formatRupiahPlain(Number(item.total || 0)));
+        itemHtml = itemHtml.replace(/\{\{unitPrice\}\}/g, formatPlain(Number(item.unitPrice || 0)));
+        itemHtml = itemHtml.replace(/\{\{total\}\}/g, formatPlain(Number(item.total || 0)));
         return itemHtml;
       })
       .join("");
@@ -117,7 +157,7 @@ function interpolateTemplate(
 
   // Replace all simple variables
   for (const [key, value] of Object.entries(vars)) {
-    result = result.replace(new RegExp(key.replace(/[{}]/g, "\\$&"), "g"), value);
+    result = result.replace(new RegExp(key.replace(/[{}]/g, "\\$&"), "g"), () => escape(value));
   }
 
   // Handle logo: if {{logoUrl}} was in the template but business has no logo, remove any img tag
@@ -133,27 +173,35 @@ export default function InvoiceDetailPage({
   params: Promise<{ id: string }>;
 }) {
   const { id } = use(params);
+  const owner = useAuth().role === "owner";
+  const [downloading, setDownloading] = useState(false);
   const t = useTranslations("invoiceDetail");
+  const tLedger = useTranslations("billingLedger");
+  const tReceipt = useTranslations("paymentReceipt");
+  const tInvoice = useTranslations("invoices");
   const router = useRouter();
   const printRef = useRef<HTMLDivElement>(null);
   const [loading, setLoading] = useState(true);
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const [invoice, setInvoice] = useState<any>(null);
   const [templateHtml, setTemplateHtml] = useState<string | null>(null);
+  const td = useTranslations("deliveryPilot");
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [historyRevision, setHistoryRevision] = useState(0);
   const [sendingReminder, setSendingReminder] = useState(false);
   const [markingPaid, setMarkingPaid] = useState(false);
 
   useEffect(() => {
     loadData();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [id]);
+  }, [id, owner]);
 
   async function loadData() {
     try {
       // Fetch invoice and template in parallel
       const [invoiceRes, templateRes] = await Promise.all([
         authService.fetchWithAuth(`/invoices/${id}`),
-        authService.fetchWithAuth("/invoice-templates/default"),
+        owner ? authService.fetchWithAuth("/invoice-templates/default") : Promise.resolve(null),
       ]);
 
       if (!invoiceRes.ok) {
@@ -165,7 +213,7 @@ export default function InvoiceDetailPage({
       setInvoice(invoiceData.data || invoiceData);
 
       // Load template (may fail if no templates exist yet)
-      if (templateRes.ok) {
+      if (templateRes?.ok) {
         const templateData = await templateRes.json();
         if (templateData.data?.htmlBody) {
           setTemplateHtml(templateData.data.htmlBody);
@@ -183,6 +231,7 @@ export default function InvoiceDetailPage({
     const styles: Record<string, { variant: "default" | "secondary" | "destructive" | "outline"; label: string }> = {
       draft: { variant: "secondary", label: t("statusDraft") },
       sent: { variant: "default", label: t("statusSent") },
+      partial: { variant: "outline", label: tInvoice("statusPartial") },
       paid: { variant: "outline", label: t("statusPaid") },
       overdue: { variant: "destructive", label: t("statusOverdue") },
       cancelled: { variant: "secondary", label: t("statusCancelled") },
@@ -191,18 +240,18 @@ export default function InvoiceDetailPage({
     return <Badge variant={style.variant}>{style.label}</Badge>;
   }
 
-  async function handleMarkPaid() {
-    if (!invoice) return;
+  async function changeStatus(status: "paid" | "sent") {
+    if (!invoice || (status === "paid" && Number(invoice.total) !== 0)) return;
 
     try {
       setMarkingPaid(true);
       const res = await authService.fetchWithAuth(`/invoices/${id}/status`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ status: "paid" }),
+        body: JSON.stringify({ status }),
       });
       if (res.ok) {
-        toast.success(t("markedPaid"));
+        toast.success(status === "paid" ? t("markedPaid") : tLedger("issuedInvoice"));
         loadData();
       } else {
         toast.error(t("failedChangeStatus"));
@@ -213,6 +262,21 @@ export default function InvoiceDetailPage({
     } finally {
       setMarkingPaid(false);
     }
+  }
+
+  async function downloadPdf() {
+    setDownloading(true);
+    try {
+      const response = await authService.fetchWithAuth("/invoices/" + encodeURIComponent(id) + "/pdf");
+      if (!response.ok) throw new Error();
+      const url = URL.createObjectURL(await response.blob());
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = "invoice-" + invoice.invoiceNumber + ".pdf";
+      link.click();
+      window.setTimeout(() => URL.revokeObjectURL(url), 30_000);
+    } catch { toast.error(t("pdfError")); }
+    finally { setDownloading(false); }
   }
 
   function handlePrint() {
@@ -227,15 +291,11 @@ export default function InvoiceDetailPage({
 
     try {
       setSendingReminder(true);
-      const res = await authService.fetchWithAuth(`/invoices/${id}/remind`, {
-        method: "POST",
-      });
-      if (res.ok) {
-        toast.success(t("reminderSent"));
-      } else {
-        const data = await res.json();
-        toast.error(data.message || t("failedSendReminder"));
-      }
+      const result = await whatsappService.sendInvoiceReminder(id, undefined, Number(invoice.remaining));
+      if (result.success) toast.success(td("SENT"));
+      else toast.error(result.error || t("failedSendReminder"));
+      setHistoryOpen(true);
+      setHistoryRevision(n => n + 1);
     } catch (error) {
       console.error("Failed to send reminder:", error);
       toast.error(t("failedSendReminderWA"));
@@ -259,8 +319,14 @@ export default function InvoiceDetailPage({
   const customer = invoice.customer;
   const items = invoice.items || [];
   const payments = invoice.payments || [];
-  const totalPaid = payments.reduce((sum: number, p: { amount: number }) => sum + (p.amount || 0), 0);
-  const remainingBalance = Math.max(0, (invoice.total || 0) - totalPaid);
+  const totalPaid = Number(invoice.totalPaid);
+  const totalCredited = Number(invoice.totalCredited);
+  const remainingBalance = Number(invoice.remaining);
+  const overpaid = Number(invoice.overpaid);
+  const digits = invoice.currencyMinorUnit ?? invoice.currency?.minorUnit ?? minorUnits(invoice.currencyCode);
+  const money = (value: number) => formatMoney(Number(value), invoice.currencyCode, digits);
+  const isOpen = ["draft", "sent", "partial"].includes(invoice.status);
+  const canRecordPayment = owner && isOpen && remainingBalance > 0;
 
   // Render template-based HTML or fallback
   const renderedInvoiceHtml = templateHtml
@@ -270,7 +336,7 @@ export default function InvoiceDetailPage({
   return (
     <div className="space-y-6">
       {/* Header - Hidden on print */}
-      <div className="flex items-center justify-between print:hidden">
+      <div className="flex flex-wrap items-center justify-between gap-3 print:hidden">
         <div className="flex items-center gap-4">
           <Link href="/dashboard/invoices">
             <Button variant="ghost" size="icon">
@@ -285,21 +351,27 @@ export default function InvoiceDetailPage({
           </div>
         </div>
 
-        <div className="flex gap-2">
+        <div className="flex flex-wrap gap-2">
           <Button variant="outline" onClick={handlePrint}>
             <Printer className="mr-2 h-4 w-4" /> {t("print")}
           </Button>
-        {invoice.status !== "paid" && invoice.status !== "cancelled" && (
+          <Button variant="outline" disabled={downloading} onClick={downloadPdf}><Download className="mr-2 h-4 w-4" />{t("downloadPdf")}</Button>
+          {owner && invoice.publicId && ["sent", "partial", "paid"].includes(invoice.status) &&
+            <CustomerDocumentLinks key={invoice.publicId} publicId={invoice.publicId} kind="invoice" />}
+          {owner && isOpen && (
             <>
-              <Link href={`/dashboard/invoices/${id}/edit`}>
-                <Button variant="outline">
-                  <Edit className="mr-2 h-4 w-4" /> {t("edit")}
+              {invoice.status === "draft" && Number(invoice.total) > 0 && <Button variant="outline" disabled={markingPaid} onClick={() => changeStatus("sent")}>{tLedger("issue")}</Button>}
+              {invoice.status === "draft" && (
+                <Button variant="outline" asChild>
+                  <Link href={`/dashboard/invoices/${id}/edit`}>
+                    <Edit className="mr-2 h-4 w-4" /> {t("edit")}
+                  </Link>
                 </Button>
-              </Link>
+              )}
               <Button 
                 variant="outline" 
                 onClick={handleSendReminder}
-                disabled={sendingReminder || !customer?.phone}
+                disabled={sendingReminder || invoice.status === "draft" || !customer?.phone}
                 title={!customer?.phone ? t("noPhoneTooltip") : t("sendReminderTooltip")}
               >
                 {sendingReminder ? (
@@ -309,20 +381,31 @@ export default function InvoiceDetailPage({
                 )}
                 {t("reminder")}
               </Button>
-              <Button onClick={handleMarkPaid} disabled={markingPaid}>
-                {markingPaid ? (
-                  <Loader2 className="mr-2 h-4 w-4 animate-spin" />
-                ) : (
-                  <CheckCircle className="mr-2 h-4 w-4" />
-                )}
-                {t("markPaid")}
-              </Button>
+              {canRecordPayment && invoice.currencyCode === "IDR" && (
+                <InvoiceCheckout key={id} invoiceId={id} />
+              )}
+              {canRecordPayment && (
+                <Button asChild>
+                  <Link href={`/dashboard/payments/new?invoiceId=${id}`}>
+                    <CreditCard className="mr-2 h-4 w-4" /> {t("recordPayment")}
+                  </Link>
+                </Button>
+              )}
+              {Number(invoice.total) === 0 && (
+                <Button onClick={() => changeStatus("paid")} disabled={markingPaid}>
+                  <CheckCircle className="mr-2 h-4 w-4" /> {t("markPaid")}
+                </Button>
+              )}
             </>
           )}
         </div>
       </div>
 
       {/* Print styles to preserve backgrounds/colors */}
+      {owner && <div className="print:hidden">
+        <InvoiceEmailActions key={id} invoiceId={id} recipient={customer?.email}
+          status={invoice.status} remaining={remainingBalance} dueDate={invoice.dueDate} />
+      </div>}
       <style dangerouslySetInnerHTML={{ __html: `
         @media print {
           * { print-color-adjust: exact !important; -webkit-print-color-adjust: exact !important; }
@@ -339,17 +422,18 @@ export default function InvoiceDetailPage({
             <div dangerouslySetInnerHTML={{ __html: renderedInvoiceHtml }} />
 
             {/* Payment summary (appended below template) */}
-            {totalPaid > 0 && (
+            {(totalPaid > 0 || totalCredited > 0) && (
               <div style={{ maxWidth: 800, margin: '0 auto', fontFamily: "'Segoe UI', sans-serif", padding: '0 40px' }}>
                 <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
                   <div style={{ width: 300 }}>
                     <div style={{ display: 'flex', justifyContent: 'space-between', padding: '6px 0', fontSize: 13, color: '#16a34a' }}>
                       <span>{t("alreadyPaid")}</span>
-                      <span>- {formatRupiah(totalPaid)}</span>
+                      <span>- {money(totalPaid)}</span>
                     </div>
+                    {totalCredited > 0 && <div className="flex justify-between text-sm"><span>{tLedger("appliedAmount")}</span><span>− {money(totalCredited)}</span></div>}
                     <div style={{ display: 'flex', justifyContent: 'space-between', padding: '8px 0', borderTop: '1px solid #e5e7eb', fontWeight: 600, fontSize: 15 }}>
                       <span>{t("remainingBalance")}</span>
-                      <span style={{ color: remainingBalance > 0 ? '#ea580c' : '#16a34a' }}>{formatRupiah(remainingBalance)}</span>
+                      <span style={{ color: remainingBalance > 0 ? '#ea580c' : '#16a34a' }}>{money(remainingBalance)}</span>
                     </div>
                   </div>
                 </div>
@@ -447,8 +531,8 @@ export default function InvoiceDetailPage({
                       <td style={{ padding: '10px 12px', borderBottom: '1px solid #f1f5f9', fontSize: 13, color: '#94a3b8' }}>{index + 1}</td>
                       <td style={{ padding: '10px 12px', borderBottom: '1px solid #f1f5f9', fontSize: 13, fontWeight: 500 }}>{item.description || item.product?.name || '—'}</td>
                       <td style={{ padding: '10px 12px', borderBottom: '1px solid #f1f5f9', fontSize: 13, textAlign: 'center' }}>{item.qty}</td>
-                      <td style={{ padding: '10px 12px', borderBottom: '1px solid #f1f5f9', fontSize: 13, textAlign: 'right' }}>{formatRupiah(item.unitPrice)}</td>
-                      <td style={{ padding: '10px 12px', borderBottom: '1px solid #f1f5f9', fontSize: 13, textAlign: 'right', fontWeight: 600 }}>{formatRupiah(item.total)}</td>
+                      <td style={{ padding: '10px 12px', borderBottom: '1px solid #f1f5f9', fontSize: 13, textAlign: 'right' }}>{money(item.unitPrice)}</td>
+                      <td style={{ padding: '10px 12px', borderBottom: '1px solid #f1f5f9', fontSize: 13, textAlign: 'right', fontWeight: 600 }}>{money(item.total)}</td>
                     </tr>
                   ))}
                 </tbody>
@@ -459,33 +543,34 @@ export default function InvoiceDetailPage({
                 <div style={{ width: 300 }}>
                   <div style={{ display: 'flex', justifyContent: 'space-between', padding: '6px 0', fontSize: 13, color: '#6b7280' }}>
                     <span>{t("subtotal")}</span>
-                    <span style={{ color: '#1f2937' }}>{formatRupiah(invoice.subtotal)}</span>
+                    <span style={{ color: '#1f2937' }}>{money(invoice.subtotal)}</span>
                   </div>
                   {invoice.taxEnabled && (
                     <div style={{ display: 'flex', justifyContent: 'space-between', padding: '6px 0', fontSize: 13, color: '#6b7280' }}>
                       <span>PPN ({invoice.taxRateBps / 100}%)</span>
-                      <span style={{ color: '#1f2937' }}>{formatRupiah(invoice.taxAmount)}</span>
+                      <span style={{ color: '#1f2937' }}>{money(invoice.taxAmount)}</span>
                     </div>
                   )}
                   {invoice.discountAmount > 0 && (
                     <div style={{ display: 'flex', justifyContent: 'space-between', padding: '6px 0', fontSize: 13, color: '#16a34a' }}>
                       <span>{t("discount")}</span>
-                      <span>- {formatRupiah(invoice.discountAmount)}</span>
+                      <span>- {money(invoice.discountAmount)}</span>
                     </div>
                   )}
                   <div style={{ display: 'flex', justifyContent: 'space-between', padding: '12px 0', marginTop: 8, borderTop: '2px solid #0f766e', fontSize: 18, fontWeight: 700 }}>
                     <span>{t("total")}</span>
-                    <span style={{ color: '#0f766e' }}>{formatRupiah(invoice.total)}</span>
+                    <span style={{ color: '#0f766e' }}>{money(invoice.total)}</span>
                   </div>
-                  {totalPaid > 0 && (
+                  {(totalPaid > 0 || totalCredited > 0) && (
                     <>
                       <div style={{ display: 'flex', justifyContent: 'space-between', padding: '6px 0', fontSize: 13, color: '#16a34a' }}>
                         <span>{t("alreadyPaid")}</span>
-                        <span>- {formatRupiah(totalPaid)}</span>
+                        <span>- {money(totalPaid)}</span>
                       </div>
+                    {totalCredited > 0 && <div className="flex justify-between text-sm"><span>{tLedger("appliedAmount")}</span><span>− {money(totalCredited)}</span></div>}
                       <div style={{ display: 'flex', justifyContent: 'space-between', padding: '8px 0', borderTop: '1px solid #e5e7eb', fontWeight: 600, fontSize: 15 }}>
                         <span>{t("remainingBalance")}</span>
-                        <span style={{ color: remainingBalance > 0 ? '#ea580c' : '#16a34a' }}>{formatRupiah(remainingBalance)}</span>
+                        <span style={{ color: remainingBalance > 0 ? '#ea580c' : '#16a34a' }}>{money(remainingBalance)}</span>
                       </div>
                     </>
                   )}
@@ -549,6 +634,12 @@ export default function InvoiceDetailPage({
         )}
       </div>
 
+      <InvoiceCreditNotes readOnly={!owner} invoiceId={id} customerId={invoice.customerId} currencyCode={invoice.currencyCode}
+        digits={digits} available={isOpen ? remainingBalance : 0} notes={invoice.creditNotes ?? []} refresh={loadData} />
+
+      {owner && <div className="space-y-2 print:hidden"><Button variant="outline" aria-expanded={historyOpen} onClick={() => setHistoryOpen(open => !open)}>{td("history")}</Button>
+        {historyOpen && <ReminderHistory id={id} revision={historyRevision} />}</div>}
+
       {/* Payment History - Hidden on print */}
       <Card className="print:hidden">
         <CardHeader className="flex flex-row items-center justify-between">
@@ -556,15 +647,18 @@ export default function InvoiceDetailPage({
             <CreditCard className="h-5 w-5" />
             {t("paymentHistory")}
           </CardTitle>
-          {invoice.status !== "paid" && invoice.status !== "cancelled" && (
-            <Link href={`/dashboard/payments/new?invoiceId=${id}`}>
-              <Button size="sm">
+          {canRecordPayment && (
+            <Button size="sm" asChild>
+              <Link href={`/dashboard/payments/new?invoiceId=${id}`}>
                 <Plus className="mr-2 h-4 w-4" /> {t("recordPayment")}
-              </Button>
-            </Link>
+              </Link>
+            </Button>
           )}
         </CardHeader>
         <CardContent>
+          {overpaid > 0 && (
+            <p className="mb-4 font-medium">{t("overpayment", { amount: money(overpaid) })}</p>
+          )}
           {payments.length === 0 ? (
             <div className="text-center py-8 text-muted-foreground">
               <CreditCard className="h-12 w-12 mx-auto mb-4 opacity-50" />
@@ -578,10 +672,11 @@ export default function InvoiceDetailPage({
                   <TableHead>{t("methodColumn")}</TableHead>
                   <TableHead className="text-right">{t("amountColumn")}</TableHead>
                   <TableHead>{t("notesColumn")}</TableHead>
+                  {owner && <TableHead>{tReceipt("column")}</TableHead>}
                 </TableRow>
               </TableHeader>
               <TableBody>
-                {payments.map((payment: { id: string; date: string; method: string; amount: number; notes?: string }) => (
+                {payments.map((payment: { id: string; date: string; method: string; amount: number; note?: string; receiptPublicId?: string | null }) => (
                   <TableRow key={payment.id}>
                     <TableCell>{formatDate(payment.date)}</TableCell>
                     <TableCell>
@@ -590,11 +685,13 @@ export default function InvoiceDetailPage({
                       </Badge>
                     </TableCell>
                     <TableCell className="text-right font-medium text-green-600">
-                      {formatRupiah(payment.amount)}
+                      {money(payment.amount)}
                     </TableCell>
                     <TableCell className="text-muted-foreground">
-                      {payment.notes || "—"}
+                      {payment.note || "—"}
                     </TableCell>
+                    {owner && <TableCell>{payment.receiptPublicId
+                      ? <CustomerDocumentLinks publicId={payment.receiptPublicId} kind="receipt" /> : "—"}</TableCell>}
                   </TableRow>
                 ))}
               </TableBody>

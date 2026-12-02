@@ -2,6 +2,8 @@ import { Injectable, BadRequestException } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { Prisma, ResetPeriod } from '@prisma/client';
 
+const DEFAULT_PATTERN = 'INV-{YYYY}{MM}-{SEQ:4}';
+
 // Constants
 const ALLOWED_LITERAL = /^[A-Z0-9\-_/.]*$/;
 const MAX_RESULT_LENGTH = 32;
@@ -170,29 +172,21 @@ export class InvoiceNumberingService {
 
     // Parse date
     const date = issueDate ? new Date(issueDate) : new Date();
-    const year = date.getUTCFullYear().toString();
-    const year2 = year.slice(-2);
-    const month = String(date.getUTCMonth() + 1).padStart(2, '0');
-    const day = String(date.getUTCDate()).padStart(2, '0');
-    const bizSlug = pattern.includes('{BIZ}')
-      ? this.sanitizeBizSlug(bizName)
-      : '';
+    const result = this.formatParts(pattern, date, bizName, paddedSeq);
 
-    // Replace tokens
-    let result = pattern;
-    result = result.replace(/\{YYYY\}/g, year);
-    result = result.replace(/\{YY\}/g, year2);
-    result = result.replace(/\{MM\}/g, month);
-    result = result.replace(/\{DD\}/g, day);
-    result = result.replace(/\{BIZ\}/g, bizSlug);
-    result = result.replace(/\{SEQ:\d+\}/g, paddedSeq);
-
-    // Check result length
     if (result.length > MAX_RESULT_LENGTH) {
       return { ok: false, error: InvoiceNumberingErrors.PATTERN_TOO_LONG };
     }
 
     return { ok: true, value: result };
+  }
+
+  private formatParts(pattern: string, date: Date, bizName: string | undefined, sequence: string) {
+    const iso = date.toISOString();
+    return pattern
+      .replace(/\{YYYY\}/g, iso.slice(0, 4)).replace(/\{YY\}/g, iso.slice(2, 4))
+      .replace(/\{MM\}/g, iso.slice(5, 7)).replace(/\{DD\}/g, iso.slice(8, 10))
+      .replace(/\{BIZ\}/g, this.sanitizeBizSlug(bizName)).replace(/\{SEQ:\d+\}/g, sequence);
   }
 
   /**
@@ -231,7 +225,9 @@ export class InvoiceNumberingService {
     resetPeriod: ResetPeriod,
     bizName?: string,
   ) {
-    // Validate the pattern first
+    if (pattern.includes('{BIZ}') && bizName === undefined) {
+      bizName = (await this.prisma.business.findUniqueOrThrow({ where: { id: businessId }, select: { name: true } })).name;
+    }
     const validation = this.validatePattern(pattern, resetPeriod, bizName);
     if (!validation.ok) {
       throw new BadRequestException({
@@ -256,118 +252,64 @@ export class InvoiceNumberingService {
     });
   }
 
-  /**
-   * Generate the next invoice number (atomic operation)
-   * For SQLite: uses BEGIN IMMEDIATE for transaction lock
-   * For PostgreSQL: uses SELECT ... FOR UPDATE
-   */
-  async generateNextNumber(
+  private async nextAvailable(
+    tx: Prisma.TransactionClient,
     businessId: string,
-    issueDate: Date,
-    bizName?: string,
-  ): Promise<string> {
-    // Use transaction for atomic sequence increment
-    return this.prisma.$transaction(async (tx: Prisma.TransactionClient) => {
-      // Get or create rule
-      let rule = await tx.invoiceNumberRule.findUnique({
-        where: { businessId },
+    date: Date,
+    rule: { pattern: string; resetPeriod: ResetPeriod; lastPeriodKey: string | null; lastSequence: number },
+    bizName: string,
+  ) {
+    const periodKey = this.getPeriodKey(date, rule.resetPeriod);
+    const counter = await tx.invoiceNumberPeriod.findUnique({ where: { businessId_periodKey: { businessId, periodKey } } });
+    let last = counter?.lastSequence ?? 0;
+    if (!counter) {
+      // Older releases kept only the most recent period's counter, and some issuers bypassed it.
+      last = rule.lastPeriodKey === periodKey ? rule.lastSequence : 0;
+      const year = date.getUTCFullYear();
+      const month = rule.resetPeriod === 'monthly' ? date.getUTCMonth() : 0;
+      const span = rule.resetPeriod === 'monthly' ? 1 : 12;
+      const issueDate = rule.resetPeriod === 'none' ? undefined : {
+        gte: new Date(Date.UTC(year, month, 1)), lt: new Date(Date.UTC(year, month + span, 1)),
+      };
+      const history = await tx.invoice.findMany({ where: { businessId, issueDate }, select: { invoiceNumber: true, issueDate: true } });
+      for (const invoice of history) {
+        const [prefix, suffix] = this.formatParts(rule.pattern, invoice.issueDate, bizName, '#').split('#');
+        if (suffix === undefined || !invoice.invoiceNumber.startsWith(prefix) || !invoice.invoiceNumber.endsWith(suffix)) continue;
+        const digits = invoice.invoiceNumber.slice(prefix.length, invoice.invoiceNumber.length - suffix.length);
+        if (/^\d{1,8}$/.test(digits)) last = Math.max(last, Number(digits));
+      }
+    }
+    // Also handle edited dates, changed rules, and imported numbers that resemble this period.
+    for (let sequence = last + 1; ; sequence++) {
+      const preview = this.previewNumber(rule.pattern, rule.resetPeriod, date, sequence, bizName);
+      if (!preview.ok) throw new BadRequestException({ code: preview.error, message: 'Invalid invoice number' });
+      const value = preview.value!;
+      const exists = await tx.invoice.findUnique({
+        where: { businessId_invoiceNumber: { businessId, invoiceNumber: value } }, select: { id: true },
       });
-
-      if (!rule) {
-        // Create default rule
-        rule = await tx.invoiceNumberRule.create({
-          data: {
-            businessId,
-            pattern: 'INV-{YYYY}{MM}-{SEQ:4}',
-            resetPeriod: 'monthly',
-            lastSequence: 0,
-            lastPeriodKey: null,
-          },
-        });
-      }
-
-      // Calculate period key
-      const periodKey = this.getPeriodKey(issueDate, rule.resetPeriod);
-
-      // Determine next sequence
-      let nextSequence: number;
-      if (rule.lastPeriodKey !== periodKey) {
-        // New period, reset sequence
-        nextSequence = 1;
-      } else {
-        // Same period, increment
-        nextSequence = rule.lastSequence + 1;
-      }
-
-      // Generate the number
-      const preview = this.previewNumber(
-        rule.pattern,
-        rule.resetPeriod,
-        issueDate,
-        nextSequence,
-        bizName,
-      );
-
-      if (!preview.ok) {
-        throw new BadRequestException({
-          code: preview.error,
-          message: `Failed to generate invoice number: ${preview.error}`,
-        });
-      }
-
-      // Update the rule with new sequence
-      await tx.invoiceNumberRule.update({
-        where: { businessId },
-        data: {
-          lastSequence: nextSequence,
-          lastPeriodKey: periodKey,
-        },
-      });
-
-      return preview.value!;
-    });
+      if (!exists) return { periodKey, sequence, value };
+    }
   }
 
-  /**
-   * Preview the next invoice number without committing
-   */
-  async previewNextNumber(
-    businessId: string,
-    issueDate?: Date | string,
-    bizName?: string,
-  ): Promise<PreviewResult> {
-    const rule = await this.getRule(businessId);
+  async allocate(tx: Prisma.TransactionClient, businessId: string, issueDate: Date): Promise<string> {
+    const rule = await tx.invoiceNumberRule.upsert({
+      where: { businessId }, update: {}, create: { businessId, pattern: DEFAULT_PATTERN, resetPeriod: 'monthly' },
+      include: { business: { select: { name: true } } },
+    });
+    const { periodKey, sequence, value } = await this.nextAvailable(tx, businessId, issueDate, rule, rule.business.name);
+    await tx.invoiceNumberPeriod.upsert({
+      where: { businessId_periodKey: { businessId, periodKey } }, update: { lastSequence: sequence },
+      create: { businessId, periodKey, lastSequence: sequence },
+    });
+    return value;
+  }
 
-    if (!rule) {
-      // Return preview with default pattern
-      const defaultPattern = 'INV-{YYYY}{MM}-{SEQ:4}';
-      const defaultResetPeriod: ResetPeriod = 'monthly';
-      return this.previewNumber(
-        defaultPattern,
-        defaultResetPeriod,
-        issueDate,
-        1,
-        bizName,
-      );
-    }
-
-    const date = issueDate ? new Date(issueDate) : new Date();
-    const periodKey = this.getPeriodKey(date, rule.resetPeriod);
-
-    // Determine what sequence would be next
-    let nextSequence: number;
-    if (rule.lastPeriodKey !== periodKey) {
-      nextSequence = 1;
-    } else {
-      nextSequence = rule.lastSequence + 1;
-    }
-
-    return this.previewNumber(
-      rule.pattern,
-      rule.resetPeriod,
-      issueDate,
-      nextSequence,
-      bizName,
-    );
+  async previewNextNumber(businessId: string, issueDate?: Date | string, bizName?: string): Promise<PreviewResult> {
+    const rule = await this.prisma.invoiceNumberRule.findUnique({
+      where: { businessId }, include: { business: { select: { name: true } } },
+    });
+    const config = rule ?? { pattern: DEFAULT_PATTERN, resetPeriod: 'monthly', lastSequence: 0, lastPeriodKey: null };
+    const next = await this.nextAvailable(this.prisma, businessId, issueDate ? new Date(issueDate) : new Date(), config, bizName ?? rule?.business.name ?? '');
+    return { ok: true, value: next.value };
   }
 }

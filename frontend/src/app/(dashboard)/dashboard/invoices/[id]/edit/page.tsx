@@ -26,22 +26,16 @@ import {
 } from "@/components/ui/table";
 import { ArrowLeft, Plus, Trash2, Save, Loader2 } from "lucide-react";
 import { toast } from "sonner";
+import { formatMoney, toMinorUnits } from "@/lib/money";
+import { useBusinessCurrency, type InvoiceCurrency } from "@/components/use-business-currency";
 import { authService } from "@/lib/auth";
-
-function formatRupiah(amount: number): string {
-  return new Intl.NumberFormat("id-ID", {
-    style: "currency",
-    currency: "IDR",
-    minimumFractionDigits: 0,
-    maximumFractionDigits: 0,
-  }).format(amount);
-}
 
 interface LineItem {
   tempId: string;
   productId: string;
   description: string;
   qty: number;
+  priceInput: string;
   unitPrice: number;
   total: number;
 }
@@ -65,6 +59,12 @@ export default function EditInvoicePage({
   const { id } = use(params);
   const t = useTranslations("invoiceEdit");
   const router = useRouter();
+  const catalog = useBusinessCurrency();
+  const [currency, setCurrency] = useState<InvoiceCurrency | null>(null);
+  const [discount, setDiscount] = useState<{ type?: string; value: number }>({ value: 0 });
+  const tDetail = useTranslations("invoiceDetail");
+  const separatePrices = !!currency && !!catalog && (currency.code !== catalog.code || currency.minorUnit !== catalog.minorUnit);
+  const formatPrice = (amount: number) => currency ? formatMoney(amount, currency.code, currency.minorUnit) : "—";
   const [customers, setCustomers] = useState<CustomerData[]>([]);
   const [products, setProducts] = useState<ProductData[]>([]);
   const [loading, setLoading] = useState(true);
@@ -103,6 +103,9 @@ export default function EditInvoicePage({
 
       // Unwrap {data} wrapper from API response
       const invoiceData = invoiceRaw.data || invoiceRaw;
+
+      setCurrency({ code: invoiceData.currencyCode, minorUnit: invoiceData.currencyMinorUnit });
+      setDiscount({ type: invoiceData.discountType, value: invoiceData.discountValue ?? 0 });
 
       // Set customers & products
       const customerList = (customersData.data || customersData || []).map(
@@ -152,6 +155,7 @@ export default function EditInvoicePage({
         description: item.description || item.product?.name || "",
         qty: item.qty,
         unitPrice: item.unitPrice,
+        priceInput: String(item.unitPrice / 10 ** invoiceData.currencyMinorUnit),
         total: item.total,
       })));
     } catch (error) {
@@ -171,6 +175,7 @@ export default function EditInvoicePage({
         description: "",
         qty: 1,
         unitPrice: 0,
+        priceInput: "",
         total: 0,
       },
     ]);
@@ -187,13 +192,18 @@ export default function EditInvoicePage({
           const product = products.find((p) => p.id === value);
           if (product) {
             updated.description = product.name;
-            updated.unitPrice = product.price;
-            updated.total = product.price * updated.qty;
+            updated.unitPrice = separatePrices ? 0 : product.price;
+            updated.priceInput = separatePrices ? "" : String(product.price / 10 ** currency!.minorUnit);
+            updated.total = Math.round(updated.unitPrice * updated.qty);
           }
         }
 
-        if (field === "qty" || field === "unitPrice") {
-          updated.total = updated.unitPrice * updated.qty;
+        if (field === "priceInput" && currency) {
+          const minor = toMinorUnits(String(value), currency.minorUnit);
+          updated.unitPrice = Number.isFinite(minor) ? minor : 0;
+        }
+        if (field === "qty" || field === "priceInput") {
+          updated.total = Math.round(updated.unitPrice * updated.qty);
         }
 
         return updated;
@@ -209,15 +219,25 @@ export default function EditInvoicePage({
     return items.reduce((sum, item) => sum + item.total, 0);
   }
 
+  function calculateDiscount(): number {
+    if (discount.type === "percent") return Math.round(calculateSubtotal() * discount.value / 100);
+    return discount.type === "amount" ? discount.value : 0;
+  }
+
   function calculateTax(): number {
-    return Math.round(calculateSubtotal() * (taxRate / 100));
+    return Math.round((calculateSubtotal() - calculateDiscount()) * (taxRate / 100));
   }
 
   function calculateTotal(): number {
-    return calculateSubtotal() + calculateTax();
+    return calculateSubtotal() - calculateDiscount() + calculateTax();
   }
 
   async function handleSubmit() {
+    if (!currency || !catalog) return;
+    if (separatePrices && items.some(item => !Number.isFinite(toMinorUnits(item.priceInput, currency.minorUnit)))) {
+      toast.error(t("completeAllItems"));
+      return;
+    }
     if (!customerId) {
       toast.error(t("selectCustomer"));
       return;
@@ -238,6 +258,7 @@ export default function EditInvoicePage({
         customerId,
         issueDate,
         dueDate,
+        notes,
         taxEnabled: taxRate > 0,
         taxRateBps: taxRate * 100, // Convert percentage to basis points
         items: items.map((item) => ({
@@ -348,7 +369,7 @@ export default function EditInvoicePage({
           <Card>
             <CardHeader className="flex flex-row items-center justify-between">
               <CardTitle>{t("lineItems")}</CardTitle>
-              <Button size="sm" onClick={addItem}>
+              <Button size="sm" onClick={addItem} disabled={!currency || !catalog}>
                 <Plus className="mr-2 h-4 w-4" /> {t("addItem")}
               </Button>
             </CardHeader>
@@ -363,7 +384,7 @@ export default function EditInvoicePage({
                     <TableRow>
                       <TableHead className="w-[40%]">{t("productColumn")}</TableHead>
                       <TableHead className="text-center">{t("qtyColumn")}</TableHead>
-                      <TableHead className="text-right">{t("priceColumn")}</TableHead>
+                      <TableHead className="text-right">{t("priceColumn")} ({currency?.code})</TableHead>
                       <TableHead className="text-right">{t("totalColumn")}</TableHead>
                       <TableHead className="w-[50px]"></TableHead>
                     </TableRow>
@@ -373,13 +394,14 @@ export default function EditInvoicePage({
                       <TableRow key={item.tempId}>
                         <TableCell>
                           <Select
+                            disabled={!catalog || !currency}
                             value={item.productId}
                             onValueChange={(val) =>
                               updateItem(item.tempId, "productId", val)
                             }
                           >
                             <SelectTrigger>
-                              <SelectValue placeholder={t("productPlaceholder")} />
+                              <SelectValue placeholder={item.description || t("productPlaceholder")} />
                             </SelectTrigger>
                             <SelectContent>
                               {products
@@ -396,7 +418,7 @@ export default function EditInvoicePage({
                                   value={product.id}
                                 >
                                   {product.name} -{" "}
-                                  {formatRupiah(product.price)}
+                                  {catalog && formatMoney(product.price, catalog.code, catalog.minorUnit)}
                                 </SelectItem>
                               ))}
                             </SelectContent>
@@ -418,10 +440,20 @@ export default function EditInvoicePage({
                           />
                         </TableCell>
                         <TableCell className="text-right">
-                          {formatRupiah(item.unitPrice)}
+                          {separatePrices && currency ? (
+                            <Input
+                              aria-label={`${t("priceColumn")} (${currency.code})`}
+                              type="number"
+                              min="0"
+                              step={10 ** -currency.minorUnit}
+                              value={item.priceInput}
+                              onChange={e => updateItem(item.tempId, "priceInput", e.target.value)}
+                              className="min-w-24 text-right"
+                            />
+                          ) : formatPrice(item.unitPrice)}
                         </TableCell>
                         <TableCell className="text-right font-medium">
-                          {formatRupiah(item.total)}
+                          {formatPrice(item.total)}
                         </TableCell>
                         <TableCell>
                           <Button
@@ -449,6 +481,7 @@ export default function EditInvoicePage({
             <CardContent>
               <Textarea
                 placeholder={t("notesPlaceholder")}
+                maxLength={4000}
                 value={notes}
                 onChange={(e) => setNotes(e.target.value)}
                 rows={3}
@@ -466,9 +499,15 @@ export default function EditInvoicePage({
             <CardContent className="space-y-4">
               <div className="flex justify-between">
                 <span className="text-muted-foreground">{t("subtotal")}</span>
-                <span>{formatRupiah(calculateSubtotal())}</span>
+                <span>{formatPrice(calculateSubtotal())}</span>
               </div>
 
+              {calculateDiscount() > 0 && (
+                <div className="flex justify-between">
+                  <span className="text-muted-foreground">{tDetail("discount")}</span>
+                  <span>−{formatPrice(calculateDiscount())}</span>
+                </div>
+              )}
               <div className="flex items-center justify-between">
                 <span className="text-muted-foreground">{t("tax")}</span>
                 <div className="flex items-center gap-2">
@@ -484,14 +523,14 @@ export default function EditInvoicePage({
                       <SelectItem value="11">11%</SelectItem>
                     </SelectContent>
                   </Select>
-                  <span>{formatRupiah(calculateTax())}</span>
+                  <span>{formatPrice(calculateTax())}</span>
                 </div>
               </div>
 
               <div className="border-t pt-4 flex justify-between font-bold text-lg">
                 <span>Total</span>
                 <span className="text-primary">
-                  {formatRupiah(calculateTotal())}
+                  {formatPrice(calculateTotal())}
                 </span>
               </div>
 
@@ -499,7 +538,7 @@ export default function EditInvoicePage({
                 className="w-full"
                 size="lg"
                 onClick={handleSubmit}
-                disabled={saving}
+                disabled={saving || !currency || !catalog}
               >
                 <Save className="mr-2 h-4 w-4" />
                 {saving ? t("saving") : t("updateInvoice")}

@@ -1,274 +1,148 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState, type FormEvent } from "react";
+import { useLocale, useTranslations } from "next-intl";
+import { Copy, RefreshCw } from "lucide-react";
+import { authService, type BusinessRole } from "@/lib/auth";
+import { useAuth } from "@/components/auth-provider";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
-import {
-  Users,
-  UserPlus,
-  Shield,
-  Trash2,
-  RefreshCw,
-  Crown,
-  ShieldCheck,
-  User,
-} from "lucide-react";
-import { type LucideIcon } from "lucide-react";
-import { authService } from "@/lib/auth";
-import { useTranslations } from "next-intl";
 
+type InviteRole = "staff" | "admin";
 interface Member {
   id: string;
-  role: string;
-  createdAt: string;
-  user: { id: string; email: string };
+  role: BusinessRole;
+  user: { email: string };
+  status: "pending" | "active";
 }
-
-const ROLE_ICONS: Record<string, LucideIcon> = {
-  owner: Crown,
-  admin: ShieldCheck,
-  staff: User,
-};
-
-const ROLE_LABELS: Record<string, string> = {
-  owner: "Owner",
-  admin: "Admin",
-  staff: "Staff",
-};
-
-const ROLE_COLORS: Record<string, string> = {
-  owner: "bg-amber-100 text-amber-700 dark:bg-amber-900/30 dark:text-amber-400",
-  admin: "bg-blue-100 text-blue-700 dark:bg-blue-900/30 dark:text-blue-400",
-  staff: "bg-gray-100 text-gray-600 dark:bg-gray-800 dark:text-gray-400",
-};
+interface Invitation { url: string; email: string; expiresAt: string }
 
 export default function TeamPage() {
-  const t = useTranslations('team');
-  const [members, setMembers] = useState<Member[]>([]);
+  const { role } = useAuth();
+  const t = useTranslations("team");
+  const locale = useLocale();
+  const owner = role === "owner";
+  const [members, setMembers] = useState<Member[] | null>(null);
   const [loading, setLoading] = useState(true);
-  const [inviteEmail, setInviteEmail] = useState("");
-  const [inviteRole, setInviteRole] = useState<"admin" | "staff">("staff");
-  const [inviting, setInviting] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [success, setSuccess] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [invite, setInvite] = useState<Invitation | null>(null);
+  const [copied, setCopied] = useState(false);
 
-  const fetchMembers = async () => {
+  const load = useCallback(async () => {
     setLoading(true);
     try {
       const res = await authService.fetchWithAuth("/team");
-      if (res.ok) {
-        const data = await res.json();
-        setMembers(data.data);
-      }
+      if (!res.ok) throw new Error();
+      setMembers((await res.json()).data);
     } catch {
-      setError(t('loadError'));
-    } finally {
-      setLoading(false);
-    }
-  };
+      setMembers(null);
+      setError(t("loadError"));
+    } finally { setLoading(false); }
+  }, [t]);
 
-  useEffect(() => {
-    fetchMembers();
-  }, []);
+  useEffect(() => { void load(); }, [load]);
 
-  const handleInvite = async () => {
-    if (!inviteEmail) return;
-    setInviting(true);
-    setError(null);
-    setSuccess(null);
+  async function makeInvite(email: string, inviteRole: InviteRole) {
+    if (busy) return;
+    setBusy(true);
+    setError("");
+    setInvite(null);
+    setCopied(false);
     try {
       const res = await authService.fetchWithAuth("/team/invite", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ email: inviteEmail, role: inviteRole }),
+        method: "POST", body: JSON.stringify({ email: email.trim(), role: owner ? inviteRole : "staff" }),
       });
-      if (res.ok) {
-        setSuccess(t('inviteSuccess', { email: inviteEmail }));
-        setInviteEmail("");
-        fetchMembers();
-      } else {
-        const err = await res.json();
-        setError(err.message || t('inviteError'));
-      }
-    } catch {
-      setError(t('inviteError'));
-    } finally {
-      setInviting(false);
-    }
-  };
+      if (!res.ok) throw new Error();
+      const { data } = await res.json();
+      const url = new URL(data.invitePath, window.location.origin);
+      if (url.origin !== window.location.origin || url.pathname !== "/accept-invite" || !url.hash.startsWith("#token=")) throw new Error();
+      setInvite({ url: url.href, email, expiresAt: data.expiresAt });
+      await load();
+    } catch { setError(t("inviteError")); }
+    finally { setBusy(false); }
+  }
 
-  const handleUpdateRole = async (memberId: string, newRole: string) => {
+  async function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const values = new FormData(event.currentTarget);
+    await makeInvite(String(values.get("email")), values.get("role") === "admin" ? "admin" : "staff");
+  }
+
+  async function update(member: Member, newRole?: InviteRole) {
+    if (busy || !owner) return;
+    if (!newRole && !window.confirm(t("removeConfirm", { email: member.user.email }))) return;
+    setBusy(true);
+    setError("");
     try {
-      const res = await authService.fetchWithAuth(`/team/${memberId}/role`, {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ role: newRole }),
-      });
-      if (res.ok) {
-        fetchMembers();
-      } else {
-        const err = await res.json();
-        setError(err.message || t('roleChangeError'));
-      }
-    } catch {
-      setError(t('roleChangeError'));
-    }
-  };
+      const url = "/team/" + encodeURIComponent(member.id) + (newRole ? "/role" : "");
+      const res = await authService.fetchWithAuth(url, newRole
+        ? { method: "PATCH", body: JSON.stringify({ role: newRole }) }
+        : { method: "DELETE" });
+      if (!res.ok) throw new Error();
+      if (invite?.email.toLowerCase() === member.user.email.toLowerCase()) setInvite(null);
+      await load();
+    } catch { setError(t(newRole ? "roleChangeError" : "removeError")); }
+    finally { setBusy(false); }
+  }
 
-  const handleRemove = async (memberId: string, email: string) => {
-    if (!confirm(t('removeConfirm', { email }))) return;
-    try {
-      const res = await authService.fetchWithAuth(`/team/${memberId}`, {
-        method: "DELETE",
-      });
-      if (res.ok) {
-        setSuccess(t('removeSuccess'));
-        fetchMembers();
-      } else {
-        const err = await res.json();
-        setError(err.message || t('removeError'));
-      }
-    } catch {
-      setError(t('removeError'));
-    }
-  };
-
-  return (
-    <div className="space-y-6">
-      <div className="flex items-center justify-between">
-        <div>
-          <h1 className="text-2xl font-bold tracking-tight flex items-center gap-2">
-            <Users className="h-6 w-6" /> {t('title')}
-          </h1>
-          <p className="text-muted-foreground">
-            {t('subtitle')}
-          </p>
-        </div>
-        <button
-          onClick={fetchMembers}
-          className="p-2 rounded-lg hover:bg-muted transition"
-        >
-          <RefreshCw className="h-4 w-4" />
-        </button>
-      </div>
-
-      {/* Alerts */}
-      {error && (
-        <div className="p-3 rounded-lg bg-red-50 dark:bg-red-900/20 text-red-600 text-sm">
-          {error}
-        </div>
-      )}
-      {success && (
-        <div className="p-3 rounded-lg bg-green-50 dark:bg-green-900/20 text-green-600 text-sm">
-          {success}
-        </div>
-      )}
-
-      {/* Invite Card */}
-      <Card>
-        <CardHeader>
-          <CardTitle className="flex items-center gap-2 text-lg">
-            <UserPlus className="h-5 w-5 text-blue-500" /> {t('inviteTitle')}
-          </CardTitle>
-        </CardHeader>
-        <CardContent>
-          <div className="flex flex-col sm:flex-row gap-3">
-            <input
-              type="email"
-              placeholder={t('emailPlaceholder')}
-              value={inviteEmail}
-              onChange={(e) => setInviteEmail(e.target.value)}
-              className="flex-1 rounded-lg border px-4 py-2 text-sm bg-background focus:ring-2 focus:ring-primary focus:outline-none"
-            />
-            <select
-              value={inviteRole}
-              onChange={(e) =>
-                setInviteRole(e.target.value as "admin" | "staff")
-              }
-              className="rounded-lg border px-4 py-2 text-sm bg-background"
-            >
-              <option value="staff">Staff</option>
-              <option value="admin">Admin</option>
-            </select>
-            <button
-              onClick={handleInvite}
-              disabled={!inviteEmail || inviting}
-              className="px-6 py-2 rounded-lg bg-primary text-primary-foreground hover:bg-primary/90 disabled:opacity-50 transition text-sm font-medium"
-            >
-              {inviting ? t('inviting') : t('inviteButton')}
-            </button>
+  const selectClass = "h-9 w-full rounded-md border bg-background px-3 text-sm";
+  return <div className="max-w-3xl space-y-6">
+    <header className="space-y-1"><h1 className="text-2xl font-bold tracking-tight">{t("title")}</h1>
+      <p className="text-muted-foreground">{t("subtitle")}</p></header>
+    <Card>
+      <CardHeader><CardTitle>{t("inviteTitle")}</CardTitle></CardHeader>
+      <CardContent className="space-y-4">
+        <form onSubmit={submit} className="flex flex-wrap items-end gap-3">
+          <div className="min-w-36 flex-1 space-y-2">
+            <Label htmlFor="invite-email">{t("emailLabel")}</Label>
+            <Input id="invite-email" name="email" type="email" autoComplete="off" required maxLength={254} />
           </div>
-        </CardContent>
-      </Card>
-
-      {/* Members List */}
-      <Card>
-        <CardHeader>
-          <CardTitle className="flex items-center gap-2 text-lg">
-            <Shield className="h-5 w-5 text-violet-500" /> {t('membersCount', { count: members.length })}
-          </CardTitle>
-        </CardHeader>
-        <CardContent>
-          {loading ? (
-            <div className="flex items-center justify-center py-8">
-              <RefreshCw className="h-6 w-6 animate-spin text-muted-foreground" />
-            </div>
-          ) : members.length === 0 ? (
-            <p className="text-center text-muted-foreground py-8">
-              {t('noMembers')}
-            </p>
-          ) : (
-            <div className="divide-y">
-              {members.map((member) => {
-                const RoleIcon = ROLE_ICONS[member.role] || User;
-                return (
-                  <div
-                    key={member.id}
-                    className="flex items-center justify-between py-4"
-                  >
-                    <div className="flex items-center gap-3">
-                      <div className="flex h-10 w-10 items-center justify-center rounded-full bg-muted">
-                        <RoleIcon className="h-5 w-5" />
-                      </div>
-                      <div>
-                        <p className="font-medium text-sm">
-                          {member.user.email}
-                        </p>
-                        <span
-                          className={`inline-block rounded-full px-2 py-0.5 text-xs font-medium mt-1 ${ROLE_COLORS[member.role]}`}
-                        >
-                          {ROLE_LABELS[member.role] || member.role}
-                        </span>
-                      </div>
-                    </div>
-                    {member.role !== "owner" && (
-                      <div className="flex items-center gap-2">
-                        <select
-                          value={member.role}
-                          onChange={(e) =>
-                            handleUpdateRole(member.id, e.target.value)
-                          }
-                          className="rounded-lg border px-3 py-1.5 text-xs bg-background"
-                        >
-                          <option value="staff">Staff</option>
-                          <option value="admin">Admin</option>
-                        </select>
-                        <button
-                          onClick={() =>
-                            handleRemove(member.id, member.user.email)
-                          }
-                          className="p-1.5 rounded-lg hover:bg-red-50 dark:hover:bg-red-900/20 text-red-500 transition"
-                        >
-                          <Trash2 className="h-4 w-4" />
-                        </button>
-                      </div>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
-          )}
-        </CardContent>
-      </Card>
-    </div>
-  );
+          {owner && <div className="space-y-2"><Label htmlFor="invite-role">{t("roleLabel")}</Label>
+            <select id="invite-role" name="role" defaultValue="staff" className={selectClass}>
+              <option value="staff">{t("staff")}</option><option value="admin">{t("admin")}</option>
+            </select></div>}
+          <Button type="submit" disabled={busy}>{t("inviteButton")}</Button>
+        </form>
+        {invite && <div className="space-y-2 rounded border p-3">
+          <Label htmlFor="invite-link">{t("inviteLink")}</Label>
+          <div className="flex flex-wrap gap-2">
+            <Input id="invite-link" value={invite.url} readOnly onFocus={e => e.target.select()} className="min-w-32 flex-1" />
+            <Button type="button" variant="outline" onClick={async () => {
+              try { await navigator.clipboard.writeText(invite.url); setCopied(true); }
+              catch { const input = document.getElementById("invite-link") as HTMLInputElement; input.focus(); input.select(); }
+            }}><Copy aria-hidden="true" />{copied ? t("copied") : t("copy")}</Button>
+          </div>
+          <p role="status" className="break-words text-sm text-muted-foreground">{t("shareHint", {
+            email: invite.email, date: new Intl.DateTimeFormat(locale, { dateStyle: "medium", timeStyle: "short" }).format(new Date(invite.expiresAt)),
+          })}</p>
+        </div>}
+      </CardContent>
+    </Card>
+    {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
+    <section className="space-y-2">
+      <div className="flex items-center justify-between gap-2">
+        <h2 className="font-semibold">{t("membersCount", { count: members?.length ?? 0 })}</h2>
+        <Button variant="ghost" size="icon" aria-label={t("reload")} disabled={loading || busy}
+          onClick={() => { setError(""); void load(); }}><RefreshCw aria-hidden="true" /></Button>
+      </div>
+      {loading ? <p role="status">{t("loading")}</p> : members && (members.length === 0 ? <p>{t("noMembers")}</p> :
+        <ul className="divide-y border-y">{members.map(member => <li key={member.id} className="flex flex-wrap items-center justify-between gap-3 py-3">
+          <div className="min-w-0"><p className="break-all font-medium">{member.user.email}</p>
+            <p className="text-sm text-muted-foreground">{t(member.role)} · {t(member.status === "pending" ? "pending" : "active")}</p></div>
+          <div className="flex flex-wrap items-center gap-2">
+            {member.status === "pending" && (owner || member.role === "staff") &&
+              <Button variant="outline" size="sm" disabled={busy} onClick={() => makeInvite(member.user.email, member.role === "admin" ? "admin" : "staff")}>{t("reissue")}</Button>}
+            {owner && member.role !== "owner" && <>
+              {member.status === "active" && <select aria-label={t("memberRole", { email: member.user.email })}
+                value={member.role} disabled={busy} className={selectClass + " w-auto"} onChange={event => update(member, event.target.value as InviteRole)}>
+                <option value="staff">{t("staff")}</option><option value="admin">{t("admin")}</option></select>}
+              <Button variant="ghost" size="sm" disabled={busy} onClick={() => update(member)}>{t(member.status === "pending" ? "revoke" : "remove")}</Button>
+            </>}
+          </div>
+        </li>)}</ul>)}
+    </section>
+  </div>;
 }

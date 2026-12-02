@@ -1,6 +1,10 @@
-import { Injectable, Logger, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ConflictException, Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { CreateQuotationDto, UpdateQuotationDto } from './dto';
+import { documentMoney } from '../invoices/invoice-money';
+import { InvoicesService } from '../invoices/invoices.service';
+import { Prisma } from '@prisma/client';
+import { escapeHtml } from '../pdf/escape-html';
 import { PdfService } from '../pdf/pdf.service';
 import { EmailService } from '../email/email.service';
 import { WhatsAppService } from '../whatsapp/whatsapp.service';
@@ -14,30 +18,22 @@ export class QuotationsService {
     private pdfService: PdfService,
     private emailService: EmailService,
     private whatsAppService: WhatsAppService,
+    private invoices: InvoicesService,
   ) {}
 
   /**
    * Generate next quotation number: QUO-YYYYMM-XXXX
    */
-  private async generateNumber(businessId: string): Promise<string> {
-    const now = new Date();
-    const prefix = `QUO-${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, '0')}`;
-
-    const lastQuotation = await this.prisma.quotation.findFirst({
-      where: {
-        businessId,
-        quotationNumber: { startsWith: prefix },
-      },
-      orderBy: { quotationNumber: 'desc' },
+  private async generateNumber(tx: Prisma.TransactionClient, businessId: string, issueDate: Date): Promise<string> {
+    const prefix = 'QUO-' + issueDate.toISOString().slice(0, 7).replace('-', '') + '-';
+    const existing = await tx.quotation.findMany({
+      where: { businessId, quotationNumber: { startsWith: prefix } }, select: { quotationNumber: true },
     });
-
-    let seq = 1;
-    if (lastQuotation) {
-      const parts = lastQuotation.quotationNumber.split('-');
-      seq = parseInt(parts[2] || '0', 10) + 1;
-    }
-
-    return `${prefix}-${String(seq).padStart(4, '0')}`;
+    const max = existing.reduce((largest, row) => {
+      const suffix = row.quotationNumber.slice(prefix.length);
+      return /^\d+$/.test(suffix) ? Math.max(largest, Number(suffix)) : largest;
+    }, 0);
+    return prefix + String(max + 1).padStart(4, '0');
   }
 
   async findAll(businessId: string, status?: string) {
@@ -74,7 +70,7 @@ export class QuotationsService {
    */
   async findOneForExport(businessId: string, id: string) {
     const quotation = await this.prisma.quotation.findFirst({
-      where: { id, businessId },
+      where: { id, businessId, customer: { businessId } },
       include: {
         business: true,
         customer: true,
@@ -83,7 +79,9 @@ export class QuotationsService {
     });
 
     if (!quotation) throw new NotFoundException('Quotation not found');
-    return quotation;
+    const currency = await this.prisma.currency.findUnique({ where: { code: quotation.currencyCode } });
+    if (!currency) throw new BadRequestException('Unknown quotation currency');
+    return { ...quotation, currency };
   }
 
   /**
@@ -93,28 +91,46 @@ export class QuotationsService {
     return this.generateQuotationHtml(quotation);
   }
 
-  async create(businessId: string, dto: CreateQuotationDto) {
-    const quotationNumber = await this.generateNumber(businessId);
+  private async checkReferences(tx: Prisma.TransactionClient, businessId: string, customerId?: string, items?: CreateQuotationDto['items']) {
+    if (customerId && !await tx.customer.findFirst({ where: { id: customerId, businessId, deletedAt: null }, select: { id: true } })) {
+      throw new BadRequestException('Customer not found');
+    }
+    const productIds = [...new Set((items ?? []).flatMap(item => item.productId ? [item.productId] : []))];
+    if (productIds.length && await tx.product.count({ where: { businessId, id: { in: productIds } } }) !== productIds.length) {
+      throw new BadRequestException('Product not found');
+    }
+  }
 
-    const result = await this.prisma.quotation.create({
-      data: {
-        businessId,
-        customerId: dto.customerId,
-        quotationNumber,
-        issueDate: new Date(dto.issueDate),
-        validUntil: new Date(dto.validUntil),
-        notes: dto.notes,
-        currencyCode: dto.currencyCode || 'IDR',
-        items: {
-          create: dto.items.map((item) => ({
-            productId: item.productId || null,
-            description: item.description,
-            qty: item.qty,
-            unitPrice: BigInt(item.unitPrice),
-          })),
+  async create(businessId: string, dto: CreateQuotationDto) {
+    const result = await this.prisma.$transaction(async tx => {
+      await this.checkReferences(tx, businessId, dto.customerId, dto.items);
+      const issueDate = new Date(dto.issueDate);
+      const quotationNumber = await this.generateNumber(tx, businessId, issueDate);
+      const currencyCode = dto.currencyCode ?? (await tx.business.findUniqueOrThrow({
+        where: { id: businessId }, select: { defaultCurrencyCode: true },
+      })).defaultCurrencyCode;
+      if (!await tx.currency.findUnique({ where: { code: currencyCode } })) throw new BadRequestException('Unknown quotation currency');
+
+      return tx.quotation.create({
+        data: {
+          businessId,
+          customerId: dto.customerId,
+          quotationNumber,
+          issueDate,
+          validUntil: new Date(dto.validUntil),
+          notes: dto.notes,
+          currencyCode,
+          items: {
+            create: dto.items.map((item) => ({
+              productId: item.productId || null,
+              description: item.description,
+              qty: item.qty,
+              unitPrice: BigInt(item.unitPrice),
+            })),
+          },
         },
-      },
-      include: { items: true, customer: true },
+        include: { items: true, customer: true },
+      });
     });
 
     return this.serializeQuotation(result);
@@ -122,9 +138,10 @@ export class QuotationsService {
 
   async update(businessId: string, id: string, dto: UpdateQuotationDto) {
     const existing = await this.findOne(businessId, id);
-    if (!existing) throw new NotFoundException('Quotation not found');
+    if (existing.convertedInvoiceId || existing.status === 'converted') throw new ConflictException('Cannot edit a converted quotation');
 
     const result = await this.prisma.$transaction(async (tx) => {
+      await this.checkReferences(tx, businessId, dto.customerId, dto.items);
       // If items provided, replace them
       if (dto.items) {
         await tx.quotationItem.deleteMany({ where: { quotationId: id } });
@@ -140,7 +157,7 @@ export class QuotationsService {
       }
 
       return tx.quotation.update({
-        where: { id },
+        where: { id, businessId, convertedInvoiceId: null, status: { not: 'converted' } },
         data: {
           ...(dto.customerId && { customerId: dto.customerId }),
           ...(dto.issueDate && { issueDate: new Date(dto.issueDate) }),
@@ -166,27 +183,20 @@ export class QuotationsService {
    * Send quotation via email with PDF attachment
    */
   async sendViaEmail(businessId: string, id: string) {
-    const quotation = await this.prisma.quotation.findFirst({
-      where: { id, businessId },
-      include: {
-        customer: true,
-        items: { include: { product: true } },
-        business: true,
-      },
-    });
-
-    if (!quotation) throw new NotFoundException('Quotation not found');
+    const quotation = await this.findOneForExport(businessId, id);
     if (!quotation.customer.email) {
       throw new NotFoundException('Pelanggan belum memiliki email');
     }
 
+    const smtp = this.emailService.billingConfig(quotation.business);
+    if (!smtp) return { success: false, error: "SMTP belum dikonfigurasi." };
     // Generate PDF
     const pdfHtml = this.generateQuotationHtml(quotation);
     const pdfBuffer = await this.pdfService.generatePdf(pdfHtml);
 
     // Calculate total
     const total = quotation.items.reduce(
-      (sum, item) => sum + Number(item.unitPrice) * Number(item.qty),
+      (sum, item) => sum + Math.round(Number(item.unitPrice) * Number(item.qty)),
       0,
     );
 
@@ -202,43 +212,35 @@ export class QuotationsService {
           contentType: 'application/pdf',
         },
       ],
-    });
+    }, smtp);
 
     // Update status to sent
     if (result.success) {
-      await this.prisma.quotation.update({
-        where: { id },
+      await this.prisma.quotation.updateMany({
+        where: { id, businessId, convertedInvoiceId: null, status: { in: ['draft', 'sent'] } },
         data: { status: 'sent' },
       });
     }
 
-    return { success: result.success, messageId: result.messageId };
+    return result;
   }
 
   /**
    * Send quotation via WhatsApp
    */
   async sendViaWhatsApp(businessId: string, id: string) {
-    const quotation = await this.prisma.quotation.findFirst({
-      where: { id, businessId },
-      include: {
-        customer: true,
-        items: { include: { product: true } },
-        business: true,
-      },
-    });
-
-    if (!quotation) throw new NotFoundException('Quotation not found');
+    const quotation = await this.findOneForExport(businessId, id);
     if (!quotation.customer.phone) {
       throw new NotFoundException('Pelanggan belum memiliki nomor telepon');
     }
 
     // Build WhatsApp caption message
     const total = quotation.items.reduce(
-      (sum, item) => sum + Number(item.unitPrice) * Number(item.qty),
+      (sum, item) => sum + Math.round(Number(item.unitPrice) * Number(item.qty)),
       0,
     );
 
+    const money = documentMoney(quotation.currency);
     const caption =
       `*Penawaran ${quotation.quotationNumber}*\n\n` +
       `Yth. ${quotation.customer.name},\n\n` +
@@ -246,10 +248,10 @@ export class QuotationsService {
       quotation.items
         .map(
           (item, i) =>
-            `${i + 1}. ${item.description}\n   ${Number(item.qty)} x Rp ${Number(item.unitPrice).toLocaleString('id-ID')} = *Rp ${(Number(item.qty) * Number(item.unitPrice)).toLocaleString('id-ID')}*`,
+            `${i + 1}. ${item.description}\n   ${Number(item.qty)} x ${money.format(Number(item.unitPrice))} = *${money.format(Number(item.qty) * Number(item.unitPrice))}*`,
         )
         .join('\n\n') +
-      `\n\n*Total: Rp ${total.toLocaleString('id-ID')}*\n` +
+      `\n\n*Total: ${money.format(total)}*\n` +
       `Berlaku s/d: ${quotation.validUntil.toLocaleDateString('id-ID')}\n` +
       (quotation.notes ? `\nCatatan: ${quotation.notes}\n` : '') +
       `\nMohon konfirmasi persetujuan Anda. Terima kasih! 🙏`;
@@ -280,8 +282,8 @@ export class QuotationsService {
 
     // Only update status to sent if the message was actually delivered
     if (result.success) {
-      await this.prisma.quotation.update({
-        where: { id },
+      await this.prisma.quotation.updateMany({
+        where: { id, businessId, convertedInvoiceId: null, status: { in: ['draft', 'sent'] } },
         data: { status: 'sent' },
       });
     }
@@ -302,7 +304,7 @@ export class QuotationsService {
     // Send email
     try {
       const emailResult = await this.sendViaEmail(businessId, id);
-      results.email = { success: emailResult.success, error: '' };
+      results.email = { success: emailResult.success, error: emailResult.error || '' };
     } catch (error) {
       results.email = { success: false, error: error instanceof Error ? error.message : 'Email gagal' };
     }
@@ -323,77 +325,36 @@ export class QuotationsService {
    * Convert quotation to invoice
    */
   async convertToInvoice(businessId: string, id: string) {
-    const quotation = await this.findOne(businessId, id);
-
-    if (quotation.status === 'converted') {
-      throw new NotFoundException('Quotation already converted');
-    }
-
-    // Get next invoice number
-    const now = new Date();
-    const prefix = `INV-${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, '0')}`;
-    const lastInvoice = await this.prisma.invoice.findFirst({
-      where: { businessId, invoiceNumber: { startsWith: prefix } },
-      orderBy: { invoiceNumber: 'desc' },
-    });
-    let seq = 1;
-    if (lastInvoice) {
-      const parts = lastInvoice.invoiceNumber.split('-');
-      seq = parseInt(parts[2] || '0', 10) + 1;
-    }
-    const invoiceNumber = `${prefix}-${String(seq).padStart(4, '0')}`;
-
-    // Create invoice from quotation data
-    const result = await this.prisma.$transaction(async (tx) => {
-      // Generate a unique public ID for the invoice
-      const publicId = `inv_${Date.now().toString(36)}_${Math.random().toString(36).substring(2, 8)}`;
-
-      // Calculate subtotal and total from quotation items
-      const subtotal = quotation.items.reduce(
-        (sum: number, item: any) => sum + Math.round(Number(item.qty) * Number(item.unitPrice)),
-        0,
-      );
-      const total = subtotal; // No discount or tax from quotation conversion
-
-      const invoice = await tx.invoice.create({
-        data: {
-          businessId,
-          customerId: quotation.customerId,
-          invoiceNumber,
-          publicId,
-          status: 'draft',
-          issueDate: now,
-          dueDate: new Date(now.getTime() + 30 * 24 * 60 * 60 * 1000), // 30 days
-          currencyCode: quotation.currencyCode,
-          currencyMinorUnit: 0,
-          subtotal: BigInt(subtotal),
-          total: BigInt(total),
-          items: {
-            create: quotation.items.map((item: any) => ({
-              productId: item.productId,
-              description: item.description,
-              qty: item.qty,
-              unitPrice: BigInt(item.unitPrice),
-              total: BigInt(Math.round(Number(item.qty) * Number(item.unitPrice))),
-            })),
-          },
-        },
-        include: { items: true },
+    const invoiceId = await this.prisma.$transaction(async tx => {
+      const quote = await tx.quotation.findFirst({
+        where: { id, businessId }, include: { items: true },
       });
-
-      // Mark quotation as converted
-      await tx.quotation.update({
-        where: { id },
-        data: {
-          status: 'converted',
-          convertedInvoiceId: invoice.id,
-        },
+      if (!quote) throw new NotFoundException('Quotation not found');
+      if (quote.convertedInvoiceId) {
+        const linked = await tx.invoice.findFirst({
+          where: { id: quote.convertedInvoiceId, businessId }, select: { id: true },
+        });
+        if (!linked) throw new ConflictException('The invoice previously created from this quotation is unavailable');
+        return linked.id;
+      }
+      if (quote.status === 'converted') throw new ConflictException('Converted quotation has no linked invoice');
+      if (quote.status === 'rejected') throw new BadRequestException('Cannot convert a rejected quotation');
+      const now = new Date();
+      const invoice = await this.invoices.createWithinTransaction(tx, businessId, {
+        customerId: quote.customerId, notes: quote.notes ?? undefined, currencyCode: quote.currencyCode, issueDate: now.toISOString(),
+        dueDate: new Date(now.getTime() + 30 * 86400000).toISOString(),
+        items: quote.items.map(item => ({
+          productId: item.productId ?? undefined, description: item.description, qty: Number(item.qty), unitPrice: Number(item.unitPrice),
+        })),
       });
-
-      return invoice;
+      const claimed = await tx.quotation.updateMany({
+        where: { id, businessId, convertedInvoiceId: null },
+        data: { status: 'converted', convertedInvoiceId: invoice.id },
+      });
+      if (!claimed.count) throw new ConflictException('Quotation changed during conversion');
+      return invoice.id;
     });
-
-    return result;
+    return this.invoices.findOne(businessId, invoiceId);
   }
 
   /**
@@ -419,8 +380,9 @@ export class QuotationsService {
    * Generate HTML for quotation PDF
    */
   private generateQuotationHtml(quotation: any): string {
+    const money = documentMoney(quotation.currency);
     const total = quotation.items.reduce(
-      (sum: number, item: any) => sum + Number(item.unitPrice) * item.qty,
+      (sum: number, item: any) => sum + Math.round(Number(item.unitPrice) * item.qty),
       0,
     );
 
@@ -429,10 +391,10 @@ export class QuotationsService {
         (item: any, i: number) => `
           <tr style="background:${i % 2 === 0 ? '#ffffff' : '#f8fafc'}">
             <td style="padding:12px 16px;text-align:center;border-bottom:1px solid #e2e8f0;color:#475569;font-size:13px">${i + 1}</td>
-            <td style="padding:12px 16px;border-bottom:1px solid #e2e8f0;color:#1e293b;font-size:13px;font-weight:500">${item.description}</td>
+            <td style="padding:12px 16px;border-bottom:1px solid #e2e8f0;color:#1e293b;font-size:13px;font-weight:500">${escapeHtml(item.description)}</td>
             <td style="padding:12px 16px;text-align:center;border-bottom:1px solid #e2e8f0;color:#475569;font-size:13px">${item.qty}</td>
-            <td style="padding:12px 16px;text-align:right;border-bottom:1px solid #e2e8f0;color:#475569;font-size:13px">Rp ${Number(item.unitPrice).toLocaleString('id-ID')}</td>
-            <td style="padding:12px 16px;text-align:right;border-bottom:1px solid #e2e8f0;color:#1e293b;font-size:13px;font-weight:600">Rp ${(item.qty * Number(item.unitPrice)).toLocaleString('id-ID')}</td>
+            <td style="padding:12px 16px;text-align:right;border-bottom:1px solid #e2e8f0;color:#475569;font-size:13px">${money.format(Number(item.unitPrice))}</td>
+            <td style="padding:12px 16px;text-align:right;border-bottom:1px solid #e2e8f0;color:#1e293b;font-size:13px;font-weight:600">${money.format(item.qty * Number(item.unitPrice))}</td>
           </tr>`,
       )
       .join('');
@@ -447,11 +409,11 @@ export class QuotationsService {
           <table style="width:100%"><tr>
             <td style="vertical-align:top">
               <div style="font-size:11px;text-transform:uppercase;letter-spacing:3px;opacity:0.85;margin-bottom:4px;color:#ffffff">Penawaran Harga</div>
-              <div style="font-size:24px;font-weight:700;letter-spacing:-0.5px;color:#ffffff">${quotation.quotationNumber}</div>
+              <div style="font-size:24px;font-weight:700;letter-spacing:-0.5px;color:#ffffff">${escapeHtml(quotation.quotationNumber)}</div>
             </td>
             <td style="text-align:right;vertical-align:top">
-              <div style="font-size:20px;font-weight:700;color:#ffffff">${quotation.business.name}</div>
-              ${quotation.business.address ? `<div style="font-size:12px;opacity:0.85;margin-top:4px;color:#ffffff">${quotation.business.address}</div>` : ''}
+              <div style="font-size:20px;font-weight:700;color:#ffffff">${escapeHtml(quotation.business.name)}</div>
+              ${quotation.business.address ? `<div style="font-size:12px;opacity:0.85;margin-top:4px;color:#ffffff">${escapeHtml(quotation.business.address)}</div>` : ''}
             </td>
           </tr></table>
         </div>
@@ -461,10 +423,10 @@ export class QuotationsService {
           <table style="width:100%;margin-bottom:32px"><tr>
             <td style="vertical-align:top;width:60%">
               <div style="font-size:10px;text-transform:uppercase;letter-spacing:1.5px;color:#94a3b8;font-weight:600;margin-bottom:8px">Ditujukan Kepada</div>
-              <div style="font-size:16px;font-weight:700;color:#0f172a;margin-bottom:4px">${quotation.customer.name}</div>
-              ${quotation.customer.email ? `<div style="font-size:13px;color:#64748b;margin-bottom:2px">${quotation.customer.email}</div>` : ''}
-              ${quotation.customer.phone ? `<div style="font-size:13px;color:#64748b;margin-bottom:2px">${quotation.customer.phone}</div>` : ''}
-              ${quotation.customer.address ? `<div style="font-size:13px;color:#64748b;line-height:1.4">${quotation.customer.address}</div>` : ''}
+              <div style="font-size:16px;font-weight:700;color:#0f172a;margin-bottom:4px">${escapeHtml(quotation.customer.name)}</div>
+              ${quotation.customer.email ? `<div style="font-size:13px;color:#64748b;margin-bottom:2px">${escapeHtml(quotation.customer.email)}</div>` : ''}
+              ${quotation.customer.phone ? `<div style="font-size:13px;color:#64748b;margin-bottom:2px">${escapeHtml(quotation.customer.phone)}</div>` : ''}
+              ${quotation.customer.address ? `<div style="font-size:13px;color:#64748b;line-height:1.4">${escapeHtml(quotation.customer.address)}</div>` : ''}
             </td>
             <td style="vertical-align:top;text-align:right">
               <table style="margin-left:auto">
@@ -501,7 +463,7 @@ export class QuotationsService {
               <table style="width:100%;border-collapse:collapse">
                 <tr>
                   <td style="padding:16px 20px;text-align:right;font-size:14px;font-weight:600;color:#475569;background:#f1f5f9;border-radius:8px 0 0 8px">Total</td>
-                  <td style="padding:16px 20px;text-align:right;font-size:18px;font-weight:800;color:#1e40af;background:#f1f5f9;border-radius:0 8px 8px 0;white-space:nowrap">Rp ${total.toLocaleString('id-ID')}</td>
+                  <td style="padding:16px 20px;text-align:right;font-size:18px;font-weight:800;color:#1e40af;background:#f1f5f9;border-radius:0 8px 8px 0;white-space:nowrap">${money.format(total)}</td>
                 </tr>
               </table>
             </td>
@@ -511,7 +473,7 @@ export class QuotationsService {
           <!-- Notes -->
           <div style="margin-bottom:32px;padding:16px 20px;background:#f8fafc;border-left:4px solid #3b82f6;border-radius:0 8px 8px 0">
             <div style="font-size:11px;text-transform:uppercase;letter-spacing:1px;color:#94a3b8;font-weight:600;margin-bottom:6px">Catatan</div>
-            <div style="font-size:13px;color:#334155;line-height:1.6">${quotation.notes}</div>
+            <div style="font-size:13px;color:#334155;line-height:1.6">${escapeHtml(quotation.notes)}</div>
           </div>` : ''}
 
           <!-- Terms -->
@@ -529,14 +491,14 @@ export class QuotationsService {
             <td style="width:50%"></td>
             <td style="text-align:center;padding:20px">
               <div style="font-size:13px;color:#475569;margin-bottom:60px">Hormat kami,</div>
-              <div style="font-size:14px;font-weight:700;color:#0f172a">${quotation.business.name}</div>
+              <div style="font-size:14px;font-weight:700;color:#0f172a">${escapeHtml(quotation.business.name)}</div>
             </td>
           </tr></table>
         </div>
 
         <!-- Footer -->
         <div style="border-top:1px solid #e2e8f0;padding:16px 40px;text-align:center">
-          <div style="font-size:10px;color:#94a3b8;letter-spacing:0.5px">Dokumen ini dibuat secara otomatis oleh BillKu • ${quotation.quotationNumber}</div>
+          <div style="font-size:10px;color:#94a3b8;letter-spacing:0.5px">Dokumen ini dibuat secara otomatis oleh BillKu • ${escapeHtml(quotation.quotationNumber)}</div>
         </div>
       </div>
     `;
@@ -546,19 +508,20 @@ export class QuotationsService {
    * Generate HTML email body
    */
   private generateEmailHtml(quotation: any, total: number): string {
+    const money = documentMoney(quotation.currency);
     return `
       <div style="font-family:'Segoe UI',sans-serif;max-width:600px;margin:0 auto">
-        <h2 style="color:#2563eb">Penawaran ${quotation.quotationNumber}</h2>
-        <p>Yth. ${quotation.customer.name},</p>
-        <p>Terima kasih atas kepercayaan Anda. Berikut kami lampirkan penawaran dari <strong>${quotation.business.name}</strong>.</p>
+        <h2 style="color:#2563eb">Penawaran ${escapeHtml(quotation.quotationNumber)}</h2>
+        <p>Yth. ${escapeHtml(quotation.customer.name)},</p>
+        <p>Terima kasih atas kepercayaan Anda. Berikut kami lampirkan penawaran dari <strong>${escapeHtml(quotation.business.name)}</strong>.</p>
         <table style="width:100%;border-collapse:collapse;margin:20px 0">
           <tr style="background:#f1f5f9">
             <td style="padding:10px;border:1px solid #ddd"><strong>No. Penawaran</strong></td>
-            <td style="padding:10px;border:1px solid #ddd">${quotation.quotationNumber}</td>
+            <td style="padding:10px;border:1px solid #ddd">${escapeHtml(quotation.quotationNumber)}</td>
           </tr>
           <tr>
             <td style="padding:10px;border:1px solid #ddd"><strong>Total</strong></td>
-            <td style="padding:10px;border:1px solid #ddd;color:#2563eb;font-weight:bold">Rp ${total.toLocaleString('id-ID')}</td>
+            <td style="padding:10px;border:1px solid #ddd;color:#2563eb;font-weight:bold">${money.format(total)}</td>
           </tr>
           <tr style="background:#f1f5f9">
             <td style="padding:10px;border:1px solid #ddd"><strong>Berlaku s/d</strong></td>
@@ -567,7 +530,7 @@ export class QuotationsService {
         </table>
         <p>Detail penawaran dapat dilihat pada file PDF terlampir.</p>
         <p>Mohon konfirmasi persetujuan Anda.</p>
-        <p style="margin-top:30px">Terima kasih,<br><strong>${quotation.business.name}</strong></p>
+        <p style="margin-top:30px">Terima kasih,<br><strong>${escapeHtml(quotation.business.name)}</strong></p>
       </div>
     `;
   }

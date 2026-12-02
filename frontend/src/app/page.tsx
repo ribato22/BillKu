@@ -35,12 +35,12 @@ export default function Home() {
           </Link>
           <nav className="flex items-center gap-2 sm:gap-4">
             <LanguageSwitcher />
-            <Link href="/login">
-              <Button variant="ghost">{t("landing.hero.login")}</Button>
-            </Link>
-            <Link href="/register">
-              <Button>{t("landing.hero.cta")}</Button>
-            </Link>
+            <Button variant="ghost" asChild>
+              <Link href="/login">{t("landing.hero.login")}</Link>
+            </Button>
+            <Button asChild>
+              <Link href="/register">{t("landing.hero.cta")}</Link>
+            </Button>
           </nav>
         </div>
       </header>
@@ -57,11 +57,9 @@ export default function Home() {
           </p>
         </div>
         <div className="flex flex-col gap-4 sm:flex-row">
-          <Link href="/register">
-            <Button size="lg" className="h-12 px-8 text-lg">
-              {t("landing.hero.cta")}
-            </Button>
-          </Link>
+          <Button size="lg" className="h-12 px-8 text-lg" asChild>
+            <Link href="/register">{t("landing.hero.cta")}</Link>
+          </Button>
         </div>
       </section>
 
@@ -118,15 +116,9 @@ export default function Home() {
           <p className="mt-2 text-primary-foreground/80">
             {t("landing.cta.subtitle")}
           </p>
-          <Link href="/register">
-            <Button
-              size="lg"
-              variant="secondary"
-              className="mt-6 h-12 px-8 text-lg"
-            >
-              {t("landing.cta.button")}
-            </Button>
-          </Link>
+          <Button size="lg" variant="secondary" className="mt-6 h-12 px-8 text-lg" asChild>
+            <Link href="/register">{t("landing.cta.button")}</Link>
+          </Button>
         </div>
       </section>
 

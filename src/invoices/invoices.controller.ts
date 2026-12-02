@@ -1,3 +1,4 @@
+import { Roles } from '../roles/decorators/roles.decorator';
 import {
   Controller,
   Get,
@@ -13,10 +14,9 @@ import {
 } from '@nestjs/common';
 import { Response } from 'express';
 import { InvoicesService } from './invoices.service';
+import { InvoicePdfService } from './invoice-pdf.service';
 import { InvoiceTemplateService } from './invoice-template.service';
-import { PdfService } from '../pdf/pdf.service';
 import { PrismaService } from '../prisma/prisma.service';
-import { InvoiceTemplatesService } from '../invoice-templates/invoice-templates.service';
 import { CreateInvoiceDto, UpdateInvoiceDto, UpdateInvoiceStatusDto } from './dto';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { CurrentUser, CurrentUserData, Public } from '../auth/decorators';
@@ -28,8 +28,7 @@ export class InvoicesController {
   constructor(
     private readonly invoicesService: InvoicesService,
     private readonly invoiceTemplateService: InvoiceTemplateService,
-    private readonly invoiceTemplatesService: InvoiceTemplatesService,
-    private readonly pdfService: PdfService,
+    private readonly invoicePdf: InvoicePdfService,
     private readonly prisma: PrismaService,
     private readonly auditService: AuditService,
   ) {}
@@ -123,6 +122,7 @@ export class InvoicesController {
    * List invoices with pagination
    */
   @Get()
+  @Roles('admin', 'staff')
   async findAll(
     @CurrentUser() user: CurrentUserData,
     @Query('page') page?: number,
@@ -143,6 +143,7 @@ export class InvoicesController {
    * Get invoice details
    */
   @Get(':id')
+  @Roles('admin', 'staff')
   async findOne(
     @CurrentUser() user: CurrentUserData,
     @Param('id') id: string,
@@ -153,9 +154,10 @@ export class InvoicesController {
 
   /**
    * GET /invoices/:id/pdf
-   * Download invoice as PDF — uses the user's custom template if available
+   * Download invoice as PDF â€” uses the user's custom template if available
    */
   @Get(':id/pdf')
+  @Roles('admin', 'staff')
   async downloadPdf(
     @CurrentUser() user: CurrentUserData,
     @Param('id') id: string,
@@ -164,27 +166,7 @@ export class InvoicesController {
   ) {
     const invoice = await this.invoicesService.findOneForExport(user.businessId, id);
 
-    // Try to get the user's custom template
-    let pdfBuffer: Buffer;
-    let template: any = null;
-
-    try {
-      template = templateId
-        ? await this.invoiceTemplatesService.findOne(user.businessId, templateId)
-        : await this.invoiceTemplatesService.getDefault(user.businessId);
-    } catch {
-      // Template not found, will fallback
-    }
-
-    if (template?.htmlBody) {
-      // Use custom template with variable substitution
-      const variables = this.buildInvoiceVariables(invoice);
-      pdfBuffer = await this.pdfService.generateInvoicePdf(template.htmlBody, variables);
-    } else {
-      // Fallback to hardcoded template
-      const html = this.invoiceTemplateService.generateHtml(invoice as any);
-      pdfBuffer = await this.pdfService.generatePdf(html);
-    }
+    const pdfBuffer = await this.invoicePdf.render(invoice, templateId);
 
     res.set({
       'Content-Type': 'application/pdf',
@@ -193,54 +175,6 @@ export class InvoicesController {
     });
 
     res.send(pdfBuffer);
-  }
-
-  /**
-   * Build template variables from invoice data for mustache substitution
-   */
-  private buildInvoiceVariables(invoice: any): Record<string, string> {
-    const formatCurrency = (amount: number) =>
-      amount.toLocaleString('id-ID');
-
-    const formatDate = (date: Date) =>
-      new Date(date).toLocaleDateString('id-ID', {
-        day: 'numeric',
-        month: 'long',
-        year: 'numeric',
-      });
-
-    const items = (invoice.items || []).map((item: any) => ({
-      description: item.description || item.product?.name || '',
-      qty: String(Number(item.qty)),
-      unitPrice: `${invoice.currency?.symbol || 'Rp'} ${formatCurrency(Number(item.unitPrice))}`,
-      total: `${invoice.currency?.symbol || 'Rp'} ${formatCurrency(Number(item.unitPrice) * Number(item.qty))}`,
-    }));
-
-    const subtotal = (invoice.items || []).reduce(
-      (sum: number, item: any) => sum + Number(item.unitPrice) * Number(item.qty), 0,
-    );
-
-    return {
-      businessName: invoice.business?.name || '',
-      businessAddress: invoice.business?.address || '',
-      businessPhone: invoice.business?.phone || '',
-      businessEmail: invoice.business?.email || '',
-      invoiceNumber: invoice.invoiceNumber,
-      issueDate: formatDate(invoice.issueDate),
-      dueDate: formatDate(invoice.dueDate),
-      customerName: invoice.customer?.name || '',
-      customerAddress: invoice.customer?.address || '',
-      customerEmail: invoice.customer?.email || '',
-      currencySymbol: invoice.currency?.symbol || 'Rp',
-      subtotal: formatCurrency(subtotal),
-      taxAmount: formatCurrency(Number(invoice.taxAmount || 0)),
-      discount: formatCurrency(Number(invoice.discount || 0)),
-      grandTotal: formatCurrency(Number(invoice.total || subtotal)),
-      bankName: invoice.business?.bankName || '',
-      bankAccountNumber: invoice.business?.bankAccountNumber || '',
-      bankAccountName: invoice.business?.bankAccountName || '',
-      __items_json: JSON.stringify(items),
-    };
   }
 
   /**
@@ -254,7 +188,7 @@ export class InvoicesController {
     @Res() res: Response,
   ) {
     const invoice = await this.invoicesService.findOneForExport(user.businessId, id);
-    const csv = this.invoiceTemplateService.generateCsv(invoice as any);
+    const csv = this.invoiceTemplateService.generateCsv(invoice);
 
     res.set({
       'Content-Type': 'text/csv; charset=utf-8',
@@ -358,6 +292,8 @@ export class InvoicesController {
    * Get invoice by public ID (no auth required)
    */
   @Public()
+  @Header('Cache-Control', 'private, no-store')
+  @Header('X-Robots-Tag', 'noindex, nofollow')
   @Get('public/:publicId')
   async findByPublicId(@Param('publicId') publicId: string) {
     const invoice = await this.invoicesService.findByPublicId(publicId);

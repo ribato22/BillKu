@@ -1,6 +1,7 @@
 import { NestFactory } from '@nestjs/core';
 import { ValidationPipe } from '@nestjs/common';
 import { SwaggerModule, DocumentBuilder } from '@nestjs/swagger';
+import type { RequestHandler } from 'express';
 import * as cookieParser from 'cookie-parser';
 import { AppModule } from './app.module';
 
@@ -25,6 +26,11 @@ async function bootstrap() {
 
   // Global prefix
   app.setGlobalPrefix('api/v1');
+  const preventApiCaching: RequestHandler = (_req, res, next) => {
+    res.setHeader('Cache-Control', 'private, no-store');
+    next();
+  };
+  app.use('/api/v1', preventApiCaching);
 
   // Health check endpoint (outside global prefix for Docker healthcheck)
   const httpAdapter = app.getHttpAdapter();

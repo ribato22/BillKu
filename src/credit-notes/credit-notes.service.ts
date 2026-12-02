@@ -1,152 +1,170 @@
 import { Injectable, NotFoundException, BadRequestException } from '@nestjs/common';
+import { CreditNote, CreditNoteItem, CreditNoteStatus, Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
+import { getInvoiceBalance, invoiceBalanceSelect, statusAfterSettlementChange } from '../invoices/invoice-balance';
 import { CreateCreditNoteDto, UpdateCreditNoteDto } from './dto';
+
+function ownedNote(businessId: string): Prisma.CreditNoteWhereInput {
+  return {
+    businessId, customer: { businessId },
+    OR: [{ invoiceId: null }, { invoice: { businessId } }],
+    items: { every: { OR: [{ productId: null }, { product: { businessId } }] } },
+  };
+}
+
+function serialize<T extends CreditNote & { items: CreditNoteItem[] }>(note: T) {
+  return {
+    ...note, subtotal: Number(note.subtotal), taxAmount: Number(note.taxAmount),
+    total: Number(note.total), appliedAmount: Number(note.appliedAmount),
+    items: note.items.map(item => ({ ...item, unitPrice: Number(item.unitPrice), amount: Number(item.amount) })),
+  };
+}
 
 @Injectable()
 export class CreditNotesService {
   constructor(private prisma: PrismaService) {}
 
-  private async generateNumber(businessId: string): Promise<string> {
-    const now = new Date();
-    const prefix = `CN-${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, '0')}`;
-    const count = await this.prisma.creditNote.count({
-      where: { businessId, creditNoteNumber: { startsWith: prefix } },
-    });
-    return `${prefix}-${String(count + 1).padStart(4, '0')}`;
-  }
-
   async findAll(businessId: string, query: { status?: string; page?: number; limit?: number } = {}) {
     const { status, page = 1, limit = 20 } = query;
-    const where: any = { businessId };
-    if (status) where.status = status;
-
+    if (status && !Object.values(CreditNoteStatus).includes(status as CreditNoteStatus)) {
+      throw new BadRequestException('Unknown credit note status');
+    }
+    const where = { ...ownedNote(businessId), status: status as CreditNoteStatus | undefined };
     const [data, total] = await Promise.all([
       this.prisma.creditNote.findMany({
-        where,
-        include: { customer: { select: { id: true, name: true } }, invoice: { select: { id: true, invoiceNumber: true } }, items: true },
-        orderBy: { createdAt: 'desc' },
-        skip: (page - 1) * limit,
-        take: limit,
+        where, include: { customer: { select: { id: true, name: true } }, invoice: { select: { id: true, invoiceNumber: true } }, items: true },
+        orderBy: { createdAt: 'desc' }, skip: (page - 1) * limit, take: limit,
       }),
       this.prisma.creditNote.count({ where }),
     ]);
-
-    return {
-      data: data.map((cn) => ({
-        ...cn,
-        subtotal: Number(cn.subtotal),
-        taxAmount: Number(cn.taxAmount),
-        total: Number(cn.total),
-        appliedAmount: Number(cn.appliedAmount),
-        items: cn.items.map((i) => ({ ...i, unitPrice: Number(i.unitPrice), amount: Number(i.amount) })),
-      })),
-      pagination: { page, limit, total, totalPages: Math.ceil(total / limit) },
-    };
+    return { data: data.map(serialize), pagination: { page, limit, total, totalPages: Math.ceil(total / limit) } };
   }
 
   async findOne(businessId: string, id: string) {
-    const cn = await this.prisma.creditNote.findFirst({
-      where: { id, businessId },
+    const note = await this.prisma.creditNote.findFirst({
+      where: { ...ownedNote(businessId), id },
       include: { customer: true, invoice: true, items: { include: { product: true } } },
     });
-    if (!cn) throw new NotFoundException('Credit Note not found');
-    return {
-      ...cn,
-      subtotal: Number(cn.subtotal),
-      taxAmount: Number(cn.taxAmount),
-      total: Number(cn.total),
-      appliedAmount: Number(cn.appliedAmount),
-      items: cn.items.map((i) => ({ ...i, unitPrice: Number(i.unitPrice), amount: Number(i.amount) })),
-    };
+    if (!note) throw new NotFoundException('Credit Note not found');
+    return serialize(note);
   }
 
   async create(businessId: string, dto: CreateCreditNoteDto) {
-    const creditNoteNumber = await this.generateNumber(businessId);
-    const items = dto.items.map((item) => ({
-      ...item,
-      unitPrice: BigInt(item.unitPrice),
-      amount: BigInt(item.unitPrice * item.qty),
-    }));
-
-    const subtotal = items.reduce((sum, it) => sum + it.amount, BigInt(0));
-
-    const cn = await this.prisma.creditNote.create({
-      data: {
-        businessId,
-        customerId: dto.customerId,
-        invoiceId: dto.invoiceId || null,
-        creditNoteNumber,
-        issueDate: new Date(dto.issueDate),
-        reason: dto.reason,
-        notes: dto.notes,
-        subtotal,
-        total: subtotal,
-        items: { create: items.map(({ unitPrice, amount, ...rest }) => ({ ...rest, unitPrice, amount })) },
-      },
-      include: { customer: true, items: true },
+    const items = dto.items.map(({ productId, description, unitPrice, qty }) => {
+      if (!Number.isSafeInteger(unitPrice) || unitPrice < 0 || !Number.isInteger(qty) || qty < 1 || qty > 2147483647) {
+        throw new BadRequestException('Credit items require a positive quantity and an integer price in minor units');
+      }
+      return { productId, description, qty, unitPrice: BigInt(unitPrice), amount: BigInt(unitPrice) * BigInt(qty) };
     });
+    const total = items.reduce((sum, item) => sum + item.amount, 0n);
+    if (total <= 0n || total > BigInt(Number.MAX_SAFE_INTEGER)) throw new BadRequestException('Invalid credit amount');
 
-    return {
-      ...cn,
-      subtotal: Number(cn.subtotal),
-      taxAmount: Number(cn.taxAmount),
-      total: Number(cn.total),
-      appliedAmount: Number(cn.appliedAmount),
-      items: cn.items.map((i) => ({ ...i, unitPrice: Number(i.unitPrice), amount: Number(i.amount) })),
-    };
+    return this.prisma.$transaction(async tx => {
+      const customer = await tx.customer.findFirst({
+        where: { id: dto.customerId, businessId, deletedAt: null }, select: { business: { select: { defaultCurrencyCode: true } } },
+      });
+      if (!customer) throw new BadRequestException('Customer not found');
+      const invoice = dto.invoiceId ? await tx.invoice.findFirst({
+        where: { id: dto.invoiceId, businessId, customerId: dto.customerId }, select: { currencyCode: true },
+      }) : null;
+      if (dto.invoiceId && !invoice) throw new BadRequestException('Invoice must belong to this customer');
+      const currencyCode = dto.currencyCode ?? invoice?.currencyCode ?? customer.business.defaultCurrencyCode;
+      if ((invoice && currencyCode !== invoice.currencyCode) || !await tx.currency.count({ where: { code: currencyCode } })) {
+        throw new BadRequestException('Invalid credit note currency');
+      }
+      const productIds = [...new Set(items.flatMap(item => item.productId ? [item.productId] : []))];
+      if (productIds.length && await tx.product.count({ where: { businessId, id: { in: productIds } } }) !== productIds.length) {
+        throw new BadRequestException('Product not found');
+      }
+      const issueDate = new Date(dto.issueDate);
+      const prefix = 'CN-' + issueDate.toISOString().slice(0, 7).replace('-', '') + '-';
+      const previous = await tx.creditNote.findMany({
+        where: { businessId, creditNoteNumber: { startsWith: prefix } }, select: { creditNoteNumber: true },
+      });
+      const last = previous.reduce((max, note) => Math.max(max, Number(note.creditNoteNumber.slice(prefix.length)) || 0), 0);
+      const note = await tx.creditNote.create({
+        data: {
+          businessId, customerId: dto.customerId, invoiceId: dto.invoiceId, currencyCode, issueDate,
+          creditNoteNumber: prefix + String(last + 1).padStart(4, '0'), reason: dto.reason, notes: dto.notes,
+          subtotal: total, total, items: { create: items },
+        },
+        include: { customer: true, items: true },
+      });
+      return serialize(note);
+    });
   }
 
   async update(businessId: string, id: string, dto: UpdateCreditNoteDto) {
-    const existing = await this.prisma.creditNote.findFirst({ where: { id, businessId } });
-    if (!existing) throw new NotFoundException('Credit Note not found');
-
-    const cn = await this.prisma.creditNote.update({
-      where: { id },
-      data: {
-        ...(dto.reason !== undefined && { reason: dto.reason }),
-        ...(dto.notes !== undefined && { notes: dto.notes }),
-        ...(dto.status && { status: dto.status as any }),
-      },
-      include: { customer: true, items: true },
+    return this.prisma.$transaction(async tx => {
+      const note = await tx.creditNote.findFirst({ where: { ...ownedNote(businessId), id } });
+      if (!note) throw new NotFoundException('Credit Note not found');
+      const changing = dto.status && dto.status !== note.status;
+      if (changing && (dto.status === 'applied' || note.status === 'cancelled' ||
+        (note.status === 'applied' && dto.status !== 'cancelled'))) {
+        throw new BadRequestException('Invalid credit note transition. Use the invoice application action to apply a credit.');
+      }
+      const updated = await tx.creditNote.update({
+        where: { id }, data: {
+          reason: dto.reason, notes: dto.notes, status: dto.status,
+          cancelledAt: changing && dto.status === 'cancelled' ? new Date() : undefined,
+        }, include: { customer: true, items: true },
+      });
+      if (changing && note.status === 'applied' && note.appliedAmount > 0n && note.invoiceId) {
+        const invoice = await tx.invoice.findFirst({
+          where: { id: note.invoiceId, businessId, customerId: note.customerId, currencyCode: note.currencyCode },
+          select: { ...invoiceBalanceSelect, status: true },
+        });
+        if (invoice) {
+          const before = getInvoiceBalance({ ...invoice, creditNotes: [...invoice.creditNotes, note] });
+          if (invoice.status === 'paid' && before.remaining > 0n) {
+            throw new BadRequestException('Rekonsiliasi tagihan lama ini sebelum membatalkan nota kredit.');
+          }
+          await tx.invoice.update({ where: { id: note.invoiceId }, data: { status: statusAfterSettlementChange(invoice) } });
+        }
+      }
+      return serialize(updated);
     });
-
-    return {
-      ...cn,
-      subtotal: Number(cn.subtotal),
-      taxAmount: Number(cn.taxAmount),
-      total: Number(cn.total),
-      appliedAmount: Number(cn.appliedAmount),
-      items: cn.items.map((i) => ({ ...i, unitPrice: Number(i.unitPrice), amount: Number(i.amount) })),
-    };
   }
 
   async remove(businessId: string, id: string) {
-    const existing = await this.prisma.creditNote.findFirst({ where: { id, businessId } });
-    if (!existing) throw new NotFoundException('Credit Note not found');
-    if (existing.status === 'applied') throw new BadRequestException('Cannot delete applied credit note');
-    await this.prisma.creditNote.delete({ where: { id } });
+    const result = await this.prisma.creditNote.deleteMany({
+      where: { ...ownedNote(businessId), id, status: { not: 'applied' }, appliedAt: null, appliedAmount: 0n },
+    });
+    if (!result.count) {
+      if (!await this.prisma.creditNote.count({ where: { ...ownedNote(businessId), id } })) throw new NotFoundException('Credit Note not found');
+      throw new BadRequestException('Cannot delete the history of an applied credit note');
+    }
     return { message: 'Credit Note deleted' };
   }
 
   async applyToInvoice(businessId: string, id: string, invoiceId: string) {
-    const cn = await this.prisma.creditNote.findFirst({ where: { id, businessId } });
-    if (!cn) throw new NotFoundException('Credit Note not found');
-    if (cn.status === 'applied') throw new BadRequestException('Already applied');
-
-    const invoice = await this.prisma.invoice.findFirst({ where: { id: invoiceId, businessId } });
-    if (!invoice) throw new NotFoundException('Invoice not found');
-
-    // Apply the credit note amount (adjust concept — for simplified UMKM use)
-    await this.prisma.creditNote.update({
-      where: { id },
-      data: { status: 'applied', invoiceId, appliedAmount: cn.total },
+    return this.prisma.$transaction(async tx => {
+      const note = await tx.creditNote.findFirst({ where: { ...ownedNote(businessId), id } });
+      if (!note) throw new NotFoundException('Credit Note not found');
+      const invoice = await tx.invoice.findFirst({
+        where: { id: invoiceId, businessId }, select: { ...invoiceBalanceSelect, status: true, invoiceNumber: true },
+      });
+      if (!invoice) throw new NotFoundException('Invoice not found');
+      if ((note.invoiceId && note.invoiceId !== invoiceId) || note.customerId !== invoice.customerId || note.currencyCode !== invoice.currencyCode) {
+        throw new BadRequestException('Credit note must match the invoice, customer and currency');
+      }
+      if (note.status === 'applied' && (!note.invoiceId || note.appliedAmount <= 0n)) {
+        throw new BadRequestException('Nota kredit lama tidak memiliki bukti penerapan pada tagihan ini.');
+      }
+      if (note.status !== 'applied') {
+        const { remaining } = getInvoiceBalance(invoice);
+        if (note.status === 'cancelled' || invoice.status === 'paid' || note.total <= 0n || note.total > remaining) {
+          throw new BadRequestException('Credit cannot be applied to the current outstanding balance');
+        }
+        await tx.creditNote.update({
+          where: { id }, data: { status: 'applied', invoiceId, appliedAmount: note.total, appliedAt: new Date() },
+        });
+        await tx.invoice.update({ where: { id: invoiceId }, data: { status: note.total === remaining ? 'paid' : 'partial' } });
+      }
+      return {
+        message: `Credit Note ${note.creditNoteNumber} applied to Invoice ${invoice.invoiceNumber}`,
+        creditNoteId: id, invoiceId, appliedAmount: Number(note.status === 'applied' ? note.appliedAmount : note.total),
+      };
     });
-
-    return {
-      message: `Credit Note ${cn.creditNoteNumber} applied to Invoice ${invoice.invoiceNumber}`,
-      creditNoteId: cn.id,
-      invoiceId: invoice.id,
-      appliedAmount: Number(cn.total),
-    };
   }
 }

@@ -1,3 +1,4 @@
+import { Roles } from '../roles/decorators/roles.decorator';
 import {
   Controller,
   Get,
@@ -28,6 +29,7 @@ export class ProductsController {
    * List products with pagination
    */
   @Get()
+  @Roles('admin', 'staff')
   async findAll(
     @CurrentUser() user: CurrentUserData,
     @Query('page') page?: number,
@@ -48,6 +50,7 @@ export class ProductsController {
    * Get stock summary + low stock alerts
    */
   @Get('stock-summary')
+  @Roles('admin', 'staff')
   async getStockSummary(@CurrentUser() user: CurrentUserData) {
     const data = await this.productsService.getStockSummary(user.businessId);
     return { data };
@@ -58,6 +61,7 @@ export class ProductsController {
    * Get a single product
    */
   @Get(':id')
+  @Roles('admin', 'staff')
   async findOne(
     @CurrentUser() user: CurrentUserData,
     @Param('id') id: string,
@@ -71,6 +75,7 @@ export class ProductsController {
    * Create a new product
    */
   @Post()
+  @Roles('admin')
   async create(
     @CurrentUser() user: CurrentUserData,
     @Body() dto: CreateProductDto,
@@ -92,6 +97,7 @@ export class ProductsController {
    * Update a product
    */
   @Patch(':id')
+  @Roles('admin')
   async update(
     @CurrentUser() user: CurrentUserData,
     @Param('id') id: string,

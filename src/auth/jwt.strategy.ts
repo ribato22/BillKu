@@ -1,8 +1,9 @@
-import { Injectable, UnauthorizedException } from '@nestjs/common';
+import { Injectable } from '@nestjs/common';
 import { PassportStrategy } from '@nestjs/passport';
 import { ExtractJwt, Strategy } from 'passport-jwt';
 import { PrismaService } from '../prisma/prisma.service';
-import { JwtPayload } from './auth.service';
+import { getJwtSecret, JwtPayload } from './session-token';
+import { validateBusinessSession } from './business-session';
 
 @Injectable()
 export class JwtStrategy extends PassportStrategy(Strategy) {
@@ -10,25 +11,12 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
     super({
       jwtFromRequest: ExtractJwt.fromAuthHeaderAsBearerToken(),
       ignoreExpiration: false,
-      secretOrKey:
-        process.env.JWT_SECRET || 'dev-secret-change-in-production',
+      secretOrKey: getJwtSecret(),
     });
   }
 
   async validate(payload: JwtPayload) {
-    const user = await this.prisma.user.findUnique({
-      where: { id: payload.sub },
-      include: { business: true },
-    });
-
-    if (!user || !user.business) {
-      throw new UnauthorizedException('User not found');
-    }
-
-    return {
-      userId: user.id,
-      email: user.email,
-      businessId: user.business.id,
-    };
+    const { userId, email, businessId, role, sessionVersion } = await validateBusinessSession(this.prisma, payload, 'access');
+    return { userId, email, businessId, role, sessionVersion };
   }
 }

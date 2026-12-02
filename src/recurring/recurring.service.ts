@@ -1,7 +1,19 @@
-import { Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
-import { RecurringFrequency } from '@prisma/client';
+import { Prisma, RecurringFrequency } from '@prisma/client';
 import { InvoicesService } from '../invoices/invoices.service';
+
+function ownedTemplate(businessId: string) {
+  return {
+    businessId,
+    customer: { businessId },
+    items: { every: { OR: [{ productId: null }, { product: { is: { businessId } } }] } },
+  } satisfies Prisma.RecurringInvoiceWhereInput;
+}
+
+function missingRecord(error: unknown) {
+  return error instanceof Prisma.PrismaClientKnownRequestError && ['P2018', 'P2025'].includes(error.code);
+}
 
 @Injectable()
 export class RecurringService {
@@ -15,7 +27,7 @@ export class RecurringService {
    */
   async list(businessId: string) {
     const results = await this.prisma.recurringInvoice.findMany({
-      where: { businessId },
+      where: ownedTemplate(businessId),
       include: {
         customer: { select: { id: true, name: true } },
         items: {
@@ -32,7 +44,7 @@ export class RecurringService {
    */
   async findOne(id: string, businessId: string) {
     const recurring = await this.prisma.recurringInvoice.findFirst({
-      where: { id, businessId },
+      where: { id, ...ownedTemplate(businessId) },
       include: {
         customer: { select: { id: true, name: true } },
         items: {
@@ -65,19 +77,23 @@ export class RecurringService {
       }[];
     },
   ) {
+    const currencyCode = data.currencyCode ?? (await this.prisma.business.findUniqueOrThrow({
+      where: { id: businessId }, select: { defaultCurrencyCode: true },
+    })).defaultCurrencyCode;
+    if (!await this.prisma.currency.findUnique({ where: { code: currencyCode } })) throw new BadRequestException('Unknown template currency');
     const result = await this.prisma.recurringInvoice.create({
       data: {
-        businessId,
-        customerId: data.customerId,
+        business: { connect: { id: businessId } },
+        customer: { connect: { id: data.customerId, businessId, deletedAt: null } },
         frequency: data.frequency,
         nextDueDate: new Date(data.nextDueDate),
         dueDayOffset: data.dueDayOffset ?? 30,
-        currencyCode: data.currencyCode ?? 'IDR',
+        currencyCode,
         taxEnabled: data.taxEnabled ?? false,
         taxRateBps: data.taxRateBps ?? 0,
         items: {
           create: data.items.map((item) => ({
-            productId: item.productId,
+            product: item.productId ? { connect: { id: item.productId, businessId } } : undefined,
             description: item.description,
             qty: item.qty ?? 1,
             unitPrice: BigInt(item.unitPrice),
@@ -88,6 +104,9 @@ export class RecurringService {
         customer: { select: { id: true, name: true } },
         items: true,
       },
+    }).catch(error => {
+      if (missingRecord(error)) throw new BadRequestException('Pelanggan atau produk tidak tersedia.');
+      throw error;
     });
     return this.serializeRecurring(result);
   }
@@ -115,14 +134,7 @@ export class RecurringService {
     if (data.taxEnabled !== undefined) updateData.taxEnabled = data.taxEnabled;
     if (data.taxRateBps !== undefined) updateData.taxRateBps = data.taxRateBps;
 
-    const result = await this.prisma.recurringInvoice.update({
-      where: { id, businessId },
-      data: updateData,
-      include: {
-        customer: { select: { id: true, name: true } },
-        items: true,
-      },
-    });
+    const result = await this.updateOwned(id, businessId, updateData);
     return this.serializeRecurring(result);
   }
 
@@ -130,10 +142,7 @@ export class RecurringService {
    * Delete (deactivate) a recurring invoice
    */
   async delete(id: string, businessId: string) {
-    return this.prisma.recurringInvoice.update({
-      where: { id, businessId },
-      data: { isActive: false },
-    });
+    return this.updateOwned(id, businessId, { isActive: false });
   }
 
   /**
@@ -171,15 +180,21 @@ export class RecurringService {
       recurring.frequency,
     );
 
-    await this.prisma.recurringInvoice.update({
-      where: { id },
-      data: {
-        lastGenerated: new Date(),
-        nextDueDate: nextDue,
-      },
-    });
+    await this.updateOwned(id, businessId, { lastGenerated: new Date(), nextDueDate: nextDue });
 
     return invoice;
+  }
+
+  private async updateOwned(id: string, businessId: string, data: Prisma.RecurringInvoiceUpdateInput) {
+    try {
+      return await this.prisma.recurringInvoice.update({
+        where: { id, ...ownedTemplate(businessId) }, data,
+        include: { customer: { select: { id: true, name: true } }, items: true },
+      });
+    } catch (error) {
+      if (missingRecord(error)) throw new NotFoundException('Recurring invoice tidak ditemukan');
+      throw error;
+    }
   }
 
   /**
@@ -194,7 +209,7 @@ export class RecurringService {
         isActive: true,
         nextDueDate: { lte: today },
       },
-      include: { business: { select: { id: true } } },
+      select: { id: true, businessId: true },
     });
 
     const results = [];

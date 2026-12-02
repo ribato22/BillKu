@@ -28,33 +28,14 @@ export class InvoiceNumberingController {
   async getInvoiceNumbering(@CurrentUser() user: CurrentUserData) {
     const rule = await this.invoiceNumberingService.getRule(user.businessId);
 
-    if (!rule) {
-      // Return default settings
-      const preview = this.invoiceNumberingService.previewNumber(
-        'INV-{YYYY}{MM}-{SEQ:4}',
-        'monthly',
-        new Date(),
-        1,
-      );
-
-      return {
-        data: {
-          pattern: 'INV-{YYYY}{MM}-{SEQ:4}',
-          resetPeriod: 'monthly',
-          nextNumberPreview: preview.value ?? null,
-        },
-      };
-    }
-
-    // Get preview for current rule
     const preview = await this.invoiceNumberingService.previewNextNumber(
       user.businessId,
     );
 
     return {
       data: {
-        pattern: rule.pattern,
-        resetPeriod: rule.resetPeriod,
+        pattern: rule?.pattern ?? 'INV-{YYYY}{MM}-{SEQ:4}',
+        resetPeriod: rule?.resetPeriod ?? 'monthly',
         nextNumberPreview: preview.ok ? preview.value : null,
       },
     };

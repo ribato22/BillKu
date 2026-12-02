@@ -10,6 +10,7 @@ import {
   Req,
   HttpCode,
   Headers,
+  Header,
 } from '@nestjs/common';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { PaymentGatewayService } from './payment-gateway.service';
@@ -98,15 +99,8 @@ export class WebhookController {
 
   @Post('midtrans')
   @HttpCode(200)
-  async midtransWebhook(
-    @Body() payload: unknown,
-    @Headers('x-midtrans-signature') signature?: string,
-  ) {
-    return this.paymentGatewayService.processWebhook(
-      PaymentGatewayProvider.MIDTRANS,
-      payload,
-      signature,
-    );
+  async midtransWebhook(@Body() payload: unknown) {
+    return this.paymentGatewayService.processWebhook(PaymentGatewayProvider.MIDTRANS, payload);
   }
 
   @Post('xendit')
@@ -142,6 +136,8 @@ export class PublicPaymentController {
   constructor(private readonly paymentGatewayService: PaymentGatewayService) {}
 
   @Get(':linkId')
+  @Header('Cache-Control', 'private, no-store')
+  @Header('X-Robots-Tag', 'noindex, nofollow')
   async getPaymentDetails(@Param('linkId') linkId: string) {
     return this.paymentGatewayService.getPaymentLinkById(linkId);
   }

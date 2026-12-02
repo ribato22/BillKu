@@ -1,0 +1,142 @@
+import { authService } from "../auth";
+import { getBusinessDb, withBusinessLock, type Customer, type Invoice, type Payment, type Product, type SyncQueue } from "./index";
+
+type Database = ReturnType<typeof getBusinessDb>;
+type Entity = Customer | Product | Invoice | Payment;
+type EntityKind = SyncQueue["entityType"];
+const tables = { product: "products", customer: "customers", invoice: "invoices", payment: "payments" } as const;
+
+interface ServerRow { id: string; createdAt: string }
+interface BusinessRow extends ServerRow { businessId: string; updatedAt: string }
+interface ServerProduct extends BusinessRow {
+  name: string; price: number; unit: string; trackStock: boolean; currentStock: number; lowStockAlert: number | null;
+}
+interface ServerCustomer extends BusinessRow { name: string; email?: string; phone?: string; address?: string }
+interface ServerInvoice extends BusinessRow {
+  invoiceNumber: string; publicId?: string; customerId: string; issueDate: string; dueDate: string;
+  totalCredited: number; currencyCode: string; currencyMinorUnit?: number;
+  status: Invoice["status"]; subtotal: number; taxAmount: number; total: number;
+}
+interface ServerPayment extends ServerRow {
+  gatewayLinkId?: string | null; currencyCode: string;
+  invoiceId: string; amount: number; date: string; method: Payment["paymentMethod"]; note?: string;
+}
+
+async function fetchRows<T extends ServerRow>(path: string, paginated = true): Promise<T[]> {
+  const rows: T[] = [];
+  const pageSize = 100;
+  for (let page = 1; ; page++) {
+    const endpoint = paginated ? `${path}?page=${page}&pageSize=${pageSize}` : path;
+    const response = await authService.fetchWithAuth(endpoint);
+    if (!response.ok) throw new Error(`Gagal memuat ${path} (HTTP ${response.status})`);
+    const { data, meta } = await response.json();
+    if (!Array.isArray(data) || (paginated && !Number.isFinite(meta?.total))) {
+      throw new Error("Respons daftar tidak valid.");
+    }
+    rows.push(...data);
+    if (!paginated || page * pageSize >= meta.total) return rows;
+  }
+}
+
+async function mergeContext(db: Database) {
+  const [mappings, queue] = await Promise.all([db.idMappings.toArray(), db.syncQueue.toArray()]);
+  const localIds = new Map(mappings.map(row => [`${row.entityType}:${row.backendId}`, row.localId]));
+  const pending = new Set(queue.map(row => `${row.entityType}:${row.entityId}`));
+  return {
+    localIds, pending,
+    localId: (kind: EntityKind, serverId: string) => localIds.get(`${kind}:${serverId}`) ?? serverId,
+  };
+}
+
+type MergeContext = Awaited<ReturnType<typeof mergeContext>>;
+
+// Call inside a transaction after all pages have arrived. A queued delete is
+// also a pending local change even though its entity no longer exists.
+async function mergeRows<S extends ServerRow, L extends Entity>(
+  db: Database, context: MergeContext, kind: EntityKind, rows: S[],
+  convert: (row: S, local?: L) => L,
+) {
+  const table = db.table<L, string>(tables[kind]);
+  const before = await table.toArray();
+  const previous = new Map(before.map(row => [row.id!, row]));
+  const incoming = new Set<string>();
+  const updates: L[] = [];
+  const mappings = [];
+  for (const row of rows) {
+    if (typeof row.id !== "string" || ("businessId" in row && row.businessId !== db.businessId)) {
+      throw new Error("Data tidak cocok dengan usaha aktif.");
+    }
+    const id = context.localId(kind, row.id);
+    incoming.add(id);
+    const local = previous.get(id);
+    if (context.pending.has(`${kind}:${id}`) || (local && local.syncStatus !== "synced")) continue;
+    updates.push({ ...local, ...convert(row, local), id });
+    if (!context.localIds.has(`${kind}:${row.id}`)) {
+      mappings.push({ entityType: kind, localId: id, backendId: row.id, createdAt: new Date() });
+    }
+  }
+  const removed = before.filter(row => row.syncStatus === "synced" && !incoming.has(row.id!) &&
+    !context.pending.has(`${kind}:${row.id}`)).map(row => row.id!);
+  await table.bulkPut(updates);
+  await table.bulkDelete(removed);
+  await db.idMappings.bulkAdd(mappings);
+}
+
+async function refreshCache(load: (db: Database) => Promise<void>) {
+  const db = getBusinessDb();
+  if (!navigator.onLine) return;
+  try {
+    await withBusinessLock(db.cacheScope, async () => {
+      if (authService.getCacheScope() === db.cacheScope) await load(db);
+    });
+  } catch (error) {
+    if (authService.getCacheScope() !== db.cacheScope) throw error;
+    // Keep the last complete snapshot on a failed or interrupted refresh.
+    console.warn("Gagal memperbarui data offline usaha:", error);
+  }
+}
+
+export function refreshProducts() {
+  return refreshCache(async db => {
+    const products = await fetchRows<ServerProduct>("/products");
+    await db.transaction("rw", db.products, db.idMappings, db.syncQueue, async () => {
+      const context = await mergeContext(db);
+      await mergeRows<ServerProduct, Product>(db, context, "product", products, (row, local) => ({
+        name: row.name, price: row.price, unit: row.unit, isActive: local?.isActive ?? true,
+        trackStock: row.trackStock, currentStock: row.currentStock, lowStockAlert: row.lowStockAlert,
+        createdAt: new Date(row.createdAt), updatedAt: new Date(row.updatedAt), syncStatus: "synced",
+      }));
+    });
+  });
+}
+
+export function getServerCustomers() {
+  return fetchRows<ServerCustomer>("/customers");
+}
+
+export function refreshReminderLedger() {
+  return refreshCache(async db => {
+    const [customers, invoices, payments] = await Promise.all([
+      getServerCustomers(), fetchRows<ServerInvoice>("/invoices"), fetchRows<ServerPayment>("/payments", false),
+    ]);
+    await db.transaction("rw", [db.customers, db.invoices, db.payments, db.idMappings, db.syncQueue], async () => {
+      const context = await mergeContext(db);
+      await mergeRows<ServerCustomer, Customer>(db, context, "customer", customers, row => ({
+        name: row.name, email: row.email, phone: row.phone, address: row.address,
+        createdAt: new Date(row.createdAt), updatedAt: new Date(row.updatedAt), syncStatus: "synced",
+      }));
+      await mergeRows<ServerInvoice, Invoice>(db, context, "invoice", invoices, (row, local) => ({
+        invoiceNumber: row.invoiceNumber, publicId: row.publicId, customerId: context.localId("customer", row.customerId),
+        issueDate: new Date(row.issueDate), dueDate: new Date(row.dueDate), status: row.status,
+        totalCredited: row.totalCredited, currencyCode: row.currencyCode, currencyMinorUnit: row.currencyMinorUnit,
+        subtotal: row.subtotal, tax: row.taxAmount, total: row.total, items: local?.items ?? [],
+        createdAt: new Date(row.createdAt), updatedAt: new Date(row.updatedAt), syncStatus: "synced",
+      }));
+      await mergeRows<ServerPayment, Payment>(db, context, "payment", payments, row => ({
+        invoiceId: context.localId("invoice", row.invoiceId), amount: row.amount, currencyCode: row.currencyCode, gatewayLinkId: row.gatewayLinkId,
+        paymentDate: new Date(row.date), paymentMethod: row.method, notes: row.note,
+        createdAt: new Date(row.createdAt), syncStatus: "synced",
+      }));
+    });
+  });
+}

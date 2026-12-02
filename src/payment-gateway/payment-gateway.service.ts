@@ -1,14 +1,29 @@
-import { Injectable, Logger, NotFoundException, BadRequestException } from '@nestjs/common';
+import {
+  Injectable,
+  NotFoundException,
+  BadRequestException,
+  ConflictException,
+  UnauthorizedException,
+  ServiceUnavailableException,
+} from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
-import { PaymentGatewayProvider, PaymentLinkStatus, InvoiceStatus } from '@prisma/client';
-import { PaymentAdapterFactory } from './adapters';
+import {
+  PaymentGatewayConfig,
+  PaymentGatewayProvider,
+  PaymentLink,
+  PaymentLinkStatus,
+  PaymentMethod,
+  InvoiceStatus,
+} from '@prisma/client';
+import { PaymentAdapterFactory, PaymentStatus } from './adapters';
 import { CreateGatewayConfigDto, UpdateGatewayConfigDto, CreatePaymentLinkDto } from './dto';
-import { v4 as uuidv4 } from 'uuid';
+import { randomUUID } from 'node:crypto';
+import { getInvoiceBalance, invoiceBalanceRelations } from '../invoices/invoice-balance';
+import { receiptPartiesSelect, receiptSnapshot } from '../payments/payment-receipt';
+import { checkoutReturnUrl } from '../invoices/public-invoice-url';
 
 @Injectable()
 export class PaymentGatewayService {
-  private readonly logger = new Logger(PaymentGatewayService.name);
-
   constructor(
     private readonly prisma: PrismaService,
     private readonly adapterFactory: PaymentAdapterFactory,
@@ -20,6 +35,7 @@ export class PaymentGatewayService {
     return this.prisma.paymentGatewayConfig.findMany({
       where: { businessId },
       orderBy: { createdAt: 'desc' },
+      omit: { serverKey: true, signatureSecretKey: true },
     });
   }
 
@@ -28,12 +44,16 @@ export class PaymentGatewayService {
     if (!this.adapterFactory.hasAdapter(dto.provider)) {
       throw new BadRequestException(`Provider ${dto.provider} is not yet supported`);
     }
+    const serverKey = dto.serverKey?.trim();
+    if (!serverKey) throw new BadRequestException('Server Key wajib diisi.');
 
     return this.prisma.paymentGatewayConfig.create({
+      omit: { serverKey: true, signatureSecretKey: true },
       data: {
         businessId,
         provider: dto.provider,
-        serverKey: dto.serverKey,
+        serverKey,
+        signatureSecretKey: dto.signatureSecretKey?.trim() || undefined,
         clientKey: dto.clientKey,
         merchantId: dto.merchantId,
         isActive: dto.isActive ?? true,
@@ -53,7 +73,12 @@ export class PaymentGatewayService {
 
     return this.prisma.paymentGatewayConfig.update({
       where: { id: configId },
-      data: dto,
+      data: {
+        ...dto,
+        serverKey: dto.serverKey?.trim() || undefined,
+        signatureSecretKey: dto.signatureSecretKey?.trim() || undefined,
+      },
+      omit: { serverKey: true, signatureSecretKey: true },
     });
   }
 
@@ -68,63 +93,66 @@ export class PaymentGatewayService {
 
     return this.prisma.paymentGatewayConfig.delete({
       where: { id: configId },
+      omit: { serverKey: true, signatureSecretKey: true },
     });
   }
 
   // ============== Payment Link Management ==============
 
-  async createPaymentLink(
-    businessId: string,
-    invoiceId: string,
-    dto: CreatePaymentLinkDto,
-  ) {
+  async createPaymentLink(businessId: string, invoiceId: string, dto: CreatePaymentLinkDto) {
     // Get invoice with customer details
     const invoice = await this.prisma.invoice.findFirst({
       where: { id: invoiceId, businessId },
-      include: { customer: true },
+      include: { customer: true, ...invoiceBalanceRelations },
     });
 
     if (!invoice) {
       throw new NotFoundException('Invoice not found');
     }
 
-    if (invoice.status === InvoiceStatus.paid) {
+    const { remaining } = getInvoiceBalance(invoice);
+    if (invoice.status === InvoiceStatus.paid || remaining === 0n) {
       throw new BadRequestException('Invoice is already paid');
     }
-
-    // Get active gateway config
     const config = await this.getActiveConfig(businessId, dto.provider);
-
-    // Check for existing active payment link
-    const existingLink = await this.prisma.paymentLink.findFirst({
-      where: {
-        invoiceId,
-        status: PaymentLinkStatus.ACTIVE,
-        expiresAt: { gt: new Date() },
-      },
-    });
-
-    if (existingLink) {
-      return existingLink;
+    if (
+      invoice.currencyCode !== 'IDR' ||
+      invoice.currencyMinorUnit !== 0 ||
+      !Number.isSafeInteger(Number(remaining))
+    ) {
+      throw new BadRequestException('Midtrans membutuhkan nominal Rupiah utuh yang dapat diproses.');
     }
-
-    // Generate unique external ID
-    const externalId = `INV-${invoice.invoiceNumber}-${uuidv4().substring(0, 8)}`;
-
-    // Get adapter and create payment link
+    const activeLinks = await this.prisma.paymentLink.findMany({
+      where: { invoiceId, status: 'ACTIVE', paidAt: null },
+      include: { config: true },
+      orderBy: { createdAt: 'desc' },
+    });
+    const current = activeLinks.find(
+      (link) => link.configId === config.id && link.amount === remaining && link.expiresAt > new Date(),
+    );
+    for (const link of activeLinks) {
+      if (link.id !== current?.id) await this.cancelActiveLink(link);
+    }
+    if (current) {
+      const latest = await this.getPaymentLink(businessId, invoiceId);
+      if (latest?.id === current.id) return latest;
+      throw new ConflictException('Tagihan atau tautan pembayaran sudah berubah. Muat ulang faktur.');
+    }
+    const externalId = `INV-${randomUUID()}`;
+    const linkId = randomUUID();
     const adapter = this.adapterFactory.getAdapter(config.provider);
-    
+
     const result = await adapter.createPaymentLink(
       {
         invoiceId: invoice.id,
         externalId,
-        amount: Number(invoice.total),
+        amount: Number(remaining),
         customerName: invoice.customer.name,
         customerEmail: invoice.customer.email || undefined,
         customerPhone: invoice.customer.phone || undefined,
         description: `Pembayaran ${invoice.invoiceNumber}`,
         expiryDuration: dto.expiryMinutes || 1440,
-        redirectUrl: dto.redirectUrl,
+        redirectUrl: dto.redirectUrl ?? checkoutReturnUrl(linkId),
       },
       {
         serverKey: config.serverKey,
@@ -134,40 +162,70 @@ export class PaymentGatewayService {
       },
     );
 
-    // Save payment link to database
-    const paymentLink = await this.prisma.paymentLink.create({
-      data: {
-        invoiceId: invoice.id,
-        configId: config.id,
-        externalId: result.externalId,
-        paymentUrl: result.paymentUrl,
-        amount: BigInt(invoice.total),
-        status: PaymentLinkStatus.ACTIVE,
-        expiresAt: result.expiresAt,
-        webhookData: JSON.stringify(result.rawResponse),
-      },
-    });
-
-    return paymentLink;
+    try {
+      return await this.prisma.$transaction(async (tx) => {
+        // Writing first serializes competing checkout creations on SQLite.
+        const link = await tx.paymentLink.create({
+          data: {
+            id: linkId,
+            invoiceId,
+            configId: config.id,
+            externalId: result.externalId,
+            paymentUrl: result.paymentUrl,
+            amount: remaining,
+            expiresAt: result.expiresAt,
+            webhookData: JSON.stringify(result.rawResponse),
+          },
+        });
+        const latest = await tx.invoice.findUniqueOrThrow({
+          where: { id: invoiceId },
+          include: invoiceBalanceRelations,
+        });
+        const other = await tx.paymentLink.findFirst({
+          where: { invoiceId, status: 'ACTIVE', paidAt: null, id: { not: link.id } },
+        });
+        if (
+          other ||
+          latest.status === 'paid' ||
+          latest.currencyCode !== invoice.currencyCode ||
+          getInvoiceBalance(latest).remaining !== remaining
+        ) {
+          throw new ConflictException('Tagihan atau tautan pembayaran sudah berubah. Muat ulang faktur.');
+        }
+        return link;
+      });
+    } catch (error) {
+      // The failed transaction never published this checkout URL to a customer.
+      await adapter.cancelPaymentLink(result.paymentUrl, config);
+      throw error;
+    }
   }
 
   async getPaymentLink(businessId: string, invoiceId: string) {
     const invoice = await this.prisma.invoice.findFirst({
       where: { id: invoiceId, businessId },
+      include: {
+        ...invoiceBalanceRelations,
+        paymentLinks: {
+          where: {
+            status: 'ACTIVE',
+            paidAt: null,
+            expiresAt: { gt: new Date() },
+            config: { isActive: true },
+          },
+          include: { config: { select: { provider: true, isSandbox: true } } },
+          orderBy: { createdAt: 'desc' },
+        },
+      },
     });
 
     if (!invoice) {
       throw new NotFoundException('Invoice not found');
     }
 
-    return this.prisma.paymentLink.findFirst({
-      where: {
-        invoiceId,
-        status: PaymentLinkStatus.ACTIVE,
-        expiresAt: { gt: new Date() },
-      },
-      include: { config: true },
-    });
+    const { remaining } = getInvoiceBalance(invoice);
+    if (remaining === 0n || invoice.status === 'paid' || invoice.currencyCode !== 'IDR') return null;
+    return invoice.paymentLinks.find((link) => link.amount === remaining) ?? null;
   }
 
   // Public method for customer payment page
@@ -175,42 +233,68 @@ export class PaymentGatewayService {
     const link = await this.prisma.paymentLink.findFirst({
       where: { id: linkId },
       include: {
+        receipt: { select: { receiptPublicId: true, invoiceId: true, amount: true, currencyCode: true } },
         invoice: {
           include: {
-            customer: true,
-            business: true,
-            items: true,
+            customer: { select: { name: true, businessId: true } },
+            business: { select: { name: true, address: true } },
+            items: { select: { description: true, qty: true, unitPrice: true, total: true } },
+            ...invoiceBalanceRelations,
           },
         },
         config: {
           select: {
             provider: true,
             isSandbox: true,
+            isActive: true,
+            businessId: true,
           },
         },
       },
     });
 
-    if (!link) {
+    if (!link || link.invoice.customer.businessId !== link.invoice.businessId || link.config.businessId !== link.invoice.businessId) {
       throw new NotFoundException('Payment link not found');
     }
 
-    // Return sanitized data (no sensitive info)
+    const balance = getInvoiceBalance(link.invoice);
+    let status = link.paidAt ? PaymentLinkStatus.PAID : link.status;
+    if (status === 'ACTIVE') {
+      if (link.expiresAt <= new Date()) status = 'EXPIRED';
+      else if (
+        !link.config.isActive ||
+        link.invoice.status === 'paid' ||
+        link.invoice.currencyCode !== 'IDR' ||
+        balance.remaining !== link.amount
+      )
+        status = 'CANCELLED';
+    }
+    const issuedPaidLink = status === 'PAID' && link.invoice.status !== 'draft';
+    const receipt = link.receipt;
+    const receiptPublicId = issuedPaidLink && link.paidAt && receipt &&
+      receipt.invoiceId === link.invoiceId && receipt.currencyCode === link.invoice.currencyCode &&
+      receipt.amount === link.amount && receipt.amount > 0n ? receipt.receiptPublicId : null;
     return {
-      id: link.id,
-      paymentUrl: link.paymentUrl,
+      id: link.id, receiptPublicId,
+      paymentUrl: status === 'ACTIVE' ? link.paymentUrl : null,
       amount: link.amount.toString(),
-      status: link.status,
+      status,
       expiresAt: link.expiresAt,
       paidAt: link.paidAt,
       provider: link.config.provider,
       isSandbox: link.config.isSandbox,
       invoice: {
+        publicId: issuedPaidLink ? link.invoice.publicId : null,
         invoiceNumber: link.invoice.invoiceNumber,
         issueDate: link.invoice.issueDate,
         dueDate: link.invoice.dueDate,
         subtotal: link.invoice.subtotal.toString(),
         total: link.invoice.total.toString(),
+        status: link.invoice.status,
+        totalPaid: balance.totalPaid.toString(),
+        totalCredited: balance.totalCredited.toString(),
+        remaining: balance.remaining.toString(),
+        currencyMinorUnit: link.invoice.currencyMinorUnit,
         currencyCode: link.invoice.currencyCode,
         items: link.invoice.items.map((item) => ({
           description: item.description,
@@ -232,16 +316,42 @@ export class PaymentGatewayService {
   async cancelPaymentLink(businessId: string, linkId: string) {
     const link = await this.prisma.paymentLink.findFirst({
       where: { id: linkId },
-      include: { invoice: true },
+      include: { invoice: true, config: true },
     });
 
     if (!link || link.invoice.businessId !== businessId) {
       throw new NotFoundException('Payment link not found');
     }
 
-    return this.prisma.paymentLink.update({
-      where: { id: linkId },
-      data: { status: PaymentLinkStatus.CANCELLED },
+    if (link.status === 'PAID' || link.paidAt) throw new ConflictException('Tautan sudah dibayar.');
+    if (link.status === 'ACTIVE') await this.cancelActiveLink(link);
+    return this.prisma.paymentLink.findUniqueOrThrow({ where: { id: linkId } });
+  }
+
+  private async cancelActiveLink(link: PaymentLink & { config: PaymentGatewayConfig }) {
+    const adapter = this.adapterFactory.getAdapter(link.config.provider);
+    const outcome = await adapter.cancelPaymentLink(link.paymentUrl, link.config);
+    let status: PaymentLinkStatus = 'CANCELLED';
+    if (outcome !== 'cancelled') {
+      if (!link.externalId) throw new ConflictException('Nomor transaksi Midtrans tidak tersedia.');
+      const verified = await adapter.getPaymentStatus(link.externalId, link.config);
+      if (verified) {
+        const result = await this.applyVerifiedStatus(link, verified);
+        if (result.status === 'PAID')
+          throw new ConflictException('Pembayaran sudah diterima. Muat ulang faktur.');
+        if (result.status !== 'ACTIVE') return;
+      }
+      const inactiveAttempt = !verified || verified.status === 'failed';
+      if (outcome !== 'not_found' || !inactiveAttempt || link.expiresAt > new Date()) {
+        throw new ConflictException(
+          'Transaksi Midtrans belum ditutup. Tunggu konfirmasi sebelum mengganti tautan.',
+        );
+      }
+      status = 'EXPIRED';
+    }
+    await this.prisma.paymentLink.updateMany({
+      where: { id: link.id, status: 'ACTIVE', paidAt: null },
+      data: { status },
     });
   }
 
@@ -250,78 +360,101 @@ export class PaymentGatewayService {
   async processWebhook(provider: PaymentGatewayProvider, payload: unknown, signature?: string) {
     const adapter = this.adapterFactory.getAdapter(provider);
 
-    // Find config by external ID to get credentials
     const parsed = adapter.parseWebhookPayload(payload);
-    if (!parsed.externalId) {
-      this.logger.warn('Webhook missing external ID');
-      return { success: false, message: 'Missing external ID' };
+    if (!parsed.isValid || !parsed.externalId || !parsed.paidAmount) {
+      throw new BadRequestException('Notifikasi pembayaran tidak lengkap.');
     }
-
-    const paymentLink = await this.prisma.paymentLink.findFirst({
-      where: { externalId: parsed.externalId },
-      include: { config: true, invoice: true },
+    const links = await this.prisma.paymentLink.findMany({
+      where: { externalId: parsed.externalId, config: { provider } },
+      include: { config: true },
+      take: 2,
     });
-
-    if (!paymentLink) {
-      this.logger.warn(`Payment link not found for external ID: ${parsed.externalId}`);
-      return { success: false, message: 'Payment link not found' };
+    if (links.length !== 1) throw new NotFoundException('Tautan pembayaran tidak ditemukan atau tidak unik.');
+    const [link] = links;
+    if (!adapter.validateWebhook(payload, signature, link.config)) {
+      throw new UnauthorizedException('Tanda tangan notifikasi tidak valid.');
     }
+    if (BigInt(parsed.paidAmount) !== link.amount)
+      throw new BadRequestException('Nominal notifikasi tidak cocok.');
+    // Midtrans signs the order, response code and amount. Read the actual payment state from its authenticated API.
+    const verified = await adapter.getPaymentStatus(parsed.externalId, link.config);
+    if (!verified) throw new ServiceUnavailableException('Status transaksi Midtrans belum tersedia.');
+    return this.applyVerifiedStatus(link, verified);
+  }
 
-    // Validate signature
-    if (signature && !adapter.validateWebhook(payload, signature, { serverKey: paymentLink.config.serverKey })) {
-      this.logger.warn('Invalid webhook signature');
-      return { success: false, message: 'Invalid signature' };
+  private async applyVerifiedStatus(
+    link: PaymentLink & { config: PaymentGatewayConfig },
+    verified: PaymentStatus,
+  ) {
+    if (
+      verified.externalId !== link.externalId ||
+      verified.currency !== 'IDR' ||
+      !verified.paidAmount ||
+      BigInt(verified.paidAmount) !== link.amount
+    ) {
+      throw new BadRequestException('Detail transaksi Midtrans tidak cocok.');
     }
-
-    // Update payment link status
-    const newStatus = this.mapWebhookStatus(parsed.status);
-    
-    await this.prisma.$transaction(async (tx) => {
-      // Update payment link
-      await tx.paymentLink.update({
-        where: { id: paymentLink.id },
-        data: {
-          status: newStatus,
-          paidAt: parsed.paidAt,
-          webhookData: JSON.stringify(parsed.rawData),
-        },
-      });
-
-      // If paid, record payment and update invoice
-      if (parsed.status === 'paid' && parsed.paidAmount) {
-        await tx.payment.create({
-          data: {
-            invoiceId: paymentLink.invoiceId,
-            amount: BigInt(parsed.paidAmount),
-            currencyCode: paymentLink.invoice.currencyCode,
-            date: parsed.paidAt || new Date(),
-            method: 'ewallet',
-            note: `Paid via ${provider} - ${parsed.paymentMethod || 'unknown'}`,
-          },
+    const status = this.mapWebhookStatus(verified.status);
+    const receipt = JSON.stringify(verified);
+    return this.prisma.$transaction(async (tx) => {
+      if (status === 'PAID') {
+        const paidAt = verified.paidAt ?? new Date();
+        // Claim and receipt commit together. This also recognizes PAID links created before this change.
+        const claimed = await tx.paymentLink.updateMany({
+          where: { id: link.id, status: { not: 'PAID' }, paidAt: null },
+          data: { status, paidAt, webhookData: receipt },
         });
-
-        // Update invoice status
-        const totalPaid = await tx.payment.aggregate({
-          where: { invoiceId: paymentLink.invoiceId },
-          _sum: { amount: true },
-        });
-
-        const paidAmount = totalPaid._sum.amount || BigInt(0);
-        const invoiceStatus = paidAmount >= paymentLink.invoice.total
-          ? InvoiceStatus.paid
-          : InvoiceStatus.partial;
-
-        await tx.invoice.update({
-          where: { id: paymentLink.invoiceId },
-          data: { status: invoiceStatus },
+        if (claimed.count > 0) {
+          const invoice = await tx.invoice.findUniqueOrThrow({
+            where: { id: link.invoiceId },
+            include: { ...invoiceBalanceRelations, ...receiptPartiesSelect },
+          });
+          if (invoice.currencyCode !== 'IDR' || invoice.currencyMinorUnit !== 0) {
+            throw new ConflictException('Mata uang transaksi Midtrans dan faktur berbeda.');
+          }
+          const { remaining } = getInvoiceBalance(invoice);
+          await tx.payment.create({
+            data: {
+              ...receiptSnapshot(invoice, remaining, link.amount),
+              invoiceId: invoice.id,
+              gatewayLinkId: link.id,
+              amount: link.amount,
+              currencyCode: 'IDR',
+              date: paidAt,
+              method: this.receiptMethod(verified.paymentMethod),
+              note: `Paid via ${link.config.provider} - ${verified.paymentMethod || 'unknown'} (${verified.externalId})`,
+            },
+          });
+          await tx.invoice.update({
+            where: { id: invoice.id },
+            data: {
+              status: link.amount >= remaining ? 'paid' : 'partial',
+            },
+          });
+        }
+      } else if (status === 'EXPIRED' || status === 'CANCELLED') {
+        await tx.paymentLink.updateMany({
+          where: { id: link.id, status: 'ACTIVE', paidAt: null },
+          data: { status, webhookData: receipt },
         });
       }
+      const stored = await tx.paymentLink.findUniqueOrThrow({
+        where: { id: link.id },
+        select: { status: true, paidAt: true },
+      });
+      return { success: true, status: stored.paidAt ? PaymentLinkStatus.PAID : stored.status };
     });
-
-    return { success: true, status: newStatus };
   }
 
   // ============== Helper Methods ==============
+
+  private receiptMethod(type?: string): PaymentMethod {
+    if (type === 'qris') return 'qris';
+    if (type === 'bank_transfer' || type === 'echannel' || type === 'permata' || type?.endsWith('_va'))
+      return 'transfer';
+    if (type === 'gopay' || type === 'shopeepay' || type === 'dana') return 'ewallet';
+    return 'other';
+  }
 
   private async getActiveConfig(businessId: string, provider?: PaymentGatewayProvider) {
     const where: Record<string, unknown> = { businessId, isActive: true };
@@ -335,7 +468,9 @@ export class PaymentGatewayService {
     });
 
     if (!config) {
-      throw new BadRequestException('No active payment gateway configured. Please configure a payment gateway first.');
+      throw new BadRequestException(
+        'No active payment gateway configured. Please configure a payment gateway first.',
+      );
     }
 
     return config;

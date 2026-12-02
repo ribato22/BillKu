@@ -1,10 +1,12 @@
 import { Injectable, NotFoundException, BadRequestException } from '@nestjs/common';
+import { InvoiceNumberingService } from '../invoice-numbering/invoice-numbering.service';
+import { nanoid } from 'nanoid';
 import { PrismaService } from '../prisma/prisma.service';
 import { CreateSalesOrderDto, UpdateSalesOrderDto } from './dto';
 
 @Injectable()
 export class SalesOrdersService {
-  constructor(private prisma: PrismaService) {}
+  constructor(private prisma: PrismaService, private numbering: InvoiceNumberingService) {}
 
   private async generateNumber(businessId: string): Promise<string> {
     const now = new Date();
@@ -76,6 +78,10 @@ export class SalesOrdersService {
     const subtotal = items.reduce((sum, it) => sum + it.amount, BigInt(0));
     const total = subtotal; // Can add tax calculation later
 
+    const currencyCode = dto.currencyCode ?? (await this.prisma.business.findUniqueOrThrow({
+      where: { id: businessId }, select: { defaultCurrencyCode: true },
+    })).defaultCurrencyCode;
+    if (!await this.prisma.currency.findUnique({ where: { code: currencyCode } })) throw new BadRequestException('Unknown order currency');
     const so = await this.prisma.salesOrder.create({
       data: {
         businessId,
@@ -84,7 +90,7 @@ export class SalesOrdersService {
         orderDate: new Date(dto.orderDate),
         expectedDate: dto.expectedDate ? new Date(dto.expectedDate) : null,
         notes: dto.notes,
-        currencyCode: dto.currencyCode || 'IDR',
+        currencyCode,
         subtotal,
         total,
         items: { create: items },
@@ -149,58 +155,54 @@ export class SalesOrdersService {
   }
 
   async convertToInvoice(businessId: string, id: string) {
-    const so = await this.prisma.salesOrder.findFirst({
-      where: { id, businessId },
-      include: { items: true },
-    });
-    if (!so) throw new NotFoundException('Sales Order not found');
-    if (so.convertedInvoiceId) throw new BadRequestException('Already converted to invoice');
+    return this.prisma.$transaction(async tx => {
+      const so = await tx.salesOrder.findFirst({
+        where: { id, businessId, customer: { businessId }, items: { every: { OR: [{ productId: null }, { product: { businessId } }] } } },
+        include: { items: true },
+      });
+      if (!so) throw new NotFoundException('Sales Order not found');
+      if (so.convertedInvoiceId) throw new BadRequestException('Already converted to invoice');
 
-    // Generate invoice number
-    const now = new Date();
-    const prefix = `INV-${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, '0')}`;
-    const count = await this.prisma.invoice.count({
-      where: { businessId, invoiceNumber: { startsWith: prefix } },
-    });
-    const invoiceNumber = `${prefix}-${String(count + 1).padStart(4, '0')}`;
-    const publicId = `pub_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-
-    const invoice = await this.prisma.invoice.create({
-      data: {
-        businessId,
-        customerId: so.customerId,
-        invoiceNumber,
-        publicId,
-        status: 'draft',
-        issueDate: new Date(),
-        dueDate: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000), // +30 days
-        currencyCode: so.currencyCode,
-        currencyMinorUnit: 0,
-        subtotal: so.subtotal,
-        taxAmount: so.taxAmount,
-        total: so.total,
-        items: {
-          create: so.items.map((item) => ({
-            productId: item.productId,
-            description: item.description,
-            qty: item.qty,
-            unitPrice: item.unitPrice,
-            total: item.amount,
-          })),
+      const now = new Date();
+      const invoiceNumber = await this.numbering.allocate(tx, businessId, now);
+      const currency = await tx.currency.findUniqueOrThrow({ where: { code: so.currencyCode } });
+      const invoice = await tx.invoice.create({
+        data: {
+          businessId,
+          customerId: so.customerId,
+          invoiceNumber,
+          publicId: nanoid(12),
+          status: 'draft',
+          issueDate: now,
+          dueDate: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000), // +30 days
+          currencyCode: so.currencyCode,
+          currencyMinorUnit: currency.minorUnit,
+          subtotal: so.subtotal,
+          taxAmount: so.taxAmount,
+          total: so.total,
+          items: {
+            create: so.items.map((item) => ({
+              productId: item.productId,
+              description: item.description,
+              qty: item.qty,
+              unitPrice: item.unitPrice,
+              total: item.amount,
+            })),
+          },
         },
-      },
-      include: { items: true, customer: true },
-    });
+        include: { items: true, customer: true },
+      });
 
-    await this.prisma.salesOrder.update({
-      where: { id },
-      data: { status: 'fulfilled', convertedInvoiceId: invoice.id },
-    });
+      await tx.salesOrder.update({
+        where: { id, businessId, convertedInvoiceId: null },
+        data: { status: 'fulfilled', convertedInvoiceId: invoice.id },
+      });
 
-    return {
-      message: `Sales Order ${so.orderNumber} converted to Invoice ${invoiceNumber}`,
-      invoiceId: invoice.id,
-      invoiceNumber,
-    };
+      return {
+        message: `Sales Order ${so.orderNumber} converted to Invoice ${invoiceNumber}`,
+        invoiceId: invoice.id,
+        invoiceNumber,
+      };
+    });
   }
 }
