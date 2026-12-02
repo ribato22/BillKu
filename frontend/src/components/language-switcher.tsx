@@ -1,7 +1,8 @@
 "use client";
 
 import { useRouter } from "next/navigation";
-import { useTransition, useState } from "react";
+import { useTransition } from "react";
+import { useLocale, useTranslations } from "next-intl";
 import { Button } from "@/components/ui/button";
 import {
   DropdownMenu,
@@ -9,14 +10,8 @@ import {
   DropdownMenuItem,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
-import { Globe } from "lucide-react";
-import { locales, localeNames, localeFlags, type Locale } from "@/i18n/config";
-
-function getLocaleFromCookie(): Locale {
-  if (typeof document === "undefined") return "id";
-  const match = document.cookie.match(/NEXT_LOCALE=([^;]+)/);
-  return (match?.[1] as Locale) || "id";
-}
+import { Check, Globe } from "lucide-react";
+import { locales, localeNames, type Locale } from "@/i18n/config";
 
 // Extracted to a module-level function to avoid React compiler issues
 function setLocaleCookie(locale: string) {
@@ -27,11 +22,11 @@ function setLocaleCookie(locale: string) {
 export function LanguageSwitcher() {
   const router = useRouter();
   const [isPending, startTransition] = useTransition();
-  const [currentLocale, setCurrentLocale] = useState<Locale>(getLocaleFromCookie);
+  const currentLocale = useLocale() as Locale;
+  const t = useTranslations("common");
 
   const handleSwitch = (locale: Locale) => {
     setLocaleCookie(locale);
-    setCurrentLocale(locale);
     startTransition(() => {
       router.refresh();
     });
@@ -43,16 +38,12 @@ export function LanguageSwitcher() {
         <Button
           variant="ghost"
           size="sm"
-          className="gap-2 text-sm"
+          className="min-h-10 gap-1.5 text-sm"
+          aria-label={t("changeLanguage", { language: localeNames[currentLocale] })}
           disabled={isPending}
         >
-          <Globe className="h-4 w-4" />
-          <span className="hidden sm:inline">
-            {localeFlags[currentLocale]} {currentLocale.toUpperCase()}
-          </span>
-          <span className="sm:hidden">
-            {localeFlags[currentLocale]}
-          </span>
+          <Globe aria-hidden className="h-4 w-4" />
+          <span>{currentLocale.toUpperCase()}</span>
         </Button>
       </DropdownMenuTrigger>
       <DropdownMenuContent align="end" className="w-48">
@@ -62,10 +53,9 @@ export function LanguageSwitcher() {
             onClick={() => handleSwitch(locale)}
             className={currentLocale === locale ? "bg-accent" : ""}
           >
-            <span className="mr-2">{localeFlags[locale]}</span>
             {localeNames[locale]}
             {currentLocale === locale && (
-              <span className="ml-auto text-xs text-muted-foreground">✓</span>
+              <Check aria-hidden className="ml-auto h-4 w-4" />
             )}
           </DropdownMenuItem>
         ))}

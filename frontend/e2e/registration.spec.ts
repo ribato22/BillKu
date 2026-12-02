@@ -3,6 +3,34 @@ import { expect, test, type Page } from "@playwright/test";
 
 const password = "BillKu-browser-test-only";
 
+for (const locale of ["id", "en"]) {
+  test(`the homepage distinguishes self-hosting, the public demo and local signup in ${locale}`, async ({ page, context, baseURL }) => {
+    await context.addCookies([{ name: "NEXT_LOCALE", value: locale, url: baseURL! }]);
+    await page.setViewportSize({ width: 360, height: 800 });
+    await page.goto("/");
+    const main = page.getByRole("main");
+    const install = main.getByRole("link", { name: /pasang di server sendiri|install on your own server/i });
+    const demo = main.getByRole("link", { name: /coba versi demo|try the demo/i });
+    await expect(install).toBeInViewport();
+    await expect(demo).toBeInViewport();
+    await expect(install).toHaveAttribute("href", "https://github.com/ribato22/BillKu#quick-start");
+    await expect(install).toHaveAccessibleDescription(/Docker Compose/);
+    await expect(demo).toHaveAttribute("href", "https://web-production-f92324ef.up.railway.app/register");
+    await expect(demo).toHaveAccessibleDescription(/data contoh|sample data/i);
+    await expect(page.getByRole("navigation").getByRole("link", { name: /daftar|sign up/i })).toHaveAttribute("href", "/register");
+    await page.emulateMedia({ reducedMotion: "reduce" });
+    const example = main.getByRole("figure");
+    const settled = example.getByRole("button", { name: /lunas|paid in full/i });
+    const balance = example.locator('[aria-live="polite"]');
+    await expect(balance).toContainText(/800[.,]000/);
+    await settled.click();
+    await expect(settled).toHaveAttribute("aria-pressed", "true");
+    await expect(balance).toContainText(/Rp\s*0\b/);
+    await example.getByRole("button", { name: /cicilan|installment/i }).click();
+    await expect(balance).toContainText(/800[.,]000/);
+  });
+}
+
 async function submitRegistration(page: Page, email: string, businessName: string) {
   await page.locator("#businessName").fill(businessName);
   await page.locator("#email").fill(email);
@@ -25,6 +53,7 @@ test("a browser registration creates an account that can sign in independently",
   await submitRegistration(page, email, businessName);
   await expect(page).toHaveURL(/\/dashboard$/);
   await expect(page.getByText(new RegExp(businessName + " · (Pemilik|Owner)", "i"))).toBeVisible();
+  await expect(page.getByRole("link", { name: /buat faktur pertama|create your first invoice/i })).toBeVisible();
 
   const freshSession = await browser.newContext({ baseURL, serviceWorkers: "block" });
   try {

@@ -33,6 +33,7 @@ describe('password reset email', () => {
   });
 
   it('delivers an encoded reset link to the account email through the configured relay', async () => {
+    expect(service.isPasswordRecoveryConfigured()).toBe(true);
     await expect(service.sendPasswordResetEmail(email, token)).resolves.toBe(true);
     expect(nodemailer.createTransport).toHaveBeenCalledWith(expect.objectContaining({
       host: 'mail.example.test',
@@ -60,14 +61,26 @@ describe('password reset email', () => {
   ])('declines an unsuitable %s frontend URL (%s)', async (environment, frontendUrl) => {
     process.env.NODE_ENV = environment;
     process.env.FRONTEND_URL = frontendUrl;
+    expect(service.isPasswordRecoveryConfigured()).toBe(false);
     await expect(service.sendPasswordResetEmail(email, token)).resolves.toBe(false);
     expect(mockSendMail).not.toHaveBeenCalled();
   });
 
   it('does not use preview delivery when server SMTP is unconfigured', async () => {
     delete process.env.SMTP_HOST;
+    expect(service.isPasswordRecoveryConfigured()).toBe(false);
     await expect(service.sendPasswordResetEmail(email, token)).resolves.toBe(false);
     expect(nodemailer.createTransport).not.toHaveBeenCalled();
+  });
+
+  it('keeps recovery unavailable for incomplete sender configuration', async () => {
+    process.env.SMTP_PORT = 'bad';
+    expect(service.isPasswordRecoveryConfigured()).toBe(false);
+    process.env.SMTP_PORT = '587';
+    process.env.RESEND_API_KEY = 'test-only';
+    expect(service.isPasswordRecoveryConfigured()).toBe(false);
+    await expect(service.sendPasswordResetEmail(email, token)).resolves.toBe(false);
+    expect(mockSendMail).not.toHaveBeenCalled();
   });
 
   it('returns a delivery failure when no recipient is accepted', async () => {
@@ -84,6 +97,7 @@ describe('password reset email', () => {
     process.env.RESEND_API_KEY = 'test-only';
     process.env.RECOVERY_EMAIL_FROM = 'BillKu <recovery@example.test>';
     delete process.env.SMTP_HOST;
+    expect(service.isPasswordRecoveryConfigured()).toBe(true);
     const send = jest.spyOn(global, 'fetch').mockResolvedValue(Response.json({ id: 'accepted' }));
     await expect(service.sendPasswordResetEmail(email, token)).resolves.toBe(true);
     const [endpoint, options] = send.mock.calls[0];

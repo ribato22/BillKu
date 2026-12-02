@@ -41,6 +41,12 @@ async function fetchRows<T extends ServerRow>(path: string, paginated = true): P
 async function mergeContext(db: Database) {
   const [mappings, queue] = await Promise.all([db.idMappings.toArray(), db.syncQueue.toArray()]);
   const localIds = new Map(mappings.map(row => [`${row.entityType}:${row.backendId}`, row.localId]));
+  // A server commit can survive a browser reload that interrupted the local mapping write.
+  for (const item of queue) {
+    if (item.entityType === "product" && item.operation === "create") {
+      localIds.set(`product:offline:${db.businessId}:${item.entityId.toLowerCase()}`, item.entityId);
+    }
+  }
   const pending = new Set(queue.map(row => `${row.entityType}:${row.entityId}`));
   return {
     localIds, pending,

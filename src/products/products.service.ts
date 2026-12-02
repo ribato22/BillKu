@@ -1,10 +1,12 @@
-import { Injectable, NotFoundException, BadRequestException } from '@nestjs/common';
+import { Injectable, NotFoundException, BadRequestException, GoneException } from '@nestjs/common';
+import { Prisma } from '@prisma/client';
+import { AuditService } from '../audit/audit.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { CreateProductDto, UpdateProductDto } from './dto';
 
 @Injectable()
 export class ProductsService {
-  constructor(private prisma: PrismaService) {}
+  constructor(private prisma: PrismaService, private audit: AuditService) {}
 
   /**
    * List products for a business with pagination
@@ -72,23 +74,27 @@ export class ProductsService {
   /**
    * Create a new product
    */
-  async create(businessId: string, data: CreateProductDto) {
-    const product = await this.prisma.product.create({
-      data: {
-        businessId,
-        name: data.name,
-        price: BigInt(data.price),
-        unit: data.unit || 'pcs',
-        trackStock: data.trackStock || false,
-        currentStock: data.currentStock || 0,
-        lowStockAlert: data.lowStockAlert || null,
-      },
-    });
-
-    return {
-      ...product,
-      price: Number(product.price),
-    };
+  async create(businessId: string, userId: string, data: CreateProductDto) {
+    const id = data.offlineId ? `offline:${businessId}:${data.offlineId.toLowerCase()}` : undefined;
+    try {
+      const product = await this.prisma.$transaction(async tx => {
+        const row = await tx.product.create({ data: {
+          id, businessId, name: data.name, price: BigInt(data.price), unit: data.unit || 'pcs',
+          trackStock: data.trackStock ?? false, currentStock: data.currentStock ?? 0,
+          lowStockAlert: data.lowStockAlert || null,
+        } });
+        // Retain the creation identity in the audit log even if the product is later deleted.
+        await this.audit.log({ id, businessId, userId, action: 'create', resource: 'product',
+          resourceId: row.id, changes: { name: data.name, price: data.price } }, tx);
+        return row;
+      });
+      return { ...product, price: Number(product.price) };
+    } catch (error) {
+      if (!id || !(error instanceof Prisma.PrismaClientKnownRequestError) || error.code !== 'P2002') throw error;
+      const existing = await this.prisma.product.findFirst({ where: { id, businessId } });
+      if (!existing) throw new GoneException('Produk ini sudah dihapus.');
+      return { ...existing, price: Number(existing.price) };
+    }
   }
 
   /**

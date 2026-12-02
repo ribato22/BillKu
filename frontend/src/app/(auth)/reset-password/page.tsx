@@ -7,8 +7,9 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Card, CardContent, CardFooter } from "@/components/ui/card";
-import { ArrowLeft, Loader2, CheckCircle, XCircle } from "lucide-react";
+import { ArrowLeft, Loader2 } from "lucide-react";
 import { API_BASE_URL } from "@/lib/auth";
+import { PasswordInput } from "../password-input";
 
 function subscribeToLink(onChange: () => void) {
   window.addEventListener("hashchange", onChange);
@@ -33,11 +34,13 @@ export default function ResetPasswordPage() {
   const [success, setSuccess] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const handleSubmit = async (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
 
     if (newPassword !== confirmPassword) {
       setError(t("passwordMismatch"));
+      const confirmation = e.currentTarget.elements.namedItem("confirmPassword");
+      if (confirmation instanceof HTMLInputElement) confirmation.focus();
       return;
     }
 
@@ -91,7 +94,6 @@ export default function ResetPasswordPage() {
         </div>
         <Card className="border-0 shadow-none lg:border lg:shadow-sm">
           <CardContent className="flex flex-col items-center gap-4 p-0 pt-4 lg:p-6">
-            <XCircle className="h-16 w-16 text-destructive" />
             <Button asChild className="w-full">
               <Link href="/forgot-password">{t("requestNewLink")}</Link>
             </Button>
@@ -112,7 +114,6 @@ export default function ResetPasswordPage() {
         </div>
         <Card className="border-0 shadow-none lg:border lg:shadow-sm">
           <CardContent className="flex flex-col items-center gap-4 p-0 pt-4 lg:p-6">
-            <CheckCircle className="h-16 w-16 text-green-500" />
             <Button asChild className="w-full">
               <Link href="/login">{t("goToLogin")}</Link>
             </Button>
@@ -135,19 +136,19 @@ export default function ResetPasswordPage() {
         <form onSubmit={handleSubmit} aria-busy={isLoading}>
           <CardContent className="space-y-4 p-0 lg:p-6">
             {error && (
-              <div role="alert" className="rounded-md bg-destructive/10 p-3 text-sm text-destructive">
+              <div id="reset-error" role="alert" className="text-sm font-medium text-destructive">
                 {error}
               </div>
             )}
             <div className="space-y-2">
               <Label htmlFor="newPassword">{t("newPassword")}</Label>
-              <Input
+              <PasswordInput
                 id="newPassword"
-                type="password"
+                name="newPassword"
                 autoComplete="new-password"
                 placeholder={t("newPasswordPlaceholder")}
                 value={newPassword}
-                onChange={(e) => setNewPassword(e.target.value)}
+                onChange={(e) => { setNewPassword(e.target.value); setError(null); }}
                 required
                 minLength={8}
                 maxLength={100}
@@ -158,11 +159,14 @@ export default function ResetPasswordPage() {
               <Label htmlFor="confirmPassword">{t("confirmPassword")}</Label>
               <Input
                 id="confirmPassword"
+                name="confirmPassword"
                 type="password"
                 autoComplete="new-password"
+                aria-invalid={error === t("passwordMismatch")}
+                aria-describedby={error === t("passwordMismatch") ? "reset-error" : undefined}
                 placeholder={t("confirmPlaceholder")}
                 value={confirmPassword}
-                onChange={(e) => setConfirmPassword(e.target.value)}
+                onChange={(e) => { setConfirmPassword(e.target.value); setError(null); }}
                 required
                 minLength={8}
                 maxLength={100}

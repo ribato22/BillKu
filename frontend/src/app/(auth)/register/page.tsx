@@ -1,157 +1,96 @@
 "use client";
 
 import Link from "next/link";
-import { useState } from "react";
+import { useState, type FormEvent } from "react";
 import { useTranslations } from "next-intl";
+import { ArrowRight, Loader2 } from "lucide-react";
+import { toast } from "sonner";
+import { useAuth } from "@/components/auth-provider";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { Card, CardContent, CardFooter } from "@/components/ui/card";
-import { Eye, EyeOff, Loader2 } from "lucide-react";
-import { toast } from "sonner";
-import { useAuth } from "@/components/auth-provider";
+import { PasswordInput } from "../password-input";
+
+type RegistrationError = "businessNameLength" | "passwordTooShort" | "passwordMismatch" | "error";
 
 export default function RegisterPage() {
   const t = useTranslations("auth.register");
   const tLogin = useTranslations("auth.login");
   const { register } = useAuth();
-  const [showPassword, setShowPassword] = useState(false);
-  const [isLoading, setIsLoading] = useState(false);
-  const [formData, setFormData] = useState({
-    businessName: "",
-    email: "",
-    password: "",
-    confirmPassword: "",
-  });
+  const [busy, setBusy] = useState(false);
+  const [errorKey, setErrorKey] = useState<RegistrationError | null>(null);
 
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
+  async function handleSubmit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (busy) return;
+    const form = event.currentTarget;
+    const data = new FormData(form);
+    const businessName = String(data.get("businessName")).trim();
+    const password = String(data.get("password"));
 
-    if (formData.password !== formData.confirmPassword) {
-      toast.error(t("passwordMismatch"));
-      return;
+    function showFieldError(name: string, key: RegistrationError) {
+      setErrorKey(key);
+      const input = form.elements.namedItem(name);
+      if (input instanceof HTMLInputElement) input.focus();
     }
+    if (businessName.length < 2) return showFieldError("businessName", "businessNameLength");
+    if (password.length < 8) return showFieldError("password", "passwordTooShort");
+    if (password !== data.get("confirmPassword")) return showFieldError("confirmPassword", "passwordMismatch");
 
-    if (formData.password.length < 8) {
-      toast.error(t("passwordTooShort"));
-      return;
-    }
-
-    setIsLoading(true);
-
+    setBusy(true);
+    setErrorKey(null);
     try {
-      await register(formData.email.trim(), formData.password, formData.businessName.trim());
+      await register(String(data.get("email")).trim(), password, businessName);
       toast.success(t("success"));
     } catch {
-      toast.error(t("error"));
-    } finally {
-      setIsLoading(false);
+      setErrorKey("error");
+      setBusy(false);
     }
-  };
+  }
 
-  return (
-    <>
-      <div className="space-y-2 text-center">
-        <h1 className="text-2xl font-bold tracking-tight">{t("title")}</h1>
-        <p className="text-sm text-muted-foreground">
-          {t("subtitle")}
+  return <>
+    <div>
+      <h1>{t("title")}</h1>
+      <p className="text-sm text-muted-foreground">{t("subtitle")}</p>
+    </div>
+    <form onSubmit={handleSubmit} onChange={() => setErrorKey(null)} aria-busy={busy} className="space-y-4">
+      <div className="space-y-2">
+        <Label htmlFor="businessName">{t("businessName")}</Label>
+        <Input id="businessName" name="businessName" type="text" autoComplete="organization"
+          aria-invalid={errorKey === "businessNameLength"} aria-describedby={errorKey === "businessNameLength" ? "name-error" : undefined}
+          placeholder={t("businessPlaceholder")} maxLength={100} required disabled={busy} />
+        {errorKey === "businessNameLength" && <p role="alert" id="name-error" className="text-sm text-destructive">{t(errorKey)}</p>}
+      </div>
+      <div className="space-y-2">
+        <Label htmlFor="email">Email</Label>
+        <Input id="email" name="email" type="email" autoComplete="username" autoCapitalize="none"
+          placeholder={tLogin("emailPlaceholder")} required disabled={busy} />
+      </div>
+      <div className="space-y-2">
+        <Label htmlFor="password">{t("passwordLabel")}</Label>
+        <PasswordInput id="password" name="password" autoComplete="new-password"
+          aria-invalid={errorKey === "passwordTooShort"} aria-describedby="password-hint" maxLength={100} required disabled={busy} />
+        <p id="password-hint" role={errorKey === "passwordTooShort" ? "alert" : undefined}
+          className={errorKey === "passwordTooShort" ? "text-sm text-destructive" : "text-xs text-muted-foreground"}>
+          {t("passwordTooShort")}
         </p>
       </div>
-
-      <Card className="border-0 shadow-none lg:border lg:shadow-sm">
-        <form onSubmit={handleSubmit}>
-          <CardContent className="space-y-4 p-0 lg:p-6">
-            <div className="space-y-2">
-              <Label htmlFor="businessName">{t("businessName")}</Label>
-              <Input
-                id="businessName"
-                type="text"
-                placeholder={t("businessPlaceholder")}
-                value={formData.businessName}
-                onChange={(e) =>
-                  setFormData({ ...formData, businessName: e.target.value })
-                }
-                required
-                disabled={isLoading}
-              />
-            </div>
-
-            <div className="space-y-2">
-              <Label htmlFor="email">Email</Label>
-              <Input
-                id="email"
-                type="email"
-                placeholder={tLogin("emailPlaceholder")}
-                value={formData.email}
-                onChange={(e) =>
-                  setFormData({ ...formData, email: e.target.value })
-                }
-                required
-                disabled={isLoading}
-              />
-            </div>
-
-            <div className="space-y-2">
-              <Label htmlFor="password">{t("passwordLabel")}</Label>
-              <div className="relative">
-                <Input
-                  id="password"
-                  type={showPassword ? "text" : "password"}
-                  placeholder={t("passwordPlaceholder")}
-                  value={formData.password}
-                  onChange={(e) =>
-                    setFormData({ ...formData, password: e.target.value })
-                  }
-                  required
-                  disabled={isLoading}
-                />
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="sm"
-                  className="absolute right-0 top-0 h-full px-3 hover:bg-transparent"
-                  onClick={() => setShowPassword(!showPassword)}
-                >
-                  {showPassword ? (
-                    <EyeOff className="h-4 w-4 text-muted-foreground" />
-                  ) : (
-                    <Eye className="h-4 w-4 text-muted-foreground" />
-                  )}
-                </Button>
-              </div>
-            </div>
-
-            <div className="space-y-2">
-              <Label htmlFor="confirmPassword">{t("confirmPassword")}</Label>
-              <Input
-                id="confirmPassword"
-                type="password"
-                placeholder={t("confirmPlaceholder")}
-                value={formData.confirmPassword}
-                onChange={(e) =>
-                  setFormData({ ...formData, confirmPassword: e.target.value })
-                }
-                required
-                disabled={isLoading}
-              />
-            </div>
-          </CardContent>
-
-          <CardFooter className="flex flex-col gap-4 p-0 pt-4 lg:p-6 lg:pt-0">
-            <Button type="submit" className="w-full" disabled={isLoading}>
-              {isLoading && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
-              {t("submit")}
-            </Button>
-          </CardFooter>
-        </form>
-      </Card>
-
-      <p className="text-center text-sm text-muted-foreground">
-        {t("hasAccount")}{" "}
-        <Link href="/login" className="text-primary hover:underline">
-          {t("login")}
-        </Link>
-      </p>
-    </>
-  );
+      <div className="space-y-2">
+        <Label htmlFor="confirmPassword">{t("confirmPassword")}</Label>
+        <Input id="confirmPassword" name="confirmPassword" type="password" autoComplete="new-password"
+          aria-invalid={errorKey === "passwordMismatch"} aria-describedby={errorKey === "passwordMismatch" ? "confirm-error" : undefined}
+          maxLength={100} required disabled={busy} />
+        {errorKey === "passwordMismatch" && <p id="confirm-error" role="alert" className="text-sm text-destructive">{t(errorKey)}</p>}
+      </div>
+      {errorKey === "error" && <p role="alert" className="text-sm font-medium text-destructive">{t(errorKey)}</p>}
+      <Button type="submit" className="w-full justify-between px-4" disabled={busy}>
+        {t("submit")}
+        {busy ? <Loader2 className="motion-safe:animate-spin" aria-hidden /> : <ArrowRight aria-hidden />}
+      </Button>
+    </form>
+    <p className="border-t pt-5 text-sm text-muted-foreground">
+      {t("hasAccount")}{" "}
+      <Link href="/login" className="font-medium text-primary underline-offset-4 hover:underline">{t("login")}</Link>
+    </p>
+  </>;
 }

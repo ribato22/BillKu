@@ -16,11 +16,11 @@ test("catalog prices follow the business currency and a foreign draft requires i
   expect(product.ok()).toBe(true);
   const customerId = (await customer.json()).data.id;
   await page.goto("/dashboard/invoices/new");
-  await page.getByRole("combobox").first().click();
-  await page.getByRole("option", { name: "Customer A" }).click();
+  await page.locator("#customer").click();
+  await page.getByRole("dialog").getByRole("button", { name: "Customer A" }).click();
   await page.getByRole("button", { name: /tambah item|add item/i }).click();
-  await page.getByRole("row").last().getByRole("combobox").click();
-  await page.getByRole("option", { name: /Catalog item.*12[.,]50/ }).click();
+  await page.getByRole("row").last().getByRole("button", { name: /pilih produk|choose a product/i }).click();
+  await page.getByRole("dialog").getByRole("button", { name: /Catalog item.*12[.,]50/ }).click();
   await page.locator("textarea").fill("Bayar sebelum jatuh tempo");
   const createdResponse = page.waitForResponse(response => response.request().method() === "POST" && response.url().endsWith("/invoices"));
   await page.getByRole("button", { name: /simpan invoice|save invoice/i }).click();
@@ -39,8 +39,8 @@ test("catalog prices follow the business currency and a foreign draft requires i
   await page.goto(`/dashboard/invoices/${id}/edit`);
   await page.getByRole("button", { name: /tambah item|add item/i }).click();
   const row = page.getByRole("row").last();
-  await row.getByRole("combobox").click();
-  await page.getByRole("option", { name: /Catalog item/ }).click();
+  await row.getByRole("button", { name: /pilih produk|choose a product/i }).click();
+  await page.getByRole("dialog").getByRole("button", { name: /Catalog item/ }).click();
   const price = row.getByRole("spinbutton", { name: /EUR/ });
   await expect(price).toHaveValue("");
   await price.fill("9.99");

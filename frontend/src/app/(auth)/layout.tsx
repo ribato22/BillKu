@@ -1,70 +1,59 @@
 import Image from "next/image";
 import Link from "next/link";
-import { getTranslations } from "next-intl/server";
+import { getLocale, getTranslations } from "next-intl/server";
+import { ReceiptText } from "lucide-react";
 import { LanguageSwitcher } from "@/components/language-switcher";
+import styles from "./auth.module.css";
 
-export default async function AuthLayout({
-  children,
-}: {
-  children: React.ReactNode;
-}) {
-  const t = await getTranslations("auth.layout");
+export default async function AuthLayout({ children }: { children: React.ReactNode }) {
+  const [t, locale] = await Promise.all([getTranslations(), getLocale()]);
+  const money = new Intl.NumberFormat(locale, {
+    style: "currency", currency: "IDR", minimumFractionDigits: 0, maximumFractionDigits: 0,
+  });
 
   return (
-    <div className="min-h-screen grid lg:grid-cols-2">
-      {/* Left side - Branding */}
-      <div className="hidden lg:flex flex-col justify-between bg-primary p-10 text-primary-foreground">
-        <div className="flex items-center justify-between">
-          <Link href="/" className="flex items-center gap-2">
-            <Image
-              src="/icons/icon-192x192.png"
-              alt="BillKu"
-              width={40}
-              height={40}
-              className="rounded-lg"
-            />
-            <span className="text-2xl font-bold">BillKu</span>
-          </Link>
-        </div>
-        <div className="space-y-4">
-          <blockquote className="text-xl font-medium leading-relaxed">
-            &ldquo;{t("tagline")}&rdquo;
-          </blockquote>
-          <div className="flex flex-col gap-1 text-sm text-primary-foreground/80">
-            <span>{t("feature1")}</span>
-            <span>{t("feature2")}</span>
-            <span>{t("feature3")}</span>
-            <span>{t("feature4")}</span>
-          </div>
-        </div>
-        <p className="text-sm text-primary-foreground/60">
-          © {new Date().getFullYear()} BillKu. Open Source Software.
-        </p>
-      </div>
-
-      {/* Right side - Auth form */}
-      <div className="flex items-center justify-center p-8">
-        <div className="w-full max-w-sm space-y-6">
-          {/* Header with language switcher */}
-          <div className="flex items-center justify-between mb-8">
-            <Link href="/" className="flex items-center gap-2">
-              <Image
-                src="/icons/icon-192x192.png"
-                alt="BillKu"
-                width={32}
-                height={32}
-                className="rounded-lg"
-              />
-              <span className="text-xl font-bold text-primary lg:hidden">BillKu</span>
-            </Link>
-            <LanguageSwitcher />
-          </div>
+    <div className="mx-auto flex min-h-dvh max-w-[96rem] flex-col px-5 sm:px-10 lg:px-14">
+      <header className="flex min-h-16 items-center justify-between border-b sm:min-h-20">
+        <Link href="/" className="inline-flex items-center gap-2 rounded-sm text-xl font-semibold tracking-tight focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-primary">
+          <Image src="/icons/icon-192x192.png" alt="" width={32} height={32} className="rounded-lg" />
+          BillKu
+        </Link>
+        <LanguageSwitcher />
+      </header>
+      <main className="grid flex-1 content-center gap-12 py-9 sm:py-12 lg:grid-cols-[1fr_1fr] lg:items-center lg:gap-16 xl:gap-24">
+        <div className={`bx-enter mx-auto w-full max-w-[26rem] space-y-7 ${styles.form}`}>
           {children}
-          <p className="text-center text-sm text-muted-foreground lg:hidden mt-8">
-            © {new Date().getFullYear()} BillKu. Open Source Software.
-          </p>
         </div>
-      </div>
+        <aside className="relative hidden overflow-hidden rounded-2xl bg-[#123e39] px-10 py-14 text-[#f7f7ee] lg:flex lg:min-h-[32rem] lg:flex-col lg:justify-center xl:px-16">
+          <p className="bx-enter max-w-[12em] text-balance font-editorial text-5xl leading-[1.08] tracking-tight xl:text-6xl">
+            {t("auth.layout.tagline")}
+          </p>
+          <figure className="bx-enter-late mt-10 w-full max-w-sm rounded-lg bg-[#f6f4ea] p-6 text-[#233a34] shadow-lg sm:p-7">
+            <figcaption className="flex items-start justify-between gap-3 border-b border-[#cad1c5] pb-4">
+              <span className="space-y-1">
+                <span className="block text-sm font-medium text-[#52685f]">{t("auth.layout.sampleInvoice")}</span>
+                <span className="block font-mono text-lg font-semibold tracking-tight">INV-001</span>
+              </span>
+              <ReceiptText aria-hidden="true" className="size-6 text-[#287564]" strokeWidth={1.5} />
+            </figcaption>
+            <dl className="mt-4 space-y-3 text-sm">
+              <div className="flex items-baseline justify-between gap-2">
+                <dt>{t("paymentReceipt.total")}</dt><dd className="font-mono tabular-nums">{money.format(1250000)}</dd>
+              </div>
+              <div className="flex items-baseline justify-between gap-2">
+                <dt>{t("customerInvoice.cash")}</dt><dd className="font-mono tabular-nums">{money.format(500000)}</dd>
+              </div>
+              <div className="flex items-baseline justify-between gap-2 border-t border-dashed border-[#a4b7ac] pt-3">
+                <dt className="font-semibold">{t("customerInvoice.due")}</dt>
+                <dd className="font-mono text-lg font-semibold tabular-nums text-[#145849]">{money.format(750000)}</dd>
+              </div>
+            </dl>
+          </figure>
+        </aside>
+      </main>
+      <footer className="border-t py-4 text-xs text-muted-foreground">
+        © {new Date().getFullYear()} BillKu
+      </footer>
     </div>
   );
 }

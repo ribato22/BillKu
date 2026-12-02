@@ -134,6 +134,7 @@ export const syncService = {
 
     // Resolve backend ID for this entity
     const resolvedBackendId = await this.resolveBackendId(db, item.entityType, item.entityId);
+    if (item.entityType === 'product' && item.operation === 'create' && resolvedBackendId) return;
 
     // Smart operation correction: if 'update' but no backend ID exists, change to 'create'
     let operation = item.operation;
@@ -150,6 +151,10 @@ export const syncService = {
     let sanitizedData = method !== "DELETE" 
       ? this.sanitizePayload(item.entityType, item.data as Record<string, unknown>)
       : undefined;
+
+    if (item.entityType === 'product' && operation === 'create' && sanitizedData) {
+      sanitizedData.offlineId = item.entityId;
+    }
     
     if (item.entityType === 'invoice' && sanitizedData) {
       sanitizedData = await this.resolveInvoiceIds(db, sanitizedData);
@@ -193,6 +198,8 @@ export const syncService = {
       body: sanitizedData ? JSON.stringify(sanitizedData) : undefined,
     });
 
+    // The server already accepted this create and the owner subsequently deleted it.
+    if (response.status === 410 && operation === 'create' && item.entityType === 'product') return;
     if (!response.ok) {
       const errorText = await response.text();
       throw new Error(`API error ${response.status}: ${errorText}`);

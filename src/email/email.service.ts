@@ -23,63 +23,70 @@ function isLoopback(hostname: string): boolean {
 export class EmailService {
   private readonly logger = new Logger(EmailService.name);
 
-  private getServerSmtpOptions() {
-    const port = Number(process.env.SMTP_PORT || '587');
-    return {
-      host: process.env.SMTP_HOST,
-      port,
-      secure: port === 465,
-      auth: { user: process.env.SMTP_USER, pass: process.env.SMTP_PASS },
-    };
+  private passwordRecoveryConfig() {
+    let frontend: URL;
+    try {
+      frontend = new URL(process.env.FRONTEND_URL || '');
+    } catch {
+      return undefined;
+    }
+    const localHttp = frontend.protocol === 'http:' && isLoopback(frontend.hostname);
+    if (frontend.protocol !== 'https:' && !localHttp) return undefined;
+
+    if (process.env.RESEND_API_KEY) {
+      const key = process.env.RESEND_API_KEY.trim();
+      const from = process.env.RECOVERY_EMAIL_FROM?.trim();
+      if (!key || !from) return undefined;
+      return { provider: 'resend' as const, origin: frontend.origin, key, from };
+    }
+    const smtp = this.billingConfig();
+    if (!smtp) return undefined;
+    return { provider: 'smtp' as const, origin: frontend.origin, smtp };
+  }
+
+  isPasswordRecoveryConfigured(): boolean {
+    return Boolean(this.passwordRecoveryConfig());
   }
 
   async sendPasswordResetEmail(email: string, resetToken: string): Promise<boolean> {
     try {
-      const frontend = new URL(process.env.FRONTEND_URL || '');
-      const localHttp = frontend.protocol === 'http:' && isLoopback(frontend.hostname);
-      if (frontend.protocol !== 'https:' && !localHttp) {
-        this.logger.warn('Password reset email requires a secure frontend URL');
+      const config = this.passwordRecoveryConfig();
+      if (!config) {
+        this.logger.warn('Password recovery requires a secure frontend URL and a configured mail provider');
         return false;
       }
-      const link = new URL('/reset-password', frontend.origin);
+      const link = new URL('/reset-password', config.origin);
       link.hash = new URLSearchParams({ token: resetToken }).toString();
       const message = {
         subject: 'Atur ulang kata sandi BillKu',
         text: `Gunakan tautan berikut untuk mengatur ulang kata sandi BillKu Anda.\n\n${link.href}\n\nJika Anda tidak meminta perubahan ini, abaikan email ini.`,
       };
-      if (process.env.RESEND_API_KEY) {
-        if (!process.env.RECOVERY_EMAIL_FROM?.trim()) {
-          this.logger.warn('Password reset email requires a verified sender');
-          return false;
-        }
+      if (config.provider === 'resend') {
         const response = await fetch('https://api.resend.com/emails', {
           method: 'POST',
           headers: {
-            Authorization: `Bearer ${process.env.RESEND_API_KEY}`,
+            Authorization: `Bearer ${config.key}`,
             'Content-Type': 'application/json',
           },
           redirect: 'error',
           signal: AbortSignal.timeout(10000),
-          body: JSON.stringify({ ...message, from: process.env.RECOVERY_EMAIL_FROM, to: [email] }),
+          body: JSON.stringify({ ...message, from: config.from, to: [email] }),
         });
         if (!response.ok) {
           this.logger.warn(`Recovery email provider returned HTTP ${response.status}`);
         }
         return response.ok;
       }
-      const smtp = this.getServerSmtpOptions();
-      if (!smtp.host || !smtp.auth.user || !smtp.auth.pass ||
-          !Number.isInteger(smtp.port) || smtp.port < 1 || smtp.port > 65535) {
-        this.logger.warn('Password reset email requires a configured mail provider');
-        return false;
-      }
+      const smtp = config.smtp;
+      const secure = smtp.port === 465;
       const transport = nodemailer.createTransport({
-        ...smtp,
-        requireTLS: !smtp.secure && !isLoopback(smtp.host),
+        host: smtp.host, port: smtp.port, secure,
+        auth: { user: smtp.user, pass: smtp.pass },
+        requireTLS: !secure && !isLoopback(smtp.host),
       });
       const result = await transport.sendMail({
         ...message,
-        from: process.env.SMTP_FROM || smtp.auth.user,
+        from: smtp.from,
         to: email,
       });
       return result.accepted.length === 1;

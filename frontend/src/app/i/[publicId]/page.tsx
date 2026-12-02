@@ -1,10 +1,13 @@
 "use client";
 
-import { use, useEffect, useState } from "react";
+import { use, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useLocale, useTranslations } from "next-intl";
+import { ArrowRight, Check, CheckCircle2, Clock3, Copy, Landmark, RefreshCw } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
+import { Input } from "@/components/ui/input";
+import { CustomerDocument } from "@/components/customer-document";
 import { API_BASE_URL } from "@/lib/auth";
 import { formatMoney } from "@/lib/money";
 import { receiptDate, receiptPath, type ReceiptListItem } from "@/lib/receipts";
@@ -24,6 +27,42 @@ interface CustomerInvoice {
 export default function CustomerInvoicePage({ params }: { params: Promise<{ publicId: string }> }) {
   const { publicId } = use(params);
   return <PublicInvoice key={publicId} publicId={publicId} />;
+}
+
+function BankTransferDetails({ transfer, primary }: { transfer: NonNullable<CustomerInvoice["bankTransfer"]>; primary: boolean }) {
+  const t = useTranslations("customerInvoice");
+  const numberInput = useRef<HTMLInputElement>(null);
+  const [notice, setNotice] = useState<"accountCopied" | "copyAccountManually" | null>(null);
+
+  async function copyNumber() {
+    try {
+      await navigator.clipboard.writeText(transfer.accountNumber);
+      setNotice("accountCopied");
+    } catch {
+      numberInput.current?.focus();
+      numberInput.current?.select();
+      setNotice("copyAccountManually");
+    }
+  }
+
+  return <section aria-labelledby="bank-transfer" className="space-y-2 rounded-lg border bg-muted/30 p-4 print:bg-white">
+    <h2 id="bank-transfer" className="flex items-center gap-2 font-semibold"><Landmark aria-hidden="true" size={17} className="text-primary print:text-black" />{t("transfer")}</h2>
+    <p className="break-words text-sm">{transfer.bankName}
+      {transfer.accountName && <> · {t("recipient")} {transfer.accountName}</>}</p>
+    <label htmlFor="account-number" className="block text-sm text-muted-foreground">{t("accountNumber")}</label>
+    <div className="flex flex-wrap gap-2">
+      <Input id="account-number" ref={numberInput} value={transfer.accountNumber} readOnly
+        onFocus={event => event.currentTarget.select()} className="h-11 w-full max-w-xs bg-card font-medium tabular-nums sm:w-56 print:hidden" />
+      <span className="hidden font-medium tabular-nums print:inline">{transfer.accountNumber}</span>
+      <Button type="button" variant={primary ? "default" : "outline"} className="min-h-11 print:hidden" onClick={copyNumber}>
+        {notice === "accountCopied" ? <Check aria-hidden="true" /> : <Copy aria-hidden="true" />}
+        {t("copyAccountNumber")}
+      </Button>
+    </div>
+    <p role="status" className="text-sm text-muted-foreground print:hidden">
+      {notice && <span key={notice} className="bx-enter block">{t(notice)}</span>}
+    </p>
+  </section>;
 }
 
 function PublicInvoice({ publicId }: { publicId: string }) {
@@ -74,36 +113,61 @@ function PublicInvoice({ publicId }: { publicId: string }) {
   amounts.push([p("total"), invoice.total], [t("cash"), invoice.totalPaid]);
   if (invoice.totalCredited > 0) amounts.push([t("credit"), invoice.totalCredited]);
 
-  return <main className="min-h-screen bg-muted/40 px-3 py-6 sm:py-12 print:bg-white">
-    <article className="mx-auto max-w-3xl space-y-6 rounded-lg border bg-background p-5 sm:p-9">
+  return <CustomerDocument>
       <header className="space-y-2 border-b pb-5">
-        <p className="font-medium">{invoice.business.name}</p>
-        {invoice.business.address && <p className="whitespace-pre-line text-sm text-muted-foreground">{invoice.business.address}</p>}
+        <p className="bx-enter-late break-words text-sm font-semibold text-muted-foreground">{invoice.business.name}</p>
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <h1 className="break-all text-2xl font-bold">{invoice.invoiceNumber}</h1>
-          <Badge variant="outline">{statuses({ sent: "statusSent", partial: "statusPartial", paid: "statusPaid" }[invoice.status])}</Badge>
+          <h1 className="min-w-0 [overflow-wrap:anywhere] text-2xl font-semibold tracking-tight sm:text-3xl">{invoice.invoiceNumber}</h1>
+          <Badge variant="secondary" className="gap-1.5 px-2.5 py-1 print:border-current print:bg-transparent">
+            {invoice.status === "paid" ? <CheckCircle2 aria-hidden="true" /> : <Clock3 aria-hidden="true" />}
+            {statuses({ sent: "statusSent", partial: "statusPartial", paid: "statusPaid" }[invoice.status])}
+          </Badge>
         </div>
       </header>
-      <dl className="grid gap-3 text-sm sm:grid-cols-3">
-        <div><dt className="text-muted-foreground">{p("billTo")}</dt><dd>{invoice.customer.name}</dd></div>
+      <section aria-label={t("amounts")} className="space-y-4">
+        <dl className="flex flex-wrap items-end justify-between gap-x-6 gap-y-3">
+          {!review && <div className="min-w-0">
+            <dt className="text-sm font-medium">{t("due")}</dt>
+            <dd className="break-words text-3xl font-semibold tracking-tight text-primary tabular-nums print:text-black">{money(invoice.remaining)}</dd>
+          </div>}
+          <div><dt className="text-sm text-muted-foreground">{p("dueDate")}</dt><dd className="font-medium">{date(invoice.dueDate)}</dd></div>
+        </dl>
+        {review && <p>{t("review")}</p>}
+        <div className="flex flex-wrap gap-2 print:hidden">
+          {invoice.paymentLinkId && <Button asChild className="min-h-11">
+            <Link href={"/pay/" + encodeURIComponent(invoice.paymentLinkId)}>{t("checkout")}<ArrowRight aria-hidden="true" /></Link>
+          </Button>}
+          <Button variant="outline" className="min-h-11" onClick={reload}><RefreshCw aria-hidden="true" />{t("refresh")}</Button>
+        </div>
+        {invoice.bankTransfer && <BankTransferDetails transfer={invoice.bankTransfer} primary={!invoice.paymentLinkId} />}
+        <dl className="space-y-2 border-y py-4 text-sm">
+          {amounts.map(([label, value]) => <div key={label} className="flex justify-between gap-3">
+            <dt>{label}</dt><dd className="text-right tabular-nums">{money(value)}</dd>
+          </div>)}
+        </dl>
+      </section>
+      <dl className="grid gap-3 text-sm sm:grid-cols-2">
+        <div><dt className="text-muted-foreground">{p("billTo")}</dt><dd className="break-words">{invoice.customer.name}</dd></div>
         <div><dt className="text-muted-foreground">{t("issued")}</dt><dd>{date(invoice.issueDate)}</dd></div>
-        <div><dt className="text-muted-foreground">{p("dueDate")}</dt><dd>{date(invoice.dueDate)}</dd></div>
       </dl>
       <div className="overflow-x-auto">
         <table className="w-full text-sm">
-          <thead><tr className="border-b text-left"><th className="py-2">{p("itemCol")}</th><th>{p("qtyCol")}</th>
-            <th className="text-right">{p("priceCol")}</th><th className="text-right">{p("totalCol")}</th></tr></thead>
-          <tbody>{invoice.items.map((item, i) => <tr className="border-b" key={i}>
-            <td className="py-3 pr-2">{item.description}</td><td>{item.qty}</td>
-            <td className="whitespace-nowrap text-right">{money(item.unitPrice)}</td><td className="whitespace-nowrap pl-2 text-right">{money(item.total)}</td>
+          <thead className="text-muted-foreground"><tr className="border-b text-left">
+            <th scope="col" className="py-2 pr-2 font-medium">{p("itemCol")}</th>
+            <th scope="col" className="hidden font-medium sm:table-cell print:table-cell">{p("qtyCol")}</th>
+            <th scope="col" className="hidden text-right font-medium sm:table-cell print:table-cell">{p("priceCol")}</th>
+            <th scope="col" className="text-right font-medium">{p("totalCol")}</th>
+          </tr></thead>
+          <tbody className="divide-y">{invoice.items.map((item, i) => <tr key={i}>
+            <td className="py-3 pr-3 align-top"><span className="[overflow-wrap:anywhere]">{item.description}</span>
+              <span className="mt-1 block text-xs text-muted-foreground tabular-nums sm:hidden print:hidden">{item.qty} × {money(item.unitPrice)}</span>
+            </td>
+            <td className="hidden align-top pt-3 tabular-nums sm:table-cell print:table-cell">{item.qty}</td>
+            <td className="hidden pt-3 text-right align-top whitespace-nowrap tabular-nums sm:table-cell print:table-cell">{money(item.unitPrice)}</td>
+            <td className="pt-3 pl-2 text-right align-top font-medium whitespace-nowrap tabular-nums">{money(item.total)}</td>
           </tr>)}</tbody>
         </table>
       </div>
-      <dl aria-label={t("amounts")} className="ml-auto max-w-sm space-y-2">
-        {amounts.map(([label, value]) => <div key={label} className="flex justify-between gap-3"><dt>{label}</dt><dd>{money(value)}</dd></div>)}
-        {!review && <div className="flex justify-between gap-3 border-t pt-2 font-bold"><dt>{t("due")}</dt><dd>{money(invoice.remaining)}</dd></div>}
-      </dl>
-      {review && <p>{t("review")}</p>}
       {!!invoice.receipts?.length && <section aria-labelledby="invoice-receipts">
         <h2 id="invoice-receipts" className="font-semibold">{receipts("list")}</h2>
         <ul className="mt-2 divide-y border-y">
@@ -120,14 +184,9 @@ function PublicInvoice({ publicId }: { publicId: string }) {
         </ul>
       </section>}
       {invoice.notes && <section><h2 className="font-medium">{t("notes")}</h2><p className="whitespace-pre-line">{invoice.notes}</p></section>}
-      {invoice.bankTransfer && <section className="space-y-1 rounded border p-4">
-        <h2 className="font-medium">{t("transfer")}</h2><p>{invoice.bankTransfer.bankName} · {invoice.bankTransfer.accountNumber}</p>
-        {invoice.bankTransfer.accountName && <p>{t("recipient")} · {invoice.bankTransfer.accountName}</p>}
-      </section>}
-      <div className="flex flex-wrap gap-2 print:hidden">
-        {invoice.paymentLinkId && <Button asChild><Link href={"/pay/" + encodeURIComponent(invoice.paymentLinkId)}>{t("checkout")}</Link></Button>}
-        <Button variant="outline" onClick={reload}>{t("refresh")}</Button>
-      </div>
-    </article>
-  </main>;
+      {invoice.business.address && <footer className="space-y-1 border-t pt-4 text-sm">
+        <p className="break-words font-medium">{invoice.business.name}</p>
+        <p className="whitespace-pre-line break-words text-muted-foreground">{invoice.business.address}</p>
+      </footer>}
+  </CustomerDocument>;
 }

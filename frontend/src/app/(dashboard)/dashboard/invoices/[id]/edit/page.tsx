@@ -28,7 +28,9 @@ import { ArrowLeft, Plus, Trash2, Save, Loader2 } from "lucide-react";
 import { toast } from "sonner";
 import { formatMoney, toMinorUnits } from "@/lib/money";
 import { useBusinessCurrency, type InvoiceCurrency } from "@/components/use-business-currency";
+import { InvoiceCatalogPicker, type CatalogCustomer, type CatalogProduct } from "@/components/invoice-catalog-picker";
 import { authService } from "@/lib/auth";
+import { generateId } from "@/lib/id";
 
 interface LineItem {
   tempId: string;
@@ -38,17 +40,6 @@ interface LineItem {
   priceInput: string;
   unitPrice: number;
   total: number;
-}
-
-interface CustomerData {
-  id: string;
-  name: string;
-}
-
-interface ProductData {
-  id: string;
-  name: string;
-  price: number;
 }
 
 export default function EditInvoicePage({
@@ -65,13 +56,11 @@ export default function EditInvoicePage({
   const tDetail = useTranslations("invoiceDetail");
   const separatePrices = !!currency && !!catalog && (currency.code !== catalog.code || currency.minorUnit !== catalog.minorUnit);
   const formatPrice = (amount: number) => currency ? formatMoney(amount, currency.code, currency.minorUnit) : "—";
-  const [customers, setCustomers] = useState<CustomerData[]>([]);
-  const [products, setProducts] = useState<ProductData[]>([]);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [invoiceNumber, setInvoiceNumber] = useState("");
 
-  const [customerId, setCustomerId] = useState("");
+  const [customer, setCustomer] = useState<CatalogCustomer | null>(null);
   const [issueDate, setIssueDate] = useState("");
   const [dueDate, setDueDate] = useState("");
   const [notes, setNotes] = useState("");
@@ -79,98 +68,76 @@ export default function EditInvoicePage({
   const [items, setItems] = useState<LineItem[]>([]);
 
   useEffect(() => {
-    loadData();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [id]);
+    const controller = new AbortController();
+    async function loadData() {
+      try {
+        const invoiceRes = await authService.fetchWithAuth(`/invoices/${id}`, { signal: controller.signal });
 
-  async function loadData() {
-    try {
-      const [invoiceRes, customersRes, productsRes] = await Promise.all([
-        authService.fetchWithAuth(`/invoices/${id}`),
-        authService.fetchWithAuth("/customers"),
-        authService.fetchWithAuth("/products"),
-      ]);
+        if (controller.signal.aborted) return;
+        if (!invoiceRes.ok) {
+          toast.error(t("invoiceNotFound"));
+          router.push("/dashboard/invoices");
+          return;
+        }
 
-      if (!invoiceRes.ok) {
-        toast.error(t("invoiceNotFound"));
-        router.push("/dashboard/invoices");
-        return;
-      }
+        const invoiceRaw = await invoiceRes.json();
+        if (controller.signal.aborted) return;
 
-      const invoiceRaw = await invoiceRes.json();
-      const customersData = await customersRes.json();
-      const productsData = await productsRes.json();
+        // Unwrap {data} wrapper from API response
+        const invoiceData = invoiceRaw.data || invoiceRaw;
 
-      // Unwrap {data} wrapper from API response
-      const invoiceData = invoiceRaw.data || invoiceRaw;
+        setCurrency({ code: invoiceData.currencyCode, minorUnit: invoiceData.currencyMinorUnit });
+        setDiscount({ type: invoiceData.discountType, value: invoiceData.discountValue ?? 0 });
 
-      setCurrency({ code: invoiceData.currencyCode, minorUnit: invoiceData.currencyMinorUnit });
-      setDiscount({ type: invoiceData.discountType, value: invoiceData.discountValue ?? 0 });
+        // Populate form from server invoice
+        setInvoiceNumber(invoiceData.invoiceNumber || "");
+        setCustomer(invoiceData.customer);
 
-      // Set customers & products
-      const customerList = (customersData.data || customersData || []).map(
+        // Safe date parsing with fallback
+        const parseDate = (d: string | undefined | null): string => {
+          if (!d) return new Date().toISOString().split("T")[0];
+          const parsed = new Date(d);
+          if (isNaN(parsed.getTime())) return new Date().toISOString().split("T")[0];
+          return parsed.toISOString().split("T")[0];
+        };
+        setIssueDate(parseDate(invoiceData.issueDate));
+        setDueDate(parseDate(invoiceData.dueDate));
+        setNotes(invoiceData.notes || "");
+
+        // Tax rate from basis points
+        if (invoiceData.taxEnabled && invoiceData.taxRateBps) {
+          setTaxRate(invoiceData.taxRateBps / 100); // Convert bps to percent
+        }
+
+        // Convert items
+        const serverItems = invoiceData.items || [];
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        (c: any) => ({ id: c.id, name: c.name })
-      );
-      const productList = (productsData.data || productsData || []).map(
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        (p: any) => ({ id: p.id, name: p.name, price: Number(p.price) })
-      );
-      setCustomers(customerList);
-      // Deduplicate by name (DB may have duplicates with different IDs)
-      const seenProductNames = new Set<string>();
-      const uniqueProducts = productList.filter((p: { name: string }) => {
-        if (seenProductNames.has(p.name)) return false;
-        seenProductNames.add(p.name);
-        return true;
-      });
-      setProducts(uniqueProducts);
-
-      // Populate form from server invoice
-      setInvoiceNumber(invoiceData.invoiceNumber || "");
-      setCustomerId(invoiceData.customerId || "");
-
-      // Safe date parsing with fallback
-      const parseDate = (d: string | undefined | null): string => {
-        if (!d) return new Date().toISOString().split("T")[0];
-        const parsed = new Date(d);
-        if (isNaN(parsed.getTime())) return new Date().toISOString().split("T")[0];
-        return parsed.toISOString().split("T")[0];
-      };
-      setIssueDate(parseDate(invoiceData.issueDate));
-      setDueDate(parseDate(invoiceData.dueDate));
-      setNotes(invoiceData.notes || "");
-
-      // Tax rate from basis points
-      if (invoiceData.taxEnabled && invoiceData.taxRateBps) {
-        setTaxRate(invoiceData.taxRateBps / 100); // Convert bps to percent
+        setItems(serverItems.map((item: any) => ({
+          tempId: generateId(),
+          productId: item.productId || "",
+          description: item.description || item.product?.name || "",
+          qty: item.qty,
+          unitPrice: item.unitPrice,
+          priceInput: String(item.unitPrice / 10 ** invoiceData.currencyMinorUnit),
+          total: item.total,
+        })));
+      } catch (error) {
+        if (controller.signal.aborted) return;
+        console.error("Failed to load invoice:", error);
+        toast.error(t("failedLoadInvoice"));
+      } finally {
+        if (!controller.signal.aborted) setLoading(false);
       }
-
-      // Convert items
-      const serverItems = invoiceData.items || [];
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      setItems(serverItems.map((item: any) => ({
-        tempId: crypto.randomUUID(),
-        productId: item.productId || "",
-        description: item.description || item.product?.name || "",
-        qty: item.qty,
-        unitPrice: item.unitPrice,
-        priceInput: String(item.unitPrice / 10 ** invoiceData.currencyMinorUnit),
-        total: item.total,
-      })));
-    } catch (error) {
-      console.error("Failed to load invoice:", error);
-      toast.error(t("failedLoadInvoice"));
-    } finally {
-      setLoading(false);
     }
-  }
+    void loadData();
+    return () => controller.abort();
+  }, [id, router, t]);
 
   function addItem() {
     setItems([
       ...items,
       {
-        tempId: crypto.randomUUID(),
+        tempId: generateId(),
         productId: "",
         description: "",
         qty: 1,
@@ -181,30 +148,28 @@ export default function EditInvoicePage({
     ]);
   }
 
-  function updateItem(tempId: string, field: keyof LineItem, value: unknown) {
-    setItems(
-      items.map((item) => {
+  function selectProduct(tempId: string, product: CatalogProduct) {
+    if (!currency || !catalog) return;
+    const unitPrice = separatePrices ? 0 : product.price;
+    const priceInput = separatePrices ? "" : String(unitPrice / 10 ** currency.minorUnit);
+    setItems(current => current.map(item => item.tempId === tempId ? {
+      ...item, productId: product.id, description: product.name, unitPrice, priceInput,
+      total: Math.round(item.qty * unitPrice),
+    } : item));
+  }
+
+  function updateItem(tempId: string, field: "qty" | "priceInput", value: number | string) {
+    setItems(current =>
+      current.map((item) => {
         if (item.tempId !== tempId) return item;
 
         const updated = { ...item, [field]: value };
-
-        if (field === "productId") {
-          const product = products.find((p) => p.id === value);
-          if (product) {
-            updated.description = product.name;
-            updated.unitPrice = separatePrices ? 0 : product.price;
-            updated.priceInput = separatePrices ? "" : String(product.price / 10 ** currency!.minorUnit);
-            updated.total = Math.round(updated.unitPrice * updated.qty);
-          }
-        }
 
         if (field === "priceInput" && currency) {
           const minor = toMinorUnits(String(value), currency.minorUnit);
           updated.unitPrice = Number.isFinite(minor) ? minor : 0;
         }
-        if (field === "qty" || field === "priceInput") {
-          updated.total = Math.round(updated.unitPrice * updated.qty);
-        }
+        updated.total = Math.round(updated.unitPrice * updated.qty);
 
         return updated;
       })
@@ -238,7 +203,7 @@ export default function EditInvoicePage({
       toast.error(t("completeAllItems"));
       return;
     }
-    if (!customerId) {
+    if (!customer) {
       toast.error(t("selectCustomer"));
       return;
     }
@@ -255,7 +220,7 @@ export default function EditInvoicePage({
       setSaving(true);
 
       const payload = {
-        customerId,
+        customerId: customer.id,
         issueDate,
         dueDate,
         notes,
@@ -328,18 +293,8 @@ export default function EditInvoicePage({
             <CardContent className="space-y-4">
               <div className="space-y-2">
                 <Label htmlFor="customer">{t("customerLabel")}</Label>
-                <Select value={customerId} onValueChange={setCustomerId}>
-                  <SelectTrigger>
-                    <SelectValue placeholder={t("customerPlaceholder")} />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {customers.map((customer) => (
-                      <SelectItem key={customer.id} value={customer.id}>
-                        {customer.name}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
+                <InvoiceCatalogPicker id="customer" kind="customer" selectedId={customer?.id}
+                  label={customer?.name} onChoose={setCustomer} />
               </div>
 
               <div className="grid grid-cols-2 gap-4">
@@ -393,36 +348,10 @@ export default function EditInvoicePage({
                     {items.map((item) => (
                       <TableRow key={item.tempId}>
                         <TableCell>
-                          <Select
-                            disabled={!catalog || !currency}
-                            value={item.productId}
-                            onValueChange={(val) =>
-                              updateItem(item.tempId, "productId", val)
-                            }
-                          >
-                            <SelectTrigger>
-                              <SelectValue placeholder={item.description || t("productPlaceholder")} />
-                            </SelectTrigger>
-                            <SelectContent>
-                              {products
-                                .filter((product) => {
-                                  const usedIds = items
-                                    .filter((it) => it.tempId !== item.tempId)
-                                    .map((it) => it.productId)
-                                    .filter(Boolean);
-                                  return !usedIds.includes(product.id);
-                                })
-                                .map((product) => (
-                                <SelectItem
-                                  key={product.id}
-                                  value={product.id}
-                                >
-                                  {product.name} -{" "}
-                                  {catalog && formatMoney(product.price, catalog.code, catalog.minorUnit)}
-                                </SelectItem>
-                              ))}
-                            </SelectContent>
-                          </Select>
+                          <InvoiceCatalogPicker kind="product" currency={catalog}
+                            disabled={!catalog || !currency} selectedId={item.productId} label={item.description}
+                            usedIds={items.filter(other => other.tempId !== item.tempId).map(other => other.productId)}
+                            onChoose={product => selectProduct(item.tempId, product)} />
                         </TableCell>
                         <TableCell>
                           <Input

@@ -9,6 +9,7 @@ export class AuditService {
    * Log an audit event
    */
   async log(params: {
+    id?: string;
     businessId: string;
     userId: string;
     action: string;
@@ -16,9 +17,10 @@ export class AuditService {
     resourceId: string;
     changes?: Record<string, unknown>;
     ipAddress?: string;
-  }) {
-    return this.prisma.auditLog.create({
+  }, db: Pick<PrismaService, 'auditLog'> = this.prisma) {
+    return db.auditLog.create({
       data: {
+        id: params.id,
         businessId: params.businessId,
         userId: params.userId,
         action: params.action,

@@ -80,15 +80,7 @@ export class ProductsController {
     @CurrentUser() user: CurrentUserData,
     @Body() dto: CreateProductDto,
   ) {
-    const product = await this.productsService.create(user.businessId, dto);
-    await this.auditService.log({
-      businessId: user.businessId,
-      userId: user.userId,
-      action: 'create',
-      resource: 'product',
-      resourceId: product.id,
-      changes: { name: dto.name, price: dto.price },
-    });
+    const product = await this.productsService.create(user.businessId, user.userId, dto);
     return { data: product };
   }
 

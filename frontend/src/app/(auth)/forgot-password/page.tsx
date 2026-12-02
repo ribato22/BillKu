@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useTranslations } from "next-intl";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -16,6 +16,35 @@ export default function ForgotPasswordPage() {
   const [isLoading, setIsLoading] = useState(false);
   const [sent, setSent] = useState(false);
   const [failed, setFailed] = useState(false);
+  const [availability, setAvailability] = useState<"checking" | "available" | "unavailable" | "error">("checking");
+  const [checkAttempt, setCheckAttempt] = useState(0);
+
+  useEffect(() => {
+    let active = true;
+    const controller = new AbortController();
+    const timeout = window.setTimeout(() => controller.abort(), 10000);
+    async function checkAvailability() {
+      try {
+        const response = await fetch(`${API_BASE_URL}/auth/password-recovery/status`, {
+          credentials: "omit", cache: "no-store", signal: controller.signal,
+        });
+        if (!response.ok) throw new Error("Status unavailable");
+        const result = await response.json();
+        if (typeof result?.data?.available !== "boolean") throw new Error("Invalid status");
+        if (active) setAvailability(result.data.available ? "available" : "unavailable");
+      } catch {
+        if (active) setAvailability("error");
+      } finally {
+        window.clearTimeout(timeout);
+      }
+    }
+    void checkAvailability();
+    return () => {
+      active = false;
+      window.clearTimeout(timeout);
+      controller.abort();
+    };
+  }, [checkAttempt]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -31,6 +60,8 @@ export default function ForgotPasswordPage() {
       });
       if (response.ok) {
         setSent(true);
+      } else if (response.status === 503 && (await response.json().catch(() => null))?.code === "RECOVERY_UNAVAILABLE") {
+        setAvailability("unavailable");
       } else {
         setFailed(true);
       }
@@ -45,7 +76,7 @@ export default function ForgotPasswordPage() {
     <>
       <div className="space-y-2 text-center">
         <h1 className="text-2xl font-bold tracking-tight">{t(sent ? "checkEmail" : "title")}</h1>
-        {!sent && <p className="text-sm text-muted-foreground">{t("subtitle")}</p>}
+        {!sent && availability === "available" && <p className="text-sm text-muted-foreground">{t("subtitle")}</p>}
       </div>
 
       <Card className="border-0 shadow-none lg:border lg:shadow-sm">
@@ -64,6 +95,20 @@ export default function ForgotPasswordPage() {
             >
               {t("editEmail")}
             </Button>
+          </CardContent>
+        ) : availability !== "available" ? (
+          <CardContent className="space-y-4 p-0 text-center lg:p-6">
+            <p role="status" className="text-sm text-muted-foreground">
+              {t(availability === "error" ? "statusError" : availability)}
+            </p>
+            {availability === "error" && (
+              <Button type="button" variant="outline" onClick={() => {
+                setAvailability("checking");
+                setCheckAttempt(attempt => attempt + 1);
+              }}>
+                {t("retry")}
+              </Button>
+            )}
           </CardContent>
         ) : (
           <form onSubmit={handleSubmit} aria-busy={isLoading}>

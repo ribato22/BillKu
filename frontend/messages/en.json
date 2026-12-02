@@ -129,6 +129,10 @@
     "failed": "Unable to load the receipt"
   },
   "customerInvoice": {
+    "accountNumber": "Account number",
+    "copyAccountNumber": "Copy account number",
+    "accountCopied": "Account number copied.",
+    "copyAccountManually": "Account number selected. Use your device’s Copy command.",
     "amounts": "Invoice summary",
     "open": "Open customer invoice",
     "copy": "Copy invoice link",
@@ -238,59 +242,69 @@
     "payment": "Payment",
     "invoice": "Invoice",
     "stockIn": "Stock In",
-    "stockOut": "Stock Out"
+    "stockOut": "Stock Out",
+    "changeLanguage": "Choose language, currently {language}"
   },
   "landing": {
     "hero": {
-      "title": "Manage Your Business Easier",
-      "titleHighlight": "with BillKu",
-      "subtitle": "Sign up for the BillKu public pilot to create invoices, record installments, and share receipts with customers.",
+      "title": "Track invoices",
+      "titleHighlight": "through to payment.",
+      "subtitle": "Create invoices, record installments, and share receipts with your customers in one place.",
+      "selfHost": "Install on your own server",
+      "selfHostDetails": "Keep your business data on a computer or server you manage with Docker Compose.",
+      "demo": "Try the demo",
+      "demoDetails": "The public demo stores data on BillKu’s server. Use sample data.",
       "cta": "Sign up",
       "login": "Sign In"
     },
     "features": {
-      "title": "Everything You Need",
+      "title": "Tools for your business",
       "subtitle": "Complete features to manage your business",
       "invoice": {
-        "title": "Invoice & Billing",
-        "desc": "Create and send professional invoices in seconds"
+        "title": "Invoices and billing",
+        "desc": "List products, services, and the due date on one invoice."
       },
       "receivables": {
-        "title": "Receivables & Aging",
-        "desc": "Monitor receivables and aging reports in real-time"
+        "title": "Customer balances",
+        "desc": "See what each customer owes after installments and credit notes."
       },
       "reports": {
-        "title": "Financial Reports",
-        "desc": "Profit & loss, balance sheet, and automated business analytics"
+        "title": "Financial reports",
+        "desc": "Review payments, profit and loss, and your balance sheet."
       },
       "whatsapp": {
-        "title": "WhatsApp Integration",
-        "desc": "Connect your business’s WhatsApp device to send payment reminders"
+        "title": "WhatsApp reminders",
+        "desc": "Connect your business device to send payment reminders."
       },
       "offline": {
-        "title": "Offline First",
-        "desc": "Keep working even without internet connection"
+        "title": "Offline entry",
+        "desc": "Record products offline and sync when you reconnect."
       },
       "team": {
-        "title": "Multi-User & Teams",
-        "desc": "Manage team access with roles & permissions"
+        "title": "Team access",
+        "desc": "Invite staff and manage access to your business records."
       }
-    },
-    "cta": {
-      "title": "Create your first invoice",
-      "subtitle": "Sign up with your business name and email, then add your customer and invoice details.",
-      "button": "Sign up"
     },
     "footer": {
       "copyright": "© {year} BillKu. Open-source software.",
       "madeWith": "Made with",
       "forIndonesia": "for Indonesian SMEs"
+    },
+    "example": {
+      "caption": "Interactive invoice example",
+      "invoice": "Invoice",
+      "lineItem": "Design services",
+      "received": "Payments received",
+      "balance": "Balance due",
+      "switchLabel": "Simulate a payment",
+      "paid": "Paid in full",
+      "partial": "Installment"
     }
   },
   "auth": {
     "login": {
       "title": "Sign In to Account",
-      "subtitle": "Enter your email and password to sign in",
+      "subtitle": "Sign in with your business email address.",
       "emailPlaceholder": "name@company.com",
       "passwordLabel": "Password",
       "forgotPassword": "Forgot password?",
@@ -298,11 +312,12 @@
       "success": "Login successful!",
       "error": "Invalid email or password",
       "noAccount": "Don't have an account?",
-      "register": "Sign up for free"
+      "register": "Create an account",
+      "requestError": "We couldn’t sign you in. Please try again."
     },
     "register": {
       "title": "Create New Account",
-      "subtitle": "Create a business account to try invoicing in the BillKu public pilot.",
+      "subtitle": "Create a business account on this BillKu server. Use sample data when trying the public demo.",
       "businessName": "Business Name",
       "businessPlaceholder": "My Business Co.",
       "passwordLabel": "Password",
@@ -315,14 +330,19 @@
       "passwordMismatch": "Passwords do not match",
       "passwordTooShort": "Password must be at least 8 characters",
       "hasAccount": "Already have an account?",
-      "login": "Sign in here"
+      "login": "Sign in here",
+      "businessNameLength": "Use 2 to 100 characters for the business name."
     },
     "forgotPassword": {
-      "title": "Reset Password",
-      "subtitle": "Enter your email to receive a password reset link",
-      "checkEmail": "Check your email",
+      "title": "Reset your password",
+      "subtitle": "Enter the email address you use to sign in.",
+      "checkEmail": "Request received",
       "requestError": "We couldn’t send your request. Please try again.",
-      "emailSentMessage": "If {email} is registered with BillKu, you will receive an email with a link to reset your password.",
+      "emailSentMessage": "If {email} is registered, check your inbox and spam folder for a recovery link.",
+      "checking": "Checking recovery availability…",
+      "unavailable": "Email recovery is unavailable on this server. Contact its BillKu administrator for help accessing your account.",
+      "statusError": "We couldn’t check recovery availability. Check your connection and try again.",
+      "retry": "Try again",
       "editEmail": "Change email address",
       "submit": "Send Reset Link",
       "backToLogin": "Back to sign in"
@@ -350,7 +370,10 @@
       "feature1": "✓ Free & Open Source",
       "feature2": "✓ Professional Invoices",
       "feature3": "✓ Works Offline",
-      "feature4": "✓ WhatsApp Integration"
+      "feature4": "✓ WhatsApp Integration",
+      "sampleInvoice": "Sample invoice",
+      "showPassword": "Show password",
+      "hidePassword": "Hide password"
     }
   },
   "nav": {
@@ -382,12 +405,12 @@
     "welcome": "Welcome back! Here's your business summary.",
     "totalInvoice": "Total Invoices",
     "totalCustomers": "Total Customers",
-    "revenueThisMonth": "Revenue This Month",
+    "revenueThisMonth": "Payments this month",
     "totalRevenue": "Total: {amount}",
     "outstandingReceivables": "Outstanding Receivables",
     "overdueCount": "{count} overdue",
     "noOverdue": "No overdue items",
-    "revenueTrend": "Revenue Trend (6 Months)",
+    "revenueTrend": "Payments over six months",
     "noRevenueData": "No revenue data yet",
     "invoiceStatus": "Invoice Status",
     "noInvoices": "No invoices yet",
@@ -405,7 +428,15 @@
       "billion": "Rp {value} B",
       "million": "Rp {value} M",
       "thousand": "Rp {value} K"
-    }
+    },
+    "overviewTitle": "Business overview",
+    "startTitle": "Start billing your customers",
+    "startHint": "Choose a customer and a product or service, then save your invoice as a draft.",
+    "firstInvoice": "Create your first invoice",
+    "newInvoice": "Create invoice",
+    "emptyCurrency": "No invoices in {currency} yet",
+    "allInvoices": "View all invoices",
+    "payments": "Payments"
   },
   "customers": {
     "title": "Customers",
@@ -1428,6 +1459,15 @@
     "stockInSuccess": "+{amount} {unit} added to {product}",
     "stockOutSuccess": "-{amount} {unit} removed from {product}",
     "allResources": "All Resources"
+  },
+  "invoiceCatalog": {
+    "chooseProduct": "Choose a product or service",
+    "addProduct": "Add product or service",
+    "productSearch": "Search by product or service name",
+    "useNew": "Save and use",
+    "contactEmail": "Email (optional)",
+    "contactPhone": "Phone (optional)",
+    "unit": "Unit (optional)"
   },
   "invoiceNew": {
     "title": "Create Invoice",

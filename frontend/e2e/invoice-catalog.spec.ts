@@ -1,0 +1,89 @@
+import { randomUUID } from "node:crypto";
+import { expect, test, type Page } from "@playwright/test";
+
+const picker = /pilih produk|choose a product/i;
+const addItem = /tambah item|add item/i;
+const useNew = /simpan dan gunakan|save and use/i;
+
+async function register(page: Page) {
+  const response = await page.request.post("/api/v1/auth/register", { data: {
+    businessName: "Studio Mawar", email: `catalog-${randomUUID()}@example.test`, password: "BillKu-browser-test",
+  } });
+  expect(response.ok()).toBe(true);
+  return { Authorization: `Bearer ${(await response.json()).data.accessToken}` };
+}
+
+test("a first invoice can create its customer and service without losing the draft", async ({ page }) => {
+  const headers = await register(page);
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto("/dashboard/invoices");
+  await page.locator('a[href="/dashboard/invoices/new"]').first().click();
+  await page.locator("textarea").fill("Termin pertama");
+  await page.locator("#dueDate").fill("2030-06-30");
+  await page.locator("#customer").click();
+  const dialog = page.getByRole("dialog");
+  await expect(dialog.getByText(/belum ada pelanggan|no customers yet/i)).toBeVisible();
+  await dialog.getByRole("button", { name: /tambah pelanggan|add customer/i }).click();
+  await dialog.getByLabel(/^(nama|name)$/i).fill("Toko Karya");
+  await dialog.getByLabel(/email/i).fill("toko@example.test");
+  await dialog.getByRole("button", { name: useNew }).click();
+  await expect(page.locator("#customer")).toHaveText("Toko Karya");
+  await page.getByRole("button", { name: addItem }).click();
+  const row = page.getByRole("row").last();
+  await row.getByRole("spinbutton").fill("2");
+  await row.getByRole("button", { name: picker }).click();
+  await expect(dialog.getByText(/belum ada produk|no products yet/i)).toBeVisible();
+  await dialog.getByRole("button", { name: /tambah produk atau jasa|add product or service/i }).click();
+  await dialog.getByLabel(/^(nama|name)$/i).fill("Jasa desain");
+  await dialog.getByLabel(/harga|price/i).fill("12500");
+  await dialog.getByLabel(/satuan|unit/i).fill("jam");
+  await dialog.getByRole("button", { name: useNew }).click();
+  await expect(row.getByRole("button", { name: "Jasa desain" })).toBeVisible();
+  await expect(row.getByRole("spinbutton")).toHaveValue("2");
+  await expect(page.locator("textarea")).toHaveValue("Termin pertama");
+  await expect(page.locator("#dueDate")).toHaveValue("2030-06-30");
+  await page.getByRole("button", { name: /simpan invoice|save invoice/i }).click();
+  await expect(page).toHaveURL(/\/dashboard\/invoices$/);
+  const invoices = await page.request.get("/api/v1/invoices", { headers });
+  expect((await invoices.json()).data).toEqual([expect.objectContaining({ total: 25000, notes: "Termin pertama" })]);
+});
+
+test("invoice search reaches customers and products outside the first page and keeps the first line", async ({ page }) => {
+  // A self-hosted HTTP origin on the LAN exposes getRandomValues but not randomUUID.
+  await page.addInitScript(() => {
+    Object.defineProperty(window.crypto, "randomUUID", { value: undefined });
+  });
+  const headers = await register(page);
+  for (let i = 1; i <= 21; i++) {
+    const suffix = String(i).padStart(2, "0");
+    const customer = await page.request.post("/api/v1/customers", { headers, data: { name: `Pembeli ${suffix}` } });
+    const product = await page.request.post("/api/v1/products", { headers, data: { name: `Jasa ${suffix}`, price: i * 100 } });
+    expect(customer.ok() && product.ok()).toBe(true);
+  }
+  await page.goto("/dashboard/invoices/new");
+  await page.locator("#customer").click();
+  const dialog = page.getByRole("dialog");
+  await expect(dialog.getByRole("button", { name: "Pembeli 01" })).toBeVisible();
+  await expect(dialog.getByRole("button", { name: "Pembeli 21" })).toHaveCount(0);
+  await dialog.getByRole("searchbox").fill("Pembeli 21");
+  await dialog.getByRole("button", { name: "Pembeli 21" }).click();
+  await page.getByRole("button", { name: addItem }).click();
+  await page.getByRole("button", { name: picker }).click();
+  await dialog.getByRole("button", { name: /Jasa 01/ }).click();
+  await page.getByRole("button", { name: addItem }).click();
+  await page.getByRole("button", { name: picker }).click();
+  await expect(dialog.getByRole("button", { name: /Jasa 01/ })).toBeDisabled();
+  await dialog.getByRole("searchbox").fill("Jasa 21");
+  await dialog.getByRole("button", { name: /Jasa 21/ }).click();
+  await expect(page.getByRole("button", { name: "Jasa 01" })).toBeVisible();
+  await page.getByRole("button", { name: /simpan invoice|save invoice/i }).click();
+  await expect(page).toHaveURL(/\/dashboard\/invoices$/);
+  const response = await page.request.get("/api/v1/invoices", { headers });
+  const [invoice] = (await response.json()).data;
+  expect(invoice).toMatchObject({ customer: { name: "Pembeli 21" }, total: 2200 });
+  await page.goto(`/dashboard/invoices/${invoice.id}/edit`);
+  await expect(page.locator("#customer")).toHaveText("Pembeli 21");
+  await expect(page.getByRole("button", { name: "Jasa 21" })).toBeVisible();
+  await page.getByRole("button", { name: addItem }).click();
+  await expect(page.getByRole("button", { name: picker })).toBeVisible();
+});
