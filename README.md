@@ -17,7 +17,7 @@
 
 **Free & Open Source • Self-Hosted • Offline-Ready • WhatsApp Integrated**
 
-[Pasang di server sendiri](docs/instalasi-mandiri.md) · [Public demo](https://web-production-f92324ef.up.railway.app) · [Documentation](#documentation) · [Contributing](CONTRIBUTING.md) · [Sponsor 💖](https://github.com/sponsors/ribato22) · [Report Bug](https://github.com/ribato22/BillKu/issues)
+[Official website](https://billku.id/) · [Panduan instalasi mandiri](https://billku.id/panduan/) · [Documentation](#documentation) · [Contributing](CONTRIBUTING.md) · [Sponsor 💖](https://github.com/sponsors/ribato22) · [Report Bug](https://github.com/ribato22/BillKu/issues)
 
 </div>
 
@@ -29,9 +29,11 @@ BillKu is a comprehensive, self-hosted billing and business management platform 
 
 ## Try the public pilot
 
-Anyone can create a business account, issue a sample invoice, record an installment and open the customer's receipt from a separate browser. Use the same account to review outstanding balances and import incoming transfers from a CSV. [Create a BillKu account](https://web-production-f92324ef.up.railway.app/register)
+Anyone can create a business account, issue a sample invoice, record an installment and open the customer's receipt from a separate browser. Use the same account to review outstanding balances and import incoming transfers from a CSV. [Create a BillKu account](https://billku.id/register)
 
-The hosted pilot runs on Railway's trial. Use sample customer details when evaluating the service. The pilot has daily encrypted database backups. Email account recovery still requires a verified sender. For your own deployment, follow the [self-hosting instructions](#quick-start) and the [backup and restore guide](docs/pemulihan-cadangan.md).
+The hosted pilot runs on Railway's trial. Use sample customer details when evaluating the service. The pilot has daily encrypted database backups. If you forget your password, select **Forgot password** on the sign-in page to receive a recovery link by email. [Sign in to BillKu](https://billku.id/login)
+
+For your own deployment, follow the [self-hosting instructions](#quick-start) and the [backup and restore guide](docs/pemulihan-cadangan.md).
 
 ---
 
@@ -406,6 +408,6 @@ This project is licensed under the [MIT License](LICENSE) — free for personal 
 
 **Built with ❤️ for small businesses everywhere**
 
-[Open BillKu](https://web-production-f92324ef.up.railway.app) · [Report Bug](https://github.com/ribato22/BillKu/issues) · [Request Feature](https://github.com/ribato22/BillKu/issues)
+[Open BillKu](https://billku.id/) · [Report Bug](https://github.com/ribato22/BillKu/issues) · [Request Feature](https://github.com/ribato22/BillKu/issues)
 
 </div>
