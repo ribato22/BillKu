@@ -256,6 +256,10 @@ For local testing, set `FRONTEND_URL=http://localhost:4001` explicitly and use a
 
 ## Deployment
 
+### Public website on Cloudflare Pages
+
+From the repository root, run `npm --prefix frontend ci --legacy-peer-deps` and `npm --prefix frontend run build:site`. The directory `frontend/site/out` contains the Indonesian and English homepages and the installation guide at `/panduan/`. Upload the contents of that directory to the Pages project. When using a ZIP, `index.html` must be at its root. After the Pages preview works, add `billku.id` under **Custom domains** in the Cloudflare account that manages the DNS zone. [Cloudflare Pages direct upload](https://developers.cloudflare.com/pages/get-started/direct-upload/) · [Custom domains](https://developers.cloudflare.com/pages/configuration/custom-domains/)
+
 ### Production with Docker
 
 Use a generated `JWT_SECRET` unique to the installation and keep it stable across restarts. Production startup requires a configured secret and rejects the public example values. When upgrading a deployment that used an example value, replace it in the API environment and have users sign in again.
