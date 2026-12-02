@@ -5,6 +5,15 @@ const receiptLinks = (page: Page) => page.getByRole("link", { name: /buka kuitan
 const balanceAfter = /sisa setelah pembayaran ini|balance after this payment/i;
 const currentBalance = /sisa tagihan saat ini|current invoice balance/i;
 const amountReceived = /jumlah diterima|amount received/i;
+const confirmed = /pembayaran tercatat|payment recorded/i;
+const shareReceipt = /bagikan kuitansi|share receipt/i;
+const copyReceipt = /salin tautan kuitansi|copy receipt link/i;
+
+declare global {
+  interface Window {
+    recordReceiptShare: (data: ShareData) => Promise<void>;
+  }
+}
 
 function detail(page: Page, name: RegExp) {
   return page.locator("dt").filter({ hasText: name }).locator("..").locator("dd");
@@ -29,24 +38,68 @@ async function issueInvoice(page: Page, currencyCode = "IDR", unitPrice = 100000
   return { invoice, headers };
 }
 
-async function pay(page: Page, id: string, available: string, amount: string) {
+async function pay(page: Page, id: string, headers: Record<string, string>, available: string, amount: string) {
+  const path = "/api/v1/invoices/" + id + "/payments";
+  async function listPayments(): Promise<{ id: string; amount: number; receiptPublicId: string }[]> {
+    const response = await page.request.get(path, { headers });
+    expect(response.ok()).toBe(true);
+    return (await response.json()).data;
+  }
+  const existingIds = new Set((await listPayments()).map(payment => payment.id));
   await page.goto("/dashboard/payments/new?invoiceId=" + id);
   await expect(page.locator("#amount")).toHaveValue(available);
   await page.locator("#amount").fill(amount);
   const response = page.waitForResponse(r => r.url().endsWith("/invoices/" + id + "/payments") && r.request().method() === "POST");
   await page.getByRole("button", { name: /simpan pembayaran|save payment/i }).click();
-  expect((await response).ok()).toBe(true);
-  await expect(page).toHaveURL(/\/dashboard\/payments$/);
+  const saved = await response;
+  expect(saved.ok()).toBe(true);
+  await expect(page.getByRole("heading", { name: confirmed })).toBeVisible();
+  // A production navigation may discard the POST response body. Check the committed ledger entry.
+  const newPayments = (await listPayments()).filter(payment => !existingIds.has(payment.id));
+  expect(newPayments).toHaveLength(1);
+  const [payment] = newPayments;
+  expect(payment.amount).toBe(Number(amount));
+  expect(payment.receiptPublicId).toMatch(/^[a-f0-9]{32}$/);
+  await expect(page).toHaveURL(url => url.searchParams.get("invoiceId") === id && url.searchParams.get("paymentId") === payment.id);
+  const receiptPath = "/r/" + payment.receiptPublicId;
+  await expect(receiptLinks(page)).toHaveAttribute("href", receiptPath);
+  await expect(page.getByRole("button", { name: /simpan pembayaran|save payment/i })).toHaveCount(0);
+  return receiptPath;
 }
 
-test("an issued receipt keeps the installment's balance when the next receipt settles the customer invoice", async ({ page: seller, browser, baseURL }) => {
-  const { invoice } = await issueInvoice(seller);
-  await pay(seller, invoice.id, "1000000", "400000");
-  await seller.goto("/dashboard/invoices/" + invoice.id);
-  await expect(receiptLinks(seller)).toHaveCount(1);
-  const firstPath = (await receiptLinks(seller).getAttribute("href"))!;
-  expect(firstPath).toMatch(/^\/r\/[\w-]+$/);
-  await expect(seller.getByRole("button", { name: /salin tautan kuitansi|copy receipt link/i })).toBeVisible();
+test("a seller shares each new receipt from the mobile payment confirmation while its historical balance stays intact", async ({ page: seller, context, browser, baseURL }) => {
+  await seller.setViewportSize({ width: 390, height: 844 });
+  await context.grantPermissions(["clipboard-read", "clipboard-write"], { origin: new URL(baseURL!).origin });
+  const shares: ShareData[] = [];
+  await seller.exposeFunction("recordReceiptShare", (data: ShareData) => { shares.push(data); });
+  await seller.addInitScript(() => {
+    let cancelledOnce = false;
+    Object.defineProperty(navigator, "canShare", { value: () => true });
+    Object.defineProperty(navigator, "share", { value: async (data: ShareData) => {
+      if (!navigator.userActivation.isActive) throw new DOMException("A tap is required", "NotAllowedError");
+      await window.recordReceiptShare(data);
+      if (!cancelledOnce) {
+        cancelledOnce = true;
+        throw new DOMException("Cancelled", "AbortError");
+      }
+    } });
+  });
+  const { invoice, headers } = await issueInvoice(seller, "IDR", 250000);
+  const firstPath = await pay(seller, invoice.id, headers, "250000", "85000");
+  await expect(detail(seller, amountReceived)).toHaveText(/85[.,]000/);
+  await expect(detail(seller, balanceAfter)).toHaveText(/165[.,]000/);
+  const confirmationUrl = seller.url();
+  const share = seller.getByRole("button", { name: shareReceipt });
+  await expect(share).toBeInViewport({ ratio: 1 });
+  await share.click();
+  await expect.poll(() => shares.length).toBe(1);
+  expect(shares[0].text).toContain(invoice.invoiceNumber);
+  expect(shares[0].text).toMatch(/85[.,]000/);
+  expect(shares[0].text).toMatch(/165[.,]000/);
+  expect(shares[0].url).toBe(new URL(firstPath, baseURL).href);
+  await expect(seller).toHaveURL(confirmationUrl);
+  await seller.getByRole("button", { name: copyReceipt }).click();
+  expect(await seller.evaluate(() => navigator.clipboard.readText())).toBe(shares[0].url);
 
   const mobile = await browser.newContext({ baseURL, viewport: { width: 390, height: 844 }, serviceWorkers: "block" });
   try {
@@ -60,29 +113,45 @@ test("an issued receipt keeps the installment's balance when the next receipt se
     expect(firstResponse?.headers()["referrer-policy"]).toBe("no-referrer");
     await expect(firstReceipt.getByRole("heading", { name: /kuitansi pembayaran|payment receipt/i })).toBeVisible();
     await expect(firstReceipt.getByText(invoice.invoiceNumber, { exact: true }).first()).toBeVisible();
-    await expect(detail(firstReceipt, amountReceived)).toHaveText(/400[.,]000/);
-    await expect(detail(firstReceipt, balanceAfter)).toHaveText(/600[.,]000/);
-    await expect(detail(firstReceipt, currentBalance)).toHaveText(/600[.,]000/);
+    await expect(detail(firstReceipt, amountReceived)).toHaveText(/85[.,]000/);
+    await expect(detail(firstReceipt, balanceAfter)).toHaveText(/165[.,]000/);
+    await expect(detail(firstReceipt, currentBalance)).toHaveText(/165[.,]000/);
     await expect(firstReceipt.getByRole("button", { name: /cetak kuitansi|print receipt/i })).toBeVisible();
 
-    await pay(seller, invoice.id, "600000", "600000");
+    const lastPath = await pay(seller, invoice.id, headers, "165000", "165000");
+    expect(lastPath).not.toBe(firstPath);
+    await expect(detail(seller, amountReceived)).toHaveText(/165[.,]000/);
+    await expect(detail(seller, balanceAfter)).toHaveText(/^Rp\s?0$/);
+    await share.click();
+    await expect.poll(() => shares.length).toBe(2);
+    expect(shares[1].url).toBe(new URL(lastPath, baseURL).href);
+    expect(shares[1].text).toMatch(/165[.,]000/);
+    expect(shares[1].text).toMatch(/Rp\s?0\b/);
     await guest.getByRole("button", { name: /perbarui status|refresh status/i }).click();
     await expect(guest.getByText(/^(lunas|paid)$/i)).toBeVisible();
     await expect(receiptLinks(guest)).toHaveCount(2);
     const links = await receiptLinks(guest).evaluateAll(anchors => anchors.map(a => a.getAttribute("href")));
     expect(links).toContain(firstPath);
-    const lastPath = links.find(href => href && href !== firstPath)!;
-    expect(lastPath).toMatch(/^\/r\/[\w-]+$/);
+    expect(links).toContain(lastPath);
     await guest.locator(`a[href="${lastPath}"]`).click();
-    await expect(detail(guest, amountReceived)).toHaveText(/600[.,]000/);
+    await expect(detail(guest, amountReceived)).toHaveText(/165[.,]000/);
     await expect(detail(guest, balanceAfter)).toHaveText(/^Rp\s?0$/);
     await expect(detail(guest, currentBalance)).toHaveText(/^Rp\s?0$/);
     await expect(guest.locator("a").filter({ hasText: /faktur|invoice/i }).first()).toHaveAttribute("href", invoicePath);
 
     await firstReceipt.reload();
-    await expect(detail(firstReceipt, amountReceived)).toHaveText(/400[.,]000/);
-    await expect(detail(firstReceipt, balanceAfter)).toHaveText(/600[.,]000/);
+    await expect(detail(firstReceipt, amountReceived)).toHaveText(/85[.,]000/);
+    await expect(detail(firstReceipt, balanceAfter)).toHaveText(/165[.,]000/);
     await expect(detail(firstReceipt, currentBalance)).toHaveText(/^Rp\s?0$/);
+
+    await seller.goto(confirmationUrl);
+    await expect(receiptLinks(seller)).toHaveAttribute("href", firstPath);
+    await expect(detail(seller, balanceAfter)).toHaveText(/165[.,]000/);
+    await share.click();
+    await expect.poll(() => shares.length).toBe(3);
+    expect(shares[2]).toEqual(shares[0]);
+    const payments = await seller.request.get("/api/v1/invoices/" + invoice.id + "/payments", { headers });
+    expect((await payments.json()).data).toHaveLength(2);
   } finally {
     await mobile.close();
   }
@@ -113,16 +182,45 @@ test("retrying one USD payment issues a single receipt in the invoice currency",
   }
 });
 
-test("retrying the payment form after a lost response and a page reload records one installment", async ({ page }) => {
+test("a seller can retry an unavailable receipt and copy its link manually without recording another payment", async ({ page, baseURL }) => {
+  await page.addInitScript(() => {
+    Object.defineProperty(navigator, "clipboard", { value: undefined });
+    Object.defineProperty(navigator, "share", { value: undefined });
+  });
   const { invoice, headers } = await issueInvoice(page);
-  const path = "/api/v1/invoices/" + invoice.id + "/payments";
+  const paymentApi = "/api/v1/invoices/" + invoice.id + "/payments";
+  let posts = 0;
+  page.on("request", request => {
+    if (request.method() === "POST" && new URL(request.url()).pathname === paymentApi) posts++;
+  });
+  const publicReceipt = "**/api/v1/receipts/public/*";
+  await page.route(publicReceipt, route => route.fulfill({ status: 503, json: {} }));
   await page.goto("/dashboard/payments/new?invoiceId=" + invoice.id);
-  const amount = page.locator("#amount");
-  await expect(amount).toHaveValue("1000000");
-  await amount.fill("400000");
-  await page.locator("#paymentDate").fill("2026-12-02");
-  const save = page.getByRole("button", { name: /simpan pembayaran|save payment/i });
+  await expect(page.locator("#amount")).toHaveValue("1000000");
+  await page.locator("#amount").fill("400000");
+  await page.getByRole("button", { name: /simpan pembayaran|save payment/i }).click();
+  await expect(page.getByRole("heading", { name: confirmed })).toBeVisible();
+  await expect(detail(page, amountReceived)).toHaveText(/400[.,]000/);
+  await expect(page.getByRole("button", { name: /simpan pembayaran|save payment/i })).toHaveCount(0);
+  await expect(receiptLinks(page)).toHaveCount(0);
+  const retry = page.getByRole("button", { name: /coba lagi|try again/i });
+  await expect(retry).toBeVisible();
+  await page.unroute(publicReceipt);
+  await retry.click();
+  await expect(page.getByRole("button", { name: shareReceipt })).toHaveCount(0);
+  const payments = await page.request.get(paymentApi, { headers });
+  const { data } = await payments.json();
+  expect(data).toHaveLength(1);
+  const path = "/r/" + data[0].receiptPublicId;
+  await expect(receiptLinks(page)).toHaveAttribute("href", path);
+  await page.getByRole("button", { name: copyReceipt }).click();
+  const manual = page.getByRole("textbox", { name: copyReceipt });
+  await expect(manual).toBeFocused();
+  await expect(manual).toHaveValue(new URL(path, baseURL).href);
+  expect(posts).toBe(1);
+});
 
+async function losePaymentResponse(page: Page, path: string) {
   // The server commits the POST. Only its response is lost on the return trip.
   await page.route("**" + path, async route => {
     expect(route.request().method()).toBe("POST");
@@ -132,8 +230,19 @@ test("retrying the payment form after a lost response and a page reload records 
     await route.abort("connectionreset");
   }, { times: 1 });
   const lost = page.waitForEvent("requestfailed", req => req.url().endsWith(path) && req.method() === "POST");
-  await save.click();
+  await page.getByRole("button", { name: /simpan pembayaran|save payment/i }).click();
   await lost;
+}
+
+test("retrying the payment form after a lost response and a page reload records one installment", async ({ page }) => {
+  const { invoice, headers } = await issueInvoice(page);
+  const path = "/api/v1/invoices/" + invoice.id + "/payments";
+  await page.goto("/dashboard/payments/new?invoiceId=" + invoice.id);
+  const amount = page.locator("#amount");
+  await expect(amount).toHaveValue("1000000");
+  await amount.fill("400000");
+  await page.locator("#paymentDate").fill("2026-12-02");
+  await losePaymentResponse(page, path);
   const original = await page.request.get(path, { headers });
   const rows = (await original.json()).data;
   expect(rows).toHaveLength(1);
@@ -142,12 +251,33 @@ test("retrying the payment form after a lost response and a page reload records 
   await expect(amount).toBeEnabled();
   await amount.fill("400000");
   await page.locator("#paymentDate").fill("2026-12-02");
-  await save.click();
-  await expect(page).toHaveURL(/\/dashboard\/payments$/);
+  await page.getByRole("button", { name: /simpan pembayaran|save payment/i }).click();
+  await expect(page.getByRole("heading", { name: confirmed })).toBeVisible();
+  await expect(receiptLinks(page)).toHaveAttribute("href", "/r/" + rows[0].receiptPublicId);
   const after = await page.request.get(path, { headers });
   expect((await after.json()).data).toHaveLength(1);
   const publicInvoice = await page.request.get("/api/v1/invoices/public/" + invoice.publicId);
   const final = (await publicInvoice.json()).data;
   expect(final).toMatchObject({ totalPaid: 400000, remaining: 600000 });
   expect(final.receipts.map((r: { publicId: string }) => r.publicId)).toEqual([rows[0].receiptPublicId]);
+});
+
+test("after losing a final payment response the seller can recover the receipt from history on reload", async ({ page, context }) => {
+  const { invoice, headers } = await issueInvoice(page);
+  const path = "/api/v1/invoices/" + invoice.id + "/payments";
+  await page.goto("/dashboard/payments/new?invoiceId=" + invoice.id);
+  await expect(page.locator("#amount")).toHaveValue("1000000");
+  await losePaymentResponse(page, path);
+  const history = page.getByRole("link", { name: /periksa riwayat faktur|check invoice history/i });
+  await expect(history).toHaveAttribute("href", "/dashboard/invoices/" + invoice.id);
+  await page.reload();
+  await expect(history).toBeVisible();
+  await expect(page.getByRole("button", { name: /simpan pembayaran|save payment/i })).toHaveCount(0);
+  const opened = context.waitForEvent("page");
+  await history.click();
+  const invoicePage = await opened;
+  const paymentList = await page.request.get(path, { headers });
+  const { data } = await paymentList.json();
+  expect(data).toHaveLength(1);
+  await expect(receiptLinks(invoicePage)).toHaveAttribute("href", "/r/" + data[0].receiptPublicId);
 });

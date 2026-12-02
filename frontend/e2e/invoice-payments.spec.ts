@@ -144,7 +144,9 @@ test("collecting a USD installment preserves cents and leaves rupiah receivables
   await expect(page.locator("#amount")).toHaveValue("120.35");
   await page.locator("#amount").fill("20.05");
   await page.getByRole("button", { name: /simpan pembayaran|save payment/i }).click();
-  await expect(page).toHaveURL(/\/dashboard\/payments$/);
+  await expect(page.getByRole("heading", { name: /pembayaran tercatat|payment recorded/i })).toBeVisible();
+  await expect(page.getByRole("main")).toContainText(/20[.,]05/);
+  await expect(page.getByRole("main")).toContainText(/100[.,]30/);
   await page.goto("/dashboard/receivables");
   const currency = page.getByLabel(/mata uang|currency/i);
   const debtor = page.getByRole("row").filter({ hasText: "Pelanggan cicilan" });
@@ -178,6 +180,8 @@ test("recording the outstanding installment from the invoice list creates a paym
   await page.locator("#method").click();
   await page.getByRole("option", { name: /tunai|cash/i }).click();
   await page.getByRole("button", { name: /simpan pembayaran|save payment/i }).click();
+  await expect(page.getByRole("heading", { name: /pembayaran tercatat|payment recorded/i })).toBeVisible();
+  await page.getByRole("link", { name: /lihat daftar pembayaran|view payments/i }).click();
   await expect(page).toHaveURL(/\/dashboard\/payments$/);
   const result = await page.request.get(`/api/v1/invoices/${id}/payments/summary`, { headers });
   expect((await result.json()).data).toMatchObject({ totalPaid: 1000000, remaining: 0 });

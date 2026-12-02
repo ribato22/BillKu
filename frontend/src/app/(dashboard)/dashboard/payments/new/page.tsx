@@ -23,20 +23,44 @@ import { generateId } from "@/lib/id";
 import { formatMoney, minorUnits, toMinorUnits } from "@/lib/money";
 import { getInvoiceList, invoiceListHref, payableStatuses, type InvoiceListItem } from "@/lib/invoice-list";
 import { useAuth } from "@/components/auth-provider";
+import { PaymentConfirmation, type RecordedPayment } from "@/components/payment-confirmation";
 
 function NewPaymentPageContent() {
-  const { business } = useAuth();
+  const { business, user } = useAuth();
   const params = useSearchParams();
+  const router = useRouter();
+  const [saved, setSaved] = useState<{ scope: string; payment: RecordedPayment } | null>(null);
   const preselectedInvoiceId = params.get("invoiceId") ?? "";
+  const paymentId = params.get("paymentId");
   const currency = params.get("currencyCode") ?? "";
+  const search = params.get("q") ?? "";
   const overdueList = preselectedInvoiceId && params.get("from") === "overdue" && /^[A-Z]{3}$/.test(currency)
-    ? invoiceListHref("overdue", currency) : undefined;
-  return business ? (
-    <PaymentForm key={`${business.id}:${preselectedInvoiceId}`} preselectedInvoiceId={preselectedInvoiceId} overdueList={overdueList} />
-  ) : null;
+    ? invoiceListHref("overdue", currency, search) : undefined;
+  if (!business || !user) return null;
+  const scope = `${user.id}:${business.id}`;
+  if (paymentId) {
+    const initialPayment = saved?.scope === scope && saved.payment.id === paymentId &&
+      saved.payment.invoiceId === preselectedInvoiceId ? saved.payment : undefined;
+    return <PaymentConfirmation key={`${scope}:${preselectedInvoiceId}:${paymentId}`}
+      invoiceId={preselectedInvoiceId} paymentId={paymentId} initialPayment={initialPayment} overdueList={overdueList} />;
+  }
+  function openConfirmation(payment: RecordedPayment) {
+    setSaved({ scope, payment });
+    const query = new URLSearchParams({ invoiceId: payment.invoiceId, paymentId: payment.id });
+    if (overdueList) {
+      query.set("from", "overdue");
+      query.set("currencyCode", currency);
+      if (search) query.set("q", search);
+    }
+    router.replace("/dashboard/payments/new?" + query.toString());
+  }
+  return <PaymentForm key={`${scope}:${preselectedInvoiceId}`} preselectedInvoiceId={preselectedInvoiceId}
+    overdueList={overdueList} onRecorded={openConfirmation} />;
 }
 
-function PaymentForm({ preselectedInvoiceId, overdueList }: { preselectedInvoiceId: string; overdueList?: string }) {
+function PaymentForm({ preselectedInvoiceId, overdueList, onRecorded }: {
+  preselectedInvoiceId: string; overdueList?: string; onRecorded: (payment: RecordedPayment) => void;
+}) {
   const t = useTranslations("paymentNew");
   const tc = useTranslations("common");
   const router = useRouter();
@@ -48,6 +72,8 @@ function PaymentForm({ preselectedInvoiceId, overdueList }: { preselectedInvoice
   const [balanceError, setBalanceError] = useState(false);
   const [reloadBalance, setReloadBalance] = useState(0);
   const [saving, setSaving] = useState(false);
+  const [unconfirmedInvoiceId, setUnconfirmedInvoiceId] = useState("");
+  const mounted = useRef(false);
   const pendingAttempts = useRef(new Map<string, string>());
   const [paymentDate, setPaymentDate] = useState(() => {
     const today = new Date();
@@ -57,16 +83,29 @@ function PaymentForm({ preselectedInvoiceId, overdueList }: { preselectedInvoice
   const [notes, setNotes] = useState("");
 
   useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
+
+  useEffect(() => {
     const controller = new AbortController();
     getInvoiceList(payableStatuses, controller.signal)
       .then((data) => {
-        if (!controller.signal.aborted) setInvoices(data.filter((invoice) => Number(invoice.remaining) > 0));
+        if (controller.signal.aborted) return;
+        setInvoices(data.filter((invoice) => Number(invoice.remaining) > 0));
+        if (preselectedInvoiceId) {
+          try {
+            if (sessionStorage.getItem(`billku:payment-attempt:${authService.getCacheScope()}:${preselectedInvoiceId}`)) {
+              setUnconfirmedInvoiceId(preselectedInvoiceId);
+            }
+          } catch { /* Private storage may be unavailable. */ }
+        }
       })
       .catch(() => {
         if (!controller.signal.aborted) setListError(true);
       });
     return () => controller.abort();
-  }, [reloadList]);
+  }, [reloadList, preselectedInvoiceId]);
 
   const selectedInvoice = invoices?.find((invoice) => invoice.id === invoiceId);
   const currency = selectedInvoice?.currencyCode ?? "IDR";
@@ -110,7 +149,8 @@ function PaymentForm({ preselectedInvoiceId, overdueList }: { preselectedInvoice
   async function handleSubmit() {
     if (!canSave || saving) return;
 
-    const storageKey = `billku:payment-attempt:${authService.getCacheScope()}:${invoiceId}`;
+    const scope = authService.getCacheScope();
+    const storageKey = `billku:payment-attempt:${scope}:${invoiceId}`;
     // A lost response can leave a committed installment on the server. Keep its key across retries and reloads.
     let idempotencyKey = pendingAttempts.current.get(storageKey);
     try { idempotencyKey ??= sessionStorage.getItem(storageKey) || undefined; } catch { /* Private storage may be unavailable. */ }
@@ -121,6 +161,7 @@ function PaymentForm({ preselectedInvoiceId, overdueList }: { preselectedInvoice
       pendingAttempts.current.delete(storageKey);
       try { sessionStorage.removeItem(storageKey); } catch { /* No persisted attempt. */ }
     }
+    let responseStatus = 0;
     try {
       setSaving(true);
 
@@ -139,10 +180,12 @@ function PaymentForm({ preselectedInvoiceId, overdueList }: { preselectedInvoice
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(paymentPayload),
       });
+      responseStatus = res.status;
 
       if (!res.ok) {
         if (res.status === 400 || res.status === 409) {
           clearAttempt();
+          setUnconfirmedInvoiceId("");
           setBalance(null);
           setReloadBalance((n) => n + 1);
         }
@@ -150,14 +193,25 @@ function PaymentForm({ preselectedInvoiceId, overdueList }: { preselectedInvoice
         throw new Error(err.message || t("failedRecord"));
       }
 
+      const result = await res.json().catch(() => null);
       clearAttempt();
-      toast.success(t("paymentRecorded"));
-      if (overdueList) router.replace(overdueList);
-      else router.push("/dashboard/payments");
+      if (!mounted.current || authService.getCacheScope() !== scope) return;
+      const payment = result?.data;
+      if (typeof payment?.id !== "string" || !payment.id || payment.invoiceId !== invoiceId ||
+        payment.amount !== amountNum || payment.currencyCode !== currency) {
+        // A successful write must never turn into another payment when its response is incomplete.
+        toast.success(t("paymentRecorded"), { description: t("findReceipt") });
+        router.replace("/dashboard/payments");
+        return;
+      }
+      onRecorded({ ...payment, currencyMinorUnit: digits });
     } catch (error) {
-      console.error("Failed to create payment:", error);
-      const msg = error instanceof Error ? error.message : t("failedRecord");
-      toast.error(msg);
+      if (!mounted.current || authService.getCacheScope() !== scope) return;
+      if (!responseStatus || responseStatus === 408 || responseStatus >= 500) {
+        setUnconfirmedInvoiceId(invoiceId);
+      } else {
+        toast.error(error instanceof Error ? error.message : t("failedRecord"));
+      }
       setSaving(false);
     }
   }
@@ -200,6 +254,11 @@ function PaymentForm({ preselectedInvoiceId, overdueList }: { preselectedInvoice
         </div>
       </div>
 
+      {unconfirmedInvoiceId === invoiceId && invoiceId && <div role="alert" className="space-y-1 rounded-lg border p-3 text-sm">
+        <p>{t("saveUnconfirmed")}</p>
+        <Link href={"/dashboard/invoices/" + encodeURIComponent(invoiceId)} target="_blank" rel="noopener"
+          className="inline-flex min-h-11 items-center font-medium text-primary underline">{t("checkInvoice")}</Link>
+      </div>}
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-3">
         {/* Main Form */}
         <div className="min-w-0 space-y-6 lg:col-span-2">
@@ -274,6 +333,7 @@ function PaymentForm({ preselectedInvoiceId, overdueList }: { preselectedInvoice
                   id="paymentDate"
                   type="date"
                   value={paymentDate}
+                    disabled={saving}
                   onChange={(e) => setPaymentDate(e.target.value)}
                 />
               </div>
@@ -284,6 +344,7 @@ function PaymentForm({ preselectedInvoiceId, overdueList }: { preselectedInvoice
                 <Select
                   value={paymentMethod}
                   onValueChange={setPaymentMethod}
+                  disabled={saving}
                 >
                   <SelectTrigger id="method">
                     <SelectValue />
@@ -304,6 +365,7 @@ function PaymentForm({ preselectedInvoiceId, overdueList }: { preselectedInvoice
                   id="notes"
                   placeholder={t("notesPlaceholder")}
                   value={notes}
+                  disabled={saving}
                   onChange={(e) => setNotes(e.target.value)}
                   rows={2}
                 />
