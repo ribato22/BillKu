@@ -244,8 +244,8 @@
     "hero": {
       "title": "Manage Your Business Easier",
       "titleHighlight": "with BillKu",
-      "subtitle": "An open-source billing and business management platform for Indonesian SMEs. Create invoices, manage receivables, and monitor finances — all in one app.",
-      "cta": "Start for Free",
+      "subtitle": "Sign up for the BillKu public pilot to create invoices, record installments, and share receipts with customers.",
+      "cta": "Sign up",
       "login": "Sign In"
     },
     "features": {
@@ -265,7 +265,7 @@
       },
       "whatsapp": {
         "title": "WhatsApp Integration",
-        "desc": "Send invoices and reminders directly via WhatsApp"
+        "desc": "Connect your business’s WhatsApp device to send payment reminders"
       },
       "offline": {
         "title": "Offline First",
@@ -277,12 +277,12 @@
       }
     },
     "cta": {
-      "title": "Ready to Manage Your Business Better?",
-      "subtitle": "Join thousands of SMEs already using BillKu.",
-      "button": "Sign Up for Free Now"
+      "title": "Create your first invoice",
+      "subtitle": "Sign up with your business name and email, then add your customer and invoice details.",
+      "button": "Sign up"
     },
     "footer": {
-      "copyright": "© {year} BillKu. Open-source & free forever.",
+      "copyright": "© {year} BillKu. Open-source software.",
       "madeWith": "Made with",
       "forIndonesia": "for Indonesian SMEs"
     }
@@ -302,7 +302,7 @@
     },
     "register": {
       "title": "Create New Account",
-      "subtitle": "Sign up for free and start managing your business",
+      "subtitle": "Create a business account to try invoicing in the BillKu public pilot.",
       "businessName": "Business Name",
       "businessPlaceholder": "My Business Co.",
       "passwordLabel": "Password",
@@ -346,7 +346,7 @@
       "backToLogin": "Back to sign in"
     },
     "layout": {
-      "tagline": "The most complete billing & business management solution for Indonesian SMEs",
+      "tagline": "Invoices and payment records for your business",
       "feature1": "✓ Free & Open Source",
       "feature2": "✓ Professional Invoices",
       "feature3": "✓ Works Offline",

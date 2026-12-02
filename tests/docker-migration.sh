@@ -38,7 +38,11 @@ start_api() {
 
 export DATABASE_URL="file:$test_dir/fresh.db"
 start_api
-"$prisma" migrate diff --from-url "$DATABASE_URL" --to-schema-datamodel prisma/schema.prisma --exit-code
+# Compare both SQLite schemas through the same introspector. Prisma 6 reads
+# expression defaults (such as the random receipt ID) differently from its DSL.
+reference_url="file:$test_dir/reference.db"
+DATABASE_URL="$reference_url" "$prisma" db push --schema prisma/schema.prisma --skip-generate
+"$prisma" migrate diff --from-url "$DATABASE_URL" --to-url "$reference_url" --exit-code
 
 git show v1.1.1:prisma/schema.prisma > "$test_dir/legacy.prisma"
 export DATABASE_URL="file:$test_dir/legacy.db"

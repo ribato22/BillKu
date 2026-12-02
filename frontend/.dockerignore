@@ -9,6 +9,23 @@ out
 .open-next
 .wrangler
 .dev.vars*
+test-results
+playwright-report
+
+# Configuration and operator-only material
+**/.env*
+**/.npmrc
+**/*.key
+**/*.pem
+**/*.p12
+**/*.pfx
+**/*.db
+**/*.db-*
+**/*.sqlite
+**/*.sqlite-*
+**/*.sqlite3
+**/*.sqlite3-*
+/data
 
 # Development
 .git

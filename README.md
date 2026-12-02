@@ -17,7 +17,7 @@
 
 **Free & Open Source • Self-Hosted • Offline-Ready • WhatsApp Integrated**
 
-[Live Demo](https://billku.id) · [Documentation](#documentation) · [Quick Start](#quick-start) · [Contributing](CONTRIBUTING.md) · [Sponsor 💖](https://github.com/sponsors/ribato22) · [Report Bug](https://github.com/ribato22/BillKu/issues)
+[Public pilot](https://web-production-f92324ef.up.railway.app) · [Documentation](#documentation) · [Quick Start](#quick-start) · [Contributing](CONTRIBUTING.md) · [Sponsor 💖](https://github.com/sponsors/ribato22) · [Report Bug](https://github.com/ribato22/BillKu/issues)
 
 </div>
 
@@ -27,17 +27,11 @@
 
 BillKu is a comprehensive, self-hosted billing and business management platform designed for small and medium enterprises (SMEs). Built with modern technologies, it provides enterprise-grade features including invoicing, CRM, POS, HR & payroll, inventory management, and financial reporting — all in a single, unified platform.
 
-### Why BillKu?
+## Try the public pilot
 
-| Feature | BillKu | Traditional SaaS |
-|---------|:------:|:-----------------:|
-| **Free forever** | ✅ | ❌ $15–50/mo |
-| **Self-hosted** | ✅ | ❌ Vendor lock-in |
-| **Offline-first (PWA)** | ✅ | ❌ |
-| **Full source access** | ✅ | ❌ |
-| **CRM + POS + HR** | ✅ | Pay extra |
-| **WhatsApp integration** | ✅ | ❌ |
-| **GDPR compliant** | ✅ | Varies |
+Anyone can create a business account, issue a sample invoice, record an installment and open the customer's receipt from a separate browser. Use the same account to review outstanding balances and import incoming transfers from a CSV. [Create a BillKu account](https://web-production-f92324ef.up.railway.app/register)
+
+The hosted pilot runs on Railway's trial. Use sample customer details while independent scheduled backups and email account recovery are being set up. For your own deployment, follow the [self-hosting instructions](#quick-start) and the [backup and restore guide](docs/pemulihan-cadangan.md).
 
 ---
 
@@ -50,7 +44,7 @@ BillKu is a comprehensive, self-hosted billing and business management platform 
 - Credit notes and delivery notes
 - Recurring invoices with automated generation (cron-based)
 - Customizable invoice templates with PDF export
-- Multi-currency support (10+ currencies)
+- Invoices and outstanding balances grouped by currency
 - Flexible invoice numbering with customizable patterns
 
 ### 📊 Financial Reporting
@@ -92,7 +86,7 @@ BillKu is a comprehensive, self-hosted billing and business management platform 
 - Admins can also add or edit customers and products and invite staff. Owners manage financial transactions, sender and gateway settings, team roles, and other business operations.
 - In **Team**, enter the recipient's email and copy their private invitation link. It is valid for three days and can be accepted once. Reissue pending invitations created before this release. An existing user signs in with their own password and can switch businesses from the dashboard header. A new user sets a password when accepting.
 - Comprehensive audit logging
-- GDPR compliance (data deletion requests, legal holds)
+- Data deletion requests and legal holds
 - Custom fields for extensible data models
 - Interactive API documentation (Swagger/OpenAPI)
 - Docker-ready deployment
@@ -369,7 +363,7 @@ server {
 | [API Specification](docs/api-spec.md) | REST API endpoints and request/response formats |
 | [Technical Design](docs/technical-design.md) | Architecture decisions and system design |
 | [Invoice Numbering](docs/invoice-numbering-spec.md) | Customizable invoice number pattern specification |
-| [Deletion & Retention](docs/deletion-retention-policy.md) | GDPR-compliant data lifecycle policies |
+| [Deletion & Retention](docs/deletion-retention-policy.md) | Draft retention and deletion policy |
 | [Testing Guide](TESTING_GUIDE.md) | How to run and write tests |
 | [Changelog](CHANGELOG.md) | Version history and release notes |
 
@@ -410,6 +404,6 @@ This project is licensed under the [MIT License](LICENSE) — free for personal 
 
 **Built with ❤️ for small businesses everywhere**
 
-[Website](https://billku.id) · [Report Bug](https://github.com/ribato22/BillKu/issues) · [Request Feature](https://github.com/ribato22/BillKu/issues)
+[Open BillKu](https://web-production-f92324ef.up.railway.app) · [Report Bug](https://github.com/ribato22/BillKu/issues) · [Request Feature](https://github.com/ribato22/BillKu/issues)
 
 </div>

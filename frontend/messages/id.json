@@ -244,8 +244,8 @@
     "hero": {
       "title": "Kelola Bisnis Lebih Mudah",
       "titleHighlight": "dengan BillKu",
-      "subtitle": "Platform billing dan manajemen bisnis open-source untuk UMKM Indonesia. Buat invoice, kelola piutang, dan pantau keuangan — semua dalam satu aplikasi.",
-      "cta": "Mulai Gratis",
+      "subtitle": "Pendaftaran uji coba publik BillKu dibuka. Buat faktur, catat cicilan, dan bagikan kuitansi kepada pelanggan.",
+      "cta": "Daftar",
       "login": "Masuk"
     },
     "features": {
@@ -265,7 +265,7 @@
       },
       "whatsapp": {
         "title": "Integrasi WhatsApp",
-        "desc": "Kirim invoice dan pengingat langsung via WhatsApp"
+        "desc": "Hubungkan perangkat WhatsApp usaha Anda untuk mengirim pengingat tagihan"
       },
       "offline": {
         "title": "Offline First",
@@ -277,12 +277,12 @@
       }
     },
     "cta": {
-      "title": "Siap Mengelola Bisnis Lebih Baik?",
-      "subtitle": "Bergabung dengan ribuan UMKM yang sudah menggunakan BillKu.",
-      "button": "Daftar Gratis Sekarang"
+      "title": "Buat faktur pertama Anda",
+      "subtitle": "Daftarkan nama usaha dan email Anda, lalu tambahkan pelanggan dan rincian tagihannya.",
+      "button": "Daftar"
     },
     "footer": {
-      "copyright": "© {year} BillKu. Open-source & gratis selamanya.",
+      "copyright": "© {year} BillKu. Perangkat lunak sumber terbuka.",
       "madeWith": "Dibuat dengan",
       "forIndonesia": "untuk UMKM Indonesia"
     }
@@ -302,7 +302,7 @@
     },
     "register": {
       "title": "Buat Akun Baru",
-      "subtitle": "Daftar gratis dan mulai kelola bisnis Anda",
+      "subtitle": "Buat akun usaha untuk mencoba penagihan di uji coba publik BillKu.",
       "businessName": "Nama Usaha",
       "businessPlaceholder": "Toko Maju Jaya",
       "passwordLabel": "Password",
@@ -346,7 +346,7 @@
       "backToLogin": "Kembali ke login"
     },
     "layout": {
-      "tagline": "Solusi billing & manajemen bisnis terlengkap untuk UMKM Indonesia",
+      "tagline": "Faktur dan catatan pembayaran untuk usaha Anda",
       "feature1": "✓ Gratis & Open Source",
       "feature2": "✓ Invoice Profesional",
       "feature3": "✓ Bisa Offline",
