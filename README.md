@@ -17,7 +17,7 @@
 
 **Free & Open Source • Self-Hosted • Offline-Ready • WhatsApp Integrated**
 
-[Public pilot](https://web-production-f92324ef.up.railway.app) · [Documentation](#documentation) · [Quick Start](#quick-start) · [Contributing](CONTRIBUTING.md) · [Sponsor 💖](https://github.com/sponsors/ribato22) · [Report Bug](https://github.com/ribato22/BillKu/issues)
+[Pasang di server sendiri](docs/instalasi-mandiri.md) · [Public demo](https://web-production-f92324ef.up.railway.app) · [Documentation](#documentation) · [Contributing](CONTRIBUTING.md) · [Sponsor 💖](https://github.com/sponsors/ribato22) · [Report Bug](https://github.com/ribato22/BillKu/issues)
 
 </div>
 
@@ -99,7 +99,7 @@ The hosted pilot runs on Railway's trial. Use sample customer details when evalu
 |-------|-----------|---------|
 | **Backend** | NestJS + TypeScript | 10.x / 5.x |
 | **Frontend** | Next.js + React | 16.x / 19.x |
-| **Database** | SQLite (dev) / PostgreSQL (prod) | — |
+| **Database** | SQLite on a persistent volume in the Docker installation | — |
 | **ORM** | Prisma | 6.x |
 | **Authentication** | JWT (access + refresh tokens) | — |
 | **PDF Engine** | Puppeteer + Chromium | — |
@@ -109,36 +109,28 @@ The hosted pilot runs on Railway's trial. Use sample customer details when evalu
 
 ## Quick Start
 
-### Prerequisites
-
-- [Node.js](https://nodejs.org/) >= 20.x
-- [Docker](https://docker.com/) (recommended) or npm/yarn
-
 ### Option 1: Docker (Recommended)
 
+Install Git and Docker with Compose v2. Start Docker, then clone BillKu and open its directory. The installer generates a signing key on the first run and starts the web app and API. [Panduan lengkap dalam bahasa Indonesia](docs/instalasi-mandiri.md)
+
 ```bash
-# Clone the repository
 git clone https://github.com/ribato22/BillKu.git
 cd BillKu
-
-# Configure environment
-cp .env.example .env
-# Generate a secret and set JWT_SECRET in .env to the output
-node -p "require('node:crypto').randomBytes(32).toString('hex')"
-
-# Start all services
-docker compose up -d
-
-# Verify containers are running
-docker compose ps
 ```
 
-#### Pull from Docker Hub
+On Linux or macOS, run:
 
-```bash
-docker pull ribato/billku:latest
-docker pull ribato/billku-frontend:latest
+```sh
+sh ./install.sh
 ```
+
+On Windows, run in PowerShell:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy RemoteSigned -File .\install.ps1
+```
+
+Open [BillKu on this computer](http://localhost:4001/register) to create the owner account. For customer links that open from a phone, use your own HTTPS address as described in the [installation guide](docs/instalasi-mandiri.md). For an existing v1.1.1 SQLite volume, follow the [upgrade procedure](#upgrading-a-v111-sqlite-volume) first.
 
 **Access the application:**
 
@@ -149,6 +141,8 @@ docker pull ribato/billku-frontend:latest
 | API Documentation | http://localhost:4000/api/docs |
 
 ### Option 2: Local Development
+
+For source development, install Node.js 22.16 or later in the Node.js 22 line and npm.
 
 ```bash
 # Clone the repository
@@ -248,6 +242,10 @@ Set `FRONTEND_URL` in the backend environment to the public HTTPS origin users v
 
 On Railway Free or Trial, set `RESEND_API_KEY` and `RECOVERY_EMAIL_FROM` on the API service for HTTPS delivery. The sender must be authorized by your Resend account. See [Railway outbound networking](https://docs.railway.com/networking/outbound-networking).
 
+For a public installation, add a dedicated sending subdomain in Resend. In your DNS zone, enter the DKIM and return-path records shown for that subdomain. Once Resend reports **Verified**, create a **Sending access** key restricted to the verified domain and set the sender to an address on it. The BillKu deployment uses the application’s HTTPS origin for reset links. A separate static website can link to the app. [Resend DNS setup on Cloudflare](https://resend.com/docs/guides/dns/cloudflare) · [Resend API key permissions](https://resend.com/docs/dashboard/api-keys/introduction)
+
+After redeploying the API, check `/api/v1/auth/password-recovery/status` on the application. An `available: true` response confirms the settings are present. To verify delivery, request a reset for a dedicated test account, open the email, change the password and sign in with the new password.
+
 For SMTP installations, set `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER` and `SMTP_PASS` on the API. Use STARTTLS on port 587 or implicit TLS on port 465. Store credentials in the deployment's secret settings or the untracked root `.env`. After editing the file, run `docker compose up -d api` to apply the settings.
 
 Recovery links expire after 15 minutes. Users can request a replacement after one minute, including after a mail delivery failure. The latest link replaces the previous one. After a successful reset, sign in again on each device. Users with recovery links issued before this upgrade should request a new link.
@@ -257,6 +255,10 @@ For local testing, set `FRONTEND_URL=http://localhost:4001` explicitly and use a
 ---
 
 ## Deployment
+
+### Public website on Cloudflare Pages
+
+From the repository root, run `npm --prefix frontend ci --legacy-peer-deps` and `npm --prefix frontend run build:site`. The directory `frontend/site/out` contains the Indonesian and English homepages and the installation guide at `/panduan/`. Upload the contents of that directory to the Pages project. When using a ZIP, `index.html` must be at its root. After the Pages preview works, add `billku.id` under **Custom domains** in the Cloudflare account that manages the DNS zone. [Cloudflare Pages direct upload](https://developers.cloudflare.com/pages/get-started/direct-upload/) · [Custom domains](https://developers.cloudflare.com/pages/configuration/custom-domains/)
 
 ### Production with Docker
 

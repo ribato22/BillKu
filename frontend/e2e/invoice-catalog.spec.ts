@@ -4,6 +4,7 @@ import { expect, test, type Page } from "@playwright/test";
 const picker = /pilih produk|choose a product/i;
 const addItem = /tambah item|add item/i;
 const useNew = /simpan dan gunakan|save and use/i;
+const mobile = test.extend({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
 
 async function register(page: Page) {
   const response = await page.request.post("/api/v1/auth/register", { data: {
@@ -13,9 +14,8 @@ async function register(page: Page) {
   return { Authorization: `Bearer ${(await response.json()).data.accessToken}` };
 }
 
-test("a first invoice can create its customer and service without losing the draft", async ({ page }) => {
+mobile("a first invoice can create its customer and service without losing the draft", async ({ page }) => {
   const headers = await register(page);
-  await page.setViewportSize({ width: 390, height: 844 });
   await page.goto("/dashboard/invoices");
   await page.locator('a[href="/dashboard/invoices/new"]').first().click();
   await page.locator("textarea").fill("Termin pertama");
@@ -42,10 +42,25 @@ test("a first invoice can create its customer and service without losing the dra
   await expect(row.getByRole("spinbutton")).toHaveValue("2");
   await expect(page.locator("textarea")).toHaveValue("Termin pertama");
   await expect(page.locator("#dueDate")).toHaveValue("2030-06-30");
-  await page.getByRole("button", { name: /simpan invoice|save invoice/i }).click();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(390);
+  const [created] = await Promise.all([
+    page.waitForResponse(response => response.request().method() === "POST" && new URL(response.url()).pathname === "/api/v1/invoices"),
+    page.getByRole("button", { name: /simpan invoice|save invoice/i }).tap(),
+  ]);
+  expect(created.status()).toBe(201);
   await expect(page).toHaveURL(/\/dashboard\/invoices$/);
   const invoices = await page.request.get("/api/v1/invoices", { headers });
-  expect((await invoices.json()).data).toEqual([expect.objectContaining({ total: 25000, notes: "Termin pertama" })]);
+  const records = (await invoices.json()).data;
+  expect(records).toEqual([expect.objectContaining({ total: 25000, notes: "Termin pertama" })]);
+
+  await page.goto(`/dashboard/invoices/${records[0].id}/edit`);
+  await expect(page.getByRole("button", { name: "Jasa desain" })).toBeVisible();
+  await page.locator("textarea").fill("Catatan diperbarui");
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(390);
+  await page.getByRole("button", { name: /update invoice/i }).tap();
+  await expect(page).toHaveURL(/\/dashboard\/invoices$/);
+  const edited = await page.request.get(`/api/v1/invoices/${records[0].id}`, { headers });
+  expect((await edited.json()).data).toMatchObject({ total: 25000, notes: "Catatan diperbarui" });
 });
 
 test("invoice search reaches customers and products outside the first page and keeps the first line", async ({ page }) => {

@@ -1,0 +1,73 @@
+import assert from "node:assert/strict";
+import { readdir, readFile } from "node:fs/promises";
+import { createServer } from "node:http";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { chromium, expect } from "@playwright/test";
+
+const output = fileURLToPath(new URL("./out/", import.meta.url));
+const fileNames = new Set((await readdir(output, { recursive: true })).map(file => file.split(path.sep).join("/")));
+const pilot = "https://web-production-f92324ef.up.railway.app";
+const types = { ".html": "text/html; charset=utf-8", ".js": "text/javascript", ".css": "text/css",
+  ".json": "application/json", ".woff2": "font/woff2", ".png": "image/png" };
+const server = createServer(async (req, res) => {
+  const route = new URL(req.url, "http://localhost").pathname.slice(1);
+  const file = !route || route.endsWith("/") ? route + "index.html" : route;
+  if (!fileNames.has(file)) { res.writeHead(404).end(); return; }
+  try {
+    const data = await readFile(path.join(output, file));
+    res.writeHead(200, { "Content-Type": types[path.extname(file)] ?? "application/octet-stream" }).end(data);
+  } catch { res.writeHead(404).end(); }
+});
+
+await new Promise((resolve, reject) => server.once("error", reject).listen(0, "127.0.0.1", resolve));
+let browser;
+try {
+  assert.ok(fileNames.has("404.html"), "Pages must return a real 404 for unknown routes");
+  const redirects = await readFile(path.join(output, "_redirects"), "utf8");
+  for (const route of ["/login", "/register"]) {
+    assert.ok(redirects.split(/\r?\n/).some(line => line.trim().split(/\s+/).join(" ") === route + " " + pilot + route + " 302"));
+  }
+  const baseURL = "http://127.0.0.1:" + server.address().port;
+  browser = await chromium.launch();
+  const context = await browser.newContext({ baseURL, viewport: { width: 360, height: 800 }, reducedMotion: "reduce" });
+  const page = await context.newPage();
+  const errors = [];
+  page.on("pageerror", error => errors.push(error.message));
+  page.on("response", response => { if (response.status() >= 400) errors.push(response.status() + " " + response.url()); });
+  await context.route("**/*", route => {
+    const url = new URL(route.request().url());
+    if (url.origin === baseURL && !url.pathname.startsWith("/api/")) return route.continue();
+    errors.push("Unexpected network dependency: " + url.origin + url.pathname);
+    return route.abort();
+  });
+  await page.goto("/");
+  for (const locale of ["id", "en"]) {
+    await expect(page.locator("html")).toHaveAttribute("lang", locale);
+    const nav = page.getByRole("navigation");
+    await expect(nav.getByRole("link", { name: /masuk demo|demo login/i })).toHaveAttribute("href", pilot + "/login");
+    await expect(nav.getByRole("link", { name: /daftar demo|demo sign-up/i })).toHaveAttribute("href", pilot + "/register");
+    await expect(page.getByRole("link", { name: /coba versi demo|try the demo/i })).toHaveAttribute("href", pilot + "/");
+    await expect(page.getByRole("link", { name: /pasang di server|install on your own/i })).toHaveAttribute("href", "/panduan/");
+    await expect(page.getByRole("figure").locator('[aria-live]')).toContainText(/800[.,]000/);
+    await page.getByRole("button", { name: /lunas|paid in full/i }).click();
+    await expect(page.getByRole("figure").locator('[aria-live]')).toContainText(/Rp\s*0\b/);
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
+    if (locale === "id") await nav.getByRole("link", { name: "Baca dalam bahasa Inggris" }).click();
+  }
+  await page.getByRole("link", { name: "Install on your own server" }).click();
+  await expect(page.locator("html")).toHaveAttribute("lang", "id");
+  await expect(page.getByRole("heading", { level: 1 })).toHaveText("Pasang BillKu di server sendiri");
+  await expect(page.locator("article")).toContainText("install.ps1");
+  await expect(page.locator("article")).toContainText("install.sh");
+  await expect(page.getByRole("link", { name: "pendaftaran di komputer ini" })).toHaveAttribute("href", "http://localhost:4001/register");
+  for (const id of await page.locator("aside nav a").evaluateAll(items => items.map(item => item.hash.slice(1)))) {
+    assert.ok(await page.evaluate(id => Boolean(document.getElementById(id)), id), "Missing heading: " + id);
+  }
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
+  assert.deepEqual(errors, []);
+  console.log("PASS static homepage in Indonesian and English, demo destinations, invoice interaction, mobile guide, assets and no API dependency");
+} finally {
+  await browser?.close();
+  await new Promise(resolve => server.close(resolve));
+}
