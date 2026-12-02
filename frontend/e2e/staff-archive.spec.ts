@@ -56,7 +56,8 @@ test("a new staff member accepts an invitation, sees the issuer's archive and lo
     await expect(page.getByRole("row").filter({ hasText: shop.invoice.invoiceNumber })).toContainText("Pelanggan Arsip Staf");
     await page.goto("/dashboard/invoices/" + shop.invoice.id);
     await expect(page.getByRole("heading", { name: shop.invoice.invoiceNumber })).toBeVisible();
-    await expect(page.getByText(/450[.,]000/).first()).toBeVisible();
+    const line = page.getByRole("row").filter({ hasText: "Pelanggan Arsip Staf" });
+    await expect(line.getByRole("cell").last()).toHaveText(/450[.,]000/);
     await expect(page.getByRole("button", { name: /terbitkan faktur|issue invoice/i })).toHaveCount(0);
     const published = await owner.request.patch("/api/v1/invoices/" + shop.invoice.id + "/status", {
       headers: shop.headers, data: { status: "sent" },
