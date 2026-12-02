@@ -123,7 +123,10 @@ test("a lost save response preserves the form and lets the seller find the singl
 
 test("an English-speaking owner retries loading the saved detail and can copy manually when the clipboard is unavailable", async ({ page, context, baseURL }) => {
   await context.addCookies([{ name: "NEXT_LOCALE", value: "en", url: baseURL! }]);
-  await page.addInitScript(() => Object.defineProperty(navigator, "clipboard", { value: undefined }));
+  await page.addInitScript(() => {
+    Object.defineProperty(navigator, "share", { value: undefined });
+    Object.defineProperty(navigator, "clipboard", { value: undefined });
+  });
   const { headers, customerId } = await createShop(page);
   const created = await page.request.post("/api/v1/invoices", { headers, data: {
     customerId, issueDate: "2026-12-02", dueDate: "2026-12-16",
@@ -140,6 +143,7 @@ test("an English-speaking owner retries loading the saved detail and can copy ma
   await page.unroute(detailApi);
   await retry.tap();
   await page.getByRole("button", { name: "Issue invoice", exact: true }).tap();
+  await expect(page.getByRole("button", { name: "Share invoice", exact: true })).toHaveCount(0);
   await page.getByRole("button", { name: "Copy customer link" }).tap();
   const manual = page.getByRole("textbox", { name: "Copy customer link" });
   const url = new URL("/i/" + draft.publicId, baseURL).href;
@@ -150,4 +154,141 @@ test("an English-speaking owner retries loading the saved detail and can copy ma
     return field.value.substring(field.selectionStart ?? 0, field.selectionEnd ?? 0);
   })).toBe(url);
   await expect(page).toHaveURL(current => current.pathname === path);
+});
+
+async function createIssuedInvoice(page: Page, currencyCode = "IDR") {
+  const { headers, customerId } = await createShop(page);
+  const created = await page.request.post("/api/v1/invoices", { headers, data: {
+    customerId, currencyCode, issueDate: "2026-12-02", dueDate: "2026-12-16",
+    items: [{ description: "Desain kemasan", qty: 2, unitPrice: 125000 }],
+  } });
+  expect(created.status()).toBe(201);
+  const { data: invoice } = await created.json();
+  const issued = await page.request.patch("/api/v1/invoices/" + invoice.id + "/status", { headers, data: { status: "sent" } });
+  expect(issued.ok()).toBe(true);
+  return { headers, invoice };
+}
+
+declare global {
+  interface Window {
+    recordNativeShare: (data: ShareData) => Promise<void>;
+  }
+}
+
+// Headless Chromium has no OS app picker. Capture only that handoff; the invoice API and guest page are real.
+async function captureShares(page: Page, outcomes: string[] = []) {
+  const shares: ShareData[] = [];
+  await page.exposeFunction("recordNativeShare", (data: ShareData) => { shares.push(data); });
+  await page.addInitScript(failures => {
+    Object.defineProperty(navigator, "canShare", { value: () => true });
+    Object.defineProperty(navigator, "share", { value: async (data: ShareData) => {
+      if (!navigator.userActivation.isActive) throw new DOMException("A new tap is required", "NotAllowedError");
+      await window.recordNativeShare(data);
+      const failure = failures.shift();
+      if (failure) throw new DOMException(failure, failure);
+    } });
+  }, outcomes);
+  return shares;
+}
+
+test("a seller shares an up-to-date installment balance that the customer can open without login", async ({ page, context, browser, baseURL }) => {
+  await context.addCookies([{ name: "NEXT_LOCALE", value: "id", url: baseURL! }]);
+  const shares = await captureShares(page);
+  const { headers, invoice } = await createIssuedInvoice(page);
+  await page.goto("/dashboard/invoices/" + invoice.id);
+  const share = page.getByRole("button", { name: "Bagikan faktur", exact: true });
+  await expect(share).toBeInViewport({ ratio: 1 });
+
+  // Another cashier posts a payment while the owner's original invoice detail stays open.
+  const installment = await page.request.post("/api/v1/invoices/" + invoice.id + "/payments", {
+    headers, data: { amount: 85000, date: "2026-12-08", method: "transfer" },
+  });
+  expect(installment.ok()).toBe(true);
+  await share.tap();
+  await expect.poll(() => shares.length).toBe(1);
+  const { text: message, url } = shares[0];
+  expect(message).toContain(invoice.invoiceNumber);
+  expect(message).toMatch(/Rp\s?165[.,]000/);
+  expect(message).not.toMatch(/250[.,]000/);
+  expect(message).toMatch(/16 Desember 2026/i);
+  expect(url).toBe(new URL("/i/" + invoice.publicId, baseURL).href);
+  expect(message).not.toContain(url!);
+  await expect(page).toHaveURL(current => current.pathname === "/dashboard/invoices/" + invoice.id);
+
+  const guest = await browser.newContext({ baseURL, viewport: { width: 390, height: 844 } });
+  try {
+    const customer = await guest.newPage();
+    await customer.goto(url!);
+    await expect(customer.getByRole("heading", { name: invoice.invoiceNumber })).toBeVisible();
+    const summary = customer.getByRole("region", { name: /ringkasan tagihan|invoice summary/i });
+    await expect(summary.locator("dt").filter({ hasText: /sisa tagihan|amount due/i }).locator("+ dd")).toHaveText(/Rp\s?165[.,]000/);
+    const publicInvoice = await customer.request.get("/api/v1/invoices/public/" + invoice.publicId);
+    expect((await publicInvoice.json()).data).toMatchObject({ total: 250000, totalPaid: 85000, remaining: 165000 });
+    expect((await customer.request.get("/api/v1/invoices/" + invoice.id)).status()).toBe(401);
+  } finally {
+    await guest.close();
+  }
+});
+
+test("a seller can cancel the native chooser and still copy the public link", async ({ page, context, baseURL }) => {
+  await context.addCookies([{ name: "NEXT_LOCALE", value: "id", url: baseURL! }]);
+  await context.grantPermissions(["clipboard-read", "clipboard-write"], { origin: new URL(baseURL!).origin });
+  const shares = await captureShares(page, ["NotAllowedError", "AbortError"]);
+  await page.clock.setFixedTime(new Date("2026-12-09T08:00:00Z"));
+  const { invoice, headers } = await createIssuedInvoice(page);
+  const detail = "/dashboard/invoices/" + invoice.id;
+  await page.goto(detail);
+  const share = page.getByRole("button", { name: "Bagikan faktur", exact: true });
+  await share.tap();
+  const choose = page.getByRole("button", { name: "Pilih aplikasi", exact: true });
+  await expect(choose).toBeVisible();
+  const preview = page.getByRole("region", { name: "Pratinjau pesan" });
+  await expect(preview).toContainText(/Rp\s?250[.,]000/);
+  const installment = await page.request.post("/api/v1/invoices/" + invoice.id + "/payments", {
+    headers, data: { amount: 50000, date: "2026-12-09", method: "transfer" },
+  });
+  expect(installment.ok()).toBe(true);
+  await page.clock.setFixedTime(new Date("2026-12-09T08:05:00Z"));
+  await choose.tap();
+  await expect(preview).toContainText(/Rp\s?200[.,]000/);
+  expect(shares).toHaveLength(1);
+  await choose.tap();
+  await expect.poll(() => shares.length).toBe(2);
+  expect(shares[1].text).toMatch(/Rp\s?200[.,]000/);
+  await expect(choose).toHaveCount(0);
+  await expect(share).toBeEnabled();
+  await expect(page).toHaveURL(current => current.pathname === detail);
+  const copy = page.getByRole("button", { name: "Salin tautan pelanggan", exact: true });
+  await copy.tap();
+  await expect(copy).toHaveText("Tautan tersalin");
+  expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(new URL("/i/" + invoice.publicId, baseURL).href);
+});
+
+test.describe("sharing abroad", () => {
+  test.use({ timezoneId: "America/Los_Angeles" });
+
+  test("a failed refresh leaves the invoice unshared and retry uses the current foreign-currency balance and due date", async ({ page, context, baseURL }) => {
+    await context.addCookies([{ name: "NEXT_LOCALE", value: "en", url: baseURL! }]);
+    const shares = await captureShares(page);
+    const { headers, invoice } = await createIssuedInvoice(page, "USD");
+    await page.goto("/dashboard/invoices/" + invoice.id);
+    const share = page.getByRole("button", { name: "Share invoice", exact: true });
+    await expect(share).toBeVisible();
+    const publicApi = "/api/v1/invoices/public/" + invoice.publicId;
+    await page.route("**" + publicApi, route => route.fulfill({ status: 503, json: {} }), { times: 1 });
+    const failed = page.waitForResponse(response => new URL(response.url()).pathname === publicApi);
+    await share.tap();
+    expect((await failed).status()).toBe(503);
+    await expect(share).toBeEnabled();
+    expect(shares).toHaveLength(0);
+
+    const installment = await page.request.post("/api/v1/invoices/" + invoice.id + "/payments", {
+      headers, data: { amount: 85007, date: "2026-12-08", method: "transfer" },
+    });
+    expect(installment.ok()).toBe(true);
+    await share.tap();
+    await expect.poll(() => shares.length).toBe(1);
+    expect(shares[0].text).toMatch(/(?:US\$|USD|\$)\s?1[.,]649[.,]93/);
+    expect(shares[0].text).toMatch(/December 16,? 2026|16 December 2026/);
+  });
 });

@@ -390,7 +390,7 @@ function InvoiceDetail({ id, owner }: { id: string; owner: boolean }) {
             </Button>
           )}
           {owner && invoice.publicId && ["sent", "partial", "paid"].includes(invoice.status) &&
-            <CustomerDocumentLinks key={invoice.publicId} publicId={invoice.publicId} kind="invoice" focusCopy={justIssued} />}
+            <CustomerDocumentLinks key={invoice.publicId} publicId={invoice.publicId} kind="invoice" focusPrimary={justIssued} />}
         </div>
 
         <div className="flex flex-wrap gap-2 border-t pt-3">
