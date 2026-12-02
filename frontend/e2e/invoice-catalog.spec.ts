@@ -45,10 +45,11 @@ mobile("a first invoice can create its customer and service without losing the d
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(390);
   const [created] = await Promise.all([
     page.waitForResponse(response => response.request().method() === "POST" && new URL(response.url()).pathname === "/api/v1/invoices"),
-    page.getByRole("button", { name: /simpan invoice|save invoice/i }).tap(),
+    page.getByRole("button", { name: /simpan draf|save draft/i }).tap(),
   ]);
   expect(created.status()).toBe(201);
-  await expect(page).toHaveURL(/\/dashboard\/invoices$/);
+  const { data: draft } = await created.json();
+  await expect(page).toHaveURL(url => url.pathname === "/dashboard/invoices/" + draft.id);
   const invoices = await page.request.get("/api/v1/invoices", { headers });
   const records = (await invoices.json()).data;
   expect(records).toEqual([expect.objectContaining({ total: 25000, notes: "Termin pertama" })]);
@@ -57,8 +58,8 @@ mobile("a first invoice can create its customer and service without losing the d
   await expect(page.getByRole("button", { name: "Jasa desain" })).toBeVisible();
   await page.locator("textarea").fill("Catatan diperbarui");
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(390);
-  await page.getByRole("button", { name: /update invoice/i }).tap();
-  await expect(page).toHaveURL(/\/dashboard\/invoices$/);
+  await page.getByRole("button", { name: /simpan perubahan|save changes/i }).tap();
+  await expect(page).toHaveURL(url => url.pathname === "/dashboard/invoices/" + draft.id);
   const edited = await page.request.get(`/api/v1/invoices/${records[0].id}`, { headers });
   expect((await edited.json()).data).toMatchObject({ total: 25000, notes: "Catatan diperbarui" });
 });
@@ -91,10 +92,13 @@ test("invoice search reaches customers and products outside the first page and k
   await dialog.getByRole("searchbox").fill("Jasa 21");
   await dialog.getByRole("button", { name: /Jasa 21/ }).click();
   await expect(page.getByRole("button", { name: "Jasa 01" })).toBeVisible();
-  await page.getByRole("button", { name: /simpan invoice|save invoice/i }).click();
-  await expect(page).toHaveURL(/\/dashboard\/invoices$/);
+  const created = page.waitForResponse(response => response.request().method() === "POST" && response.url().endsWith("/invoices"));
+  await page.getByRole("button", { name: /simpan draf|save draft/i }).click();
+  const { data: draft } = await (await created).json();
+  await expect(page).toHaveURL(url => url.pathname === "/dashboard/invoices/" + draft.id);
   const response = await page.request.get("/api/v1/invoices", { headers });
   const [invoice] = (await response.json()).data;
+  expect(invoice.id).toBe(draft.id);
   expect(invoice).toMatchObject({ customer: { name: "Pembeli 21" }, total: 2200 });
   await page.goto(`/dashboard/invoices/${invoice.id}/edit`);
   await expect(page.locator("#customer")).toHaveText("Pembeli 21");
