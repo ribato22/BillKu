@@ -7,7 +7,6 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
-import { Separator } from "@/components/ui/separator";
 import { Mail, Loader2, Send, CheckCircle, AlertCircle, Info, Settings2 } from "lucide-react";
 import { toast } from "sonner";
 import { authService } from "@/lib/auth";
@@ -32,7 +31,7 @@ export default function EmailSettingsPage() {
 
   async function loadSettings() {
     try {
-      const res = await authService.fetchWithAuth("/settings/email-config");
+      const res = await authService.fetchWithAuth("/email-config");
       if (res.ok) {
         const json = await res.json();
         const cfg = json.data;
@@ -40,8 +39,8 @@ export default function EmailSettingsPage() {
           setSmtpHost(cfg.smtpHost || "");
           setSmtpPort(cfg.smtpPort?.toString() || "587");
           setSmtpUser(cfg.smtpUser || "");
-          setSenderEmail(cfg.senderEmail || "");
-          setIsConfigured(!!cfg.smtpHost);
+          setSenderEmail(cfg.smtpFrom || "");
+          setIsConfigured(cfg.isConfigured === true);
         }
       }
     } catch {
@@ -54,7 +53,7 @@ export default function EmailSettingsPage() {
   async function handleSave() {
     try {
       setSaving(true);
-      const res = await authService.fetchWithAuth("/settings/email-config", {
+      const res = await authService.fetchWithAuth("/email-config", {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -62,12 +61,13 @@ export default function EmailSettingsPage() {
           smtpPort: parseInt(smtpPort),
           smtpUser,
           smtpPass: smtpPass || undefined,
-          senderEmail,
+          smtpFrom: senderEmail,
         }),
       });
       if (res.ok) {
         toast.success(t("saveSuccess"));
-        setIsConfigured(true);
+        setSmtpPass("");
+        await loadSettings();
       } else {
         toast.error(t("saveError"));
       }
@@ -85,14 +85,14 @@ export default function EmailSettingsPage() {
     }
     try {
       setTesting(true);
-      const res = await authService.fetchWithAuth("/settings/email-config/test", {
+      const res = await authService.fetchWithAuth("/email-config/test", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ to: testEmail }),
       });
       const json = await res.json();
-      if (res.ok) {
-        toast.success(json.message || "Email test sent!");
+      if (res.ok && json.success === true) {
+        toast.success(json.message || t("saveSuccess"));
       } else {
         toast.error(json.message || t("testFailedDefault"));
       }
@@ -137,27 +137,27 @@ export default function EmailSettingsPage() {
         <CardContent className="space-y-4">
           <div className="grid gap-4 sm:grid-cols-2">
             <div className="space-y-2">
-              <Label>{t("smtpHost")}</Label>
-              <Input value={smtpHost} onChange={(e) => setSmtpHost(e.target.value)} placeholder="smtp.gmail.com" />
+              <Label htmlFor="mail-smtpHost">{t("smtpHost")}</Label>
+              <Input id="mail-smtpHost" value={smtpHost} onChange={(e) => setSmtpHost(e.target.value)} placeholder="smtp.gmail.com" />
             </div>
             <div className="space-y-2">
-              <Label>{t("port")}</Label>
-              <Input value={smtpPort} onChange={(e) => setSmtpPort(e.target.value)} placeholder="587" />
+              <Label htmlFor="mail-port">{t("port")}</Label>
+              <Input id="mail-port" value={smtpPort} onChange={(e) => setSmtpPort(e.target.value)} placeholder="587" />
             </div>
           </div>
           <div className="grid gap-4 sm:grid-cols-2">
             <div className="space-y-2">
-              <Label>{t("username")}</Label>
-              <Input value={smtpUser} onChange={(e) => setSmtpUser(e.target.value)} placeholder="user@gmail.com" />
+              <Label htmlFor="mail-username">{t("username")}</Label>
+              <Input id="mail-username" value={smtpUser} onChange={(e) => setSmtpUser(e.target.value)} placeholder="user@gmail.com" />
             </div>
             <div className="space-y-2">
-              <Label>{t("password")}</Label>
-              <Input type="password" value={smtpPass} onChange={(e) => setSmtpPass(e.target.value)} placeholder="••••••••" />
+              <Label htmlFor="mail-password">{t("password")}</Label>
+              <Input id="mail-password" type="password" value={smtpPass} onChange={(e) => setSmtpPass(e.target.value)} placeholder="••••••••" />
             </div>
           </div>
           <div className="space-y-2">
-            <Label>{t("sender")}</Label>
-            <Input value={senderEmail} onChange={(e) => setSenderEmail(e.target.value)} placeholder={t("senderPlaceholder")} />
+            <Label htmlFor="mail-sender">{t("sender")}</Label>
+            <Input id="mail-sender" value={senderEmail} onChange={(e) => setSenderEmail(e.target.value)} placeholder={t("senderPlaceholder")} />
           </div>
 
           <Button onClick={handleSave} disabled={saving}>
@@ -179,8 +179,8 @@ export default function EmailSettingsPage() {
             <p className="text-sm text-muted-foreground">{t("saveFirstHint")}</p>
           )}
           <div className="space-y-2">
-            <Label>{t("destinationEmail")}</Label>
-            <Input value={testEmail} onChange={(e) => setTestEmail(e.target.value)} placeholder="test@email.com" />
+            <Label htmlFor="mail-destinationEmail">{t("destinationEmail")}</Label>
+            <Input id="mail-destinationEmail" value={testEmail} onChange={(e) => setTestEmail(e.target.value)} placeholder="test@email.com" />
           </div>
           <Button onClick={handleSendTest} disabled={testing || !isConfigured} variant="outline">
             {testing ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <Send className="mr-2 h-4 w-4" />}

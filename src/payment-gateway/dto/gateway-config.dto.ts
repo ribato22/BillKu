@@ -10,6 +10,10 @@ export class CreateGatewayConfigDto {
 
   @IsOptional()
   @IsString()
+  signatureSecretKey?: string;
+
+  @IsOptional()
+  @IsString()
   clientKey?: string;
 
   @IsOptional()
@@ -29,6 +33,10 @@ export class UpdateGatewayConfigDto {
   @IsOptional()
   @IsString()
   serverKey?: string;
+
+  @IsOptional()
+  @IsString()
+  signatureSecretKey?: string;
 
   @IsOptional()
   @IsString()

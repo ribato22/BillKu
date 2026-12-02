@@ -1,3 +1,4 @@
+import { Roles } from '../roles/decorators/roles.decorator';
 import {
   Controller,
   Get,
@@ -12,6 +13,18 @@ import { CreatePaymentDto } from './dto';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { CurrentUser, CurrentUserData } from '../auth/decorators';
 import { AuditService } from '../audit/audit.service';
+import { Public } from '../auth/decorators/public.decorator';
+
+@Controller('receipts')
+export class PublicReceiptController {
+  constructor(private readonly paymentsService: PaymentsService) {}
+
+  @Public()
+  @Get('public/:publicId')
+  async find(@Param('publicId') publicId: string) {
+    return { data: await this.paymentsService.findPublicReceipt(publicId) };
+  }
+}
 
 /**
  * Standalone payments controller for GET /payments (all payments for business)
@@ -41,6 +54,7 @@ export class PaymentsController {
    * List payments for an invoice
    */
   @Get()
+  @Roles('admin', 'staff')
   async findAll(
     @CurrentUser() user: CurrentUserData,
     @Param('invoiceId') invoiceId: string,
@@ -57,6 +71,7 @@ export class PaymentsController {
    * Get payment summary
    */
   @Get('summary')
+  @Roles('admin', 'staff')
   async getSummary(
     @CurrentUser() user: CurrentUserData,
     @Param('invoiceId') invoiceId: string,
@@ -78,15 +93,7 @@ export class PaymentsController {
     @Param('invoiceId') invoiceId: string,
     @Body() dto: CreatePaymentDto,
   ) {
-    const payment = await this.paymentsService.create(user.businessId, invoiceId, dto);
-    await this.auditService.log({
-      businessId: user.businessId,
-      userId: user.userId,
-      action: 'create',
-      resource: 'payment',
-      resourceId: payment.id,
-      changes: { invoiceId, amount: dto.amount, method: dto.method },
-    });
+    const payment = await this.paymentsService.create(user.businessId, invoiceId, dto, user.userId);
     return { data: payment };
   }
 

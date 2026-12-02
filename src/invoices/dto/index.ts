@@ -4,8 +4,11 @@ import {
   IsArray,
   IsDateString,
   IsEnum,
+  IsIn,
   IsBoolean,
   IsNumber,
+  IsInt,
+  Max,
   Min,
   ValidateNested,
   MaxLength,
@@ -26,12 +29,18 @@ export class InvoiceItemDto {
   @Min(0.01)
   qty!: number;
 
-  @IsNumber()
+  @IsInt()
   @Min(0)
+  @Max(Number.MAX_SAFE_INTEGER)
   unitPrice!: number; // Minor units
 }
 
 export class CreateInvoiceDto {
+  @IsOptional()
+  @IsString()
+  @MaxLength(4000)
+  notes?: string;
+
   @IsString()
   customerId!: string;
 
@@ -51,8 +60,9 @@ export class CreateInvoiceDto {
   taxEnabled?: boolean;
 
   @IsOptional()
-  @IsNumber()
+  @IsInt()
   @Min(0)
+  @Max(2147483647)
   taxRateBps?: number; // e.g. 1100 = 11%
 
   @IsOptional()
@@ -60,8 +70,9 @@ export class CreateInvoiceDto {
   discountType?: 'percent' | 'amount';
 
   @IsOptional()
-  @IsNumber()
+  @IsInt()
   @Min(0)
+  @Max(2147483647)
   discountValue?: number;
 
   @IsArray()
@@ -71,6 +82,11 @@ export class CreateInvoiceDto {
 }
 
 export class UpdateInvoiceDto {
+  @IsOptional()
+  @IsString()
+  @MaxLength(4000)
+  notes?: string;
+
   @IsOptional()
   @IsString()
   customerId?: string;
@@ -88,8 +104,9 @@ export class UpdateInvoiceDto {
   taxEnabled?: boolean;
 
   @IsOptional()
-  @IsNumber()
+  @IsInt()
   @Min(0)
+  @Max(2147483647)
   taxRateBps?: number;
 
   @IsOptional()
@@ -97,8 +114,9 @@ export class UpdateInvoiceDto {
   discountType?: 'percent' | 'amount';
 
   @IsOptional()
-  @IsNumber()
+  @IsInt()
   @Min(0)
+  @Max(2147483647)
   discountValue?: number;
 
   @IsOptional()
@@ -109,6 +127,6 @@ export class UpdateInvoiceDto {
 }
 
 export class UpdateInvoiceStatusDto {
-  @IsEnum(['draft', 'sent', 'paid', 'overdue', 'canceled'])
-  status!: string;
+  @IsIn(['sent', 'paid'])
+  status!: 'sent' | 'paid';
 }

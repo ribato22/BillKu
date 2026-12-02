@@ -15,7 +15,7 @@ export default defineConfig({
       name: "BillKu API",
       cwd: "..",
       command: "npx --no-install prisma db push --skip-generate && node prisma/seed-currencies.js && node dist/src/main.js",
-      env: { PORT: "4400", NODE_ENV: "test", COOKIE_SECURE: "false" },
+      env: { PORT: "4400", NODE_ENV: "test", COOKIE_SECURE: "false", FRONTEND_URL: frontend },
       url: `${api}/health`,
     },
     {

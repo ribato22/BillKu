@@ -33,7 +33,9 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import { authService } from "@/lib/auth";
+import { getServerCustomers } from "@/lib/db/remote-cache";
 import { useAuth } from "@/components/auth-provider";
+import { CustomerStatementLink } from "@/components/customer-statement-link";
 
 interface CustomerData {
   id: string;
@@ -47,8 +49,9 @@ interface CustomerData {
 export default function CustomersPage() {
   const t = useTranslations("customers");
   const tc = useTranslations("common");
-  const { isAuthenticated, isLoading: authLoading } = useAuth();
+  const { isAuthenticated, isLoading: authLoading, role } = useAuth();
   const [customers, setCustomers] = useState<CustomerData[]>([]);
+  const canEdit = role === "owner" || role === "admin";
   const [loading, setLoading] = useState(true);
   const [searchQuery, setSearchQuery] = useState("");
   const [isDialogOpen, setIsDialogOpen] = useState(false);
@@ -67,10 +70,7 @@ export default function CustomersPage() {
   async function loadCustomers() {
     try {
       setLoading(true);
-      const res = await authService.fetchWithAuth("/customers");
-      if (!res.ok) throw new Error("Failed to fetch");
-      const data = await res.json();
-      setCustomers(data.data || []);
+      setCustomers(await getServerCustomers());
     } catch (error) {
       console.error("Failed to load customers:", error);
       toast.error(t("loadError"));
@@ -166,7 +166,7 @@ export default function CustomersPage() {
             {t("subtitle")}
           </p>
         </div>
-        <Dialog open={isDialogOpen} onOpenChange={setIsDialogOpen}>
+        {canEdit && <Dialog open={isDialogOpen} onOpenChange={setIsDialogOpen}>
           <DialogTrigger asChild>
             <Button onClick={openCreateDialog}>
               <Plus className="mr-2 h-4 w-4" /> {t("addCustomer")}
@@ -241,7 +241,7 @@ export default function CustomersPage() {
               </Button>
             </DialogFooter>
           </DialogContent>
-        </Dialog>
+        </Dialog>}
       </div>
 
       {/* Stats */}
@@ -283,12 +283,12 @@ export default function CustomersPage() {
               <h3 className="mt-4 text-lg font-semibold">
                 {customers.length === 0 ? t("noCustomers") : t("noResults")}
               </h3>
-              <p className="text-muted-foreground">
+              {(canEdit || customers.length > 0) && <p className="text-muted-foreground">
                 {customers.length === 0
                   ? t("addFirst")
                   : t("changeSearch")}
-              </p>
-              {customers.length === 0 && (
+              </p>}
+              {canEdit && customers.length === 0 && (
                 <Button className="mt-4" onClick={openCreateDialog}>
                   <Plus className="mr-2 h-4 w-4" /> {t("addCustomer")}
                 </Button>
@@ -301,7 +301,7 @@ export default function CustomersPage() {
                   <TableHead>{tc("name")}</TableHead>
                   <TableHead>{t("contact")}</TableHead>
                   <TableHead>{tc("address")}</TableHead>
-                  <TableHead className="w-[100px]">{tc("actions")}</TableHead>
+                  {canEdit && <TableHead className="w-[100px]">{tc("actions")}</TableHead>}
                 </TableRow>
               </TableHeader>
               <TableBody>
@@ -323,25 +323,28 @@ export default function CustomersPage() {
                     <TableCell className="max-w-[200px] truncate">
                       {customer.address || "-"}
                     </TableCell>
-                    <TableCell>
+                    {canEdit && <TableCell>
                       <div className="flex items-center gap-2">
+                        {role === "owner" && <CustomerStatementLink customerId={customer.id} customerName={customer.name} />}
                         <Button
                           variant="ghost"
                           size="icon"
+                          aria-label={tc("edit")}
                           onClick={() => openEditDialog(customer)}
                         >
                           <Pencil className="h-4 w-4" />
                         </Button>
-                        <Button
+                        {role === "owner" && <Button
+                          aria-label={tc("delete")}
                           variant="ghost"
                           size="icon"
                           className="text-destructive"
                           onClick={() => handleDelete(customer)}
                         >
                           <Trash2 className="h-4 w-4" />
-                        </Button>
+                        </Button>}
                       </div>
-                    </TableCell>
+                    </TableCell>}
                   </TableRow>
                 ))}
               </TableBody>

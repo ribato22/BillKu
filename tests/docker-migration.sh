@@ -79,8 +79,15 @@ root = pathlib.Path(sys.argv[1])
 old, copied, drift, fresh = [sqlite3.connect(root / (name + ".db")) for name in
                              ("legacy", "copy", "drift", "fresh")]
 for table in ("users", "businesses", "customers", "invoices", "invoice_items", "payments"):
-    rows = old.execute(f"SELECT * FROM {table} ORDER BY id").fetchall()
-    assert len(rows) == 1 and copied.execute(f"SELECT * FROM {table} ORDER BY id").fetchall() == rows, table
+    original = old.execute(f"SELECT * FROM {table} ORDER BY id")
+    columns = ", ".join(f'"{col[0]}"' for col in original.description)
+    rows = original.fetchall()
+    migrated = copied.execute(f"SELECT {columns} FROM {table} ORDER BY id").fetchall()
+    assert len(rows) == 1 and migrated == rows, table
+recovery_state = copied.execute(
+    "SELECT password_reset_token_hash, password_reset_expires_at, session_version FROM users"
+).fetchall()
+assert recovery_state == [(None, None, 0)], recovery_state
 assert not copied.execute("PRAGMA foreign_key_check").fetchall()
 history = "SELECT migration_name, checksum FROM _prisma_migrations WHERE finished_at IS NOT NULL ORDER BY migration_name"
 migrations = fresh.execute(history).fetchall()

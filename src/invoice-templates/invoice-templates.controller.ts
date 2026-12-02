@@ -1,3 +1,4 @@
+import { Roles } from '../roles/decorators/roles.decorator';
 import {
   Controller,
   Get,
@@ -25,6 +26,7 @@ export class InvoiceTemplatesController {
   }
 
   @Get('default')
+  @Roles('admin', 'staff')
   async getDefault(@CurrentUser() user: CurrentUserData) {
     const data = await this.service.getDefault(user.businessId);
     return { data };

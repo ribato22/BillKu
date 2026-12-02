@@ -2,7 +2,7 @@
 
 import { useEffect, useState } from "react";
 import Link from "next/link";
-import { useTranslations } from "next-intl";
+import { useFormatter, useTranslations } from "next-intl";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import {
@@ -24,42 +24,72 @@ import {
   FileText,
   ArrowRight,
 } from "lucide-react";
-import {
-  receivablesService,
-  type AgingBucket,
-  type CustomerReceivable,
-  type ReceivablesSummary,
-} from "@/lib/db/receivables";
-import { paymentService } from "@/lib/db/payments";
+import { CurrencyPicker, type ReportCurrency } from "@/components/report-currency";
+import { formatMoney } from "@/lib/money";
+import { authService } from "@/lib/auth";
+import { useAuth } from "@/components/auth-provider";
+import { CustomerStatementLink } from "@/components/customer-statement-link";
+
+interface AgingBucket {
+  label: string;
+  count: number;
+  totalAmount: number;
+}
+
+interface ReceivablesSummary extends ReportCurrency {
+  reconciliation: { id: string; invoiceNumber: string; customerName: string; remaining: number }[];
+  totalOutstanding: number;
+  totalOverdue: number;
+  totalCurrent: number;
+  customerCount: number;
+  invoiceCount: number;
+  overdueCount: number;
+  currencyCode: string;
+  topDebtors: {
+    customerId: string;
+    customerName: string;
+    invoiceCount: number;
+    remainingAmount: number;
+  }[];
+}
 
 export default function ReceivablesPage() {
+  const { business } = useAuth();
+  return business ? <ReceivablesReport key={business.id} /> : null;
+}
+
+function ReceivablesReport() {
+  const { role } = useAuth();
   const t = useTranslations("receivables");
-  const [loading, setLoading] = useState(true);
-  const [summary, setSummary] = useState<ReceivablesSummary | null>(null);
-  const [agingBuckets, setAgingBuckets] = useState<AgingBucket[]>([]);
-  const [topDebtors, setTopDebtors] = useState<CustomerReceivable[]>([]);
+  const tc = useTranslations("common");
+  const tl = useTranslations("billingLedger");
+  const [currency, setCurrency] = useState("");
+  const [working, setWorking] = useState(false);
+  const [actionError, setActionError] = useState("");
+  const format = useFormatter();
+  const [report, setReport] = useState<{ summary: ReceivablesSummary; buckets: AgingBucket[] } | null>(null);
+  const [failed, setFailed] = useState(false);
+  const [retry, setRetry] = useState(0);
 
   useEffect(() => {
-    loadData();
-  }, []);
-
-  async function loadData() {
-    try {
-      const [summaryData, bucketsData, debtorsData] = await Promise.all([
-        receivablesService.getSummary(),
-        receivablesService.getAgingBuckets(),
-        receivablesService.getTopDebtors(5),
-      ]);
-
-      setSummary(summaryData);
-      setAgingBuckets(bucketsData);
-      setTopDebtors(debtorsData);
-    } catch (error) {
-      console.error("Failed to load receivables data:", error);
-    } finally {
-      setLoading(false);
+    const controller = new AbortController();
+    async function loadReport() {
+      try {
+        const [summary, aging] = await Promise.all(
+          ["/receivables/summary", "/receivables/aging"].map(async (path) => {
+            const response = await authService.fetchWithAuth(path + (currency ? "?currencyCode=" + encodeURIComponent(currency) : ""), { signal: controller.signal });
+            if (!response.ok) throw new Error("Failed to load receivables");
+            return (await response.json()).data;
+          }),
+        );
+        if (!controller.signal.aborted) setReport({ summary, buckets: aging.buckets });
+      } catch {
+        if (!controller.signal.aborted) setFailed(true);
+      }
     }
-  }
+    void loadReport();
+    return () => controller.abort();
+  }, [retry, currency]);
 
   function getBucketColor(index: number): string {
     const colors = [
@@ -72,7 +102,18 @@ export default function ReceivablesPage() {
     return colors[index] || "bg-gray-500";
   }
 
-  if (loading) {
+  if (failed) {
+    return (
+      <div role="alert" className="space-y-3">
+        <p>{t("loadError")}</p>
+        <Button variant="outline" onClick={() => { setFailed(false); setRetry((n) => n + 1); }}>
+          {tc("tryAgain")}
+        </Button>
+      </div>
+    );
+  }
+
+  if (!report) {
     return (
       <div className="flex items-center justify-center min-h-[400px]">
         <Loader2 className="h-8 w-8 animate-spin text-muted-foreground" />
@@ -80,8 +121,23 @@ export default function ReceivablesPage() {
     );
   }
 
+  const { summary, buckets } = report;
+  const topDebtors = summary.topDebtors;
+  const agingLabels: Record<string, string> = {
+    "< 7 days": t("under7Days"),
+    "7-14 days": t("days7to14"),
+    "15-30 days": t("days15to30"),
+    "> 30 days": t("over30Days"),
+  };
+  const agingBuckets = [
+    { label: t("notYetDue"), totalAmount: summary.totalCurrent, count: summary.invoiceCount - summary.overdueCount },
+    ...buckets.map((bucket) => ({ ...bucket, label: agingLabels[bucket.label] ?? bucket.label })),
+  ];
+  function formatCurrency(amount: number) {
+    return formatMoney(amount, summary.currencyCode, summary.currencyMinorUnit);
+  }
   const overduePercent =
-    summary && summary.totalOutstanding > 0
+    summary.totalOutstanding > 0
       ? (summary.totalOverdue / summary.totalOutstanding) * 100
       : 0;
 
@@ -95,6 +151,20 @@ export default function ReceivablesPage() {
         </p>
       </div>
 
+      <CurrencyPicker value={summary.currencyCode} options={summary.availableCurrencies} onChange={code => { setReport(null); setCurrency(code); }} />
+      {!!summary.reconciliation?.length && <Card><CardHeader><CardTitle>{tl("review")}</CardTitle><p>{tl("reviewHint")}</p></CardHeader>
+        <CardContent className="space-y-3">{summary.reconciliation.map(row => <div key={row.id} className="flex flex-wrap items-center justify-between gap-2 border-t pt-3">
+          <Link className="underline" href={"/dashboard/invoices/" + row.id}>{row.invoiceNumber}</Link><span>{row.customerName}</span>
+          <span>{tl("remaining")} {formatCurrency(row.remaining)}</span><Button variant="outline" disabled={working} onClick={async () => {
+            if (!window.confirm(tl("reopenConfirm"))) return;
+            setWorking(true); setActionError("");
+            try {
+              const response = await authService.fetchWithAuth("/receivables/reconciliation/" + row.id + "/reopen", { method: "POST" });
+              if (!response.ok) throw new Error();
+              setRetry(n => n + 1);
+            } catch { setActionError(tl("failed")); } finally { setWorking(false); }
+          }}>{tl("reopen")}</Button></div>)}{actionError && <p role="alert">{actionError}</p>}</CardContent></Card>}
+
       {/* Summary Cards */}
       <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
         <Card>
@@ -106,10 +176,10 @@ export default function ReceivablesPage() {
           </CardHeader>
           <CardContent>
             <div className="text-2xl font-bold">
-              {receivablesService.formatCurrency(summary?.totalOutstanding || 0)}
+              {formatCurrency(summary.totalOutstanding)}
             </div>
             <p className="text-xs text-muted-foreground">
-              {t("unpaidInvoices", { count: summary?.invoiceCount || 0 })}
+              {t("unpaidInvoices", { count: summary.invoiceCount })}
             </p>
           </CardContent>
         </Card>
@@ -123,10 +193,10 @@ export default function ReceivablesPage() {
           </CardHeader>
           <CardContent>
             <div className="text-2xl font-bold text-destructive">
-              {receivablesService.formatCurrency(summary?.totalOverdue || 0)}
+              {formatCurrency(summary.totalOverdue)}
             </div>
             <p className="text-xs text-muted-foreground">
-              {t("overdueInvoices", { count: summary?.overdueCount || 0 })}
+              {t("overdueInvoices", { count: summary.overdueCount })}
             </p>
           </CardContent>
         </Card>
@@ -140,13 +210,10 @@ export default function ReceivablesPage() {
           </CardHeader>
           <CardContent>
             <div className="text-2xl font-bold text-green-600">
-              {receivablesService.formatCurrency(summary?.totalCurrent || 0)}
+              {formatCurrency(summary.totalCurrent)}
             </div>
             <p className="text-xs text-muted-foreground">
-              {receivablesService.formatPercent(
-                summary?.totalCurrent || 0,
-                summary?.totalOutstanding || 0
-              )}{" "}
+              {format.number(summary.totalOutstanding > 0 ? summary.totalCurrent / summary.totalOutstanding : 0, { style: "percent" })}{" "}
               {t("ofTotal")}
             </p>
           </CardContent>
@@ -161,7 +228,7 @@ export default function ReceivablesPage() {
           </CardHeader>
           <CardContent>
             <div className="text-2xl font-bold text-blue-600">
-              {summary?.customerCount || 0}
+              {summary.customerCount}
             </div>
             <p className="text-xs text-muted-foreground">
               {t("hasActiveReceivables")}
@@ -171,7 +238,7 @@ export default function ReceivablesPage() {
       </div>
 
       {/* Overdue Progress */}
-      {summary && summary.totalOutstanding > 0 && (
+      {summary.totalOutstanding > 0 && (
         <Card>
           <CardHeader>
             <CardTitle className="text-base">{t("overdueRatio")}</CardTitle>
@@ -180,8 +247,8 @@ export default function ReceivablesPage() {
             <div className="flex justify-between text-sm">
               <span className="text-muted-foreground">
                 {t("overdueOf", {
-                  overdue: receivablesService.formatCurrency(summary.totalOverdue),
-                  total: receivablesService.formatCurrency(summary.totalOutstanding),
+                  overdue: formatCurrency(summary.totalOverdue),
+                  total: formatCurrency(summary.totalOutstanding),
                 })}
               </span>
               <span className="font-medium">
@@ -215,8 +282,8 @@ export default function ReceivablesPage() {
             <div className="space-y-4">
               {agingBuckets.map((bucket, index) => {
                 const percent =
-                  summary && summary.totalOutstanding > 0
-                    ? (bucket.amount / summary.totalOutstanding) * 100
+                  summary.totalOutstanding > 0
+                    ? (bucket.totalAmount / summary.totalOutstanding) * 100
                     : 0;
 
                 return (
@@ -229,7 +296,7 @@ export default function ReceivablesPage() {
                         {bucket.label}
                       </span>
                       <span className="font-medium">
-                        {receivablesService.formatCurrency(bucket.amount)}
+                        {formatCurrency(bucket.totalAmount)}
                       </span>
                     </div>
                     <div className="flex items-center gap-2">
@@ -278,10 +345,11 @@ export default function ReceivablesPage() {
                     <TableRow key={debtor.customerId}>
                       <TableCell className="font-medium">
                         {debtor.customerName}
+                        {role === "owner" && <div className="mt-1"><CustomerStatementLink customerId={debtor.customerId} customerName={debtor.customerName} /></div>}
                       </TableCell>
                       <TableCell className="text-right">
                         <span className="font-medium text-orange-600">
-                          {paymentService.formatCurrency(debtor.remainingAmount)}
+                          {formatCurrency(debtor.remainingAmount)}
                         </span>
                       </TableCell>
                       <TableCell className="text-center">
@@ -303,7 +371,7 @@ export default function ReceivablesPage() {
         </CardHeader>
         <CardContent>
           <div className="flex flex-wrap gap-3">
-            <Link href="/dashboard/invoices?status=sent">
+            <Link href="/dashboard/invoices?status=open">
               <Button variant="outline">
                 <FileText className="mr-2 h-4 w-4" />
                 {t("unpaidInvoicesButton")}

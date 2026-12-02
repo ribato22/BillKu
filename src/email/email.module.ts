@@ -3,11 +3,11 @@ import { EmailService } from './email.service';
 import { EmailConfigController } from './email-config.controller';
 import { NotificationsController } from './notifications.controller';
 import { PrismaModule } from '../prisma/prisma.module';
-import { PdfModule } from '../pdf/pdf.module';
+import { InvoicesModule } from '../invoices/invoices.module';
 
 @Global()
 @Module({
-  imports: [PrismaModule, PdfModule],
+  imports: [PrismaModule, InvoicesModule],
   controllers: [NotificationsController, EmailConfigController],
   providers: [EmailService],
   exports: [EmailService],

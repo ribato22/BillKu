@@ -1,79 +1,70 @@
-import {
-  WebSocketGateway,
-  WebSocketServer,
-  SubscribeMessage,
-  OnGatewayInit,
-  OnGatewayConnection,
-  OnGatewayDisconnect,
-} from '@nestjs/websockets';
-import { Logger } from '@nestjs/common';
-import { Server, Socket } from 'socket.io';
+import { SubscribeMessage, WebSocketGateway, WebSocketServer, OnGatewayInit } from '@nestjs/websockets';
+import { JwtService } from '@nestjs/jwt';
+import { Namespace, Socket } from 'socket.io';
+import { JwtStrategy } from '../auth/jwt.strategy';
+import { JwtPayload } from '../auth/session-token';
 import { BaileysAdapter } from './adapters/baileys.adapter';
 
-@WebSocketGateway({
-  cors: {
-    origin: '*',
-    credentials: true,
-  },
-  namespace: '/whatsapp',
-})
-export class WhatsAppGateway
-  implements OnGatewayInit, OnGatewayConnection, OnGatewayDisconnect
-{
+@WebSocketGateway({ namespace: '/whatsapp' })
+export class WhatsAppGateway implements OnGatewayInit {
   @WebSocketServer()
-  server: Server;
+  server: Namespace;
 
-  private readonly logger = new Logger(WhatsAppGateway.name);
-
-  constructor(private readonly baileysAdapter: BaileysAdapter) {}
+  constructor(
+    private readonly adapter: BaileysAdapter,
+    private readonly jwt: JwtService,
+    private readonly sessions: JwtStrategy,
+  ) {}
 
   afterInit() {
-    this.logger.log('WhatsApp WebSocket Gateway initialized');
-
-    // Forward BaileysAdapter events to WebSocket clients
-    this.baileysAdapter.on('qr', ({ businessId, qr }) => {
-      this.server.to(`business:${businessId}`).emit('whatsapp:qr', { qr });
-      this.logger.debug(`QR emitted via WebSocket for business: ${businessId}`);
+    this.server.use(async (client, next) => {
+      if (await this.businessFor(client)) next();
+      else next(new Error('Unauthorized'));
     });
-
-    this.baileysAdapter.on('connected', ({ businessId, phoneNumber }) => {
-      this.server.to(`business:${businessId}`).emit('whatsapp:connected', { phoneNumber });
-      this.logger.log(`Connected event emitted via WebSocket for business: ${businessId}`);
-    });
+    this.adapter.on('qr', ({ businessId, qr }) => void this.publish(businessId, 'whatsapp:qr', { qr }));
+    this.adapter.on(
+      'connected',
+      ({ businessId, phoneNumber }) => void this.publish(businessId, 'whatsapp:connected', { phoneNumber }),
+    );
   }
 
-  handleConnection(client: Socket) {
-    this.logger.debug(`Client connected: ${client.id}`);
+  private async businessFor(client: Socket): Promise<string | null> {
+    try {
+      const token = client.handshake.auth?.token;
+      if (typeof token !== 'string') return null;
+      const payload = this.jwt.verify<JwtPayload>(token);
+      const session = await this.sessions.validate(payload);
+      return session.role === 'owner' ? session.businessId : null;
+    } catch {
+      return null;
+    }
   }
 
-  handleDisconnect(client: Socket) {
-    this.logger.debug(`Client disconnected: ${client.id}`);
+  private async publish(businessId: string, event: string, message: object) {
+    const subscribers = this.server.adapter.rooms.get('business:' + businessId) ?? [];
+    for (const id of subscribers) {
+      const client = this.server.sockets.get(id);
+      if (!client) continue;
+      if ((await this.businessFor(client)) === businessId) client.emit(event, message);
+      else client.disconnect();
+    }
   }
 
-  /**
-   * Client subscribes to a business's WhatsApp events
-   * Payload: { businessId: string }
-   */
   @SubscribeMessage('subscribe')
-  handleSubscribe(client: Socket, payload: { businessId: string }) {
-    if (!payload?.businessId) return;
-    const room = `business:${payload.businessId}`;
-    client.join(room);
-    this.logger.debug(`Client ${client.id} subscribed to ${room}`);
-
-    // Send current status immediately
-    const isConnected = this.baileysAdapter.isConnected(payload.businessId);
-    const phoneNumber = this.baileysAdapter.getPhoneNumber(payload.businessId);
-    const qr = this.baileysAdapter.getQRCode(payload.businessId);
-
-    client.emit('whatsapp:status', { isConnected, phoneNumber, qr });
+  async handleSubscribe(client: Socket, payload: { businessId?: string }) {
+    const businessId = await this.businessFor(client);
+    if (!businessId || payload?.businessId !== businessId) return;
+    await client.join('business:' + businessId);
+    client.emit('whatsapp:status', {
+      isConnected: this.adapter.isConnected(businessId),
+      phoneNumber: this.adapter.getPhoneNumber(businessId),
+      qr: this.adapter.getQRCode(businessId),
+    });
   }
 
   @SubscribeMessage('unsubscribe')
-  handleUnsubscribe(client: Socket, payload: { businessId: string }) {
-    if (!payload?.businessId) return;
-    const room = `business:${payload.businessId}`;
-    client.leave(room);
-    this.logger.debug(`Client ${client.id} unsubscribed from ${room}`);
+  async handleUnsubscribe(client: Socket) {
+    const businessId = await this.businessFor(client);
+    if (businessId) await client.leave('business:' + businessId);
   }
 }

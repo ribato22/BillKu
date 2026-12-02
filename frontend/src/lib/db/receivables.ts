@@ -1,4 +1,4 @@
-import { db, type Customer } from "./index";
+import { getBusinessDb, type Customer } from "./index";
 import { paymentService } from "./payments";
 import { customerService } from "./customers";
 
@@ -33,7 +33,7 @@ export const receivablesService = {
    * Get overall receivables summary
    */
   async getSummary(): Promise<ReceivablesSummary> {
-    const invoices = await db.invoices
+    const invoices = await getBusinessDb().invoices
       .where("status")
       .anyOf(["draft", "sent"])
       .toArray();
@@ -84,7 +84,7 @@ export const receivablesService = {
    * >90: More than 90 days overdue
    */
   async getAgingBuckets(): Promise<AgingBucket[]> {
-    const invoices = await db.invoices
+    const invoices = await getBusinessDb().invoices
       .where("status")
       .anyOf(["draft", "sent"])
       .toArray();
@@ -135,7 +135,7 @@ export const receivablesService = {
    * Get receivables breakdown by customer
    */
   async getByCustomer(): Promise<CustomerReceivable[]> {
-    const invoices = await db.invoices
+    const invoices = await getBusinessDb().invoices
       .where("status")
       .anyOf(["draft", "sent"])
       .toArray();

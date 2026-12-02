@@ -1,3 +1,4 @@
+import { escapeHtml } from "./escape-html";
 import { Injectable, Logger } from '@nestjs/common';
 import * as puppeteer from 'puppeteer';
 
@@ -46,7 +47,7 @@ export class PdfService {
 
     // Replace all {{variable}} placeholders
     for (const [key, value] of Object.entries(variables)) {
-      html = html.replace(new RegExp(`\\{\\{${key}\\}\\}`, 'g'), value);
+      html = html.replace(new RegExp(`\\{\\{${key}\\}\\}`, 'g'), () => escapeHtml(value));
     }
 
     // Handle {{#items}}...{{/items}} block (repeating items)
@@ -59,12 +60,12 @@ export class PdfService {
           .map((item: Record<string, string>) => {
             let row = itemTemplate;
             for (const [k, v] of Object.entries(item)) {
-              row = row.replace(new RegExp(`\\{\\{${k}\\}\\}`, 'g'), String(v));
+              row = row.replace(new RegExp(`\\{\\{${k}\\}\\}`, 'g'), () => escapeHtml(v));
             }
             return row;
           })
           .join('');
-        html = html.replace(itemsMatch[0], renderedItems);
+        html = html.replace(itemsMatch[0], () => renderedItems);
       } catch (e) {
         this.logger.warn('Failed to parse items JSON for template rendering', e);
       }

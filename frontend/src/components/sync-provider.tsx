@@ -1,121 +1,69 @@
 "use client";
 
-import React, { createContext, useContext, useEffect, useState, useCallback } from "react";
+import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from "react";
+import { liveQuery } from "dexie";
+import { getBusinessDb } from "@/lib/db";
 import { syncService } from "@/lib/db/sync";
 
 interface SyncContextType {
   pendingCount: number;
   isSyncing: boolean;
-  isConfigured: boolean;
   isOnline: boolean;
   lastSyncResult: { success: number; failed: number } | null;
   sync: () => Promise<void>;
-  refresh: () => Promise<void>;
 }
 
 const SyncContext = createContext<SyncContextType | undefined>(undefined);
 
-interface SyncProviderProps {
-  children: React.ReactNode;
-  apiBaseUrl?: string;
-  getAuthToken?: () => Promise<string | null>;
-}
-
-export function SyncProvider({
-  children,
-  apiBaseUrl = process.env.NEXT_PUBLIC_API_URL || "/api/v1",
-  getAuthToken,
-}: SyncProviderProps) {
+export function SyncProvider({ children }: { children: React.ReactNode }) {
   const [pendingCount, setPendingCount] = useState(0);
   const [isSyncing, setIsSyncing] = useState(false);
-  const [isConfigured, setIsConfigured] = useState(false);
   const [isOnline, setIsOnline] = useState(true);
-  const [lastSyncResult, setLastSyncResult] = useState<{ success: number; failed: number } | null>(null);
+  const [lastSyncResult, setLastSyncResult] = useState<SyncContextType["lastSyncResult"]>(null);
+  const running = useRef(false);
 
-  // Configure sync service on mount
-  useEffect(() => {
-    if (getAuthToken) {
-      syncService.configure({
-        baseUrl: apiBaseUrl,
-        getAuthToken,
-      });
-      setIsConfigured(true);
-    }
-  }, [apiBaseUrl, getAuthToken]);
-
-  // Track online status
-  useEffect(() => {
-    const handleOnline = () => setIsOnline(true);
-    const handleOffline = () => setIsOnline(false);
-
-    setIsOnline(navigator.onLine);
-
-    window.addEventListener("online", handleOnline);
-    window.addEventListener("offline", handleOffline);
-
-    return () => {
-      window.removeEventListener("online", handleOnline);
-      window.removeEventListener("offline", handleOffline);
-    };
-  }, []);
-
-  // Refresh pending count
-  const refresh = useCallback(async () => {
-    try {
-      const status = await syncService.getStatus();
-      setPendingCount(status.pending);
-      setIsSyncing(status.syncing);
-      setIsConfigured(status.configured);
-    } catch (error) {
-      console.error("Failed to refresh sync status:", error);
-    }
-  }, []);
-
-  // Initial refresh and periodic check
-  useEffect(() => {
-    refresh();
-
-    // Check every 30 seconds
-    const interval = setInterval(refresh, 30000);
-    return () => clearInterval(interval);
-  }, [refresh]);
-
-  // Auto-sync when coming online OR when configured with pending items
-  useEffect(() => {
-    if (isOnline && isConfigured && pendingCount > 0 && !isSyncing) {
-      sync();
-    }
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isOnline, isConfigured, pendingCount]);
-
-  // Sync function
   const sync = useCallback(async () => {
-    if (!isOnline || isSyncing) return;
-
+    if (!navigator.onLine || running.current) return;
+    running.current = true;
     setIsSyncing(true);
     try {
-      const result = await syncService.processQueue();
-      setLastSyncResult(result);
-      await refresh();
+      setLastSyncResult(await syncService.processQueue());
     } catch (error) {
       console.error("Sync failed:", error);
     } finally {
+      running.current = false;
       setIsSyncing(false);
     }
-  }, [isOnline, isSyncing, refresh]);
+  }, []);
+
+  useEffect(() => {
+    const db = getBusinessDb();
+    let pending = 0;
+    const flush = () => { if (pending) void sync(); };
+    const subscription = liveQuery(() => db.syncQueue.count()).subscribe(count => {
+      const added = count > pending;
+      pending = count;
+      setPendingCount(count);
+      if (added) flush();
+    });
+    const updateNetwork = () => {
+      setIsOnline(navigator.onLine);
+      flush();
+    };
+    updateNetwork();
+    window.addEventListener("online", updateNetwork);
+    window.addEventListener("offline", updateNetwork);
+    const interval = window.setInterval(flush, 30_000);
+    return () => {
+      window.clearInterval(interval);
+      subscription.unsubscribe();
+      window.removeEventListener("online", updateNetwork);
+      window.removeEventListener("offline", updateNetwork);
+    };
+  }, [sync]);
 
   return (
-    <SyncContext.Provider
-      value={{
-        pendingCount,
-        isSyncing,
-        isConfigured,
-        isOnline,
-        lastSyncResult,
-        sync,
-        refresh,
-      }}
-    >
+    <SyncContext.Provider value={{ pendingCount, isSyncing, isOnline, lastSyncResult, sync }}>
       {children}
     </SyncContext.Provider>
   );
@@ -123,8 +71,6 @@ export function SyncProvider({
 
 export function useSync() {
   const context = useContext(SyncContext);
-  if (context === undefined) {
-    throw new Error("useSync must be used within a SyncProvider");
-  }
+  if (!context) throw new Error("useSync must be used within a SyncProvider");
   return context;
 }

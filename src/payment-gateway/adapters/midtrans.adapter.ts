@@ -1,4 +1,10 @@
-import { Injectable, Logger } from '@nestjs/common';
+import {
+  ConflictException,
+  Injectable,
+  Logger,
+  BadGatewayException,
+  ServiceUnavailableException,
+} from '@nestjs/common';
 import { PaymentGatewayProvider } from '@prisma/client';
 import * as crypto from 'crypto';
 import {
@@ -7,6 +13,7 @@ import {
   PaymentLinkResult,
   PaymentStatus,
   WebhookResult,
+  CancelOutcome,
 } from './payment-adapter.interface';
 
 interface MidtransCredentials {
@@ -23,6 +30,7 @@ interface MidtransSnapResponse {
 
 interface MidtransNotification {
   transaction_time: string;
+  settlement_time?: string;
   transaction_status: string;
   transaction_id: string;
   status_message: string;
@@ -39,19 +47,26 @@ interface MidtransNotification {
 @Injectable()
 export class MidtransAdapter implements PaymentAdapter {
   private readonly logger = new Logger(MidtransAdapter.name);
-  
+
   readonly provider = PaymentGatewayProvider.MIDTRANS;
 
   private getBaseUrl(isSandbox: boolean): string {
-    return isSandbox
-      ? 'https://app.sandbox.midtrans.com'
-      : 'https://app.midtrans.com';
+    return isSandbox ? 'https://app.sandbox.midtrans.com' : 'https://app.midtrans.com';
   }
 
   private getApiUrl(isSandbox: boolean): string {
-    return isSandbox
-      ? 'https://api.sandbox.midtrans.com'
-      : 'https://api.midtrans.com';
+    return isSandbox ? 'https://api.sandbox.midtrans.com' : 'https://api.midtrans.com';
+  }
+
+  private sandboxNotificationUrl(): string | undefined {
+    const origin = process.env.MIDTRANS_SANDBOX_NOTIFICATION_ORIGIN;
+    if (!origin) return undefined;
+    const url = URL.canParse(origin) ? new URL(origin) : null;
+    if (!url || url.protocol !== 'https:' || url.username || url.password ||
+      url.pathname !== '/' || url.search || url.hash || origin.includes(',')) {
+      throw new ServiceUnavailableException('Origin notifikasi Midtrans Sandbox harus berupa origin HTTPS.');
+    }
+    return new URL('/api/v1/webhooks/midtrans', url).href;
   }
 
   async createPaymentLink(
@@ -60,10 +75,13 @@ export class MidtransAdapter implements PaymentAdapter {
   ): Promise<PaymentLinkResult> {
     const { serverKey, isSandbox } = credentials;
     const baseUrl = this.getBaseUrl(isSandbox);
-    
+    const notificationUrl = isSandbox ? this.sandboxNotificationUrl() : undefined;
+
     // Calculate expiry time
     const expiryMinutes = params.expiryDuration || 1440; // Default 24 hours
-    const expiresAt = new Date(Date.now() + expiryMinutes * 60 * 1000);
+    const start = new Date(Math.floor(Date.now() / 1000) * 1000);
+    const jakartaTime = new Date(start.getTime() + 7 * 3600000).toISOString().slice(0, 19).replace('T', ' ');
+    const expiresAt = new Date(start.getTime() + expiryMinutes * 60000);
 
     const payload = {
       transaction_details: {
@@ -84,6 +102,7 @@ export class MidtransAdapter implements PaymentAdapter {
         },
       ],
       expiry: {
+        start_time: jakartaTime + ' +0700',
         unit: 'minutes',
         duration: expiryMinutes,
       },
@@ -98,13 +117,12 @@ export class MidtransAdapter implements PaymentAdapter {
         headers: {
           'Content-Type': 'application/json',
           Authorization: `Basic ${Buffer.from(serverKey + ':').toString('base64')}`,
+          ...(notificationUrl && { 'X-Override-Notification': notificationUrl }),
         },
         body: JSON.stringify(payload),
       });
 
       if (!response.ok) {
-        const errorText = await response.text();
-        this.logger.error(`Midtrans API error: ${response.status} - ${errorText}`);
         throw new Error(`Midtrans API error: ${response.status}`);
       }
 
@@ -123,85 +141,117 @@ export class MidtransAdapter implements PaymentAdapter {
     }
   }
 
+  async cancelPaymentLink(paymentUrl: string, credentials: MidtransCredentials): Promise<CancelOutcome> {
+    const base = this.getBaseUrl(credentials.isSandbox);
+    const token = new URL(paymentUrl).pathname.split('/').filter(Boolean).pop();
+    if (!token || !/^[a-zA-Z0-9_-]+$/.test(token)) {
+      throw new ConflictException('Token tautan pembayaran tidak dikenali.');
+    }
+    const response = await fetch(`${base}/snap/v1/transactions/${token}/cancel`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Basic ${Buffer.from(credentials.serverKey + ':').toString('base64')}`,
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+      },
+    });
+    const data = (await response.json()) as { canceled_at?: string; error_messages?: string[] };
+    if (response.ok && data.canceled_at) return 'cancelled';
+    if (data.error_messages?.includes('token already canceled')) return 'cancelled';
+    if (data.error_messages?.includes('Transaction is on progress')) return 'in_progress';
+    if (data.error_messages?.includes('token not found')) return 'not_found';
+    throw new BadGatewayException('Midtrans belum mengonfirmasi pembatalan tautan.');
+  }
+
   async getPaymentStatus(
     externalId: string,
     credentials: { serverKey: string; isSandbox: boolean },
-  ): Promise<PaymentStatus> {
+  ): Promise<PaymentStatus | null> {
     const { serverKey, isSandbox } = credentials;
     const apiUrl = this.getApiUrl(isSandbox);
 
     try {
-      const response = await fetch(`${apiUrl}/v2/${externalId}/status`, {
+      const response = await fetch(`${apiUrl}/v2/${encodeURIComponent(externalId)}/status`, {
         method: 'GET',
+        signal: AbortSignal.timeout(8000),
         headers: {
           Authorization: `Basic ${Buffer.from(serverKey + ':').toString('base64')}`,
         },
       });
 
+      const data = (await response.json()) as MidtransNotification;
+      if ((response.ok || response.status === 404) && data.status_code === '404') return null;
       if (!response.ok) {
-        throw new Error(`Midtrans status API error: ${response.status}`);
+        throw new BadGatewayException('Status transaksi Midtrans belum dapat diverifikasi.');
       }
 
-      const data = (await response.json()) as MidtransNotification;
-
+      const status = this.mapTransactionStatus(data);
+      const timestamp = data.settlement_time || data.transaction_time;
+      const paidAt = timestamp && new Date(timestamp.replace(' ', 'T') + '+07:00');
       return {
         externalId: data.order_id,
-        status: this.mapTransactionStatus(data.transaction_status),
-        paidAt: data.transaction_status === 'settlement' || data.transaction_status === 'capture'
-          ? new Date(data.transaction_time)
-          : undefined,
-        paidAmount: parseInt(data.gross_amount, 10),
+        status,
+        currency: data.currency,
+        paidAt: status === 'paid' && paidAt && Number.isFinite(paidAt.getTime()) ? paidAt : undefined,
+        paidAmount: this.parseRupiah(data.gross_amount),
         paymentMethod: data.payment_type,
       };
     } catch (error) {
       this.logger.error('Failed to get Midtrans payment status', error);
-      throw error;
+      throw new ServiceUnavailableException('Status transaksi Midtrans belum dapat diverifikasi.');
     }
   }
 
   validateWebhook(
     payload: unknown,
-    _signature: string,
-    credentials: { serverKey: string },
+    _signature: string | undefined,
+    credentials: { serverKey: string; signatureSecretKey?: string | null },
   ): boolean {
-    const notification = payload as MidtransNotification;
-    
-    // Midtrans uses signature_key in payload, not separate header
+    if (!payload || typeof payload !== 'object') return false;
+    const notification = payload as Partial<MidtransNotification>;
     const { order_id, status_code, gross_amount, signature_key } = notification;
-    
-    // Generate expected signature
-    const signatureString = order_id + status_code + gross_amount + credentials.serverKey;
-    const expectedSignature = crypto
-      .createHash('sha512')
-      .update(signatureString)
-      .digest('hex');
+    if (
+      typeof order_id !== 'string' ||
+      typeof status_code !== 'string' ||
+      typeof gross_amount !== 'string' ||
+      typeof signature_key !== 'string' ||
+      !/^[0-9a-f]{128}$/i.test(signature_key)
+    )
+      return false;
+    const signingKey = credentials.signatureSecretKey ?? credentials.serverKey;
+    const signatureString = order_id + status_code + gross_amount + signingKey;
+    const expectedSignature = crypto.createHash('sha512').update(signatureString).digest();
 
-    return expectedSignature === signature_key;
+    return crypto.timingSafeEqual(expectedSignature, Buffer.from(signature_key, 'hex'));
   }
 
   parseWebhookPayload(payload: unknown): WebhookResult {
-    const notification = payload as MidtransNotification;
-
+    if (!payload || typeof payload !== 'object') return { isValid: false };
+    const { order_id, gross_amount } = payload as Partial<MidtransNotification>;
+    const amount = this.parseRupiah(gross_amount);
     return {
-      isValid: true,
-      externalId: notification.order_id,
-      status: this.mapTransactionStatus(notification.transaction_status),
-      paidAt: notification.transaction_status === 'settlement' || notification.transaction_status === 'capture'
-        ? new Date(notification.transaction_time)
-        : undefined,
-      paidAmount: parseInt(notification.gross_amount, 10),
-      paymentMethod: notification.payment_type,
-      rawData: notification,
+      isValid: typeof order_id === 'string' && !!order_id && amount !== undefined,
+      externalId: order_id,
+      paidAmount: amount,
     };
   }
 
+  private parseRupiah(amount: unknown): number | undefined {
+    if (typeof amount !== 'string' || !/^\d+(?:\.0+)?$/.test(amount)) return undefined;
+    const value = Number(amount);
+    return Number.isSafeInteger(value) && value > 0 ? value : undefined;
+  }
+
   private mapTransactionStatus(
-    status: string,
+    transaction: MidtransNotification,
   ): 'pending' | 'paid' | 'expired' | 'cancelled' | 'failed' {
-    switch (status) {
+    switch (transaction.transaction_status) {
       case 'capture':
       case 'settlement':
-        return 'paid';
+        return transaction.status_code === '200' &&
+          (transaction.fraud_status === undefined || transaction.fraud_status === 'accept')
+          ? 'paid'
+          : 'pending';
       case 'expire':
         return 'expired';
       case 'cancel':

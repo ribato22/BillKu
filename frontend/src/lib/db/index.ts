@@ -1,4 +1,6 @@
 import Dexie, { type EntityTable } from "dexie";
+import { authService } from "../auth";
+export { generateId } from "../id";
 
 // Customer interface matching backend schema
 export interface Customer {
@@ -31,10 +33,14 @@ export interface Product {
 export interface Invoice {
   id?: string;
   invoiceNumber: string;
+  publicId?: string;
+  totalCredited?: number;
+  currencyCode?: string;
+  currencyMinorUnit?: number;
   customerId: string;
   issueDate: Date;
   dueDate: Date;
-  status: "draft" | "sent" | "paid" | "overdue" | "cancelled";
+  status: "draft" | "sent" | "partial" | "paid" | "overdue" | "cancelled";
   subtotal: number;
   tax: number;
   total: number;
@@ -56,11 +62,13 @@ export interface InvoiceItem {
 
 // Payment interface
 export interface Payment {
+  currencyCode?: string;
+  gatewayLinkId?: string | null;
   id?: string;
   invoiceId: string;
   amount: number;
   paymentDate: Date;
-  paymentMethod: "cash" | "transfer" | "qris" | "other";
+  paymentMethod: "cash" | "transfer" | "ewallet" | "qris" | "other";
   notes?: string;
   createdAt: Date;
   syncStatus: "synced" | "pending" | "conflict";
@@ -96,8 +104,8 @@ class BillKuDB extends Dexie {
   syncQueue!: EntityTable<SyncQueue, "id">;
   idMappings!: EntityTable<IdMapping, "id">;
 
-  constructor() {
-    super("BillKuDB");
+  constructor(readonly businessId: string, readonly cacheScope: string) {
+    super(`BillKuDB:${cacheScope}`);
 
     // Version 1 - Initial schema (auto-increment IDs)
     this.version(1).stores({
@@ -142,10 +150,25 @@ class BillKuDB extends Dexie {
   }
 }
 
-// Export singleton instance
-export const db = new BillKuDB();
+let database: BillKuDB | undefined;
 
-// Helper to generate UUID
-export function generateId(): string {
-  return crypto.randomUUID();
+export function getBusinessDb(): BillKuDB {
+  const businessId = authService.getBusinessId();
+  const scope = authService.getCacheScope();
+  if (!businessId || !scope) throw new Error("Masuk untuk membuka data offline usaha.");
+  // Sign-in and sign-out cross a document boundary. An old operation must
+  // never continue against another business, even during navigation.
+  if (database && database.cacheScope !== scope) throw new Error("Sesi usaha telah berubah.");
+  // The legacy BillKuDB contains no ownership information. Leave it untouched.
+  return database ??= new BillKuDB(businessId, scope);
+}
+
+let pendingBusinessWork: Promise<void> = Promise.resolve();
+
+export async function withBusinessLock<T>(businessId: string, work: () => Promise<T>): Promise<T> {
+  if (navigator.locks) return navigator.locks.request(`billku-sync:${businessId}`, work);
+  // On HTTP LAN development origins without Web Locks, serialize this tab.
+  const result = pendingBusinessWork.then(work);
+  pendingBusinessWork = result.then(() => {}, () => {});
+  return result;
 }

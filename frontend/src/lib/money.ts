@@ -1,0 +1,29 @@
+export function minorUnits(currencyCode: string): number {
+  return currencyCode === "IDR" ? 0 : new Intl.NumberFormat("en", {
+    style: "currency", currency: currencyCode,
+  }).resolvedOptions().maximumFractionDigits ?? 2;
+}
+
+export function formatMoney(amount: number, currencyCode = "IDR", digits = minorUnits(currencyCode)): string {
+  return new Intl.NumberFormat("id-ID", {
+    style: "currency", currency: currencyCode, minimumFractionDigits: digits, maximumFractionDigits: digits,
+  }).format(amount / 10 ** digits);
+}
+
+export function formatMinor(amount: number | string, digits: number, formatter: Intl.NumberFormat) {
+  // Keep the smallest currency unit exact, including amounts outside JavaScript's safe integer range.
+  const value = String(amount);
+  const absolute = value.replace(/^-/, "").padStart(digits + 1, "0");
+  const whole = BigInt(digits ? absolute.slice(0, -digits) : absolute);
+  const signedWhole = value.startsWith("-") ? (whole === BigInt(0) ? -0 : -whole) : whole;
+  return formatter.formatToParts(signedWhole).map(part =>
+    part.type === "fraction" ? absolute.slice(-digits) : part.value
+  ).join("");
+}
+
+export function toMinorUnits(value: string, digits: number): number {
+  if (!/^\d+(\.\d+)?$/.test(value) || (value.split(".")[1]?.length ?? 0) > digits) return NaN;
+  const [whole, fraction = ""] = value.split(".");
+  const result = Number(whole + fraction.padEnd(digits, "0"));
+  return Number.isSafeInteger(result) ? result : NaN;
+}

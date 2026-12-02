@@ -31,26 +31,41 @@ import {
   Trash2,
   TrendingUp,
   Calendar,
+  Landmark,
 } from "lucide-react";
 import { toast } from "sonner";
 import { paymentService } from "@/lib/db/payments";
 import { invoiceService } from "@/lib/db/invoices";
+import { CurrencyPicker } from "@/components/report-currency";
+import { CustomerDocumentLinks } from "@/components/customer-document-links";
+import { formatMoney } from "@/lib/money";
 import { authService } from "@/lib/auth";
 import type { Payment, Invoice } from "@/lib/db";
 
+type Receipt = Payment & { currencyCode?: string; gatewayLinkId?: string | null; receiptPublicId?: string | null };
+type InvoiceRef = Pick<Invoice, "invoiceNumber" | "currencyCode" | "currencyMinorUnit">;
+
 export default function PaymentsPage() {
   const t = useTranslations("payments");
+  const tReceipt = useTranslations("paymentReceipt");
+  const reconciliation = useTranslations("bankReconciliation");
   const tc = useTranslations("common");
-  const [payments, setPayments] = useState<Payment[]>([]);
-  const [invoices, setInvoices] = useState<Map<string, Invoice>>(new Map());
+  const [allPayments, setPayments] = useState<Receipt[]>([]);
+  const [selectedCurrency, setCurrency] = useState("");
+  const [onlineSource, setOnlineSource] = useState(false);
+  const [invoices, setInvoices] = useState<Map<string, InvoiceRef>>(new Map());
   const [loading, setLoading] = useState(true);
   const [searchQuery, setSearchQuery] = useState("");
-  const [stats, setStats] = useState({
-    total: 0,
-    totalAmount: 0,
-    thisMonth: 0,
-    thisMonthAmount: 0,
-  });
+  const currencyFor = (p: Receipt) => p.currencyCode ?? invoices.get(p.invoiceId)?.currencyCode ?? "IDR";
+  const currencies = [...new Set(allPayments.map(currencyFor))].sort();
+  const currency = currencies.includes(selectedCurrency) ? selectedCurrency : (currencies.includes("IDR") ? "IDR" : currencies[0] ?? "IDR");
+  const rows = allPayments.filter(row => currencyFor(row) === currency);
+  const payments = rows.filter(row => !searchQuery.trim() || invoices.get(row.invoiceId)?.invoiceNumber.toLowerCase().includes(searchQuery.trim().toLowerCase()));
+  const now = new Date();
+  const monthly = rows.filter(row => { const date = new Date(row.paymentDate); return date.getMonth() === now.getMonth() && date.getFullYear() === now.getFullYear(); });
+  const sum = (list: Receipt[]) => list.reduce((total, row) => total + Number(row.amount), 0);
+  const stats = { total: rows.length, totalAmount: sum(rows), thisMonth: monthly.length, thisMonthAmount: sum(monthly) };
+  const money = (amount: number) => formatMoney(amount, currency, rows.length ? invoices.get(rows[0].invoiceId)?.currencyMinorUnit : undefined);
 
   useEffect(() => {
     loadData();
@@ -60,67 +75,22 @@ export default function PaymentsPage() {
     try {
       setLoading(true);
 
-      // Try backend API first
-      try {
-        const [paymentsRes, invoicesRes] = await Promise.all([
-          authService.fetchWithAuth('/payments'),
-          authService.fetchWithAuth('/invoices?status=sent&status=partial&status=draft&status=paid'),
-        ]);
-
-        if (paymentsRes.ok && invoicesRes.ok) {
-          const paymentsJson = await paymentsRes.json();
-          const invoicesJson = await invoicesRes.json();
-          const paymentsRaw = paymentsJson.data || [];
-          const invoicesData = invoicesJson.data || [];
-
-          // Map API fields to frontend Payment interface
-          const paymentsData = paymentsRaw.map((p: Record<string, unknown>) => ({
-            ...p,
-            paymentDate: p.paymentDate || p.date || p.createdAt,
-            paymentMethod: p.paymentMethod || p.method || 'other',
-            notes: p.notes || p.note || '',
-          }));
-
-          setPayments(paymentsData);
-
-          // Calculate stats from API data
-          const now = new Date();
-          const thisMonthPayments = paymentsData.filter((p: Record<string, unknown>) => {
-            const dateVal = p.paymentDate || p.date || p.createdAt;
-            if (!dateVal) return false;
-            const d = new Date(dateVal as string);
-            if (isNaN(d.getTime())) return false;
-            return d.getMonth() === now.getMonth() && d.getFullYear() === now.getFullYear();
-          });
-          setStats({
-            total: paymentsData.length,
-            totalAmount: paymentsData.reduce((s: number, p: Record<string, unknown>) => s + Number(p.amount), 0),
-            thisMonth: thisMonthPayments.length,
-            thisMonthAmount: thisMonthPayments.reduce((s: number, p: Record<string, unknown>) => s + Number(p.amount), 0),
-          });
-
-          const invoiceMap = new Map<string, Invoice>();
-          invoicesData.forEach((inv: Invoice) => invoiceMap.set(inv.id!, inv));
-          setInvoices(invoiceMap);
-          return; // success — done
+      if (navigator.onLine) {
+        const response = await authService.fetchWithAuth("/payments");
+        if (response.ok) {
+          type ServerReceipt = Receipt & { date: string; method: Payment["paymentMethod"]; note?: string; invoice: InvoiceRef };
+          const { data } = await response.json() as { data: ServerReceipt[] };
+          setInvoices(new Map(data.map(row => [row.invoiceId, row.invoice])));
+          setPayments(data.map(row => ({ ...row, paymentDate: new Date(row.date), paymentMethod: row.method, notes: row.note })));
+          setOnlineSource(true);
+          return;
         }
-      } catch {
-        console.warn('Backend API unavailable, falling back to Dexie');
+        throw new Error(t("loadError"));
       }
-
-      // Fallback to Dexie (offline)
-      const [paymentsData, invoicesData, statsData] = await Promise.all([
-        paymentService.getAll(),
-        invoiceService.getAll(),
-        paymentService.getStats(),
-      ]);
-
-      setPayments(paymentsData);
-      setStats(statsData);
-
-      const invoiceMap = new Map<string, Invoice>();
-      invoicesData.forEach((inv) => invoiceMap.set(inv.id!, inv));
-      setInvoices(invoiceMap);
+      const [localPayments, localInvoices] = await Promise.all([paymentService.getAll(), invoiceService.getAll()]);
+      setOnlineSource(false);
+      setInvoices(new Map(localInvoices.map(row => [row.id!, row])));
+      setPayments(localPayments);
     } catch (error) {
       console.error("Failed to load data:", error);
       toast.error(t("loadError"));
@@ -129,32 +99,22 @@ export default function PaymentsPage() {
     }
   }
 
-  async function handleSearch(query: string) {
-    setSearchQuery(query);
-    if (query.trim()) {
-      const allPayments = await paymentService.getAll();
-      const filtered = allPayments.filter((p) => {
-        const invoice = invoices.get(p.invoiceId);
-        return invoice?.invoiceNumber.toLowerCase().includes(query.toLowerCase());
-      });
-      setPayments(filtered);
-    } else {
-      const data = await paymentService.getAll();
-      setPayments(data);
-    }
-  }
-
   async function handleDelete(payment: Payment) {
     const invoice = invoices.get(payment.invoiceId);
     if (
       !confirm(
-        t("deleteConfirm", { amount: paymentService.formatCurrency(payment.amount), invoice: invoice?.invoiceNumber || "invoice" })
+        t("deleteConfirm", { amount: money(payment.amount), invoice: invoice?.invoiceNumber || "invoice" })
       )
     )
       return;
 
     try {
-      await paymentService.delete(payment.id!);
+      if (onlineSource) {
+        const response = await authService.fetchWithAuth("/invoices/" + payment.invoiceId + "/payments/" + payment.id, { method: "DELETE" });
+        if (!response.ok) throw new Error(t("deleteError"));
+      } else {
+        await paymentService.delete(payment.id!);
+      }
       toast.success(t("deleteSuccess"));
       loadData();
     } catch (error) {
@@ -180,20 +140,24 @@ export default function PaymentsPage() {
   return (
     <div className="space-y-6">
       {/* Header */}
-      <div className="flex items-center justify-between">
+      <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="text-2xl font-bold tracking-tight">{t("title")}</h1>
           <p className="text-muted-foreground">
             {t("subtitle")}
           </p>
         </div>
-        <Link href="/dashboard/payments/new">
-          <Button>
-            <Plus className="mr-2 h-4 w-4" /> {t("addPayment")}
+        <div className="flex flex-wrap gap-2">
+          <Button variant="outline" asChild>
+            <Link href="/dashboard/payments/reconciliation"><Landmark />{reconciliation("title")}</Link>
           </Button>
-        </Link>
+          <Button asChild>
+            <Link href="/dashboard/payments/new"><Plus />{t("addPayment")}</Link>
+          </Button>
+        </div>
       </div>
 
+      {currencies.length > 0 && <CurrencyPicker value={currency} options={currencies} onChange={setCurrency} />}
       {/* Stats */}
       <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
         <Card>
@@ -206,7 +170,7 @@ export default function PaymentsPage() {
           <CardContent>
             <div className="text-2xl font-bold">{stats.total}</div>
             <p className="text-xs text-muted-foreground">
-              {paymentService.formatCurrency(stats.totalAmount)}
+              {money(stats.totalAmount)}
             </p>
           </CardContent>
         </Card>
@@ -223,7 +187,7 @@ export default function PaymentsPage() {
               {stats.thisMonth}
             </div>
             <p className="text-xs text-muted-foreground">
-              {paymentService.formatCurrency(stats.thisMonthAmount)}
+              {money(stats.thisMonthAmount)}
             </p>
           </CardContent>
         </Card>
@@ -237,7 +201,7 @@ export default function PaymentsPage() {
           </CardHeader>
           <CardContent>
             <div className="text-2xl font-bold text-blue-600">
-              {paymentService.formatCurrency(
+              {money(
                 stats.total > 0 ? Math.round(stats.totalAmount / stats.total) : 0
               )}
             </div>
@@ -254,7 +218,7 @@ export default function PaymentsPage() {
           </CardHeader>
           <CardContent>
             <div className="text-2xl font-bold text-purple-600">
-              {paymentService.formatCurrency(
+              {money(
                 stats.thisMonth > 0
                   ? Math.round(stats.thisMonthAmount / stats.thisMonth)
                   : 0
@@ -272,7 +236,7 @@ export default function PaymentsPage() {
           placeholder={t("searchPlaceholder")}
           className="pl-10"
           value={searchQuery}
-          onChange={(e) => handleSearch(e.target.value)}
+          onChange={(e) => setSearchQuery(e.target.value)}
         />
       </div>
 
@@ -307,6 +271,7 @@ export default function PaymentsPage() {
                   <TableHead>{t("method")}</TableHead>
                   <TableHead className="text-right">{tc("amount")}</TableHead>
                   <TableHead>{tc("notes")}</TableHead>
+                  <TableHead>{tReceipt("column")}</TableHead>
                   <TableHead className="w-[80px]">{tc("actions")}</TableHead>
                 </TableRow>
               </TableHeader>
@@ -328,11 +293,13 @@ export default function PaymentsPage() {
                       </TableCell>
                       <TableCell>{getMethodBadge(payment.paymentMethod)}</TableCell>
                       <TableCell className="text-right font-medium">
-                        {paymentService.formatCurrency(payment.amount)}
+                        {money(payment.amount)}
                       </TableCell>
                       <TableCell className="max-w-[200px] truncate text-muted-foreground">
                         {payment.notes || "—"}
                       </TableCell>
+                      <TableCell>{payment.receiptPublicId
+                        ? <CustomerDocumentLinks publicId={payment.receiptPublicId} kind="receipt" /> : "—"}</TableCell>
                       <TableCell>
                         <DropdownMenu>
                           <DropdownMenuTrigger asChild>
@@ -346,12 +313,12 @@ export default function PaymentsPage() {
                                 <Eye className="mr-2 h-4 w-4" /> {t("viewInvoice")}
                               </Link>
                             </DropdownMenuItem>
-                            <DropdownMenuItem
+                            {!payment.gatewayLinkId && <DropdownMenuItem
                               className="text-destructive"
                               onClick={() => handleDelete(payment)}
                             >
                               <Trash2 className="mr-2 h-4 w-4" /> {tc("delete")}
-                            </DropdownMenuItem>
+                            </DropdownMenuItem>}
                           </DropdownMenuContent>
                         </DropdownMenu>
                       </TableCell>

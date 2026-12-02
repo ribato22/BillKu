@@ -1,3 +1,4 @@
+import { InvoicePdfService } from './invoice-pdf.service';
 import { Module } from '@nestjs/common';
 import { InvoicesService } from './invoices.service';
 import { InvoicesController } from './invoices.controller';
@@ -8,9 +9,9 @@ import { AuditModule } from '../audit/audit.module';
 
 @Module({
   imports: [InvoiceNumberingModule, InvoiceTemplatesModule, AuditModule],
-  providers: [InvoicesService, InvoiceTemplateService],
+  providers: [InvoicesService, InvoiceTemplateService, InvoicePdfService],
   controllers: [InvoicesController],
-  exports: [InvoicesService],
+  exports: [InvoicesService, InvoicePdfService],
 })
 export class InvoicesModule {}
 

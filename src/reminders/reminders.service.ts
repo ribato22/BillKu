@@ -1,5 +1,7 @@
 import { Injectable } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
+import { invoiceBalanceRelations, getInvoiceBalance } from '../invoices/invoice-balance';
+import { reminderDateRange, reminderDay } from '../whatsapp/invoice-reminder';
 import { ReminderType } from '@prisma/client';
 
 @Injectable()
@@ -44,64 +46,30 @@ export class RemindersService {
    * H_MINUS_3: invoices due in 3 days
    * OVERDUE: invoices past due date
    */
-  async getInvoicesDueForReminder(businessId: string) {
-    const today = new Date();
-    const threeDaysFromNow = new Date(today);
-    threeDaysFromNow.setDate(threeDaysFromNow.getDate() + 3);
-
+  async getInvoicesDueForReminder(businessId: string, now = new Date()) {
+    const day = reminderDay(now);
+    const today = reminderDateRange(day).gte;
     const templates = await this.prisma.reminderTemplate.findMany({
       where: { businessId },
     });
 
-    const invoices: any[] = [];
-
-    // H_MINUS_3: Due in 3 days
-    const hMinus3Template = templates.find((t) => t.type === 'H_MINUS_3');
-    if (hMinus3Template) {
-      const dueSoon = await this.prisma.invoice.findMany({
-        where: {
-          businessId,
-          status: 'sent',
-          dueDate: {
-            gte: today,
-            lte: threeDaysFromNow,
-          },
-        },
-        include: { customer: true },
-      });
-
-      invoices.push(
-        ...dueSoon.map((inv) => ({
-          ...inv,
-          total: Number(inv.total),
-          reminderType: 'H_MINUS_3',
-          template: hMinus3Template.template,
-        })),
-      );
-    }
-
-    // OVERDUE: Past due date
-    const overdueTemplate = templates.find((t) => t.type === 'OVERDUE');
-    if (overdueTemplate) {
-      const overdue = await this.prisma.invoice.findMany({
-        where: {
-          businessId,
-          status: { in: ['sent', 'partial'] },
-          dueDate: { lt: today },
-        },
-        include: { customer: true },
-      });
-
-      invoices.push(
-        ...overdue.map((inv) => ({
-          ...inv,
-          total: Number(inv.total),
-          reminderType: 'OVERDUE',
-          template: overdueTemplate.template,
-        })),
-      );
-    }
-
-    return invoices;
+    const invoices = await this.prisma.invoice.findMany({
+      where: { businessId, customer: { businessId }, status: { in: ['sent', 'partial'] },
+        OR: [{ dueDate: { lt: today } }, { dueDate: reminderDateRange(day + 3) }] },
+      include: { customer: true, ...invoiceBalanceRelations },
+      orderBy: { dueDate: 'asc' },
+    });
+    return invoices.flatMap(invoice => {
+      const reminderType = invoice.dueDate < today ? 'OVERDUE' : 'H_MINUS_3';
+      const template = templates.find(entry => entry.type === reminderType);
+      const { remaining, totalPaid, totalCredited } = getInvoiceBalance(invoice);
+      if (!template || !remaining) return [];
+      const { payments, creditNotes, ...details } = invoice;
+      return [{
+        ...details, subtotal: Number(invoice.subtotal), taxAmount: Number(invoice.taxAmount), discountAmount: Number(invoice.discountAmount),
+        total: Number(invoice.total), remaining: Number(remaining),
+        totalPaid: Number(totalPaid), totalCredited: Number(totalCredited), reminderType, template: template.template,
+      }];
+    });
   }
 }

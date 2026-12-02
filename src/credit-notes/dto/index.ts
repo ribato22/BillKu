@@ -1,5 +1,6 @@
-import { IsString, IsOptional, IsDateString, IsArray, ValidateNested, IsNumber } from 'class-validator';
+import { IsString, IsOptional, IsDateString, IsArray, ValidateNested, IsInt, Min, Max, ArrayMinSize, IsEnum, Matches } from 'class-validator';
 import { Type } from 'class-transformer';
+import { CreditNoteStatus } from '@prisma/client';
 
 class CreditNoteItemDto {
   @IsOptional()
@@ -9,10 +10,14 @@ class CreditNoteItemDto {
   @IsString()
   description: string;
 
-  @IsNumber()
+  @IsInt()
+  @Min(1)
+  @Max(2147483647)
   qty: number;
 
-  @IsNumber()
+  @IsInt()
+  @Min(0)
+  @Max(Number.MAX_SAFE_INTEGER)
   unitPrice: number;
 }
 
@@ -23,6 +28,10 @@ export class CreateCreditNoteDto {
   @IsOptional()
   @IsString()
   invoiceId?: string;
+
+  @IsOptional()
+  @Matches(/^[A-Z]{3}$/)
+  currencyCode?: string;
 
   @IsDateString()
   issueDate: string;
@@ -36,6 +45,7 @@ export class CreateCreditNoteDto {
   notes?: string;
 
   @IsArray()
+  @ArrayMinSize(1)
   @ValidateNested({ each: true })
   @Type(() => CreditNoteItemDto)
   items: CreditNoteItemDto[];
@@ -51,6 +61,6 @@ export class UpdateCreditNoteDto {
   notes?: string;
 
   @IsOptional()
-  @IsString()
-  status?: string;
+  @IsEnum(CreditNoteStatus)
+  status?: CreditNoteStatus;
 }

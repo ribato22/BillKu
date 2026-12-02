@@ -89,6 +89,19 @@
 `DELETE /customers/:id`
 - Soft delete, response `{ "success": true }`
 
+### Shareable customer statements
+
+The business owner manages a single active statement link per customer. These routes use the same API base as the customer routes above.
+
+| Method and path | Result |
+| --- | --- |
+| `GET /customers/:id/statement-link` | Returns `{ "data": { "publicId": null } }` before sharing, or the current token. |
+| `POST /customers/:id/statement-link` | Returns the active token, creating one if needed. The customer can open `/s/<publicId>` on the web app. |
+| `DELETE /customers/:id/statement-link` | Revokes the current statement link. A newly issued link has a new token. Individual invoice links retain their own URLs. |
+| `GET /statements/public/:publicId` | Anyone holding the active token can read the current statement without signing in. A revoked token or an archived customer returns HTTP 404. |
+
+The public response contains `data.businessName`, `data.customerName` and `data.groups`. Each group has a `currencyCode`, `currencyMinorUnit`, `remaining` and an array of `invoices`. Each invoice exposes its public ID, number, issue and due dates, total, payments, credits and remaining balance. Amounts use the group's minor unit and large integers can be decimal strings. A new request includes newly issued invoices and reflects payments and credit notes. Fully settled invoices and drafts are omitted. A customer with no open invoices has an empty `groups` array.
+
 ## Products
 
 `GET /products`
@@ -124,13 +137,13 @@
 - Response: invoice + items + payments
 
 `PATCH /invoices/:id`
-- Allowed when status in `draft` or `sent`
-- Request: same as create + `status` (optional)
+- Edits a draft invoice. Pass the invoice fields that need updating.
 - Response: invoice + items
 
-`POST /invoices/:id/send`
-- Sets status to `sent`
-- Response: invoice
+`PATCH /invoices/:id/status`
+
+- Send `{ "status": "sent" }` to issue a draft.
+- Send `{ "status": "paid" }` to close a zero-total draft or sent invoice. For a positive total, record a payment below.
 
 `GET /invoices/:id/pdf`
 - Response: `application/pdf`
@@ -145,22 +158,72 @@
 ## Payments
 
 `POST /invoices/:id/payments`
-- Request: `date`, `amount`, `currency_code`, `method`, `note`
-- Response: payment + updated invoice
+
+- Supply `date`, a positive integer `amount` in the invoice currency's minor units, `method` and optional `note`. The amount must fit within the remaining balance.
+- Supply the same optional UUID v4 `idempotencyKey` on every retry of one payment. A matching retry returns the original payment and receipt. Reusing the key for a different amount, date, method or note, or after reversing the payment, returns HTTP 409.
+- Returns `{ "data": payment }`, including `receiptPublicId`. The payment, receipt snapshot and invoice status are saved in one transaction. The customer URL is `/r/{receiptPublicId}`.
 
 `GET /invoices/:id/payments`
 - Response: list payments
 
-`DELETE /payments/:id`
-- Response: `{ "success": true }` + updated invoice
+`GET /invoices/:id/payments/summary`
+
+- Returns `data` with `total`, `totalPaid`, `totalCredited`, `remaining`, `overpaid`, `isPaid`, `paymentCount` and `invoiceId`. For a total of 1,000,000 IDR and a payment of 400,000 IDR, `remaining` is 600,000. If verified receipts exceed the invoice total, `remaining` is zero and `overpaid` shows the excess.
+
+`DELETE /invoices/:id/payments/:paymentId`
+
+- Returns `{ "data": { "success": true } }` and recalculates the invoice status. Confirmed gateway receipts are retained.
+
+`GET /receipts/public/:publicId`
+
+- Anyone holding the receipt link can open it without signing in. The response includes the amount, currency, payment date and method, invoice and receipt numbers, and the names of the business and customer.
+- `remainingAfter` is the invoice balance immediately after posting that payment. Older payments have a link and return `null` for this field when the historical balance was not recorded. `currentRemaining` is recalculated from the current invoice ledger.
+- The public invoice lists its receipts. A settled checkout includes `receiptPublicId` when a recorded provider payment matches that checkout. Removing a manual payment invalidates its receipt link.
+
+### Bank statement reconciliation
+
+The owner can import incoming transfers from a UTF-8 CSV. Use a stable alias for each bank account and reuse that alias for every import from the same account. The following sample uses major currency units and a decimal point.
+
+```csv
+date,reference,description,amount,currency
+2026-12-02,TRX-001,Invoice INV-001,250000,IDR
+2026-12-02,TRX-002,Installment,20.05,USD
+```
+
+| Method and path | Operation |
+| --- | --- |
+| `POST /bank-reconciliation/import` | Send `{account, csv}` to import transactions for review. Importing leaves invoice balances and receipts unchanged. |
+| `GET /bank-reconciliation` | List the business's imported transactions and their reconciliation status. Use `?status=unmatched` for the outstanding queue. `meta.unmatched` gives the count across all accounts and pages of this business. |
+| `GET /bank-reconciliation/:id/candidates` | Review eligible invoices and existing bank-transfer payments. The owner chooses the match. |
+| `POST /bank-reconciliation/:id/confirm` | Send `{invoiceId}` to record the incoming transfer on the selected invoice, or `{invoiceId, paymentId}` to link a transfer that was already posted. |
+
+Use a unique bank transaction reference within each account. Reusing the same transaction reference and data does not create another transaction. When a transfer has already been entered on an invoice, linking the existing payment retains its original receipt, including on a fully paid invoice. Recording a new transfer applies the full incoming amount to one invoice in the same currency and supports installments. The server rechecks the invoice and payment when confirming the selection.
+
+### Credit notes
+
+Create a draft with `POST /credit-notes` and the invoice ID, customer ID, issue date, reason and line items. Send prices in integer minor units of the invoice currency. Apply the draft with `POST /credit-notes/:id/apply/:invoiceId`. The full credit must fit within the remaining balance for the same business, customer and currency. To reverse it, send `PATCH /credit-notes/:id` with `{"status":"cancelled"}`. Repeating a completed apply or reversal leaves the balance intact.
+
+Invoice details expose `creditNotes`. The invoice list, detail and payment summary expose `totalPaid`, `totalCredited`, `remaining` and `overpaid`. A credit reduces the amount to collect. Cash reports count receipts. `PATCH /invoices/:id/status` with `{"status":"sent"}` issues a draft and includes it in receivables. Draft invoices support optional `notes` of up to 4,000 characters.
+
+### Midtrans Snap
+
+Set the merchant's Midtrans notification URL to the installation's public HTTPS origin followed by `/api/v1/webhooks/midtrans`. For an isolated Sandbox pilot, set `MIDTRANS_SANDBOX_NOTIFICATION_ORIGIN` on the API to the pilot's public HTTPS origin. BillKu then sends that callback destination with each Sandbox checkout. See [Midtrans notification webhooks](https://docs.midtrans.com/docs/https-notification-webhooks).
+
+On an IDR invoice, **Create payment link** calls `POST /invoices/:id/payment-link` for the outstanding amount. Share the BillKu customer page at `/pay/:linkId`. BillKu verifies the notification's signature, retrieves the order's status from Midtrans and posts a confirmed payment once. Review `overpaid` if the customer also made a manual payment.
+
+Under **Settings → Payment gateway**, enter the Server Key for API access and the Signature Secret Key from the same Midtrans environment for webhook verification. Legacy configurations that still use the same value for both can leave the signature field blank. Each secret is write-only. Omitting it or leaving it blank on update preserves the stored value. See [Midtrans access keys](https://docs.midtrans.com/docs/access-keys).
 
 ## Receivables
 
 `GET /receivables/summary`
-- Response: `total_outstanding`, `total_overdue`, `count_invoices`, `currency_code`
+- Returns `data` with `totalOutstanding`, `totalOverdue`, `totalCurrent`, `invoiceCount`, `overdueCount`, `customerCount`, `topDebtors` and `currencyCode`. Open invoices contribute their remaining balance.
 
 `GET /receivables/aging`
 - Response: buckets `<7`, `7-14`, `15-30`, `>30` with `amount` and `count`
+
+Supply the optional `currencyCode` query parameter on receivables and report endpoints to select one currency. The default is the business currency. Report amounts use integer minor units. Profit and loss recognizes receipts by payment date after their proportional tax, and expenses by expense date.
+
+The `reconciliation` list in the receivables summary contains previously paid invoices with insufficient recorded receipts or applied credits. After checking the original records, the owner can reopen an invoice using `POST /receivables/reconciliation/:id/reopen`. This action records an audit entry and returns the uncovered amount to collection.
 
 ## Reminders
 
@@ -173,5 +236,8 @@
 
 ## Public Invoice
 
-`GET /public/invoices/:public_id`
-- Response: invoice detail + status
+The seller can copy the customer link from an issued invoice. Its web address is `/i/:publicId`.
+
+`GET /invoices/public/:publicId` returns the issued document, customer display name, line items, currency precision and current totals in minor units. The `totalPaid`, `totalCredited` and `remaining` fields reflect the latest recorded receipts and applied credits. Drafts and unknown IDs return HTTP 404.
+
+For a collectible invoice, `bankTransfer` contains the seller's transfer instructions when configured. A non-null `paymentLinkId` opens `/pay/:linkId` for an active checkout matching the current balance. The payment page checks `GET /pay/:linkId` again before forwarding the customer. With `FRONTEND_URL` set, new Midtrans checkouts return to that payment page for verified status. The gateway webhook records settlement.

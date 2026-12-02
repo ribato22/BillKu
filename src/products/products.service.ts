@@ -26,7 +26,7 @@ export class ProductsService {
         where,
         skip,
         take: pageSize,
-        orderBy: { name: 'asc' },
+        orderBy: [{ name: 'asc' }, { id: 'asc' }],
       }),
       this.prisma.product.count({ where }),
     ]);
@@ -36,14 +36,6 @@ export class ProductsService {
       price: Number(p.price),
       isLowStock: p.trackStock && p.lowStockAlert ? p.currentStock <= p.lowStockAlert : false,
     }));
-
-    // Deduplicate by name (DB may have duplicates with different IDs)
-    const seenNames = new Set<string>();
-    result = result.filter((p) => {
-      if (seenNames.has(p.name)) return false;
-      seenNames.add(p.name);
-      return true;
-    });
 
     // Filter low stock items only
     if (lowStock) {

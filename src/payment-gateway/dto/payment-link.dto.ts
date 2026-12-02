@@ -1,4 +1,4 @@
-import { IsString, IsNumber, IsOptional, IsEnum } from 'class-validator';
+import { IsString, IsInt, Min, Max, IsOptional, IsEnum } from 'class-validator';
 import { PaymentGatewayProvider } from '@prisma/client';
 
 export class CreatePaymentLinkDto {
@@ -7,7 +7,9 @@ export class CreatePaymentLinkDto {
   provider?: PaymentGatewayProvider;
 
   @IsOptional()
-  @IsNumber()
+  @IsInt()
+  @Min(5)
+  @Max(10080)
   expiryMinutes?: number;
 
   @IsOptional()

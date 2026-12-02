@@ -20,8 +20,8 @@ export class ReportsController {
    * Get dashboard summary
    */
   @Get('dashboard')
-  async getDashboard(@CurrentUser() user: CurrentUserData) {
-    const data = await this.reportsService.getDashboard(user.businessId);
+  async getDashboard(@CurrentUser() user: CurrentUserData, @Query('currencyCode') currency?: string) {
+    const data = await this.reportsService.getDashboard(user.businessId, currency);
     return { data };
   }
 
@@ -32,12 +32,12 @@ export class ReportsController {
   @Get('revenue')
   async getRevenueReport(
     @CurrentUser() user: CurrentUserData,
+    @Query('currencyCode') currencyCode?: string,
     @Query('startDate') startDate?: string,
     @Query('endDate') endDate?: string,
   ) {
     const data = await this.reportsService.getRevenueReport(user.businessId, {
-      startDate,
-      endDate,
+      startDate, endDate, currencyCode,
     });
     return { data };
   }
@@ -47,8 +47,8 @@ export class ReportsController {
    * Get aging report
    */
   @Get('aging')
-  async getAgingReport(@CurrentUser() user: CurrentUserData) {
-    const data = await this.reportsService.getAgingReport(user.businessId);
+  async getAgingReport(@CurrentUser() user: CurrentUserData, @Query('currencyCode') currency?: string) {
+    const data = await this.reportsService.getAgingReport(user.businessId, currency);
     return { data };
   }
 
@@ -59,6 +59,7 @@ export class ReportsController {
   @Get('export/invoices')
   async exportInvoices(
     @CurrentUser() user: CurrentUserData,
+    @Query('currencyCode') currencyCode?: string,
     @Query('startDate') startDate?: string,
     @Query('endDate') endDate?: string,
     @Query('status') status?: string,
@@ -66,7 +67,7 @@ export class ReportsController {
   ) {
     const { csv, count } = await this.reportsService.exportInvoicesCSV(
       user.businessId,
-      { startDate, endDate, status },
+      { startDate, endDate, status, currencyCode },
     );
 
     if (res) {
@@ -88,11 +89,12 @@ export class ReportsController {
   @Get('chart-data')
   async getChartData(
     @CurrentUser() user: CurrentUserData,
+    @Query('currencyCode') currencyCode?: string,
     @Query('months') months?: string,
   ) {
     const data = await this.reportsService.getChartData(
       user.businessId,
-      months ? parseInt(months, 10) : 6,
+      months ? parseInt(months, 10) : 6, currencyCode,
     );
     return { data };
   }
@@ -104,11 +106,12 @@ export class ReportsController {
   @Get('recent-invoices')
   async getRecentInvoices(
     @CurrentUser() user: CurrentUserData,
+    @Query('currencyCode') currencyCode?: string,
     @Query('limit') limit?: string,
   ) {
     const data = await this.reportsService.getRecentInvoices(
       user.businessId,
-      limit ? parseInt(limit, 10) : 5,
+      limit ? parseInt(limit, 10) : 5, currencyCode,
     );
     return { data };
   }
@@ -120,10 +123,11 @@ export class ReportsController {
   @Get('profit-loss')
   async getProfitLoss(
     @CurrentUser() user: CurrentUserData,
+    @Query('currencyCode') currencyCode?: string,
     @Query('from') from?: string,
     @Query('to') to?: string,
   ) {
-    const data = await this.reportsService.getProfitLoss(user.businessId, { from, to });
+    const data = await this.reportsService.getProfitLoss(user.businessId, { from, to, currencyCode });
     return { data };
   }
 
@@ -132,8 +136,8 @@ export class ReportsController {
    * Simplified balance sheet
    */
   @Get('balance-sheet')
-  async getBalanceSheet(@CurrentUser() user: CurrentUserData) {
-    const data = await this.reportsService.getBalanceSheet(user.businessId);
+  async getBalanceSheet(@CurrentUser() user: CurrentUserData, @Query('currencyCode') currency?: string) {
+    const data = await this.reportsService.getBalanceSheet(user.businessId, currency);
     return { data };
   }
 
@@ -144,10 +148,11 @@ export class ReportsController {
   @Get('cash-flow')
   async getCashFlow(
     @CurrentUser() user: CurrentUserData,
+    @Query('currencyCode') currencyCode?: string,
     @Query('from') from?: string,
     @Query('to') to?: string,
   ) {
-    const data = await this.reportsService.getCashFlowStatement(user.businessId, { from, to });
+    const data = await this.reportsService.getCashFlowStatement(user.businessId, { from, to, currencyCode });
     return { data };
   }
 
@@ -158,14 +163,14 @@ export class ReportsController {
   @Get('general-ledger')
   async getGeneralLedger(
     @CurrentUser() user: CurrentUserData,
+    @Query('currencyCode') currencyCode?: string,
     @Query('from') from?: string,
     @Query('to') to?: string,
     @Query('page') page?: string,
     @Query('limit') limit?: string,
   ) {
     const data = await this.reportsService.getGeneralLedger(user.businessId, {
-      from,
-      to,
+      from, to, currencyCode,
       page: page ? parseInt(page, 10) : 1,
       limit: limit ? parseInt(limit, 10) : 50,
     });

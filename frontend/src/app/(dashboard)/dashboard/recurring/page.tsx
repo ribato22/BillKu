@@ -11,9 +11,11 @@ import {
   CalendarClock,
   X,
 } from "lucide-react";
+import { useBusinessCurrency } from "@/components/use-business-currency";
+import { formatMoney, toMinorUnits } from "@/lib/money";
 import { authService } from "@/lib/auth";
 import { productService } from "@/lib/db/products";
-import type { Product } from "@/lib/db";
+import { getServerCustomers } from "@/lib/db/remote-cache";
 import { useTranslations } from "next-intl";
 
 interface RecurringItem {
@@ -59,10 +61,6 @@ const FREQ_KEYS: Record<string, string> = {
   yearly: "frequencyYearly",
 };
 
-function formatCurrency(value: number): string {
-  return `Rp ${value.toLocaleString("id-ID")}`;
-}
-
 function formatDate(date: string): string {
   return new Date(date).toLocaleDateString("id-ID", {
     day: "numeric",
@@ -72,6 +70,7 @@ function formatDate(date: string): string {
 }
 
 export default function RecurringInvoicesPage() {
+  const currency = useBusinessCurrency();
   const t = useTranslations('recurring');
   const tc = useTranslations('common');
   const [recurring, setRecurring] = useState<RecurringInvoice[]>([]);
@@ -88,43 +87,25 @@ export default function RecurringInvoicesPage() {
   const [formNextDueDate, setFormNextDueDate] = useState("");
   const [formDueDayOffset, setFormDueDayOffset] = useState(30);
   const [formItems, setFormItems] = useState<
-    { description: string; qty: number; unitPrice: number; productId?: string }[]
-  >([{ description: "", qty: 1, unitPrice: 0 }]);
+    { description: string; qty: number; unitPrice: string; productId?: string }[]
+  >([{ description: "", qty: 1, unitPrice: "0" }]);
   const [submitting, setSubmitting] = useState(false);
 
   const fetchData = async () => {
     setLoading(true);
     try {
-      const [recurRes, custRes, localProducts] = await Promise.all([
+      const [recurRes, customers, products] = await Promise.all([
         authService.fetchWithAuth("/recurring-invoices"),
-        authService.fetchWithAuth("/customers?limit=100"),
-        productService.getActive(),
+        getServerCustomers(),
+        productService.getActiveServerProducts(),
       ]);
 
       if (recurRes.ok) {
         const d = await recurRes.json();
         setRecurring(d.data);
       }
-      if (custRes.ok) {
-        const d = await custRes.json();
-        setCustomers(d.data?.data || d.data || []);
-      }
-
-      // Use local products if available, otherwise fetch from API
-      let prodList = localProducts;
-      if (!prodList || prodList.length === 0) {
-        const prodRes = await authService.fetchWithAuth("/products?limit=100");
-        if (prodRes.ok) {
-          const d = await prodRes.json();
-          prodList = d.data?.data || d.data || [];
-        }
-      }
-      setProducts(prodList.map((p: Product & { unitPrice?: number }) => ({
-        id: p.id!,
-        name: p.name,
-        price: p.price ?? p.unitPrice ?? 0,
-        unit: p.unit || 'pcs',
-      })));
+      setCustomers(customers);
+      setProducts(products);
     } catch {
       setError(t('loadError'));
     } finally {
@@ -137,7 +118,7 @@ export default function RecurringInvoicesPage() {
   }, []);
 
   const handleCreate = async () => {
-    if (!formCustomerId || !formNextDueDate || formItems.length === 0) {
+    if (!currency || formItems.some(item => !Number.isSafeInteger(toMinorUnits(item.unitPrice, currency.minorUnit))) || !formCustomerId || !formNextDueDate || formItems.length === 0) {
       setError(t('validationError'));
       return;
     }
@@ -149,6 +130,7 @@ export default function RecurringInvoicesPage() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           customerId: formCustomerId,
+          currencyCode: currency.code,
           frequency: formFrequency,
           nextDueDate: formNextDueDate,
           dueDayOffset: formDueDayOffset,
@@ -157,7 +139,7 @@ export default function RecurringInvoicesPage() {
             .map((i) => ({
               description: i.description,
               qty: i.qty,
-              unitPrice: i.unitPrice,
+              unitPrice: toMinorUnits(i.unitPrice, currency.minorUnit),
               ...(i.productId && i.productId !== "__custom" ? { productId: i.productId } : {}),
             })),
         }),
@@ -166,7 +148,7 @@ export default function RecurringInvoicesPage() {
         setSuccess(t('createSuccess'));
         setShowForm(false);
         setFormCustomerId("");
-        setFormItems([{ description: "", qty: 1, unitPrice: 0 }]);
+        setFormItems([{ description: "", qty: 1, unitPrice: "0" }]);
         fetchData();
       } else {
         const err = await res.json();
@@ -224,7 +206,7 @@ export default function RecurringInvoicesPage() {
   };
 
   const addItem = () =>
-    setFormItems([...formItems, { description: "", qty: 1, unitPrice: 0 }]);
+    setFormItems([...formItems, { description: "", qty: 1, unitPrice: "0" }]);
   const removeItem = (idx: number) =>
     setFormItems(formItems.filter((_, i) => i !== idx));
   const updateItem = (idx: number, field: string, value: string | number) =>
@@ -233,7 +215,7 @@ export default function RecurringInvoicesPage() {
     );
   const selectProduct = (idx: number, productId: string) => {
     const product = products.find((p) => p.id === productId);
-    if (product) {
+    if (product && currency) {
       setFormItems(
         formItems.map((item, i) =>
           i === idx
@@ -241,7 +223,7 @@ export default function RecurringInvoicesPage() {
                 ...item,
                 productId: product.id,
                 description: product.name,
-                unitPrice: product.price,
+                unitPrice: String(product.price / 10 ** currency.minorUnit),
               }
             : item,
         ),
@@ -373,7 +355,7 @@ export default function RecurringInvoicesPage() {
                           setFormItems(
                             formItems.map((it, i) =>
                               i === idx
-                                ? { ...it, productId: "__custom", description: "", unitPrice: 0 }
+                                ? { ...it, productId: "__custom", description: "", unitPrice: "0" }
                                 : it
                             )
                           );
@@ -383,7 +365,7 @@ export default function RecurringInvoicesPage() {
                           setFormItems(
                             formItems.map((it, i) =>
                               i === idx
-                                ? { ...it, productId: undefined, description: "", unitPrice: 0 }
+                                ? { ...it, productId: undefined, description: "", unitPrice: "0" }
                                 : it
                             )
                           );
@@ -394,7 +376,7 @@ export default function RecurringInvoicesPage() {
                       <option value="">{t('selectProduct')}</option>
                       {products.map((p) => (
                         <option key={p.id} value={p.id}>
-                          {p.name} - Rp {p.price.toLocaleString("id-ID")}
+                          {p.name} - {currency ? formatMoney(p.price, currency.code, currency.minorUnit) : "—"}
                         </option>
                       ))}
                       <option value="__custom">✏️ {t('manualInput')}</option>
@@ -419,10 +401,11 @@ export default function RecurringInvoicesPage() {
                     />
                     <input
                       type="number"
+                      min={0} step={currency ? 10 ** -currency.minorUnit : 1}
                       placeholder={t('pricePlaceholder')}
                       value={item.unitPrice}
                       onChange={(e) =>
-                        updateItem(idx, "unitPrice", Number(e.target.value))
+                        updateItem(idx, "unitPrice", e.target.value)
                       }
                       className="w-32 rounded-lg border px-3 py-2 text-sm bg-background"
                       readOnly={!!item.productId && item.productId !== "__custom"}
@@ -449,7 +432,7 @@ export default function RecurringInvoicesPage() {
               </button>
               <button
                 onClick={handleCreate}
-                disabled={submitting}
+                disabled={submitting || !currency}
                 className="px-6 py-2 rounded-lg bg-primary text-primary-foreground hover:bg-primary/90 disabled:opacity-50 transition text-sm font-medium"
               >
                 {submitting ? t('saving') : tc('save')}
@@ -504,12 +487,12 @@ export default function RecurringInvoicesPage() {
                       </div>
                       <p className="text-sm text-muted-foreground">
                         {rec.items.length} item •{" "}
-                        {formatCurrency(totalPerInvoice)} per invoice
+                        {formatMoney(totalPerInvoice, rec.currencyCode)} per invoice
                       </p>
                       <p className="text-xs text-muted-foreground">
-                        {t('nextSchedule')}: {formatDate(rec.nextDueDate)}
+                        {t('nextSchedule', { date: formatDate(rec.nextDueDate) })}
                         {rec.lastGenerated &&
-                          ` • ${t('lastGenerated')}: ${formatDate(rec.lastGenerated)}`}
+                          ` • ${t('lastGenerated', { date: formatDate(rec.lastGenerated) })}`}
                       </p>
                     </div>
                     <div className="flex items-center gap-2">

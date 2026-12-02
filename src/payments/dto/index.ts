@@ -2,13 +2,19 @@ import {
   IsString,
   IsOptional,
   IsDateString,
-  IsNumber,
+  IsInt,
+  Max,
   IsEnum,
+  IsUUID,
   Min,
   MaxLength,
 } from 'class-validator';
 
 export class CreatePaymentDto {
+  @IsOptional()
+  @IsUUID('4')
+  idempotencyKey?: string;
+
   @IsOptional()
   @IsString()
   invoiceId?: string;
@@ -16,8 +22,9 @@ export class CreatePaymentDto {
   @IsDateString()
   date!: string;
 
-  @IsNumber()
+  @IsInt()
   @Min(1)
+  @Max(Number.MAX_SAFE_INTEGER)
   amount!: number; // Minor units
 
   @IsEnum(['cash', 'transfer', 'ewallet', 'qris', 'other'])

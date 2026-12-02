@@ -14,6 +14,13 @@ echo "📦 Running database migrations..."
 echo "🌱 Seeding initial data..."
 node prisma/seed-currencies.js
 
+if [ "${BILLKU_BACKUP_DRILL:-0}" = "1" ]; then
+  case "$DATABASE_URL" in
+    file:/*) node /app/prisma/sqlite-snapshot.js drill "${DATABASE_URL#file:}" ;;
+    *) echo "Backup drill requires an absolute SQLite database path." >&2; exit 1 ;;
+  esac
+fi
+
 # Start the application
 echo "✅ Starting application..."
 exec node dist/src/main.js

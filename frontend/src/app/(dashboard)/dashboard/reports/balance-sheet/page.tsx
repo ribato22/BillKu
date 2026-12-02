@@ -7,9 +7,11 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Separator } from "@/components/ui/separator";
 import { Loader2, Wallet, TrendingUp, Package, DollarSign } from "lucide-react";
 import { toast } from "sonner";
+import { CurrencyPicker, type ReportCurrency } from "@/components/report-currency";
+import { formatMoney } from "@/lib/money";
 import { authService } from "@/lib/auth";
 
-interface BalanceSheetData {
+interface BalanceSheetData extends ReportCurrency {
   assets: { cash: number; receivables: number; inventory: number; total: number };
   liabilities: { expenses: number; taxCollected: number; taxFromReceivables: number; total: number };
   equity: number;
@@ -18,6 +20,11 @@ interface BalanceSheetData {
 }
 
 export default function BalanceSheetPage() {
+  const [currency, setCurrency] = useState("");
+  return <Report key={currency} currency={currency} setCurrency={setCurrency} />;
+}
+
+function Report({ currency, setCurrency }: { currency: string; setCurrency: (code: string) => void }) {
   const t = useTranslations("reports.balanceSheet");
   const [data, setData] = useState<BalanceSheetData | null>(null);
   const [loading, setLoading] = useState(true);
@@ -29,7 +36,8 @@ export default function BalanceSheetPage() {
   async function loadReport() {
     try {
       setLoading(true);
-      const res = await authService.fetchWithAuth("/reports/balance-sheet");
+      const res = await authService.fetchWithAuth("/reports/balance-sheet" + (currency ? "?currencyCode=" + currency : ""));
+      if (!res.ok) throw new Error(t("loadError"));
       const json = await res.json();
       setData(json.data || null);
     } catch {
@@ -40,7 +48,7 @@ export default function BalanceSheetPage() {
   }
 
   function formatCurrency(amount: number) {
-    return `Rp ${Math.abs(amount).toLocaleString("id-ID")}`;
+    return formatMoney(amount, data?.currencyCode, data?.currencyMinorUnit);
   }
 
   if (loading) {
@@ -56,6 +64,7 @@ export default function BalanceSheetPage() {
       <div className="flex items-center justify-between">
         <div>
           <h1 className="text-2xl font-bold tracking-tight">{t("title")}</h1>
+          {data && <CurrencyPicker value={data.currencyCode} options={data.availableCurrencies} onChange={setCurrency} />}
           <p className="text-muted-foreground">{t("subtitle")}</p>
         </div>
         <Button variant="outline" onClick={loadReport}>{t("generateReport")}</Button>
@@ -95,7 +104,7 @@ export default function BalanceSheetPage() {
               </CardHeader>
               <CardContent>
                 <div className={`text-xl font-bold ${data.equity >= 0 ? "text-green-600" : "text-red-600"}`}>
-                  {data.equity < 0 && "-"}{formatCurrency(data.equity)}
+                  {formatCurrency(data.equity)}
                 </div>
               </CardContent>
             </Card>
@@ -110,7 +119,7 @@ export default function BalanceSheetPage() {
                 <h3 className="text-sm font-semibold text-green-700 uppercase tracking-wider mb-3">{t("assets")}</h3>
                 <div className="space-y-2">
                   <div className="flex justify-between py-2 border-b">
-                    <span>{t("cash")}</span>
+                    <div>{t("cash")}<p className="text-xs text-muted-foreground">{t("deductedExpenses", { amount: formatCurrency(data.liabilities.expenses) })}</p></div>
                     <span className="font-medium text-green-600">{formatCurrency(data.assets.cash)}</span>
                   </div>
                   <div className="flex justify-between py-2 border-b">
@@ -133,10 +142,6 @@ export default function BalanceSheetPage() {
               <div>
                 <h3 className="text-sm font-semibold text-red-700 uppercase tracking-wider mb-3">{t("liabilities")}</h3>
                 <div className="space-y-2">
-                  <div className="flex justify-between py-2 border-b">
-                    <span>{t("currentLiabilities")}</span>
-                    <span className="font-medium text-red-600">{formatCurrency(data.liabilities.expenses)}</span>
-                  </div>
                   <div className="flex justify-between py-2 border-b">
                     <div>
                       <span>VAT / PPN</span>
@@ -166,7 +171,7 @@ export default function BalanceSheetPage() {
                 data.equity >= 0 ? "bg-green-50 text-green-700" : "bg-red-50 text-red-700"
               }`}>
                 <span>{t("equity").toUpperCase()} ({t("assets")} - {t("liabilities")})</span>
-                <span>{data.equity < 0 && "-"}{formatCurrency(data.equity)}</span>
+                <span>{formatCurrency(data.equity)}</span>
               </div>
             </CardContent>
           </Card>

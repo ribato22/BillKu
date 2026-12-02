@@ -27,6 +27,8 @@ import {
 import { ArrowLeft, Plus, Trash2, Save } from "lucide-react";
 import { toast } from "sonner";
 import { authService } from "@/lib/auth";
+import { formatMoney } from "@/lib/money";
+import { useBusinessCurrency } from "@/components/use-business-currency";
 import { useAuth } from "@/components/auth-provider";
 
 interface CustomerData {
@@ -49,18 +51,12 @@ interface LineItem {
   total: number;
 }
 
-function formatCurrency(amount: number): string {
-  return new Intl.NumberFormat("id-ID", {
-    style: "currency",
-    currency: "IDR",
-    minimumFractionDigits: 0,
-  }).format(amount);
-}
-
 export default function NewInvoicePage() {
   const t = useTranslations("invoiceNew");
   const { isAuthenticated, isLoading: authLoading } = useAuth();
   const router = useRouter();
+  const currency = useBusinessCurrency();
+  const formatCurrency = (amount: number) => currency ? formatMoney(amount, currency.code, currency.minorUnit) : "—";
   const [customers, setCustomers] = useState<CustomerData[]>([]);
   const [products, setProducts] = useState<ProductData[]>([]);
   const [loading, setLoading] = useState(false);
@@ -167,6 +163,7 @@ export default function NewInvoicePage() {
 
   async function handleSubmit() {
     // Validation
+    if (!currency) return;
     if (!customerId) {
       toast.error(t("selectCustomer"));
       return;
@@ -186,8 +183,10 @@ export default function NewInvoicePage() {
       // Build server API payload
       const payload = {
         customerId,
+        currencyCode: currency.code,
         issueDate,
         dueDate,
+        notes,
         taxEnabled: taxRate > 0,
         taxRateBps: taxRate * 100, // Convert percentage to basis points
         items: items.map((item) => ({
@@ -288,7 +287,7 @@ export default function NewInvoicePage() {
           <Card>
             <CardHeader className="flex flex-row items-center justify-between">
               <CardTitle>{t("lineItems")}</CardTitle>
-              <Button size="sm" onClick={addItem}>
+              <Button size="sm" disabled={!currency} onClick={addItem}>
                 <Plus className="mr-2 h-4 w-4" /> {t("addItem")}
               </Button>
             </CardHeader>
@@ -303,7 +302,7 @@ export default function NewInvoicePage() {
                     <TableRow>
                       <TableHead className="w-[40%]">{t("productColumn")}</TableHead>
                       <TableHead className="text-center">{t("qtyColumn")}</TableHead>
-                      <TableHead className="text-right">{t("priceColumn")}</TableHead>
+                      <TableHead className="text-right">{t("priceColumn")} ({currency?.code})</TableHead>
                       <TableHead className="text-right">{t("totalColumn")}</TableHead>
                       <TableHead className="w-[50px]"></TableHead>
                     </TableRow>
@@ -389,6 +388,7 @@ export default function NewInvoicePage() {
             <CardContent>
               <Textarea
                 placeholder={t("notesPlaceholder")}
+                maxLength={4000}
                 value={notes}
                 onChange={(e) => setNotes(e.target.value)}
                 rows={3}
@@ -439,7 +439,7 @@ export default function NewInvoicePage() {
                 className="w-full"
                 size="lg"
                 onClick={handleSubmit}
-                disabled={loading}
+                disabled={loading || !currency}
               >
                 <Save className="mr-2 h-4 w-4" />
                 {loading ? t("saving") : t("saveInvoice")}

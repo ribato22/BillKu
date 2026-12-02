@@ -6,9 +6,10 @@ import {
   Body,
   UseGuards,
 } from '@nestjs/common';
-import { IsOptional, IsString, IsNumber, IsNotEmpty } from 'class-validator';
+import { IsOptional, IsString, IsInt, IsEmail, Min, Max } from 'class-validator';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { PrismaService } from '../prisma/prisma.service';
+import { escapeHtml } from '../pdf/escape-html';
 import { EmailService } from './email.service';
 import { CurrentUser, CurrentUserData } from '../auth/decorators';
 
@@ -18,7 +19,9 @@ class UpdateSmtpDto {
   smtpHost?: string;
 
   @IsOptional()
-  @IsNumber()
+  @IsInt()
+  @Min(1)
+  @Max(65535)
   smtpPort?: number;
 
   @IsOptional()
@@ -35,8 +38,7 @@ class UpdateSmtpDto {
 }
 
 class TestEmailDto {
-  @IsNotEmpty()
-  @IsString()
+  @IsEmail()
   to!: string;
 }
 
@@ -54,7 +56,7 @@ export class EmailConfigController {
   @Get()
   async getConfig(@CurrentUser() user: CurrentUserData) {
     const business = await this.prisma.business.findUnique({
-      where: { userId: user.userId },
+      where: { id: user.businessId, userId: user.userId },
       select: {
         smtpHost: true,
         smtpPort: true,
@@ -75,7 +77,7 @@ export class EmailConfigController {
         smtpUser: business.smtpUser || '',
         smtpPass: business.smtpPass ? '••••••••' : '',
         smtpFrom: business.smtpFrom || '',
-        isConfigured: !!(business.smtpHost && business.smtpUser),
+        isConfigured: !!(business.smtpHost && business.smtpUser && business.smtpPass),
       },
     };
   }
@@ -97,7 +99,7 @@ export class EmailConfigController {
     }
 
     await this.prisma.business.update({
-      where: { userId: user.userId },
+      where: { id: user.businessId, userId: user.userId },
       data: updateData,
     });
 
@@ -110,7 +112,7 @@ export class EmailConfigController {
   @Post('test')
   async testEmail(@CurrentUser() user: CurrentUserData, @Body() dto: TestEmailDto) {
     const business = await this.prisma.business.findUnique({
-      where: { userId: user.userId },
+      where: { id: user.businessId, userId: user.userId },
       select: {
         name: true,
         smtpHost: true,
@@ -121,7 +123,7 @@ export class EmailConfigController {
       },
     });
 
-    if (!business?.smtpHost || !business?.smtpUser) {
+    if (!business?.smtpHost || !business.smtpUser || !business.smtpPass) {
       return {
         success: false,
         message: 'SMTP belum dikonfigurasi. Simpan pengaturan terlebih dahulu.',
@@ -138,7 +140,7 @@ export class EmailConfigController {
               <h2 style="margin:0">✅ Test Email Berhasil!</h2>
             </div>
             <div style="padding:24px;border:1px solid #e5e7eb;border-top:none;border-radius:0 0 8px 8px">
-              <p>Email ini dikirim sebagai test dari <strong>${business.name}</strong> via BillKu.</p>
+              <p>Email ini dikirim sebagai test dari <strong>${escapeHtml(business.name)}</strong> via BillKu.</p>
               <p style="color:#6b7280;font-size:14px">Jika Anda menerima email ini, konfigurasi SMTP sudah benar.</p>
             </div>
           </div>

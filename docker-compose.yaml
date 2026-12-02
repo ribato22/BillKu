@@ -11,14 +11,23 @@ services:
     container_name: billku-api
     restart: unless-stopped
     ports:
-      - "4000:4000"
+      - "${BILLKU_BIND_ADDRESS:-0.0.0.0}:4000:4000"
     environment:
       - DATABASE_URL=file:/app/data/billku.db
-      - JWT_SECRET=${JWT_SECRET:-billku-super-secret-key-change-in-production}
+      - JWT_SECRET=${JWT_SECRET:-}
       - JWT_ACCESS_EXPIRES_IN=${JWT_ACCESS_EXPIRES_IN:-15m}
       - JWT_REFRESH_EXPIRES_IN=${JWT_REFRESH_EXPIRES_IN:-7d}
       - PORT=4000
       - NODE_ENV=production
+      - FRONTEND_URL=${FRONTEND_URL:-}
+      - SMTP_HOST=${SMTP_HOST:-}
+      - SMTP_PORT=${SMTP_PORT:-587}
+      - SMTP_USER=${SMTP_USER:-}
+      - SMTP_PASS=${SMTP_PASS:-}
+      - SMTP_FROM=${SMTP_FROM:-}
+      - RESEND_API_KEY=${RESEND_API_KEY:-}
+      - RECOVERY_EMAIL_FROM=${RECOVERY_EMAIL_FROM:-}
+      - MIDTRANS_SANDBOX_NOTIFICATION_ORIGIN=${MIDTRANS_SANDBOX_NOTIFICATION_ORIGIN:-}
       - PUPPETEER_EXECUTABLE_PATH=/usr/bin/chromium
     volumes:
       # Persist SQLite database
@@ -54,7 +63,7 @@ services:
     container_name: billku-frontend
     restart: unless-stopped
     ports:
-      - "4001:4001"
+      - "${BILLKU_BIND_ADDRESS:-0.0.0.0}:4001:4001"
     environment:
       - BACKEND_URL=http://api:4000
       - NODE_ENV=production

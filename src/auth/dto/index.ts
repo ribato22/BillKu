@@ -4,6 +4,7 @@ import {
   MinLength,
   MaxLength,
   IsOptional,
+  Matches,
 } from 'class-validator';
 
 export class RegisterDto {
@@ -27,6 +28,26 @@ export class LoginDto {
 
   @IsString()
   password!: string;
+}
+
+export class AcceptInviteDto {
+  @Matches(/^[a-f0-9]{64}$/)
+  token!: string;
+
+  @IsEmail()
+  email!: string;
+
+  @IsString()
+  @MinLength(8)
+  @MaxLength(100)
+  password!: string;
+}
+
+export class SwitchBusinessDto {
+  @IsString()
+  @MinLength(1)
+  @MaxLength(100)
+  businessId!: string;
 }
 
 export class RefreshTokenDto {

@@ -1,9 +1,11 @@
 import { Injectable, NotFoundException, BadRequestException } from '@nestjs/common';
+import { InvoiceNumberingService } from '../invoice-numbering/invoice-numbering.service';
+import { nanoid } from 'nanoid';
 import { PrismaService } from '../prisma/prisma.service';
 
 @Injectable()
 export class MarketplaceService {
-  constructor(private prisma: PrismaService) {}
+  constructor(private prisma: PrismaService, private numbering: InvoiceNumberingService) {}
 
   // ======================== CONNECTIONS ========================
 
@@ -61,6 +63,13 @@ export class MarketplaceService {
     const conn = await this.prisma.marketplaceConnection.findFirst({ where: { id: connectionId, businessId } });
     if (!conn) throw new NotFoundException('Connection not found');
 
+    const { defaultCurrencyCode } = await this.prisma.business.findUniqueOrThrow({
+      where: { id: businessId }, select: { defaultCurrencyCode: true },
+    });
+    const codes = [...new Set<string>(orders.map(order => order.currencyCode ?? defaultCurrencyCode))];
+    if (await this.prisma.currency.count({ where: { code: { in: codes } } }) !== codes.length) {
+      throw new BadRequestException('Unknown order currency');
+    }
     const results = [];
     for (const order of orders) {
       const synced = await this.prisma.marketplaceOrder.upsert({
@@ -69,6 +78,7 @@ export class MarketplaceService {
           businessId,
           connectionId,
           platform: conn.platform,
+          currencyCode: order.currencyCode ?? defaultCurrencyCode,
           externalOrderId: String(order.externalOrderId),
           buyerName: order.buyerName,
           buyerPhone: order.buyerPhone,
@@ -116,55 +126,58 @@ export class MarketplaceService {
   }
 
   async convertOrderToInvoice(businessId: string, orderId: string) {
-    const order = await this.prisma.marketplaceOrder.findFirst({ where: { id: orderId, businessId } });
-    if (!order) throw new NotFoundException('Order not found');
-    if (order.invoiceId) throw new BadRequestException('Order already linked to an invoice');
+    return this.prisma.$transaction(async tx => {
+      const order = await tx.marketplaceOrder.findFirst({ where: { id: orderId, businessId } });
+      if (!order) throw new NotFoundException('Order not found');
+      if (order.invoiceId) throw new BadRequestException('Order already linked to an invoice');
 
-    // Generate invoice number
-    const now = new Date();
-    const prefix = `MP-INV-${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, '0')}`;
-    const count = await this.prisma.invoice.count({ where: { businessId, invoiceNumber: { startsWith: prefix } } });
-    const invoiceNumber = `${prefix}-${String(count + 1).padStart(4, '0')}`;
-    const publicId = `pub_mp_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+      const now = new Date();
+      const invoiceNumber = await this.numbering.allocate(tx, businessId, now);
+      const currency = await tx.currency.findUniqueOrThrow({ where: { code: order.currencyCode } });
 
-    // Find or create marketplace customer
-    let customer = await this.prisma.customer.findFirst({
-      where: { businessId, name: `Marketplace - ${order.platform}` },
-    });
-    if (!customer) {
-      customer = await this.prisma.customer.create({
-        data: { businessId, name: `Marketplace - ${order.platform}`, email: `${order.platform}@marketplace.local` },
+      // Find or create marketplace customer
+      let customer = await tx.customer.findFirst({
+        where: { businessId, name: `Marketplace - ${order.platform}` },
       });
-    }
+      if (!customer) {
+        customer = await tx.customer.create({
+          data: { businessId, name: `Marketplace - ${order.platform}`, email: `${order.platform}@marketplace.local` },
+        });
+      }
 
-    const invoice = await this.prisma.invoice.create({
-      data: {
-        businessId,
-        customerId: customer.id,
-        invoiceNumber,
-        publicId,
-        status: 'paid',
-        issueDate: new Date(),
-        dueDate: new Date(),
-        currencyCode: 'IDR',
-        currencyMinorUnit: 0,
-        subtotal: order.subtotal,
-        taxAmount: BigInt(0),
-        total: order.total,
-        items: {
-          create: [{
-            description: `${order.platform} order #${order.externalOrderId} — ${order.buyerName}`,
-            qty: 1,
-            unitPrice: order.total,
-            total: order.total,
-          }],
+      const invoice = await tx.invoice.create({
+        data: {
+          businessId,
+          customerId: customer.id,
+          invoiceNumber,
+          publicId: nanoid(12),
+          status: 'draft',
+          issueDate: now,
+          dueDate: now,
+          currencyCode: currency.code,
+          currencyMinorUnit: currency.minorUnit,
+          subtotal: order.total,
+          taxAmount: BigInt(0),
+          total: order.total,
+          items: {
+            create: [{
+              description: `${order.platform} order #${order.externalOrderId} — ${order.buyerName}`,
+              qty: 1,
+              unitPrice: order.total,
+              total: order.total,
+            }],
+          },
         },
-      },
+      });
+
+      const linked = await tx.marketplaceOrder.updateMany({
+        where: { id: orderId, businessId, invoiceId: null },
+        data: { invoiceId: invoice.id },
+      });
+      if (linked.count === 0) throw new BadRequestException('Order already linked to an invoice');
+
+      return { message: `Order converted to Invoice ${invoiceNumber}`, invoiceId: invoice.id, invoiceNumber };
     });
-
-    await this.prisma.marketplaceOrder.update({ where: { id: orderId }, data: { invoiceId: invoice.id } });
-
-    return { message: `Order converted to Invoice ${invoiceNumber}`, invoiceId: invoice.id, invoiceNumber };
   }
 
   async getDashboard(businessId: string) {

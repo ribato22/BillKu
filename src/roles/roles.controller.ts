@@ -1,6 +1,7 @@
 import {
   Controller,
   Get,
+  Header,
   Post,
   Patch,
   Delete,
@@ -15,6 +16,17 @@ import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { CurrentUser, CurrentUserData } from '../auth/decorators';
 import { UserRole } from '@prisma/client';
 import { AuditService } from '../audit/audit.service';
+import { Roles } from './decorators/roles.decorator';
+import { IsEmail, IsIn, IsOptional } from 'class-validator';
+
+class InviteMemberDto {
+  @IsEmail()
+  email!: string;
+
+  @IsOptional()
+  @IsIn(['staff', 'admin'])
+  role?: UserRole;
+}
 
 @Controller('team')
 @UseGuards(JwtAuthGuard)
@@ -28,6 +40,7 @@ export class RolesController {
    * GET /team — List team members
    */
   @Get()
+  @Roles('admin')
   async listMembers(@CurrentUser() user: CurrentUserData) {
     const members = await this.rolesService.listMembers(user.businessId);
     return { data: members };
@@ -37,9 +50,11 @@ export class RolesController {
    * POST /team/invite — Invite a member
    */
   @Post('invite')
+  @Roles('admin')
+  @Header('Cache-Control', 'private, no-store')
   async inviteMember(
     @CurrentUser() user: CurrentUserData,
-    @Body() body: { email: string; role?: UserRole },
+    @Body() body: InviteMemberDto,
   ) {
     // Only owners can invite
     const callerRole = await this.rolesService.getMemberRole(

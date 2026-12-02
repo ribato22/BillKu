@@ -12,6 +12,8 @@ import { authService } from "@/lib/auth";
 
 export default function WhatsAppSettingsPage() {
   const t = useTranslations("settings.whatsapp");
+  const tl = useTranslations("deliveryPilot");
+  const [statusError, setStatusError] = useState(false);
   const [loading, setLoading] = useState(true);
   const [connecting, setConnecting] = useState(false);
   const [disconnecting, setDisconnecting] = useState(false);
@@ -27,24 +29,28 @@ export default function WhatsAppSettingsPage() {
   const loadStatus = useCallback(async () => {
     try {
       const res = await authService.fetchWithAuth("/whatsapp/status");
-      if (res.ok) {
-        const json = await res.json();
-        const data = json.data || json;
+      if (!res.ok) throw new Error();
+      {
+        setStatusError(false);
+        const { data } = await res.json();
         setStatus({
-          connected: data.connected || data.status === "connected",
-          phoneNumber: data.phoneNumber || data.phone,
-          provider: data.provider || "whatsapp-web.js",
+          connected: data.isConnected,
+          phoneNumber: data.phoneNumber,
+          provider: data.provider || "BAILEYS",
         });
-        if (data.connected || data.status === "connected") {
+        if (data.isConnected) {
           setQrCode(null);
           if (pollingRef.current) {
             clearInterval(pollingRef.current);
             pollingRef.current = null;
           }
+        } else if (pollingRef.current) {
+          const qr = await authService.fetchWithAuth("/whatsapp/qr");
+          if (qr.ok) setQrCode((await qr.json()).data?.qr ?? null);
         }
       }
     } catch {
-      // ignore
+      setStatusError(true);
     } finally {
       setLoading(false);
     }
@@ -63,10 +69,11 @@ export default function WhatsAppSettingsPage() {
       const res = await authService.fetchWithAuth("/whatsapp/connect", { method: "POST" });
       if (res.ok) {
         const json = await res.json();
-        if (json.data?.qrCode || json.qrCode) {
-          setQrCode(json.data?.qrCode || json.qrCode);
+        if (!json.data?.connected) {
+          setQrCode(json.data?.qr ?? null);
           toast.info(t("scanQrTitle"), { description: t("scanQrDesc") });
           // Start polling for status
+          if (pollingRef.current) clearInterval(pollingRef.current);
           pollingRef.current = setInterval(loadStatus, 5000);
         } else if (json.data?.connected) {
           setStatus((prev) => ({ ...prev, connected: true }));
@@ -87,6 +94,8 @@ export default function WhatsAppSettingsPage() {
       setDisconnecting(true);
       const res = await authService.fetchWithAuth("/whatsapp/disconnect", { method: "POST" });
       if (res.ok) {
+        if (pollingRef.current) clearInterval(pollingRef.current);
+        pollingRef.current = null;
         setStatus({ connected: false });
         setQrCode(null);
         toast.success(t("disconnectedTitle"), { description: t("disconnectedDesc") });
@@ -123,7 +132,10 @@ export default function WhatsAppSettingsPage() {
           </CardTitle>
           <CardDescription>{t("connectionStatusDesc")}</CardDescription>
         </CardHeader>
-        <CardContent className="space-y-4">
+        {statusError ? <CardContent role="alert" className="space-y-2">
+          <p>{tl("connectionError")}</p>
+          <Button variant="outline" onClick={loadStatus}>{tl("retry")}</Button>
+        </CardContent> : <CardContent className="space-y-4">
           <div className="flex items-center justify-between">
             <div className="space-y-1">
               <div className="flex items-center gap-2">
@@ -167,7 +179,7 @@ export default function WhatsAppSettingsPage() {
               <p>{t("clickConnect")}</p>
             </div>
           )}
-        </CardContent>
+        </CardContent>}
       </Card>
 
       {qrCode && !status.connected && (

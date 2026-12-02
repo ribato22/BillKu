@@ -8,6 +8,8 @@ import { InvoiceNumberingService } from '../invoice-numbering/invoice-numbering.
 import { CreateInvoiceDto, UpdateInvoiceDto } from './dto';
 import { nanoid } from 'nanoid';
 import { InvoiceStatus, DiscountType, Prisma } from '@prisma/client';
+import { getInvoiceBalance, invoiceBalanceRelations } from './invoice-balance';
+import { paymentViewSelect, receiptNumber } from '../payments/payment-receipt';
 
 @Injectable()
 export class InvoicesService {
@@ -33,6 +35,7 @@ export class InvoicesService {
 
     const where: Prisma.InvoiceWhereInput = {
       businessId,
+      customer: { businessId },
       ...(status
         ? Array.isArray(status)
           ? { status: { in: status as InvoiceStatus[] } }
@@ -50,6 +53,7 @@ export class InvoicesService {
         include: {
           customer: { select: { id: true, name: true, email: true } },
           currency: { select: { code: true, symbol: true } },
+          ...invoiceBalanceRelations,
           _count: { select: { items: true, payments: true } },
         },
       }),
@@ -67,7 +71,7 @@ export class InvoicesService {
    */
   async findOne(businessId: string, id: string) {
     const invoice = await this.prisma.invoice.findFirst({
-      where: { id, businessId },
+      where: { id, businessId, customer: { businessId } },
       include: {
         business: {
           select: {
@@ -82,7 +86,14 @@ export class InvoicesService {
         customer: true,
         currency: true,
         items: { include: { product: true } },
-        payments: true,
+        payments: { select: paymentViewSelect },
+        creditNotes: {
+          select: {
+            ...invoiceBalanceRelations.creditNotes.select, id: true, creditNoteNumber: true,
+            issueDate: true, total: true, reason: true, appliedAt: true, cancelledAt: true,
+          },
+          orderBy: { createdAt: 'desc' },
+        },
       },
     });
 
@@ -90,7 +101,7 @@ export class InvoicesService {
       throw new NotFoundException('Invoice not found');
     }
 
-    return this.serializeInvoice(invoice);
+    return this.serializeInvoice(invoice, true);
   }
 
   /**
@@ -98,13 +109,14 @@ export class InvoicesService {
    */
   async findOneForExport(businessId: string, id: string) {
     const invoice = await this.prisma.invoice.findFirst({
-      where: { id, businessId },
+      where: { id, businessId, customer: { businessId } },
       include: {
         business: true,
         customer: true,
         currency: true,
         items: true,
         payments: true,
+        creditNotes: invoiceBalanceRelations.creditNotes,
       },
     });
 
@@ -112,46 +124,78 @@ export class InvoicesService {
       throw new NotFoundException('Invoice not found');
     }
 
-    return invoice;
+    return { ...invoice, ...getInvoiceBalance(invoice) };
   }
 
   /**
    * Get invoice by public ID (for public links)
    */
   async findByPublicId(publicId: string) {
-    const invoice = await this.prisma.invoice.findUnique({
-      where: { publicId },
-      include: {
-        business: {
-          select: {
-            name: true,
-            address: true,
-            logoUrl: true,
-            bankName: true,
-            bankAccountNumber: true,
-            bankAccountName: true,
-          },
+    const invoice = await this.prisma.invoice.findFirst({
+      where: { publicId, status: { in: ['sent', 'partial', 'paid'] } },
+      select: {
+        invoiceNumber: true, issueDate: true, dueDate: true, status: true, notes: true,
+        currencyCode: true, currencyMinorUnit: true, subtotal: true, discountAmount: true, taxAmount: true, total: true,
+        businessId: true, customerId: true,
+        business: { select: { name: true, address: true, bankName: true, bankAccountNumber: true, bankAccountName: true } },
+        customer: { select: { name: true, businessId: true } },
+        items: { select: { description: true, qty: true, unitPrice: true, total: true } },
+        ...invoiceBalanceRelations,
+        payments: {
+          select: { receiptPublicId: true, amount: true, date: true, method: true, currencyCode: true },
+          orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
         },
-        customer: true,
-        currency: true,
-        items: true,
-        payments: true,
+        paymentLinks: {
+          where: { status: 'ACTIVE', paidAt: null, expiresAt: { gt: new Date() }, config: { isActive: true } },
+          orderBy: { createdAt: 'desc' },
+          select: { id: true, amount: true, config: { select: { businessId: true } } },
+        },
       },
     });
 
-    if (!invoice) {
+    if (!invoice || invoice.customer.businessId !== invoice.businessId) {
       throw new NotFoundException('Invoice not found');
     }
 
-    return this.serializeInvoice(invoice);
+    const { totalPaid, totalCredited, remaining, overpaid } = getInvoiceBalance(invoice);
+    const collectible = invoice.status !== 'paid' && remaining > 0n;
+    const link = collectible && invoice.currencyCode === 'IDR' && invoice.currencyMinorUnit === 0
+      ? invoice.paymentLinks.find(entry => entry.config.businessId === invoice.businessId && entry.amount === remaining)
+      : undefined;
+    return {
+      invoiceNumber: invoice.invoiceNumber, issueDate: invoice.issueDate, dueDate: invoice.dueDate,
+      status: invoice.status, notes: invoice.notes, currencyCode: invoice.currencyCode, currencyMinorUnit: invoice.currencyMinorUnit,
+      subtotal: Number(invoice.subtotal), discountAmount: Number(invoice.discountAmount), taxAmount: Number(invoice.taxAmount),
+      total: Number(invoice.total), totalPaid: Number(totalPaid), totalCredited: Number(totalCredited),
+      remaining: Number(remaining), overpaid: Number(overpaid), paymentLinkId: link?.id ?? null,
+      customer: { name: invoice.customer.name },
+      business: { name: invoice.business.name, address: invoice.business.address },
+      receipts: invoice.payments.filter(p => p.currencyCode === invoice.currencyCode && p.amount > 0n).map(p => ({
+        publicId: p.receiptPublicId, receiptNumber: receiptNumber(p.receiptPublicId),
+        date: p.date, amount: Number(p.amount), method: p.method,
+      })),
+      bankTransfer: collectible && invoice.business.bankName && invoice.business.bankAccountNumber ? {
+        bankName: invoice.business.bankName, accountNumber: invoice.business.bankAccountNumber, accountName: invoice.business.bankAccountName,
+      } : null,
+      items: invoice.items.map(item => ({
+        description: item.description, qty: Number(item.qty), unitPrice: Number(item.unitPrice), total: Number(item.total),
+      })),
+    };
   }
 
   /**
    * Create a new invoice
    */
   async create(businessId: string, data: CreateInvoiceDto) {
+    return this.prisma.$transaction(tx => this.createWithinTransaction(tx, businessId, data));
+  }
+
+  async createWithinTransaction(tx: Prisma.TransactionClient, businessId: string, data: CreateInvoiceDto) {
+    // Number reservation and invoice creation must commit together.
+    const invoiceNumber = await this.invoiceNumbering.allocate(tx, businessId, new Date(data.issueDate));
+    await this.checkProducts(tx, businessId, data.items);
     // Verify customer exists
-    const customer = await this.prisma.customer.findFirst({
+    const customer = await tx.customer.findFirst({
       where: { id: data.customerId, businessId, deletedAt: null },
     });
     if (!customer) {
@@ -159,42 +203,39 @@ export class InvoicesService {
     }
 
     // Get or default currency
-    const currencyCode = data.currencyCode || 'IDR';
-    const currency = await this.prisma.currency.findUnique({
+    const currencyCode = data.currencyCode ?? (await tx.business.findUniqueOrThrow({
+      where: { id: businessId }, select: { defaultCurrencyCode: true },
+    })).defaultCurrencyCode;
+    const currency = await tx.currency.findUnique({
       where: { code: currencyCode },
     });
     if (!currency) {
       throw new BadRequestException(`Currency ${currencyCode} not found`);
     }
 
-    // Generate invoice number
-    const invoiceNumber = await this.invoiceNumbering.generateNextNumber(
-      businessId,
-      new Date(data.issueDate),
-    );
-
     // Calculate totals
     const { subtotal, discountAmount, taxAmount, total } = this.calculateTotals(
       data.items,
       data.taxEnabled || false,
-      data.taxRateBps || 1100,
+      data.taxRateBps ?? 1100,
       data.discountType as DiscountType | undefined,
       data.discountValue || 0,
     );
 
-    const invoice = await this.prisma.invoice.create({
+    const invoice = await tx.invoice.create({
       data: {
         businessId,
         customerId: data.customerId,
         invoiceNumber,
         publicId: nanoid(12),
+        notes: data.notes,
         issueDate: new Date(data.issueDate),
         dueDate: new Date(data.dueDate),
         status: 'draft',
         currencyCode,
         currencyMinorUnit: currency.minorUnit,
         taxEnabled: data.taxEnabled || false,
-        taxRateBps: data.taxRateBps || 1100,
+        taxRateBps: data.taxRateBps ?? 1100,
         subtotal: BigInt(subtotal),
         discountType: data.discountType as DiscountType || null,
         discountValue: data.discountValue || 0,
@@ -225,57 +266,58 @@ export class InvoicesService {
    * Update an invoice (only draft status)
    */
   async update(businessId: string, id: string, data: UpdateInvoiceDto) {
-    const existing = await this.prisma.invoice.findFirst({
-      where: { id, businessId },
-    });
-
-    if (!existing) {
-      throw new NotFoundException('Invoice not found');
-    }
-
-    if (existing.status !== 'draft') {
-      throw new BadRequestException('Can only edit draft invoices');
-    }
-
-    // If updating customer, verify exists
-    if (data.customerId) {
-      const customer = await this.prisma.customer.findFirst({
-        where: { id: data.customerId, businessId, deletedAt: null },
+    const invoice = await this.prisma.$transaction(async tx => {
+      const existing = await tx.invoice.findFirst({
+        where: { id, businessId }, include: { items: { select: { qty: true, unitPrice: true } } },
       });
-      if (!customer) {
-        throw new BadRequestException('Customer not found');
+
+      if (!existing) {
+        throw new NotFoundException('Invoice not found');
       }
-    }
 
-    // Recalculate totals if items provided
-    let totals = {};
-    if (data.items) {
-      const calculated = this.calculateTotals(
-        data.items,
-        data.taxEnabled ?? existing.taxEnabled,
-        data.taxRateBps ?? existing.taxRateBps,
-        (data.discountType as DiscountType) ?? existing.discountType,
-        data.discountValue ?? existing.discountValue,
-      );
-      totals = {
-        subtotal: BigInt(calculated.subtotal),
-        discountAmount: BigInt(calculated.discountAmount),
-        taxAmount: BigInt(calculated.taxAmount),
-        total: BigInt(calculated.total),
-      };
-    }
+      if (existing.status !== 'draft') {
+        throw new BadRequestException('Can only edit draft invoices');
+      }
 
-    // Update invoice
-    const invoice = await this.prisma.$transaction(async (tx) => {
+      // If updating customer, verify exists
+      if (data.customerId) {
+        const customer = await tx.customer.findFirst({
+          where: { id: data.customerId, businessId, deletedAt: null },
+        });
+        if (!customer) {
+          throw new BadRequestException('Customer not found');
+        }
+      }
+
+      await this.checkProducts(tx, businessId, data.items ?? []);
+      // Monetary changes use the same version of the stored items as the draft update.
+      let totals = {};
+      if (data.items || data.taxEnabled !== undefined || data.taxRateBps !== undefined || data.discountType !== undefined || data.discountValue !== undefined) {
+        const calculated = this.calculateTotals(
+          data.items ?? existing.items.map(item => ({ qty: Number(item.qty), unitPrice: Number(item.unitPrice) })),
+          data.taxEnabled ?? existing.taxEnabled,
+          data.taxRateBps ?? existing.taxRateBps,
+          (data.discountType as DiscountType) ?? existing.discountType,
+          data.discountValue ?? existing.discountValue,
+        );
+        totals = {
+          subtotal: BigInt(calculated.subtotal),
+          discountAmount: BigInt(calculated.discountAmount),
+          taxAmount: BigInt(calculated.taxAmount),
+          total: BigInt(calculated.total),
+        };
+      }
+
       // Delete old items if replacing
       if (data.items) {
         await tx.invoiceItem.deleteMany({ where: { invoiceId: id } });
       }
 
       return tx.invoice.update({
-        where: { id },
+        where: { id, businessId, status: 'draft' },
         data: {
           customerId: data.customerId,
+          notes: data.notes,
           issueDate: data.issueDate ? new Date(data.issueDate) : undefined,
           dueDate: data.dueDate ? new Date(data.dueDate) : undefined,
           taxEnabled: data.taxEnabled,
@@ -303,6 +345,11 @@ export class InvoicesService {
           items: true,
         },
       });
+    }).catch((error) => {
+      if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2025') {
+        throw new BadRequestException('The draft or a related record changed. Reload the invoice.');
+      }
+      throw error;
     });
 
     return this.serializeInvoice(invoice);
@@ -312,33 +359,24 @@ export class InvoicesService {
    * Update invoice status
    */
   async updateStatus(businessId: string, id: string, status: string) {
-    const existing = await this.prisma.invoice.findFirst({
-      where: { id, businessId },
-    });
-
-    if (!existing) {
-      throw new NotFoundException('Invoice not found');
-    }
-
-    // Validate status transition
-    const validTransitions: Record<string, string[]> = {
-      draft: ['sent', 'paid', 'canceled'],
-      sent: ['paid', 'overdue', 'canceled'],
-      overdue: ['paid', 'canceled'],
-      paid: [],
-      canceled: [],
-    };
-
-    if (!validTransitions[existing.status]?.includes(status)) {
-      throw new BadRequestException(
-        `Cannot transition from ${existing.status} to ${status}`,
-      );
-    }
-
-    const invoice = await this.prisma.invoice.update({
-      where: { id },
-      data: { status: status as InvoiceStatus },
-      include: { customer: true, currency: true },
+    const invoice = await this.prisma.$transaction(async (tx) => {
+      const existing = await tx.invoice.findFirst({
+        where: { id, businessId }, select: { total: true, status: true },
+      });
+      if (!existing) throw new NotFoundException('Invoice not found');
+      if (status === 'paid' && existing.total !== 0n) {
+        throw new BadRequestException('Record a payment to settle this invoice');
+      }
+      const sendingDraft = status === 'sent' && existing.status === 'draft';
+      const closingZeroInvoice = status === 'paid' && (existing.status === 'draft' || existing.status === 'sent');
+      if (!sendingDraft && !closingZeroInvoice) {
+        throw new BadRequestException(`Cannot transition from ${existing.status} to ${status}`);
+      }
+      return tx.invoice.update({
+        where: { id },
+        data: { status: status as InvoiceStatus },
+        include: { customer: true, currency: true },
+      });
     });
 
     return this.serializeInvoice(invoice);
@@ -360,11 +398,23 @@ export class InvoicesService {
       throw new BadRequestException('Can only delete draft invoices');
     }
 
-    await this.prisma.invoice.delete({ where: { id } });
+    const removed = await this.prisma.invoice.deleteMany({
+      where: { id, businessId, status: 'draft', payments: { none: {} }, paymentLinks: { none: {} }, creditNotes: { none: {} } },
+    });
+    if (!removed.count) {
+      throw new BadRequestException('Only a draft without payments or checkout links can be deleted');
+    }
     return { success: true };
   }
 
   // === Private Helpers ===
+
+  private async checkProducts(tx: Prisma.TransactionClient, businessId: string, items: { productId?: string }[]) {
+    const productIds = [...new Set(items.flatMap(item => item.productId ? [item.productId] : []))];
+    if (productIds.length && await tx.product.count({ where: { businessId, id: { in: productIds } } }) !== productIds.length) {
+      throw new BadRequestException('Product not found');
+    }
+  }
 
   private calculateTotals(
     items: { qty: number; unitPrice: number }[],
@@ -385,18 +435,35 @@ export class InvoicesService {
       discountAmount = discountValue;
     }
 
+    if (!Number.isSafeInteger(subtotal) || !Number.isSafeInteger(discountAmount) || discountAmount < 0 || discountAmount > subtotal) {
+      throw new BadRequestException("Invalid invoice subtotal or discount");
+    }
     const afterDiscount = subtotal - discountAmount;
     const taxAmount = taxEnabled
       ? Math.round((afterDiscount * taxRateBps) / 10000)
       : 0;
     const total = afterDiscount + taxAmount;
 
+    if (!Number.isSafeInteger(total)) throw new BadRequestException("Invoice amount exceeds the supported precision");
     return { subtotal, discountAmount, taxAmount, total };
   }
 
-  private serializeInvoice(invoice: any) {
+  private serializeInvoice(invoice: any, includeCreditNotes = false) {
+    const { creditNotes, ...details } = invoice;
+    const balance = creditNotes && invoice.payments ? getInvoiceBalance(invoice) : null;
     return {
-      ...invoice,
+      ...details,
+      ...(balance && {
+        totalPaid: Number(balance.totalPaid), totalCredited: Number(balance.totalCredited),
+        remaining: Number(balance.remaining), overpaid: Number(balance.overpaid),
+      }),
+      ...(includeCreditNotes && {
+        creditNotes: creditNotes.filter((note: { customerId: string; businessId: string; currencyCode: string }) =>
+          note.customerId === invoice.customerId && note.businessId === invoice.businessId && note.currencyCode === invoice.currencyCode
+        ).map((note: { total: bigint; appliedAmount: bigint }) => ({
+          ...note, total: Number(note.total), appliedAmount: Number(note.appliedAmount),
+        })),
+      }),
       taxRateBps: Number(invoice.taxRateBps),
       subtotal: Number(invoice.subtotal),
       discountAmount: Number(invoice.discountAmount),
@@ -407,7 +474,7 @@ export class InvoicesService {
         qty: Number(item.qty),
         unitPrice: Number(item.unitPrice),
         total: Number(item.total),
-        product: item.product ? {
+        product: item.product && item.product.businessId === invoice.businessId ? {
           ...item.product,
           price: Number(item.product.price),
         } : undefined,

@@ -1,0 +1,212 @@
+import { InvoiceStatus } from '@prisma/client';
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { join, resolve } from 'node:path';
+import { PrismaService } from '../prisma/prisma.service';
+import { ReceivablesService } from '../receivables/receivables.service';
+import { ReportsService } from './reports.service';
+
+describe('receivables across reports', () => {
+  const day = 86_400_000;
+  let directory: string;
+  let db: PrismaService;
+  let reports: ReportsService;
+  let receivables: ReceivablesService;
+  let businessId: string;
+  let customerId: string;
+
+  beforeAll(async () => {
+    directory = mkdtempSync(resolve('node_modules', 'billku-reports-'));
+    const datasourceUrl = 'file:' + join(directory, 'test.db').replace(/\\/g, '/');
+    execFileSync(process.execPath, [resolve('node_modules/prisma/build/index.js'), 'migrate', 'deploy'], {
+      env: { ...process.env, DATABASE_URL: datasourceUrl },
+      stdio: 'pipe',
+    });
+    db = new PrismaService({ datasourceUrl });
+    await db.currency.create({ data: {
+      code: 'IDR', name: 'Rupiah', symbol: 'Rp', minorUnit: 0, symbolPosition: 'prefix',
+    } });
+    await db.currency.create({ data: { code: 'USD', name: 'Dollar', symbol: '$', minorUnit: 2, symbolPosition: 'prefix' } });
+    const business = await db.business.create({ data: {
+      name: 'Usaha Uji', user: { create: { email: 'reports@example.test', passwordHash: 'fixture' } },
+    } });
+    businessId = business.id;
+    const customer = await db.customer.create({ data: { businessId, name: 'Pelanggan' } });
+    customerId = customer.id;
+    receivables = new ReceivablesService(db);
+    reports = new ReportsService(db, receivables);
+  }, 30000);
+
+  beforeEach(async () => {
+    await db.creditNote.deleteMany();
+    await db.invoice.deleteMany();
+  });
+
+  afterAll(async () => {
+    if (db) await db.$disconnect();
+    if (directory) rmSync(directory, { recursive: true, force: true });
+  });
+
+  function createInvoice(
+    number: string, status: InvoiceStatus, total: number, daysOverdue: number, payment?: number,
+    owner = { businessId, customerId },
+  ) {
+    const dueDate = new Date(Math.floor(Date.now() / day) * day - daysOverdue * day);
+    return db.invoice.create({ data: {
+      ...owner, invoiceNumber: number, publicId: number, issueDate: dueDate, dueDate,
+      status, currencyCode: 'IDR', currencyMinorUnit: 0, total,
+      payments: payment ? { create: { amount: payment, date: new Date(), currencyCode: 'IDR', method: 'transfer' } } : undefined,
+    } });
+  }
+
+  it('reports the unpaid part of an installment invoice and the actual cash collected', async () => {
+    const invoice = await createInvoice('PARTIAL', 'partial', 1_000_000, 9, 400_000);
+    await createInvoice('DRAFT', 'draft', 2_000_000, 9);
+    const summary = await receivables.getSummary(businessId);
+    const dashboard = await reports.getDashboard(businessId);
+    const aging = await reports.getAgingReport(businessId);
+    const { buckets } = await receivables.getAging(businessId);
+    const chart = await reports.getChartData(businessId, 1);
+    const balance = await reports.getBalanceSheet(businessId);
+    expect(dashboard.revenue.outstanding).toBe(600_000);
+    expect(summary).toMatchObject({
+      totalOutstanding: 600_000, totalOverdue: 600_000, totalCurrent: 0, invoiceCount: 1, customerCount: 1,
+      topDebtors: [{ customerId, customerName: 'Pelanggan', invoiceCount: 1, remainingAmount: 600_000, oldestDueDate: invoice.dueDate }],
+    });
+    expect(aging.summary.days1_30).toBe(600_000);
+    expect(aging.aging.days1_30).toEqual([expect.objectContaining({ id: invoice.id, total: 1_000_000, remaining: 600_000 })]);
+    expect(buckets[1]).toMatchObject({ count: 1, totalAmount: 600_000, invoiceIds: [invoice.id] });
+    expect(chart.topDebtors).toEqual([{ id: customerId, name: 'Pelanggan', total: 600_000 }]);
+    expect(balance.assets).toMatchObject({ cash: 400_000, receivables: 600_000 });
+
+    await db.invoice.update({ where: { id: invoice.id }, data: {
+      status: 'paid', payments: { create: { amount: 600_000, date: new Date(), currencyCode: 'IDR', method: 'transfer' } },
+    } });
+    expect((await reports.getBalanceSheet(businessId)).assets).toMatchObject({ cash: 1_000_000, receivables: 0 });
+    expect((await receivables.getSummary(businessId)).invoiceCount).toBe(0);
+  });
+
+  it('keeps invoices due today current and excludes legacy fully covered balances even with an open status', async () => {
+    await createInvoice('DUE-TODAY', 'sent', 80_000, 0);
+    await createInvoice('COVERED', 'partial', 100_000, 20, 120_000);
+    const summary = await receivables.getSummary(businessId);
+    expect(summary).toMatchObject({ totalCurrent: 80_000, totalOverdue: 0, totalOutstanding: 80_000, invoiceCount: 1, overdueCount: 0 });
+    expect((await reports.getDashboard(businessId)).invoices.overdue).toBe(0);
+    expect((await reports.getAgingReport(businessId)).summary.current).toBe(80_000);
+    expect((await receivables.getAging(businessId)).buckets.every(bucket => bucket.count === 0)).toBe(true);
+  });
+
+  it('keeps foreign currency, noncash credits and unsupported paid flags out of rupiah receipts', async () => {
+    const invoice = await createInvoice('LOCAL', 'partial', 1_000_000, 10, 400_000);
+    const usd = await createInvoice('DOLLARS', 'partial', 9_900, 12);
+    await db.invoice.update({ where: { id: usd.id }, data: {
+      currencyCode: 'USD', currencyMinorUnit: 2,
+      payments: { create: { currencyCode: 'USD', date: new Date(), amount: 2_500, method: 'transfer' } },
+    } });
+    const legacy = await createInvoice('LEGACY', 'paid', 150_000, 12);
+    await db.creditNote.create({ data: {
+      invoiceId: invoice.id, businessId, customerId, status: 'applied', appliedAmount: 200_000,
+      total: 200_000, issueDate: new Date(), creditNoteNumber: 'CREDIT',
+    } });
+    const summary = await receivables.getSummary(businessId);
+    expect(summary).toMatchObject({ currencyCode: 'IDR', currencyMinorUnit: 0, totalOutstanding: 400_000,
+      reconciliation: [{ id: legacy.id, remaining: 150_000 }] });
+    expect((await reports.getDashboard(businessId)).revenue).toMatchObject({ total: 400_000, outstanding: 400_000 });
+    expect((await reports.getCashFlowStatement(businessId)).netCashFlow).toBe(400_000);
+    expect((await reports.getBalanceSheet(businessId)).assets).toMatchObject({ cash: 400_000, receivables: 400_000 });
+    expect(await receivables.getSummary(businessId, 'USD')).toMatchObject({
+      currencyCode: 'USD', currencyMinorUnit: 2, availableCurrencies: ['IDR', 'USD'],
+      totalOutstanding: 7_400, reconciliation: [],
+    });
+    expect((await reports.getDashboard(businessId, 'USD')).revenue).toMatchObject({ total: 2_500, outstanding: 7_400 });
+    expect(await reports.getGeneralLedger(businessId)).toMatchObject({ undatedCredits: { count: 1, total: 200_000 } });
+    expect(await reports.getBalanceSheet(businessId, 'USD')).toMatchObject({
+      currencyMinorUnit: 2, assets: { cash: 2_500, receivables: 7_400 },
+    });
+    await expect(receivables.getSummary(businessId, 'ZZZ')).rejects.toThrow('Mata uang');
+  });
+
+  it('posts installments and rounded tax in their receipt periods, including the last calendar day', async () => {
+    const invoice = await createInvoice('CROSS-PERIOD', 'paid', 1_000_000, 0);
+    const january = { from: '2025-01-01', to: '2025-01-31' };
+    const february = { from: '2025-02-01', to: '2025-02-28' };
+    const first = new Date('2025-01-31T22:42:15Z'), second = new Date('2025-02-08T09:00:00Z');
+    await db.invoice.update({ where: { id: invoice.id }, data: {
+      issueDate: new Date('2025-01-01'), taxAmount: 100_003,
+      payments: { create: [
+        { currencyCode: 'IDR', date: first, amount: 400_000, method: 'transfer' },
+        { currencyCode: 'IDR', date: second, amount: 610_000, method: 'transfer' },
+      ] },
+    } });
+    expect(await reports.getProfitLoss(businessId, january)).toMatchObject({
+      revenue: 359_999, taxCollected: 40_001, invoiceCount: 1,
+    });
+    expect(await reports.getProfitLoss(businessId, february)).toMatchObject({
+      revenue: 539_998, taxCollected: 60_002, invoiceCount: 1,
+    });
+    expect(await reports.getCashFlowStatement(businessId, january)).toMatchObject({ netCashFlow: 400_000 });
+    expect(await reports.getCashFlowStatement(businessId, february)).toMatchObject({ netCashFlow: 610_000 });
+    expect(await reports.getRevenueReport(businessId, { startDate: january.from, endDate: january.to })).toMatchObject({
+      summary: { total: 400_000, count: 1 }, invoices: [{ id: invoice.id, invoiceTotal: 1_000_000, total: 400_000, paidAt: first }],
+    });
+    expect((await reports.getGeneralLedger(businessId, january)).entries).toEqual([
+      expect.objectContaining({ type: 'PAYMENT', credit: 400_000 }), expect.objectContaining({ type: 'INVOICE', debit: 1_000_000 }),
+    ]);
+  });
+
+  it('includes applied and reversed credits on their recorded dates without moving cash', async () => {
+    const invoice = await createInvoice('REVERSAL', 'sent', 500_000, 0);
+    await db.creditNote.create({ data: {
+      invoiceId: invoice.id, businessId, customerId, status: 'cancelled', appliedAmount: 145_000,
+      total: 145_000, issueDate: new Date('2025-04-01'), creditNoteNumber: 'REVERSED-CN',
+      appliedAt: new Date('2025-04-26'), cancelledAt: new Date('2025-05-01'),
+    } });
+    expect((await reports.getGeneralLedger(businessId, { from: '2025-04-01', to: '2025-04-30' })).entries)
+      .toEqual([expect.objectContaining({ type: 'CREDIT_NOTE', credit: 145_000 })]);
+    expect((await reports.getGeneralLedger(businessId, { from: '2025-05-01', to: '2025-05-31' })).entries)
+      .toEqual([expect.objectContaining({ type: 'CREDIT_REVERSAL', debit: 145_000 })]);
+    expect((await reports.getCashFlowStatement(businessId)).netCashFlow).toBe(0);
+    expect((await receivables.getSummary(businessId)).totalOutstanding).toBe(500_000);
+  });
+
+  it('keeps legacy paid invoices in review until the owner reopens them and audits a retry only once', async () => {
+    const legacy = await createInvoice('REVIEW', 'paid', 100_000, 30, 40_000);
+    const owner = await db.business.findUniqueOrThrow({ where: { id: businessId }, select: { userId: true } });
+    expect(await receivables.getSummary(businessId)).toMatchObject({
+      totalOutstanding: 0, reconciliation: [{ id: legacy.id, totalPaid: 40_000, remaining: 60_000 }],
+    });
+    await expect(receivables.reopen(businessId, 'different-owner', legacy.id)).rejects.toThrow('tidak ditemukan');
+    await expect(receivables.reopen('different-business', owner.userId, legacy.id)).rejects.toThrow('tidak ditemukan');
+    await receivables.reopen(businessId, owner.userId, legacy.id);
+    await receivables.reopen(businessId, owner.userId, legacy.id);
+    expect(await receivables.getSummary(businessId)).toMatchObject({ totalOutstanding: 60_000, reconciliation: [] });
+    expect((await reports.getBalanceSheet(businessId)).assets).toMatchObject({ cash: 40_000, receivables: 60_000 });
+    expect(await db.payment.count({ where: { invoiceId: legacy.id } })).toBe(1);
+    expect(await db.auditLog.findMany({ where: { resourceId: legacy.id, userId: owner.userId } }))
+      .toEqual([expect.objectContaining({ action: 'STATUS_CHANGE' })]);
+    const covered = await createInvoice('COVERED-REVIEW', 'paid', 100_000, 0, 100_000);
+    await expect(receivables.reopen(businessId, owner.userId, covered.id)).rejects.toThrow('tertutup');
+  });
+
+  it('ranks each customer by open balance and scopes report data to the active business', async () => {
+    const otherCustomer = await db.customer.create({ data: { businessId, name: 'Pembeli B' } });
+    const otherBusiness = await db.business.create({ data: {
+      name: 'Usaha Kedua', user: { create: { email: 'other-reports@example.test', passwordHash: 'fixture' } },
+    } });
+    const outsider = await db.customer.create({ data: { businessId: otherBusiness.id, name: 'Pembeli C' } });
+    const oldest = await createInvoice('INSTALLMENT', 'partial', 500_000, 31, 475_000);
+    await createInvoice('ADDITIONAL', 'sent', 50_000, 0);
+    await createInvoice('UNPAID', 'sent', 100_000, -2, undefined, { businessId, customerId: otherCustomer.id });
+    await createInvoice('OTHER', 'partial', 800_000, 1, 100_000, { businessId: otherBusiness.id, customerId: outsider.id });
+    const summary = await receivables.getSummary(businessId);
+    expect(summary).toMatchObject({
+      totalOutstanding: 175_000, totalOverdue: 25_000, totalCurrent: 150_000, invoiceCount: 3, customerCount: 2,
+      topDebtors: [
+        { customerId: otherCustomer.id, remainingAmount: 100_000, invoiceCount: 1 },
+        { customerId, remainingAmount: 75_000, invoiceCount: 2, oldestDueDate: oldest.dueDate },
+      ],
+    });
+    const balance = await reports.getBalanceSheet(businessId);
+    expect(balance.assets).toMatchObject({ cash: 475_000, receivables: 175_000 });
+  });
+});

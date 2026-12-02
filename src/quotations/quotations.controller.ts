@@ -1,3 +1,4 @@
+import { documentMoney } from '../invoices/invoice-money';
 import {
   Controller,
   Get,
@@ -193,8 +194,7 @@ export class QuotationsController {
    * Build template variables from quotation data for mustache substitution
    */
   private buildQuotationVariables(quotation: any): Record<string, string> {
-    const formatCurrency = (amount: number) =>
-      amount.toLocaleString('id-ID');
+    const money = documentMoney(quotation.currency);
 
     const formatDate = (date: Date) =>
       new Date(date).toLocaleDateString('id-ID', {
@@ -206,12 +206,12 @@ export class QuotationsController {
     const items = (quotation.items || []).map((item: any) => ({
       description: item.description || item.product?.name || '',
       qty: String(Number(item.qty)),
-      unitPrice: `Rp ${formatCurrency(Number(item.unitPrice))}`,
-      total: `Rp ${formatCurrency(Number(item.unitPrice) * Number(item.qty))}`,
+      unitPrice: money.format(Number(item.unitPrice)),
+      total: money.format(Number(item.unitPrice) * Number(item.qty)),
     }));
 
     const grandTotal = (quotation.items || []).reduce(
-      (sum: number, item: any) => sum + Number(item.unitPrice) * Number(item.qty), 0,
+      (sum: number, item: any) => sum + Math.round(Number(item.unitPrice) * Number(item.qty)), 0,
     );
 
     return {
@@ -225,11 +225,11 @@ export class QuotationsController {
       customerName: quotation.customer?.name || '',
       customerAddress: quotation.customer?.address || '',
       customerEmail: quotation.customer?.email || '',
-      currencySymbol: 'Rp',
-      subtotal: formatCurrency(grandTotal),
+      currencySymbol: money.symbol,
+      subtotal: money.amount(grandTotal),
       taxAmount: '0',
       discount: '0',
-      grandTotal: formatCurrency(grandTotal),
+      grandTotal: money.amount(grandTotal),
       bankName: quotation.business?.bankName || '',
       bankAccountNumber: quotation.business?.bankAccountNumber || '',
       bankAccountName: quotation.business?.bankAccountName || '',

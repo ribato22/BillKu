@@ -1,7 +1,20 @@
-import { Injectable, Logger } from '@nestjs/common';
+import {
+  BadRequestException,
+  ConflictException,
+  HttpException,
+  Injectable,
+  Logger,
+  NotFoundException,
+} from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { BaileysAdapter } from './adapters/baileys.adapter';
-import { WAProvider, ReminderLogStatus } from '@prisma/client';
+import { invoiceBalanceRelations, getInvoiceBalance } from '../invoices/invoice-balance';
+import { randomBytes } from 'node:crypto';
+import { reminderDateRange, reminderDay, renderInvoiceReminder } from './invoice-reminder';
+import { Prisma, WAProvider } from '@prisma/client';
+
+const defaultReminder =
+  'Halo {customer_name},\n\nSisa tagihan invoice {invoice_number} adalah {amount}. Jatuh tempo {due_date}.\n{invoice_url}\n\nTerima kasih,\n{business_name}';
 
 @Injectable()
 export class WhatsAppService {
@@ -11,10 +24,31 @@ export class WhatsAppService {
     private readonly prisma: PrismaService,
     private readonly baileysAdapter: BaileysAdapter,
   ) {
-    // Listen for connection events
-    this.baileysAdapter.on('connected', async ({ businessId, phoneNumber }) => {
-      await this.updateConnectionStatus(businessId, true, phoneNumber);
+    this.baileysAdapter.on('receipt', (event) => {
+      this.recordReceipt(event.businessId, event.messageId, event.status).catch(() =>
+        this.logger.error('Failed to save a WhatsApp delivery receipt'),
+      );
     });
+    // Listen for connection events
+    this.baileysAdapter.on('connected', ({ businessId, phoneNumber }) => {
+      this.updateConnectionStatus(businessId, true, phoneNumber).catch(() =>
+        this.logger.error('Failed to persist WhatsApp connection status'),
+      );
+    });
+  }
+
+  async onApplicationBootstrap() {
+    const paired = await this.prisma.whatsAppConfig.findMany({
+      where: { isConnected: true, provider: WAProvider.BAILEYS },
+      select: { businessId: true },
+    });
+    for (const { businessId } of paired) {
+      if (this.baileysAdapter.hasSavedSession(businessId)) {
+        void this.baileysAdapter
+          .connect(businessId)
+          .catch(() => this.logger.warn('Saved WhatsApp session could not reconnect'));
+      }
+    }
   }
 
   /**
@@ -56,7 +90,7 @@ export class WhatsAppService {
     });
 
     return {
-      isConnected: this.baileysAdapter.isConnected(businessId) || (config?.isConnected ?? false),
+      isConnected: this.baileysAdapter.isConnected(businessId),
       phoneNumber: this.baileysAdapter.getPhoneNumber(businessId) || config?.phoneNumber || null,
       provider: config?.provider ?? WAProvider.BAILEYS,
     };
@@ -77,31 +111,8 @@ export class WhatsAppService {
     businessId: string,
     phoneNumber: string,
     message: string,
-    invoiceId?: string,
-    scheduleId?: string,
   ): Promise<{ success: boolean; error?: string }> {
-    const result = await this.baileysAdapter.sendMessage(
-      businessId,
-      phoneNumber,
-      message,
-    );
-
-    // Log the message if invoice context provided
-    if (invoiceId) {
-      await this.prisma.reminderLog.create({
-        data: {
-          invoiceId,
-          scheduleId,
-          phoneNumber,
-          message,
-          status: result.success ? ReminderLogStatus.SENT : ReminderLogStatus.FAILED,
-          sentAt: result.success ? new Date() : null,
-          error: result.error,
-        },
-      });
-    }
-
-    return result;
+    return this.baileysAdapter.sendMessage(businessId, phoneNumber, message);
   }
 
   /**
@@ -114,56 +125,198 @@ export class WhatsAppService {
     filename: string,
     caption?: string,
   ): Promise<{ success: boolean; error?: string }> {
-    return this.baileysAdapter.sendDocument(
-      businessId,
-      phoneNumber,
-      document,
-      filename,
-      caption,
-    );
+    return this.baileysAdapter.sendDocument(businessId, phoneNumber, document, filename, caption);
   }
 
-  /**
-   * Send invoice reminder
-   */
+  private async prepareReminder(
+    db: Prisma.TransactionClient,
+    businessId: string,
+    invoiceId: string,
+    template = defaultReminder,
+    now = new Date(),
+  ) {
+    const invoice = await db.invoice.findFirst({
+      where: { id: invoiceId, businessId, customer: { businessId } },
+      include: { customer: true, business: true, currency: true, ...invoiceBalanceRelations },
+    });
+    if (!invoice) throw new NotFoundException('Faktur tidak ditemukan.');
+    const { remaining } = getInvoiceBalance(invoice);
+    if (!['sent', 'partial'].includes(invoice.status) || !remaining) {
+      throw new BadRequestException('Hanya faktur terbit dengan sisa tagihan yang dapat diingatkan.');
+    }
+    if (!invoice.customer.phone?.trim())
+      throw new BadRequestException('Nomor telepon pelanggan belum tersedia.');
+    const message = renderInvoiceReminder(
+      template || defaultReminder,
+      invoice,
+      remaining,
+      {
+        day: 'numeric',
+        month: 'long',
+        year: 'numeric',
+      },
+      now,
+    );
+    if (!message) throw new BadRequestException('Isi pesan pengingat kosong.');
+    return {
+      phoneNumber: invoice.customer.phone,
+      message,
+      remaining: Number(remaining),
+      dueDate: invoice.dueDate,
+    };
+  }
+
+  async previewReminder(businessId: string, invoiceId: string, template?: string) {
+    const { phoneNumber, message, remaining } = await this.prepareReminder(
+      this.prisma,
+      businessId,
+      invoiceId,
+      template,
+    );
+    return { phoneNumber, message, remaining };
+  }
+
   async sendInvoiceReminder(
     businessId: string,
     invoiceId: string,
     template?: string,
-  ): Promise<{ success: boolean; error?: string }> {
-    // Get invoice with customer
-    const invoice = await this.prisma.invoice.findFirst({
-      where: { id: invoiceId, businessId },
-      include: { customer: true, business: true },
-    });
-
-    if (!invoice) {
-      return { success: false, error: 'Invoice not found' };
+    expectedRemaining?: number,
+  ) {
+    try {
+      const log = await this.prisma.$transaction(async (tx) => {
+        const { phoneNumber, message, remaining } = await this.prepareReminder(
+          tx,
+          businessId,
+          invoiceId,
+          template,
+        );
+        if (expectedRemaining !== undefined && expectedRemaining !== remaining) {
+          throw new ConflictException('Saldo berubah. Buka kembali pratinjau pengingat.');
+        }
+        return tx.reminderLog.create({
+          data: {
+            invoiceId,
+            phoneNumber,
+            message,
+            providerMessageId: randomBytes(16).toString('hex').toUpperCase(),
+          },
+        });
+      });
+      return this.deliver(businessId, log);
+    } catch (error) {
+      if (error instanceof HttpException) return { success: false, error: error.message };
+      throw error;
     }
+  }
 
-    if (!invoice.customer.phone) {
-      return { success: false, error: 'Customer has no phone number' };
+  async sendScheduledReminder(businessId: string, invoiceId: string, scheduleId: string, now: Date) {
+    try {
+      const log = await this.prisma.$transaction(async (tx) => {
+        const schedule = await tx.reminderSchedule.findFirst({
+          where: { id: scheduleId, businessId, isActive: true },
+        });
+        if (!schedule) return null;
+        const today = reminderDay(now);
+        const occurrenceKey = [scheduleId, invoiceId, today].join(':');
+        const previous = await tx.reminderLog.findUnique({ where: { occurrenceKey } });
+        if (previous && (previous.status !== 'FAILED' || !previous.retryable)) return null;
+        if (
+          !previous &&
+          (await tx.reminderLog.findFirst({
+            where: {
+              scheduleId,
+              invoiceId,
+              occurrenceKey: null,
+              createdAt: reminderDateRange(today),
+            },
+          }))
+        )
+          return null; // Preserve attempts recorded by releases before occurrence keys.
+        const { phoneNumber, message, dueDate } = await this.prepareReminder(
+          tx,
+          businessId,
+          invoiceId,
+          schedule.template,
+          now,
+        );
+        if (reminderDay(dueDate) + schedule.triggerDays !== today) return null;
+        if (previous) {
+          const claim = await tx.reminderLog.updateMany({
+            where: { id: previous.id, status: 'FAILED', retryable: true },
+            data: { phoneNumber, message, status: 'PENDING', retryable: false, error: null },
+          });
+          return claim.count ? { ...previous, phoneNumber, message } : null;
+        }
+        return tx.reminderLog.create({
+          data: {
+            scheduleId,
+            invoiceId,
+            phoneNumber,
+            message,
+            occurrenceKey,
+            providerMessageId: randomBytes(16).toString('hex').toUpperCase(),
+          },
+        });
+      });
+      if (log) await this.deliver(businessId, log);
+    } catch (error) {
+      if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') return;
+      if (error instanceof BadRequestException || error instanceof NotFoundException) return;
+      throw error;
     }
+  }
 
-    // Use template or default
-    const messageTemplate = template || 
-      `Halo {customer_name},\n\nIni adalah pengingat untuk Invoice #{invoice_number} sebesar Rp {amount}.\nJatuh tempo: {due_date}\n\nMohon segera lakukan pembayaran. Terima kasih.`;
-
-    // Replace variables
-    const message = this.replaceTemplateVariables(messageTemplate, {
-      customer_name: invoice.customer.name,
-      invoice_number: invoice.invoiceNumber,
-      amount: this.formatCurrency(invoice.total),
-      due_date: invoice.dueDate.toLocaleDateString('id-ID'),
-      business_name: invoice.business.name,
+  private async deliver(
+    businessId: string,
+    log: { id: string; phoneNumber: string; message: string; providerMessageId: string | null },
+  ) {
+    let result: { success: boolean; error?: string; retryable?: boolean; uncertain?: boolean };
+    try {
+      result = await this.baileysAdapter.sendMessage(
+        businessId,
+        log.phoneNumber,
+        log.message,
+        log.providerMessageId ?? undefined,
+      );
+    } catch {
+      // Provider may have accepted the message. Avoid a second send on an uncertain outcome.
+      result = { success: false, uncertain: true, error: 'Status pengiriman belum dapat dipastikan.' };
+    }
+    await this.prisma.reminderLog.updateMany({
+      where: { id: log.id, status: 'PENDING' },
+      data: {
+        status: result.success ? 'SENT' : result.uncertain ? 'PENDING' : 'FAILED',
+        sentAt: result.success ? new Date() : null,
+        retryable: !result.success && result.retryable === true,
+        error: result.error ?? null,
+      },
     });
+    return { success: result.success, error: result.error };
+  }
 
-    return this.sendMessage(
-      businessId,
-      invoice.customer.phone,
-      message,
-      invoiceId,
-    );
+  async recordReceipt(businessId: string, messageId: string, status: 'DELIVERED' | 'READ') {
+    const now = new Date();
+    const where = { providerMessageId: messageId, invoice: { businessId } };
+    await this.prisma.$transaction(async (tx) => {
+      const previous = await tx.reminderLog.findFirst({ where });
+      if (
+        !previous ||
+        previous.status === 'READ' ||
+        (previous.status === 'DELIVERED' && status === 'DELIVERED')
+      )
+        return;
+      await tx.reminderLog.update({
+        where: { id: previous.id },
+        data: {
+          status,
+          retryable: false,
+          error: null,
+          sentAt: previous.sentAt ?? now,
+          deliveredAt: previous.deliveredAt ?? now,
+          readAt: status === 'READ' ? now : undefined,
+        },
+      });
+    });
   }
 
   /**
@@ -184,39 +337,18 @@ export class WhatsAppService {
     });
   }
 
-  /**
-   * Replace template variables
-   */
-  private replaceTemplateVariables(
-    template: string,
-    variables: Record<string, string>,
-  ): string {
-    let result = template;
-    for (const [key, value] of Object.entries(variables)) {
-      result = result.replace(new RegExp(`{${key}}`, 'g'), value);
-    }
-    return result;
-  }
-
-  /**
-   * Format currency to Indonesian format
-   */
-  private formatCurrency(amount: bigint | number): string {
-    const num = typeof amount === 'bigint' ? Number(amount) : amount;
-    return new Intl.NumberFormat('id-ID').format(num);
-  }
-
   // ===== Reminder Schedule Management =====
 
   async createReminderSchedule(
     businessId: string,
     triggerDays: number,
     template: string,
+    isActive?: boolean,
   ) {
     return this.prisma.reminderSchedule.upsert({
       where: { businessId_triggerDays: { businessId, triggerDays } },
-      create: { businessId, triggerDays, template },
-      update: { template },
+      create: { businessId, triggerDays, template, isActive },
+      update: { template, isActive },
     });
   }
 
@@ -230,12 +362,18 @@ export class WhatsAppService {
   async updateReminderSchedule(
     id: string,
     businessId: string,
-    data: { template?: string; isActive?: boolean },
+    data: { template?: string; isActive?: boolean; triggerDays?: number },
   ) {
-    return this.prisma.reminderSchedule.update({
-      where: { id, businessId },
-      data,
-    });
+    return this.prisma.reminderSchedule
+      .update({
+        where: { id, businessId },
+        data,
+      })
+      .catch((error) => {
+        if (error.code === 'P2002') throw new ConflictException('Jadwal pada hari tersebut sudah ada.');
+        if (error.code === 'P2025') throw new NotFoundException('Jadwal tidak ditemukan.');
+        throw error;
+      });
   }
 
   async deleteReminderSchedule(id: string, businessId: string) {
@@ -246,7 +384,7 @@ export class WhatsAppService {
 
   async getReminderLogs(invoiceId: string, businessId: string) {
     return this.prisma.reminderLog.findMany({
-      where: { 
+      where: {
         invoiceId,
         invoice: { businessId },
       },

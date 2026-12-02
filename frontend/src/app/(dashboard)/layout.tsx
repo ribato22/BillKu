@@ -1,8 +1,9 @@
 "use client";
 
 import Link from "next/link";
-import { usePathname } from "next/navigation";
-import { useEffect, useState } from "react";
+import { redirect, usePathname } from "next/navigation";
+import { useState } from "react";
+import type { BusinessRole } from "@/lib/auth";
 import Image from "next/image";
 import { useTranslations } from "next-intl";
 import { PWAInstallPrompt } from "@/components/pwa-install-prompt";
@@ -61,7 +62,7 @@ import {
   Coins,
   FileSpreadsheet,
 } from "lucide-react";
-import { authService } from "@/lib/auth";
+import { useAuth } from "@/components/auth-provider";
 
 // Menu items use translation keys that are resolved at render time
 const menuConfig = [
@@ -117,18 +118,38 @@ const menuConfig = [
   },
 ];
 
+function canOpen(role: BusinessRole | null, path: string): boolean {
+  if (role === "owner") return true;
+  if (!role) return false;
+  if (path === "/dashboard/team") return role === "admin";
+  return ["/dashboard/customers", "/dashboard/products", "/dashboard/invoices"].includes(path)
+    || /^\/dashboard\/invoices\/(?!new(?:\/|$))[^/]+$/.test(path);
+}
+
+function BusinessSwitcher() {
+  const { business, role, memberships, switchBusiness } = useAuth();
+  const t = useTranslations("team");
+  const [switching, setSwitching] = useState(false);
+  const [error, setError] = useState(false);
+  if (!business || !role) return null;
+  return <div className="min-w-0 flex-1">
+    {memberships.length > 1 ? <select aria-label={t("activeBusiness")} value={business.id} disabled={switching}
+      className="max-w-full truncate rounded-md border bg-background px-2 py-1 text-sm" onChange={async event => {
+        setSwitching(true); setError(false);
+        try { await switchBusiness(event.target.value); }
+        catch { setError(true); setSwitching(false); }
+      }}>
+      {memberships.map(item => <option key={item.id} value={item.id}>{item.name} · {t(item.role)}</option>)}
+    </select> : <p className="truncate text-sm">{business.name} · {t(role)}</p>}
+    {error && <p role="alert" className="text-xs text-destructive">{t("switchError")}</p>}
+  </div>;
+}
+
 function AppSidebar() {
   const pathname = usePathname();
   const t = useTranslations("nav");
-  const [businessName, setBusinessName] = useState<string>("...");
-
-  useEffect(() => {
-    authService.getMe().then((me) => {
-      if (me?.business?.name) {
-        setBusinessName(me.business.name);
-      }
-    });
-  }, []);
+  const { business, role, logout } = useAuth();
+  const businessName = business?.name ?? "...";
 
   // Generate initials from business name
   const initials = businessName
@@ -141,7 +162,7 @@ function AppSidebar() {
   return (
     <Sidebar>
       <SidebarHeader className="border-b">
-        <Link href="/dashboard" className="flex items-center gap-2 px-2 py-2">
+        <Link href={role === "owner" ? "/dashboard" : "/dashboard/invoices"} className="flex items-center gap-2 px-2 py-2">
           <Image
             src="/icons/icon-192x192.png"
             alt="BillKu"
@@ -154,7 +175,7 @@ function AppSidebar() {
       </SidebarHeader>
 
       <SidebarContent>
-        {menuConfig.map((group) => (
+        {menuConfig.map(group => ({ ...group, items: group.items.filter(item => canOpen(role, item.url)) })).filter(group => group.items.length).map((group) => (
           <SidebarGroup key={group.labelKey}>
             <SidebarGroupLabel>{t(group.labelKey)}</SidebarGroupLabel>
             <SidebarGroupContent>
@@ -198,19 +219,15 @@ function AppSidebar() {
                 align="start"
                 className="w-[--radix-popper-anchor-width]"
               >
-                <DropdownMenuItem asChild>
+                {role === "owner" && <DropdownMenuItem asChild>
                   <Link href="/dashboard/settings">
                     <Settings className="mr-2 h-4 w-4" />
                     {t("settings")}
                   </Link>
-                </DropdownMenuItem>
-                <DropdownMenuSeparator />
+                </DropdownMenuItem>}
+                {role === "owner" && <DropdownMenuSeparator />}
                 <DropdownMenuItem 
-                  onClick={async () => {
-                    const { authService } = await import("@/lib/auth");
-                    await authService.logout();
-                    window.location.href = "/login";
-                  }}
+                  onClick={logout}
                   className="text-destructive cursor-pointer"
                 >
                     <LogOut className="mr-2 h-4 w-4" />
@@ -230,6 +247,10 @@ export default function DashboardLayout({
 }: {
   children: React.ReactNode;
 }) {
+  const { role } = useAuth();
+  const pathname = usePathname();
+  const t = useTranslations("team");
+  if (role && role !== "owner" && pathname === "/dashboard") redirect("/dashboard/invoices");
   return (
     <>
       <SidebarProvider>
@@ -238,10 +259,12 @@ export default function DashboardLayout({
           <header className="flex h-14 items-center gap-2 border-b px-4">
             <SidebarTrigger />
             <Separator orientation="vertical" className="h-6" />
-            <div className="flex-1" />
+            <BusinessSwitcher />
             <LanguageSwitcher />
           </header>
-          <main className="flex-1 p-6">{children}</main>
+          <main className="flex-1 p-4 sm:p-6">{canOpen(role, pathname) ? children :
+            <div className="space-y-3"><p role="alert">{t("restricted")}</p>
+              <Link className="text-primary underline" href="/dashboard/invoices">{t("returnArchive")}</Link></div>}</main>
         </SidebarInset>
       </SidebarProvider>
       <PWAInstallPrompt />

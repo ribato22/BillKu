@@ -1,7 +1,6 @@
 "use client";
 
-import { useSearchParams } from "next/navigation";
-import { useState, Suspense } from "react";
+import { useState, useSyncExternalStore } from "react";
 import Link from "next/link";
 import { useTranslations } from "next-intl";
 import { Button } from "@/components/ui/button";
@@ -9,14 +8,25 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Card, CardContent, CardFooter } from "@/components/ui/card";
 import { ArrowLeft, Loader2, CheckCircle, XCircle } from "lucide-react";
-import { toast } from "sonner";
+import { API_BASE_URL } from "@/lib/auth";
 
-const API_BASE_URL = process.env.NEXT_PUBLIC_API_URL || "http://localhost:3000/api/v1";
+function subscribeToLink(onChange: () => void) {
+  window.addEventListener("hashchange", onChange);
+  window.addEventListener("popstate", onChange);
+  return () => {
+    window.removeEventListener("hashchange", onChange);
+    window.removeEventListener("popstate", onChange);
+  };
+}
 
-function ResetPasswordForm() {
+function readToken() {
+  const url = new URL(window.location.href);
+  return new URLSearchParams(url.hash.slice(1)).get("token") ?? url.searchParams.get("token") ?? "";
+}
+
+export default function ResetPasswordPage() {
   const t = useTranslations("auth.resetPassword");
-  const searchParams = useSearchParams();
-  const token = searchParams.get("token");
+  const token = useSyncExternalStore(subscribeToLink, readToken, () => null);
   const [newPassword, setNewPassword] = useState("");
   const [confirmPassword, setConfirmPassword] = useState("");
   const [isLoading, setIsLoading] = useState(false);
@@ -27,19 +37,11 @@ function ResetPasswordForm() {
     e.preventDefault();
 
     if (newPassword !== confirmPassword) {
-      toast.error(t("passwordMismatch"));
+      setError(t("passwordMismatch"));
       return;
     }
 
-    if (newPassword.length < 8) {
-      toast.error(t("passwordTooShort"));
-      return;
-    }
-
-    if (!token) {
-      toast.error(t("invalidToken"));
-      return;
-    }
+    if (!token) return;
 
     setIsLoading(true);
     setError(null);
@@ -48,31 +50,42 @@ function ResetPasswordForm() {
       const res = await fetch(`${API_BASE_URL}/auth/reset-password`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
+        credentials: "omit",
+        referrerPolicy: "no-referrer",
         body: JSON.stringify({ token, newPassword }),
       });
 
-      if (!res.ok) {
-        const data = await res.json();
-        throw new Error(data.message || t("error"));
+      if (!res.ok && res.status !== 401) {
+        setError(t("error"));
+        return;
       }
 
-      setSuccess(true);
-      toast.success(t("success"));
-    } catch (err) {
-      const message = err instanceof Error ? err.message : t("tokenExpired");
-      setError(message);
-      toast.error(message);
+      // Both a used link and an expired link can be removed from browser history.
+      setSuccess(res.ok);
+      setNewPassword("");
+      setConfirmPassword("");
+      window.history.replaceState(null, "", window.location.pathname);
+    } catch {
+      setError(t("error"));
     } finally {
       setIsLoading(false);
     }
   };
 
-  if (!token) {
+  if (token === null) {
+    return (
+      <div className="flex justify-center p-8">
+        <Loader2 className="h-8 w-8 animate-spin text-muted-foreground" />
+      </div>
+    );
+  }
+
+  if (!token && !success) {
     return (
       <>
         <div className="space-y-2 text-center">
           <h1 className="text-2xl font-bold tracking-tight">{t("invalidLink")}</h1>
-          <p className="text-sm text-muted-foreground">
+          <p role="alert" className="text-sm text-muted-foreground">
             {t("invalidLinkMessage")}
           </p>
         </div>
@@ -88,12 +101,12 @@ function ResetPasswordForm() {
     );
   }
 
-  if (success) {
+  if (!token && success) {
     return (
       <>
         <div className="space-y-2 text-center">
           <h1 className="text-2xl font-bold tracking-tight">{t("successTitle")}</h1>
-          <p className="text-sm text-muted-foreground">
+          <p role="status" className="text-sm text-muted-foreground">
             {t("successMessage")}
           </p>
         </div>
@@ -119,10 +132,10 @@ function ResetPasswordForm() {
       </div>
 
       <Card className="border-0 shadow-none lg:border lg:shadow-sm">
-        <form onSubmit={handleSubmit}>
+        <form onSubmit={handleSubmit} aria-busy={isLoading}>
           <CardContent className="space-y-4 p-0 lg:p-6">
             {error && (
-              <div className="rounded-md bg-destructive/10 p-3 text-sm text-destructive">
+              <div role="alert" className="rounded-md bg-destructive/10 p-3 text-sm text-destructive">
                 {error}
               </div>
             )}
@@ -131,11 +144,13 @@ function ResetPasswordForm() {
               <Input
                 id="newPassword"
                 type="password"
+                autoComplete="new-password"
                 placeholder={t("newPasswordPlaceholder")}
                 value={newPassword}
                 onChange={(e) => setNewPassword(e.target.value)}
                 required
                 minLength={8}
+                maxLength={100}
                 disabled={isLoading}
               />
             </div>
@@ -144,11 +159,13 @@ function ResetPasswordForm() {
               <Input
                 id="confirmPassword"
                 type="password"
+                autoComplete="new-password"
                 placeholder={t("confirmPlaceholder")}
                 value={confirmPassword}
                 onChange={(e) => setConfirmPassword(e.target.value)}
                 required
                 minLength={8}
+                maxLength={100}
                 disabled={isLoading}
               />
             </div>
@@ -173,17 +190,5 @@ function ResetPasswordForm() {
         </Link>
       </p>
     </>
-  );
-}
-
-export default function ResetPasswordPage() {
-  return (
-    <Suspense fallback={
-      <div className="flex items-center justify-center p-8">
-        <Loader2 className="h-8 w-8 animate-spin text-muted-foreground" />
-      </div>
-    }>
-      <ResetPasswordForm />
-    </Suspense>
   );
 }

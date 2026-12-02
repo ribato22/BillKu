@@ -1,0 +1,278 @@
+import { BadRequestException } from '@nestjs/common';
+import { randomUUID } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { join, resolve } from 'node:path';
+import { PrismaService } from '../prisma/prisma.service';
+import { InvoiceNumberingService } from '../invoice-numbering/invoice-numbering.service';
+import { InvoicesService } from '../invoices/invoices.service';
+import { PaymentsService } from './payments.service';
+import { CreditNotesService } from '../credit-notes/credit-notes.service';
+import { InvoiceTemplateService } from '../invoices/invoice-template.service';
+import { RemindersService } from '../reminders/reminders.service';
+import { renderInvoiceReminder } from '../whatsapp/invoice-reminder';
+
+describe('invoice payments', () => {
+  let directory: string;
+  let db: PrismaService;
+  let invoices: InvoicesService;
+  let payments: PaymentsService;
+  let businessId: string;
+  let customerId: string;
+  const date = '2026-12-02';
+
+  beforeAll(async () => {
+    directory = mkdtempSync(resolve('node_modules', 'billku-payments-'));
+    const datasourceUrl = 'file:' + join(directory, 'test.db').replace(/\\/g, '/');
+    execFileSync(process.execPath, [resolve('node_modules/prisma/build/index.js'), 'migrate', 'deploy'], {
+      env: { ...process.env, DATABASE_URL: datasourceUrl }, stdio: 'pipe',
+    });
+    db = new PrismaService({ datasourceUrl });
+    await db.currency.create({ data: { code: 'IDR', name: 'Rupiah', symbol: 'Rp', minorUnit: 0, symbolPosition: 'prefix' } });
+    const business = await db.business.create({ data: {
+      name: 'Usaha Uji', user: { create: { email: 'sales@example.test', passwordHash: 'fixture' } },
+    } });
+    businessId = business.id;
+    customerId = (await db.customer.create({ data: { businessId, name: 'Pelanggan Uji' } })).id;
+    invoices = new InvoicesService(db, new InvoiceNumberingService(db));
+    payments = new PaymentsService(db);
+  }, 30000);
+
+  afterAll(async () => {
+    if (db) await db.$disconnect();
+    if (directory) rmSync(directory, { recursive: true, force: true });
+  });
+
+  async function draft(total = 1000000): Promise<string> {
+    const invoice = await invoices.create(businessId, {
+      customerId, issueDate: date, dueDate: date,
+      items: [{ qty: 1, unitPrice: total, description: 'Jasa' }],
+    });
+    return invoice.id;
+  }
+
+  function transfer(invoiceId: string, amount: number) {
+    return payments.create(businessId, invoiceId, { date, amount, method: 'transfer' });
+  }
+
+  it('automatically issues a distinct public receipt for every installment', async () => {
+    const id = await draft();
+    const first = await transfer(id, 400000);
+    const second = await transfer(id, 600000);
+    expect(first).toHaveProperty('receiptPublicId', expect.stringMatching(/^[a-f0-9]{32}$/));
+    expect(second).toHaveProperty('receiptPublicId', expect.stringMatching(/^[a-f0-9]{32}$/));
+    expect(first.receiptPublicId).not.toBe(second.receiptPublicId);
+    const invoice = await invoices.findOne(businessId, id);
+    const guest = await invoices.findByPublicId(invoice.publicId);
+    expect(guest).toHaveProperty('receipts', expect.arrayContaining([
+      expect.objectContaining({ amount: 400000 }), expect.objectContaining({ amount: 600000 }),
+    ]));
+    expect(await payments.findPublicReceipt(first.receiptPublicId)).toEqual({
+      publicId: first.receiptPublicId, receiptNumber: expect.stringMatching(/^KWT-[A-F0-9]+$/),
+      invoicePublicId: invoice.publicId, invoiceNumber: invoice.invoiceNumber, businessName: 'Usaha Uji',
+      customerName: 'Pelanggan Uji', amount: 400000, method: 'transfer', date: new Date(date),
+      currencyCode: 'IDR', currencyMinorUnit: 0, invoiceTotal: 1000000, remainingAfter: 600000, currentRemaining: 0,
+    });
+    expect(await payments.findPublicReceipt(second.receiptPublicId)).toMatchObject({ remainingAfter: 0, currentRemaining: 0 });
+    await payments.remove(businessId, id, first.id);
+    await expect(payments.findPublicReceipt(first.receiptPublicId)).rejects.toMatchObject({ status: 404 });
+    expect(await payments.findPublicReceipt(second.receiptPublicId)).toMatchObject({ remainingAfter: 0, currentRemaining: 400000 });
+    expect((await invoices.findByPublicId(invoice.publicId)).receipts).toHaveLength(1);
+  });
+
+  const creditDraft = (invoiceId: string, amount: number) => new CreditNotesService(db).create(businessId, {
+    invoiceId, customerId, issueDate: date, items: [{ description: 'Retur', qty: 1, unitPrice: amount }],
+  });
+
+  it('freezes the balance at booking after applied credit and shows the live balance after a credit reversal', async () => {
+    const id = await draft();
+    const creditNotes = new CreditNotesService(db);
+    const credit = await creditDraft(id, 100000);
+    await creditNotes.applyToInvoice(businessId, credit.id, id);
+    const installment = await transfer(id, 400000);
+    expect(await payments.findPublicReceipt(installment.receiptPublicId)).toMatchObject({ remainingAfter: 500000, currentRemaining: 500000 });
+    await creditNotes.update(businessId, credit.id, { status: 'cancelled' });
+    expect(await payments.findPublicReceipt(installment.receiptPublicId)).toMatchObject({ remainingAfter: 500000, currentRemaining: 600000 });
+  });
+
+  it('books concurrent retries once, preserves one audit entry, and rejects conflicting or reversed requests', async () => {
+    const id = await draft();
+    const owner = await db.business.findUniqueOrThrow({ where: { id: businessId }, select: { userId: true } });
+    const input = { date, amount: 400000, method: 'transfer' as const, idempotencyKey: randomUUID(), note: 'internal' };
+    const retry = () => payments.create(businessId, id, input, owner.userId);
+    const [first, concurrent] = await Promise.all([retry(), retry()]);
+    expect(concurrent).toEqual(first);
+    expect(await db.payment.count({ where: { invoiceId: id } })).toBe(1);
+    expect(await db.auditLog.count({ where: { action: 'create', resourceId: first.id } })).toBe(1);
+    await expect(payments.create(businessId, id, { ...input, amount: 100000 })).rejects.toMatchObject({ status: 409 });
+    await transfer(id, 600000);
+    expect(await retry()).toEqual(first);
+    await payments.remove(businessId, id, first.id);
+    await expect(retry()).rejects.toMatchObject({ status: 409 });
+    expect(await payments.getSummary(businessId, id)).toMatchObject({ remaining: 400000, paymentCount: 1 });
+  });
+
+  it('exports actual line amounts, cash, credits and outstanding balances in invoice currency', async () => {
+    const id = await draft();
+    await transfer(id, 400000);
+    const note = await creditDraft(id, 125000);
+    await new CreditNotesService(db).applyToInvoice(businessId, note.id, id);
+    const template = new InvoiceTemplateService();
+    const invoice = await invoices.findOneForExport(businessId, id);
+    const csv = template.generateCsv(invoice);
+    expect(csv).toContain('"Jasa",1,1000000,1000000');
+    expect(csv).toContain('Pembayaran diterima,400000');
+    expect(csv).toContain('Nota kredit,125000');
+    expect(csv).toContain('Sisa tagihan,475000');
+    const html = template.generateHtml(invoice);
+    expect(html).toContain('Rp475.000');
+    expect(html).not.toMatch(/undefined|NaN/);
+    await db.invoice.update({where: {id}, data: {dueDate: new Date(Date.now() + 3 * 86400000)}});
+    const reminders = new RemindersService(db);
+    await reminders.upsertTemplate(businessId, 'H_MINUS_3', {template: '{amount}'});
+    expect(await reminders.getInvoicesDueForReminder(businessId)).toEqual(expect.arrayContaining([
+      expect.objectContaining({id, remaining: 475000, totalPaid: 400000, totalCredited: 125000}),
+    ]));
+  });
+
+  it('honors the currency and its minor units in cash, credit, CSV and WhatsApp', async () => {
+    await db.currency.create({ data: { code: 'USD', name: 'Dollar', minorUnit: 2, symbol: '$', symbolPosition: 'prefix' } });
+    const { id } = await invoices.create(businessId, {
+      customerId, issueDate: date, dueDate: date, currencyCode: 'USD',
+      items: [{ description: 'Pengembangan', qty: 1, unitPrice: 12345 }],
+    });
+    const notes = new CreditNotesService(db);
+    const rupiah = await notes.create(businessId, {
+      customerId, issueDate: date, items: [{ description: 'Retur', qty: 1, unitPrice: 1000 }],
+    });
+    await expect(notes.applyToInvoice(businessId, rupiah.id, id)).rejects.toThrow(/currency/);
+    const installment = await transfer(id, 2000);
+    const credit = await creditDraft(id, 3000);
+    expect(credit.currencyCode).toBe('USD');
+    await notes.applyToInvoice(businessId, credit.id, id);
+    const invoice = await invoices.findOneForExport(businessId, id);
+    expect(renderInvoiceReminder('Rp {amount} dan {amount}', invoice, invoice.remaining)).toBe('$73,45 dan $73,45');
+    expect(new InvoiceTemplateService().generateCsv(invoice)).toContain('Sisa tagihan,73.45');
+    expect(await payments.findPublicReceipt(installment.receiptPublicId)).toMatchObject({
+      amount: 2000, currencyCode: 'USD', currencyMinorUnit: 2, invoiceTotal: 12345, remainingAfter: 10345, currentRemaining: 7345,
+    });
+    expect(await invoices.findOne(businessId, id)).toMatchObject({
+      totalPaid: 2000, totalCredited: 3000, remaining: 7345, creditNotes: [{id: credit.id, status: 'applied'}],
+    });
+    expect(await invoices.findByPublicId(invoice.publicId)).not.toHaveProperty('creditNotes');
+  });
+
+  it('allows only one concurrent payment or credit against the last amount owed', async () => {
+    const id = await draft(3000);
+    const note = await creditDraft(id, 3000);
+    const results = await Promise.allSettled([
+      transfer(id, 3000), new CreditNotesService(db).applyToInvoice(businessId, note.id, id),
+    ]);
+    expect(results.filter(result => result.status === 'fulfilled')).toHaveLength(1);
+    const {remaining, totalPaid, totalCredited} = await payments.getSummary(businessId, id);
+    expect(remaining).toBe(0);
+    expect(totalPaid + totalCredited).toBe(3000);
+  });
+
+  it('applies and reverses a noncash credit exactly once while preserving actual receipts', async () => {
+    const notes = new CreditNotesService(db);
+    const id = await draft();
+    const cash = await transfer(id, 400000);
+    const note = await creditDraft(id, 600000);
+    const attempts = await Promise.all([notes.applyToInvoice(businessId, note.id, id), notes.applyToInvoice(businessId, note.id, id)]);
+    expect(attempts.map(result => result.appliedAmount)).toEqual([600000, 600000]);
+    expect(await payments.getSummary(businessId, id)).toMatchObject({ totalPaid: 400000, totalCredited: 600000, paymentCount: 1, remaining: 0 });
+    expect((await invoices.findOne(businessId, id)).status).toBe('paid');
+    await payments.remove(businessId, id, cash.id);
+    expect((await invoices.findOne(businessId, id)).status).toBe('partial');
+    expect(await payments.getSummary(businessId, id)).toMatchObject({ totalPaid: 0, totalCredited: 600000, remaining: 400000 });
+    await notes.update(businessId, note.id, {status: 'cancelled'});
+    await notes.update(businessId, note.id, {status: 'cancelled'});
+    expect((await invoices.findOne(businessId, id)).status).toBe('sent');
+    expect(await payments.getSummary(businessId, id)).toMatchObject({ totalCredited: 0, remaining: 1000000 });
+    await expect(notes.remove(businessId, note.id)).rejects.toBeInstanceOf(BadRequestException);
+    await expect(notes.applyToInvoice(businessId, note.id, id)).rejects.toBeInstanceOf(BadRequestException);
+  });
+
+  it('refuses excessive credit, status bypasses and a credit for a different customer', async () => {
+    const notes = new CreditNotesService(db);
+    const id = await draft(100000);
+    const note = await creditDraft(id, 50000);
+    await transfer(id, 60000);
+    await expect(notes.applyToInvoice(businessId, note.id, id)).rejects.toBeInstanceOf(BadRequestException);
+    await expect(notes.update(businessId, note.id, {status: 'applied'})).rejects.toBeInstanceOf(BadRequestException);
+    const another = await db.customer.create({data:{businessId,name:'Another'}});
+    await expect(notes.create(businessId, { invoiceId: id, customerId: another.id, issueDate: date,
+      items:[{description:'Retur',qty:1,unitPrice:5000}] })).rejects.toBeInstanceOf(BadRequestException);
+    expect(await payments.getSummary(businessId,id)).toMatchObject({ totalPaid: 60000, remaining: 40000 });
+  });
+
+  it('recalculates a draft after tax-only changes and rejects discounts beyond its subtotal', async () => {
+    const id = await draft(10000);
+    const updated = await invoices.update(businessId, id, { taxEnabled: true, taxRateBps: 1100 });
+    expect(updated).toMatchObject({ total: 11100, taxAmount: 1100 });
+    await expect(invoices.update(businessId, id, { discountType: 'amount', discountValue: 12000 })).rejects.toBeInstanceOf(BadRequestException);
+    expect((await invoices.findOne(businessId, id)).total).toBe(11100);
+  });
+
+  it('records each installment and reopens the invoice when a receipt is removed', async () => {
+    const id = await draft();
+    await invoices.updateStatus(businessId, id, 'sent');
+    const first = await transfer(id, 400000);
+    expect(await payments.getSummary(businessId, id)).toMatchObject({ remaining: 600000, totalPaid: 400000, overpaid: 0 });
+    const second = await transfer(id, 600000);
+    expect((await invoices.findOne(businessId, id)).status).toBe('paid');
+    await payments.remove(businessId, id, second.id);
+    expect((await invoices.findOne(businessId, id)).status).toBe('partial');
+    await payments.remove(businessId, id, first.id);
+    expect((await invoices.findOne(businessId, id)).status).toBe('sent');
+  });
+
+  it('requires a receipt to settle a nonzero invoice while allowing a zero-value invoice to close', async () => {
+    const id = await draft();
+    await expect(invoices.updateStatus(businessId, id, 'paid')).rejects.toBeInstanceOf(BadRequestException);
+    expect((await invoices.findOne(businessId, id)).status).toBe('draft');
+    const zero = await draft(0);
+    expect((await invoices.updateStatus(businessId, zero, 'paid')).status).toBe('paid');
+  });
+
+  it('accepts only one of two simultaneous transfers for the same remaining balance', async () => {
+    const id = await draft();
+    const attempts = await Promise.allSettled([transfer(id, 1000000), transfer(id, 1000000)]);
+    expect(attempts.filter(result => result.status === 'fulfilled')).toHaveLength(1);
+    expect(await payments.getSummary(businessId, id)).toMatchObject({ totalPaid: 1000000, remaining: 0, paymentCount: 1 });
+  });
+
+  it('shows excess receipts separately from the amount still due', async () => {
+    const id = await draft();
+    await transfer(id, 1000000);
+    await db.payment.create({ data: { invoiceId: id, date: new Date(date), amount: 400000, currencyCode: 'IDR', method: 'qris' } });
+    expect(await payments.getSummary(businessId, id)).toMatchObject({
+      totalPaid: 1400000, remaining: 0, overpaid: 400000, paymentCount: 2,
+    });
+  });
+
+  it('retains a draft referenced by a checkout so delayed receipts can still be matched', async () => {
+    const id = await draft();
+    const config = await db.paymentGatewayConfig.create({ data: { businessId, provider: 'MIDTRANS', serverKey: 'fixture' } });
+    await db.paymentLink.create({ data: {
+      configId: config.id, invoiceId: id, amount: 1000000, paymentUrl: 'https://example.test/checkout',
+      expiresAt: new Date(date),
+    } });
+    await expect(invoices.remove(businessId, id)).rejects.toBeInstanceOf(BadRequestException);
+    expect(await db.paymentLink.count({ where: { invoiceId: id } })).toBe(1);
+    const unused = await draft();
+    await expect(invoices.remove(businessId, unused)).resolves.toEqual({ success: true });
+  });
+
+  it('rolls back the receipt if saving its invoice status fails', async () => {
+    const id = await draft();
+    await db.$executeRawUnsafe("CREATE TRIGGER interrupt_status BEFORE UPDATE OF status ON invoices BEGIN SELECT RAISE(ABORT, 'interrupted'); END");
+    try {
+      await expect(transfer(id, 400000)).rejects.toThrow();
+    } finally {
+      await db.$executeRawUnsafe('DROP TRIGGER interrupt_status');
+    }
+    expect(await payments.getSummary(businessId, id)).toMatchObject({ totalPaid: 0, remaining: 1000000, paymentCount: 0 });
+  });
+});

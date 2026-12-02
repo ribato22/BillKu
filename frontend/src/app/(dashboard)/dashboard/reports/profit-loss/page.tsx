@@ -9,9 +9,11 @@ import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/com
 import { Separator } from "@/components/ui/separator";
 import { Loader2, TrendingUp, TrendingDown, DollarSign } from "lucide-react";
 import { toast } from "sonner";
+import { CurrencyPicker, type ReportCurrency } from "@/components/report-currency";
+import { formatMoney } from "@/lib/money";
 import { authService } from "@/lib/auth";
 
-interface ProfitLossData {
+interface ProfitLossData extends ReportCurrency {
   revenue: number;
   totalExpenses: number;
   netProfit: number;
@@ -22,6 +24,12 @@ interface ProfitLossData {
 }
 
 export default function ProfitLossPage() {
+  const [currency, setCurrency] = useState("");
+  return <Report key={currency} currency={currency} setCurrency={setCurrency} />;
+}
+
+function Report({ currency, setCurrency }: { currency: string; setCurrency: (code: string) => void }) {
+  const tl = useTranslations("billingLedger");
   const t = useTranslations("reports.profitLoss");
   const [data, setData] = useState<ProfitLossData | null>(null);
   const [loading, setLoading] = useState(true);
@@ -50,10 +58,12 @@ export default function ProfitLossPage() {
     try {
       setLoading(true);
       const params = new URLSearchParams();
+      if (currency) params.set("currencyCode", currency);
       if (dateFrom) params.set("from", dateFrom);
       if (dateTo) params.set("to", dateTo);
 
       const res = await authService.fetchWithAuth(`/reports/profit-loss?${params.toString()}`);
+      if (!res.ok) throw new Error(t("loadError"));
       const json = await res.json();
       setData(json.data || null);
     } catch (error) {
@@ -65,7 +75,7 @@ export default function ProfitLossPage() {
   }
 
   function formatCurrency(amount: number) {
-    return `Rp ${Math.abs(amount).toLocaleString("id-ID")}`;
+    return formatMoney(amount, data?.currencyCode, data?.currencyMinorUnit);
   }
 
   if (loading) {
@@ -80,7 +90,8 @@ export default function ProfitLossPage() {
     <div className="space-y-6">
       <div>
         <h1 className="text-2xl font-bold tracking-tight">{t("title")}</h1>
-        <p className="text-muted-foreground">{t("subtitle")}</p>
+          {data && <CurrencyPicker value={data.currencyCode} options={data.availableCurrencies} onChange={setCurrency} />}
+        <p className="text-muted-foreground">{tl("cashBasis")}</p>
       </div>
 
       <Card>
@@ -128,7 +139,7 @@ export default function ProfitLossPage() {
               </CardHeader>
               <CardContent>
                 <div className={`text-2xl font-bold ${data.netProfit >= 0 ? "text-green-600" : "text-red-600"}`}>
-                  {data.netProfit < 0 && "-"}{formatCurrency(data.netProfit)}
+                  {formatCurrency(data.netProfit)}
                 </div>
               </CardContent>
             </Card>
@@ -198,7 +209,7 @@ export default function ProfitLossPage() {
                   data.netProfit >= 0 ? "bg-green-50 text-green-700" : "bg-red-50 text-red-700"
                 }`}>
                   <span>{t("netProfit").toUpperCase()}</span>
-                  <span>{data.netProfit < 0 && "-"}{formatCurrency(data.netProfit)}</span>
+                  <span>{formatCurrency(data.netProfit)}</span>
                 </div>
               </div>
             </CardContent>

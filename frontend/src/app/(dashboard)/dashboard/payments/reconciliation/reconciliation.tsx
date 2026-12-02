@@ -1,0 +1,81 @@
+"use client";
+
+import { useEffect, useState } from "react";
+import { useTranslations } from "next-intl";
+import { Button } from "@/components/ui/button";
+import { authService } from "@/lib/auth";
+import { formatMinor } from "@/lib/money";
+
+export const base = "/bank-reconciliation";
+export const pageSize = 20;
+
+interface Currency {
+  currencyCode: string;
+  currencyMinorUnit: number;
+}
+
+export interface BankEntry extends Currency {
+  id: string;
+  date: string;
+  account: string;
+  reference: string;
+  description: string;
+  amount: number;
+  status: "unmatched" | "matched" | "reversed";
+  invoiceId: string | null;
+  invoiceNumber: string | null;
+  receiptPublicId: string | null;
+}
+
+export interface Candidate extends Currency {
+  kind: "invoice" | "payment";
+  id: string;
+  paymentId: string | null;
+  receiptNumber?: string | null;
+  invoiceNumber: string;
+  customerName: string;
+  remaining: number | string;
+  reason: "recorded" | "reference" | "amount" | "manual";
+}
+
+export function money(value: number | string, unit: Currency, locale: string) {
+  const digits = unit.currencyMinorUnit;
+  return formatMinor(value, digits, new Intl.NumberFormat(locale, {
+    style: "currency", currency: unit.currencyCode, minimumFractionDigits: digits, maximumFractionDigits: digits,
+  }));
+}
+
+type Result<T> = { key: string; data: T[]; total: number; unmatched?: number; error?: boolean };
+
+export function useLedgerPage<T>(path: string, revision: number) {
+  const key = revision + ":" + path;
+  const [result, setResult] = useState<Result<T> | null>(null);
+  useEffect(() => {
+    const controller = new AbortController();
+    async function read() {
+      try {
+        const response = await authService.fetchWithAuth(path, { signal: controller.signal, cache: "no-store" });
+        if (!response.ok) throw new Error();
+        const { data, meta } = await response.json();
+        if (!controller.signal.aborted) setResult({ key, data, total: meta.total, unmatched: meta.unmatched });
+      } catch {
+        if (!controller.signal.aborted) setResult({ key, data: [], total: 0, error: true });
+      }
+    }
+    void read();
+    return () => controller.abort();
+  }, [key, path]);
+  return result?.key === key ? result : null;
+}
+
+export function Pagination({ total, page, onPage }: { total: number; page: number; onPage: (value: number) => void }) {
+  const t = useTranslations("bankReconciliation");
+  const common = useTranslations("common");
+  const pages = Math.ceil(total / pageSize);
+  if (pages <= 1) return null;
+  return <div className="flex flex-wrap items-center justify-end gap-2">
+    <span className="mr-auto text-sm text-muted-foreground">{t("page", { page, pages })}</span>
+    <Button type="button" variant="outline" size="sm" disabled={page === 1} onClick={() => onPage(page - 1)}>{common("previous")}</Button>
+    <Button type="button" variant="outline" size="sm" disabled={page >= pages} onClick={() => onPage(page + 1)}>{common("next")}</Button>
+  </div>;
+}

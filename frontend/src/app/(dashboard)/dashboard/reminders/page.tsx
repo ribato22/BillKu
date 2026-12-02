@@ -35,11 +35,9 @@ import {
   Loader2,
   MessageCircle,
   Settings,
-  Send,
   Eye,
   AlertTriangle,
   Clock,
-  ExternalLink,
 } from "lucide-react";
 import { toast } from "sonner";
 import {
@@ -47,14 +45,15 @@ import {
   type ReminderTemplate,
   REMINDER_VARIABLES,
 } from "@/lib/db/reminders";
-import { paymentService } from "@/lib/db/payments";
-import { whatsappService } from "@/lib/services/whatsapp";
-import { customerService } from "@/lib/db/customers";
+import { formatMoney } from "@/lib/money";
+import { ReminderPreview } from "@/components/reminder-preview";
+
 import type { Invoice } from "@/lib/db";
 import { useTranslations } from "next-intl";
 
 interface InvoiceWithReminder {
   invoice: Invoice;
+  serverId?: string;
   customerName: string;
   remaining: number;
   daysOverdue: number;
@@ -62,25 +61,19 @@ interface InvoiceWithReminder {
 
 export default function RemindersPage() {
   const t = useTranslations('reminders');
+  const tl = useTranslations("deliveryPilot");
   const tc = useTranslations('common');
   const [loading, setLoading] = useState(true);
   const [invoices, setInvoices] = useState<InvoiceWithReminder[]>([]);
   const [templates, setTemplates] = useState<ReminderTemplate[]>([]);
   const [selectedTemplate, setSelectedTemplate] = useState<string>("");
-  const [previewText, setPreviewText] = useState<string>("");
-  const [previewInvoice, setPreviewInvoice] = useState<Invoice | null>(null);
   const [businessSettings, setBusinessSettings] = useState({
     companyName: "",
     bankAccount: "",
   });
   const [showSettings, setShowSettings] = useState(false);
-  const [waConnected, setWaConnected] = useState(false);
-  const [sending, setSending] = useState<string | null>(null);
-
   useEffect(() => {
     loadData();
-    // Check WhatsApp connection status
-    whatsappService.getStatus().then((s) => setWaConnected(s.isConnected)).catch(() => {});
   }, []);
 
   async function loadData() {
@@ -102,92 +95,6 @@ export default function RemindersPage() {
       toast.error(t('loadError'));
     } finally {
       setLoading(false);
-    }
-  }
-
-  async function handlePreview(invoiceId: string) {
-    if (!selectedTemplate) {
-      toast.error(t('selectTemplateFirst'));
-      return;
-    }
-
-    try {
-      const invoice = invoices.find((i) => i.invoice.id === invoiceId);
-      const text = await reminderService.fillTemplate(
-        templates.find((t) => t.id === selectedTemplate)!,
-        invoiceId
-      );
-      setPreviewText(text);
-      setPreviewInvoice(invoice?.invoice || null);
-    } catch (error) {
-      console.error("Failed to generate preview:", error);
-      toast.error(t('previewError'));
-    }
-  }
-
-  async function handleSendWhatsApp(invoiceId: string) {
-    if (!selectedTemplate) {
-      toast.error(t('selectTemplateFirst'));
-      return;
-    }
-
-    // If WhatsApp is connected, send directly via API
-    if (waConnected) {
-      setSending(invoiceId);
-      try {
-        const message = await reminderService.fillTemplate(
-          templates.find((t) => t.id === selectedTemplate)!,
-          invoiceId
-        );
-
-        // Get customer phone from local data
-        const invoiceData = invoices.find((i) => i.invoice.id === invoiceId);
-        const customer = invoiceData
-          ? await customerService.getById(invoiceData.invoice.customerId)
-          : undefined;
-
-        if (!customer?.phone) {
-          toast.error(t('noPhone'));
-          setSending(null);
-          return;
-        }
-
-        // Format phone number
-        let phone = customer.phone.replace(/\D/g, "");
-        if (phone.startsWith("0")) {
-          phone = "62" + phone.substring(1);
-        }
-
-        const result = await whatsappService.sendMessage(phone, message);
-        if (result.success) {
-          toast.success(t('sendSuccess'));
-        } else {
-          toast.error(result.error || t('sendError'));
-        }
-      } catch (error) {
-        console.error("Failed to send reminder:", error);
-        toast.error(t('sendError'));
-      } finally {
-        setSending(null);
-      }
-      return;
-    }
-
-    // Fallback: open wa.me link if not connected
-    try {
-      const link = await reminderService.generateWhatsAppLink(
-        selectedTemplate,
-        invoiceId
-      );
-      window.open(link, "_blank");
-      toast.success(t('openWhatsApp'));
-    } catch (error) {
-      console.error("Failed to generate WhatsApp link:", error);
-      if (error instanceof Error && error.message.includes("phone")) {
-        toast.error(t('noPhone'));
-      } else {
-        toast.error(t('whatsAppLinkError'));
-      }
     }
   }
 
@@ -227,10 +134,10 @@ export default function RemindersPage() {
             {t('subtitle')}
           </p>
         </div>
-        <Button variant="outline" onClick={() => setShowSettings(true)}>
+        <div className="flex flex-wrap gap-2"><Button variant="outline" asChild><Link href="/dashboard/settings/reminders">{tl("schedules")}</Link></Button><Button variant="outline" onClick={() => setShowSettings(true)}>
           <Settings className="mr-2 h-4 w-4" />
-          {t('settingsButton')}
-        </Button>
+          {tl('offlineSettings')}
+        </Button></div>
       </div>
 
       {/* Template Selection */}
@@ -322,11 +229,11 @@ export default function RemindersPage() {
                 </TableRow>
               </TableHeader>
               <TableBody>
-                {invoices.map(({ invoice, customerName, remaining, daysOverdue }) => (
+                {invoices.map(({ invoice, serverId, customerName, remaining, daysOverdue }) => (
                   <TableRow key={invoice.id}>
                     <TableCell>
                       <Link
-                        href={`/dashboard/invoices/${invoice.id}`}
+                        href={`/dashboard/invoices/${serverId ?? invoice.id}`}
                         className="font-medium hover:underline"
                       >
                         {invoice.invoiceNumber}
@@ -334,53 +241,15 @@ export default function RemindersPage() {
                     </TableCell>
                     <TableCell>{customerName}</TableCell>
                     <TableCell className="text-right font-medium">
-                      {paymentService.formatCurrency(remaining)}
+                      {formatMoney(remaining, invoice.currencyCode, invoice.currencyMinorUnit)}
                     </TableCell>
                     <TableCell>{getStatusBadge(daysOverdue)}</TableCell>
                     <TableCell className="text-right">
                       <div className="flex justify-end gap-2">
-                        <Dialog>
-                          <DialogTrigger asChild>
-                            <Button
-                              variant="ghost"
-                              size="sm"
-                              onClick={() => handlePreview(invoice.id!)}
-                            >
-                              <Eye className="h-4 w-4" />
-                            </Button>
-                          </DialogTrigger>
-                          <DialogContent>
-                            <DialogHeader>
-                              <DialogTitle>{t('previewTitle')}</DialogTitle>
-                              <DialogDescription>
-                                Invoice: {previewInvoice?.invoiceNumber}
-                              </DialogDescription>
-                            </DialogHeader>
-                            <div className="bg-muted p-4 rounded-lg whitespace-pre-wrap text-sm">
-                              {previewText}
-                            </div>
-                            <div className="flex justify-end">
-                              <Button onClick={() => handleSendWhatsApp(invoice.id!)}>
-                                <Send className="mr-2 h-4 w-4" />
-                                {t('sendViaWhatsApp')}
-                              </Button>
-                            </div>
-                          </DialogContent>
-                        </Dialog>
-                        <Button
-                          variant="outline"
-                          size="sm"
-                          onClick={() => handleSendWhatsApp(invoice.id!)}
-                          disabled={sending === invoice.id}
-                        >
-                          {sending === invoice.id ? (
-                            <Loader2 className="mr-2 h-4 w-4 animate-spin" />
-                          ) : (
-                            <MessageCircle className="mr-2 h-4 w-4" />
-                          )}
-                          WhatsApp
-                          {!waConnected && <ExternalLink className="ml-1 h-3 w-3" />}
-                        </Button>
+                        <Dialog><DialogTrigger asChild><Button variant="outline" size="sm" disabled={!selectedTemplate}><Eye className="mr-2 h-4 w-4" />{tl("preview")}</Button></DialogTrigger>
+                          <DialogContent className="max-h-[90vh] overflow-y-auto"><DialogHeader><DialogTitle>{t("previewTitle")}</DialogTitle><DialogDescription>{invoice.invoiceNumber} · {customerName}</DialogDescription></DialogHeader>
+                            {templates.find(row => row.id === selectedTemplate) && <ReminderPreview invoice={invoice} serverId={serverId} template={templates.find(row => row.id === selectedTemplate)!} />}
+                          </DialogContent></Dialog>
                       </div>
                     </TableCell>
                   </TableRow>
@@ -397,7 +266,7 @@ export default function RemindersPage() {
           <DialogHeader>
             <DialogTitle>{t('settingsTitle')}</DialogTitle>
             <DialogDescription>
-              {t('settingsDesc')}
+              {tl('offlineSettingsHint')}
             </DialogDescription>
           </DialogHeader>
           <div className="space-y-4 mt-4">

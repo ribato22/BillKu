@@ -11,10 +11,11 @@ import {
 } from '@nestjs/common';
 import { Response, Request } from 'express';
 import { AuthService } from './auth.service';
-import { RegisterDto, LoginDto, ForgotPasswordDto, ResetPasswordDto, ChangePasswordDto } from './dto';
+import { RegisterDto, LoginDto, ForgotPasswordDto, ResetPasswordDto, ChangePasswordDto, SwitchBusinessDto, AcceptInviteDto } from './dto';
 import { Public } from './decorators/public.decorator';
 import { CurrentUser, CurrentUserData } from './decorators/current-user.decorator';
 import { JwtAuthGuard } from './guards/jwt-auth.guard';
+import { Roles } from '../roles/decorators/roles.decorator';
 
 @Controller('auth')
 export class AuthController {
@@ -33,21 +34,7 @@ export class AuthController {
       dto.businessName,
     );
 
-    // Set refresh token as HttpOnly cookie
-    res.cookie('refresh_token', result.refreshToken, {
-      httpOnly: true,
-      secure: process.env.COOKIE_SECURE === 'true',
-      sameSite: 'lax',
-      maxAge: 7 * 24 * 60 * 60 * 1000, // 7 days
-    });
-
-    return res.json({
-      data: {
-        user: result.user,
-        business: result.business,
-        accessToken: result.accessToken,
-      },
-    });
+    return this.sessionResponse(res, result);
   }
 
   /**
@@ -59,22 +46,37 @@ export class AuthController {
   @HttpCode(HttpStatus.OK)
   async login(@Body() dto: LoginDto, @Res() res: Response) {
     const result = await this.authService.login(dto.email, dto.password);
+    return this.sessionResponse(res, result);
+  }
 
-    // Set refresh token as HttpOnly cookie
-    res.cookie('refresh_token', result.refreshToken, {
+  @Public()
+  @Post('accept-invite')
+  @HttpCode(HttpStatus.OK)
+  async acceptInvite(@Body() dto: AcceptInviteDto, @Res() res: Response) {
+    const result = await this.authService.acceptInvite(dto.token, dto.email, dto.password);
+    return this.sessionResponse(res, result);
+  }
+
+  @UseGuards(JwtAuthGuard)
+  @Roles('admin', 'staff')
+  @Post('switch-business')
+  @HttpCode(HttpStatus.OK)
+  async switchBusiness(@CurrentUser() user: CurrentUserData, @Body() dto: SwitchBusinessDto, @Res() res: Response) {
+    const result = await this.authService.switchBusiness(user.userId, dto.businessId, user.sessionVersion);
+    return this.sessionResponse(res, result);
+  }
+
+  private sessionResponse(res: Response, result: Awaited<ReturnType<AuthService['login']>>) {
+    const { refreshToken, ...data } = result;
+    res.header('Cache-Control', 'private, no-store');
+    res.cookie('refresh_token', refreshToken, {
       httpOnly: true,
       secure: process.env.COOKIE_SECURE === 'true',
       sameSite: 'lax',
       maxAge: 7 * 24 * 60 * 60 * 1000, // 7 days
     });
 
-    return res.json({
-      data: {
-        user: result.user,
-        business: result.business,
-        accessToken: result.accessToken,
-      },
-    });
+    return res.json({ data });
   }
 
   /**
@@ -113,9 +115,10 @@ export class AuthController {
    * Get current user info
    */
   @UseGuards(JwtAuthGuard)
+  @Roles('admin', 'staff')
   @Get('me')
   async getMe(@CurrentUser() user: CurrentUserData) {
-    const result = await this.authService.getMe(user.userId);
+    const result = await this.authService.getMe(user.userId, user.businessId);
     return { data: result };
   }
 
@@ -148,6 +151,7 @@ export class AuthController {
    * Change password for authenticated user
    */
   @UseGuards(JwtAuthGuard)
+  @Roles('admin', 'staff')
   @Post('change-password')
   @HttpCode(HttpStatus.OK)
   async changePassword(

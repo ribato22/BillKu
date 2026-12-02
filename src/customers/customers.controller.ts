@@ -1,3 +1,4 @@
+import { Roles } from '../roles/decorators/roles.decorator';
 import {
   Controller,
   Get,
@@ -30,6 +31,7 @@ export class CustomersController {
    * List customers with pagination
    */
   @Get()
+  @Roles('admin', 'staff')
   async findAll(
     @CurrentUser() user: CurrentUserData,
     @Query('page') page?: number,
@@ -49,6 +51,7 @@ export class CustomersController {
    * Get a single customer
    */
   @Get(':id')
+  @Roles('admin', 'staff')
   async findOne(
     @CurrentUser() user: CurrentUserData,
     @Param('id') id: string,
@@ -62,6 +65,7 @@ export class CustomersController {
    * Create a new customer
    */
   @Post()
+  @Roles('admin')
   async create(
     @CurrentUser() user: CurrentUserData,
     @Body() dto: CreateCustomerDto,
@@ -140,6 +144,7 @@ export class CustomersController {
    * Update a customer
    */
   @Patch(':id')
+  @Roles('admin')
   async update(
     @CurrentUser() user: CurrentUserData,
     @Param('id') id: string,

@@ -15,6 +15,7 @@ import {
   SendMessageDto,
   CreateReminderScheduleDto,
   UpdateReminderScheduleDto,
+  ReminderMessageDto,
 } from './dto';
 
 @Controller('whatsapp')
@@ -83,16 +84,22 @@ export class WhatsAppController {
    * POST /whatsapp/invoices/:invoiceId/remind
    * Send reminder for specific invoice
    */
+  @Post('invoices/:invoiceId/reminder-preview')
+  async previewReminder(@CurrentUser() user: CurrentUserData, @Param('invoiceId') id: string, @Body() body: ReminderMessageDto) {
+    return { data: await this.whatsAppService.previewReminder(user.businessId, id, body.template) };
+  }
+
   @Post('invoices/:invoiceId/remind')
   async sendReminder(
     @CurrentUser() user: CurrentUserData,
     @Param('invoiceId') invoiceId: string,
-    @Body() body: { template?: string },
+    @Body() body: ReminderMessageDto,
   ) {
     const result = await this.whatsAppService.sendInvoiceReminder(
       user.businessId,
       invoiceId,
       body.template,
+      body.expectedRemaining,
     );
     return { data: result };
   }
@@ -140,6 +147,7 @@ export class WhatsAppController {
       user.businessId,
       dto.triggerDays,
       dto.template,
+      dto.isActive,
     );
     return { data: schedule };
   }
