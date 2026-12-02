@@ -3,11 +3,16 @@ import {
   IsOptional,
   MaxLength,
   IsInt,
+  IsUUID,
   IsBoolean,
   Min,
 } from 'class-validator';
 
 export class CreateProductDto {
+  @IsOptional()
+  @IsUUID('4')
+  offlineId?: string;
+
   @IsString()
   @MaxLength(100)
   name!: string;

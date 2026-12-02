@@ -122,6 +122,12 @@ export class AuthController {
     return { data: result };
   }
 
+  @Public()
+  @Get('password-recovery/status')
+  passwordRecoveryStatus() {
+    return { data: { available: this.authService.passwordRecoveryAvailable() } };
+  }
+
   /**
    * POST /auth/forgot-password
    * Generate a password reset token

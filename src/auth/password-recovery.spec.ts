@@ -13,6 +13,7 @@ import { JwtStrategy } from './jwt.strategy';
 describe('account recovery', () => {
   const recipient = 'owner@example.test';
   const send = jest.fn<Promise<boolean>, [string, string]>();
+  const configured = jest.fn<boolean, []>();
   const jwt = new JwtService({ secret: 'recovery-suite-only', signOptions: { expiresIn: 900 } });
   let directory: string;
   let db: PrismaService;
@@ -33,7 +34,7 @@ describe('account recovery', () => {
     const module = await Test.createTestingModule({
       providers: [AuthService, JwtStrategy, { provide: PrismaService, useValue: db },
         { provide: JwtService, useValue: jwt },
-        { provide: EmailService, useValue: { sendPasswordResetEmail: send } }],
+        { provide: EmailService, useValue: { sendPasswordResetEmail: send, isPasswordRecoveryConfigured: configured } }],
     }).compile();
     auth = module.get(AuthService);
     strategy = module.get(JwtStrategy);
@@ -42,6 +43,7 @@ describe('account recovery', () => {
   beforeEach(async () => {
     await db.user.deleteMany();
     send.mockReset().mockResolvedValue(true);
+    configured.mockReset().mockReturnValue(true);
   });
 
   afterAll(async () => {
@@ -59,6 +61,20 @@ describe('account recovery', () => {
     expect(unknown).toEqual(known);
     await auth.forgotPassword(recipient);
     expect(send).toHaveBeenCalledTimes(1);
+  });
+
+  it('reports unavailable for every address without issuing tokens when recovery is disabled', async () => {
+    await auth.register(recipient, 'first-password', 'Usaha Uji');
+    configured.mockReturnValue(false);
+    expect(auth.passwordRecoveryAvailable()).toBe(false);
+    for (const email of [recipient, 'unknown@example.test']) {
+      await expect(auth.forgotPassword(email)).rejects.toMatchObject({
+        status: 503, response: { code: 'RECOVERY_UNAVAILABLE' },
+      });
+    }
+    const owner = await db.user.findUniqueOrThrow({ where: { email: recipient } });
+    expect(owner.passwordResetTokenHash).toBeNull();
+    expect(send).not.toHaveBeenCalled();
   });
 
   it('consumes a delivered link once and starts a fresh session with the new password', async () => {

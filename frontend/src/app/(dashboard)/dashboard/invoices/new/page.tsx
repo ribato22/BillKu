@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { useRouter } from "next/navigation";
 import Link from "next/link";
 import { useTranslations } from "next-intl";
@@ -26,21 +26,11 @@ import {
 } from "@/components/ui/table";
 import { ArrowLeft, Plus, Trash2, Save } from "lucide-react";
 import { toast } from "sonner";
+import { InvoiceCatalogPicker, type CatalogCustomer, type CatalogProduct } from "@/components/invoice-catalog-picker";
 import { authService } from "@/lib/auth";
+import { generateId } from "@/lib/id";
 import { formatMoney } from "@/lib/money";
 import { useBusinessCurrency } from "@/components/use-business-currency";
-import { useAuth } from "@/components/auth-provider";
-
-interface CustomerData {
-  id: string;
-  name: string;
-}
-
-interface ProductData {
-  id: string;
-  name: string;
-  price: number;
-}
 
 interface LineItem {
   tempId: string;
@@ -53,62 +43,27 @@ interface LineItem {
 
 export default function NewInvoicePage() {
   const t = useTranslations("invoiceNew");
-  const { isAuthenticated, isLoading: authLoading } = useAuth();
   const router = useRouter();
   const currency = useBusinessCurrency();
   const formatCurrency = (amount: number) => currency ? formatMoney(amount, currency.code, currency.minorUnit) : "—";
-  const [customers, setCustomers] = useState<CustomerData[]>([]);
-  const [products, setProducts] = useState<ProductData[]>([]);
   const [loading, setLoading] = useState(false);
 
-  const [customerId, setCustomerId] = useState("");
-  const [issueDate, setIssueDate] = useState(
+  const [customer, setCustomer] = useState<CatalogCustomer | null>(null);
+  const [issueDate, setIssueDate] = useState(() =>
     new Date().toISOString().split("T")[0]
   );
-  const [dueDate, setDueDate] = useState(
+  const [dueDate, setDueDate] = useState(() =>
     new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString().split("T")[0]
   );
   const [notes, setNotes] = useState("");
   const [taxRate, setTaxRate] = useState(0);
   const [items, setItems] = useState<LineItem[]>([]);
 
-  useEffect(() => {
-    if (!authLoading && isAuthenticated) loadData();
-  }, [authLoading, isAuthenticated]);
-
-  async function loadData() {
-    try {
-      const [custRes, prodRes] = await Promise.all([
-        authService.fetchWithAuth("/customers"),
-        authService.fetchWithAuth("/products"),
-      ]);
-      if (custRes.ok) {
-        const custData = await custRes.json();
-        setCustomers(custData.data || []);
-      }
-      if (prodRes.ok) {
-        const prodData = await prodRes.json();
-        const rawProducts: ProductData[] = prodData.data || [];
-        // Deduplicate by name (DB may have duplicates with different IDs)
-        const seenNames = new Set<string>();
-        const uniqueProducts = rawProducts.filter((p) => {
-          if (seenNames.has(p.name)) return false;
-          seenNames.add(p.name);
-          return true;
-        });
-        setProducts(uniqueProducts);
-      }
-    } catch (error) {
-      console.error("Failed to load data:", error);
-      toast.error(t("failedLoadData"));
-    }
-  }
-
   function addItem() {
     setItems([
       ...items,
       {
-        tempId: crypto.randomUUID(),
+        tempId: generateId(),
         productId: "",
         description: "",
         qty: 1,
@@ -118,31 +73,14 @@ export default function NewInvoicePage() {
     ]);
   }
 
-  function updateItem(tempId: string, field: keyof LineItem, value: unknown) {
-    setItems(
-      items.map((item) => {
-        if (item.tempId !== tempId) return item;
+  function selectProduct(tempId: string, product: CatalogProduct) {
+    setItems(current => current.map(item => item.tempId === tempId ? {
+      ...item, productId: product.id, description: product.name, unitPrice: product.price, total: item.qty * product.price,
+    } : item));
+  }
 
-        const updated = { ...item, [field]: value };
-
-        // If product changed, update description and price
-        if (field === "productId") {
-          const product = products.find((p) => p.id === value);
-          if (product) {
-            updated.description = product.name;
-            updated.unitPrice = product.price;
-            updated.total = product.price * updated.qty;
-          }
-        }
-
-        // Recalculate total if qty or price changed
-        if (field === "qty" || field === "unitPrice") {
-          updated.total = updated.unitPrice * updated.qty;
-        }
-
-        return updated;
-      })
-    );
+  function updateQuantity(tempId: string, qty: number) {
+    setItems(current => current.map(item => item.tempId === tempId ? { ...item, qty, total: item.unitPrice * qty } : item));
   }
 
   function removeItem(tempId: string) {
@@ -164,7 +102,7 @@ export default function NewInvoicePage() {
   async function handleSubmit() {
     // Validation
     if (!currency) return;
-    if (!customerId) {
+    if (!customer) {
       toast.error(t("selectCustomer"));
       return;
     }
@@ -182,7 +120,7 @@ export default function NewInvoicePage() {
 
       // Build server API payload
       const payload = {
-        customerId,
+        customerId: customer.id,
         currencyCode: currency.code,
         issueDate,
         dueDate,
@@ -246,18 +184,8 @@ export default function NewInvoicePage() {
             <CardContent className="space-y-4">
               <div className="space-y-2">
                 <Label htmlFor="customer">{t("customerLabel")}</Label>
-                <Select value={customerId} onValueChange={setCustomerId}>
-                  <SelectTrigger>
-                    <SelectValue placeholder={t("customerPlaceholder")} />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {customers.map((customer) => (
-                      <SelectItem key={customer.id} value={customer.id}>
-                        {customer.name}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
+                <InvoiceCatalogPicker id="customer" kind="customer" selectedId={customer?.id}
+                  label={customer?.name} onChoose={setCustomer} />
               </div>
 
               <div className="grid grid-cols-2 gap-4">
@@ -311,35 +239,10 @@ export default function NewInvoicePage() {
                     {items.map((item) => (
                       <TableRow key={item.tempId}>
                         <TableCell>
-                          <Select
-                            value={item.productId}
-                            onValueChange={(val) =>
-                              updateItem(item.tempId, "productId", val)
-                            }
-                          >
-                            <SelectTrigger>
-                              <SelectValue placeholder={t("productPlaceholder")} />
-                            </SelectTrigger>
-                            <SelectContent>
-                              {products
-                                .filter((product) => {
-                                  const usedIds = items
-                                    .filter((it) => it.tempId !== item.tempId)
-                                    .map((it) => it.productId)
-                                    .filter(Boolean);
-                                  return !usedIds.includes(product.id);
-                                })
-                                .map((product) => (
-                                <SelectItem
-                                  key={product.id}
-                                  value={product.id}
-                                >
-                                  {product.name} —{" "}
-                                  {formatCurrency(product.price)}
-                                </SelectItem>
-                              ))}
-                            </SelectContent>
-                          </Select>
+                          <InvoiceCatalogPicker kind="product" currency={currency}
+                            disabled={!currency} selectedId={item.productId} label={item.description}
+                            usedIds={items.filter(other => other.tempId !== item.tempId).map(other => other.productId)}
+                            onChoose={product => selectProduct(item.tempId, product)} />
                         </TableCell>
                         <TableCell>
                           <Input
@@ -347,11 +250,7 @@ export default function NewInvoicePage() {
                             min={1}
                             value={item.qty}
                             onChange={(e) =>
-                              updateItem(
-                                item.tempId,
-                                "qty",
-                                parseInt(e.target.value) || 1
-                              )
+                              updateQuantity(item.tempId, parseInt(e.target.value) || 1)
                             }
                             className="w-20 text-center"
                           />

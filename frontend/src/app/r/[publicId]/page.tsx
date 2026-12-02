@@ -3,8 +3,9 @@
 import { use, useEffect, useState } from "react";
 import Link from "next/link";
 import { useLocale, useTranslations } from "next-intl";
-import { Printer } from "lucide-react";
+import { ArrowUpRight, Printer, RefreshCw } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { CustomerDocument } from "@/components/customer-document";
 import { API_BASE_URL } from "@/lib/auth";
 import { formatMoney } from "@/lib/money";
 import { receiptDate, type PublicReceipt } from "@/lib/receipts";
@@ -58,39 +59,37 @@ function CustomerReceipt({ publicId }: { publicId: string }) {
 
   const money = (value: number) => formatMoney(value, receipt.currencyCode, receipt.currencyMinorUnit);
   const invoiceUrl = "/i/" + encodeURIComponent(receipt.invoicePublicId);
-  return <main className="min-h-screen bg-muted/40 px-3 py-6 sm:py-12 print:min-h-0 print:bg-white print:p-0">
-    <article className="mx-auto max-w-xl space-y-6 rounded-lg border bg-card p-5 text-card-foreground sm:p-9 print:max-w-none print:border-0 print:bg-white print:text-black">
-      <header className="space-y-1 border-b pb-5">
-        <p className="mb-3 break-words font-semibold">{receipt.businessName}</p>
-        <h1 className="text-2xl font-bold tracking-tight">{t("title")}</h1>
-        <p className="break-all text-sm text-muted-foreground">{t("number")} {receipt.receiptNumber}</p>
+  return <CustomerDocument>
+      <header className="space-y-2 border-b pb-5">
+        <p className="bx-enter-late break-words text-sm font-semibold text-muted-foreground">{receipt.businessName}</p>
+        <h1 className="text-2xl font-semibold tracking-tight sm:text-3xl">{t("title")}</h1>
+        <p className="[overflow-wrap:anywhere] text-sm text-muted-foreground">{t("number")} <span className="font-medium text-foreground">{receipt.receiptNumber}</span></p>
       </header>
 
       <dl>
         <div>
-          <dt className="text-sm">{t("received")}</dt>
+          <dt className="text-sm font-medium">{t("received")}</dt>
           <dd className="mt-1 break-words text-3xl font-semibold tabular-nums tracking-tight text-primary print:text-black">{money(receipt.amount)}</dd>
         </div>
       </dl>
-      <dl className="grid gap-4 text-sm sm:grid-cols-2">
-          <div><dt className="text-muted-foreground">{t("payer")}</dt><dd className="break-words">{receipt.customerName}</dd></div>
-          <div><dt className="text-muted-foreground">{t("date")}</dt><dd>{receiptDate(receipt.date, locale)}</dd></div>
-          <div><dt className="text-muted-foreground">{t("method")}</dt><dd>{t("methods." + receipt.method)}</dd></div>
-          <div><dt className="text-muted-foreground">{t("invoice")}</dt><dd className="break-all">{receipt.invoiceNumber}</dd></div>
+      <dl className="grid gap-x-6 gap-y-4 rounded-lg border bg-muted/30 p-4 text-sm min-[380px]:grid-cols-2 sm:p-5 print:bg-white">
+          <div><dt className="text-muted-foreground">{t("payer")}</dt><dd className="mt-0.5 break-words font-medium">{receipt.customerName}</dd></div>
+          <div><dt className="text-muted-foreground">{t("date")}</dt><dd className="mt-0.5 font-medium">{receiptDate(receipt.date, locale)}</dd></div>
+          <div><dt className="text-muted-foreground">{t("method")}</dt><dd className="mt-0.5 font-medium">{t("methods." + receipt.method)}</dd></div>
+          <div><dt className="text-muted-foreground">{t("invoice")}</dt><dd className="mt-0.5 [overflow-wrap:anywhere] font-medium">{receipt.invoiceNumber}</dd></div>
       </dl>
 
-      <dl className="space-y-3 border-y py-4 text-sm">
+      <dl className="space-y-3 text-sm">
         <div className="flex flex-wrap justify-between gap-x-3"><dt>{t("total")}</dt><dd className="tabular-nums">{money(receipt.invoiceTotal)}</dd></div>
         {receipt.remainingAfter !== null &&
           <div className="flex flex-wrap justify-between gap-x-3 font-medium"><dt>{t("remainingAfter")}</dt><dd className="tabular-nums">{money(receipt.remainingAfter)}</dd></div>}
-        <div className="flex flex-wrap justify-between gap-x-3"><dt>{t("currentRemaining")}</dt><dd className="tabular-nums">{money(receipt.currentRemaining)}</dd></div>
+        <div className="flex flex-wrap justify-between gap-x-3 border-t pt-3 font-semibold"><dt>{t("currentRemaining")}</dt><dd className="tabular-nums">{money(receipt.currentRemaining)}</dd></div>
       </dl>
       {receipt.remainingAfter === null && <p className="text-sm text-muted-foreground">{t("historical")}</p>}
-      <div className="flex flex-wrap gap-2 print:hidden">
-        <Button type="button" onClick={() => window.print()}><Printer aria-hidden="true" />{t("print")}</Button>
-        <Button asChild variant="outline"><Link href={invoiceUrl}>{t("viewInvoice")}</Link></Button>
-        <Button type="button" variant="ghost" onClick={refresh}>{t("refresh")}</Button>
+      <div className="flex flex-wrap gap-2 border-t pt-5 print:hidden">
+        <Button type="button" className="min-h-11" onClick={() => window.print()}><Printer aria-hidden="true" />{t("print")}</Button>
+        <Button asChild variant="outline" className="min-h-11"><Link href={invoiceUrl}>{t("viewInvoice")}<ArrowUpRight aria-hidden="true" /></Link></Button>
+        <Button type="button" variant="ghost" className="min-h-11" onClick={refresh}><RefreshCw aria-hidden="true" />{t("refresh")}</Button>
       </div>
-    </article>
-  </main>;
+  </CustomerDocument>;
 }

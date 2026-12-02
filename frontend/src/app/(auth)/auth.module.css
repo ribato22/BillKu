@@ -1,0 +1,44 @@
+.form h1 {
+  color: var(--foreground);
+  font-size: clamp(2rem, 3vw, 2.65rem);
+  font-weight: 600;
+  line-height: 1.08;
+  letter-spacing: -0.04em;
+  text-wrap: balance;
+}
+
+.form > div:first-child:has(h1) {
+  text-align: start;
+}
+
+.form h1 + p {
+  margin-top: 0.75rem;
+  line-height: 1.6;
+}
+
+.form [data-slot="card"] {
+  gap: 0;
+  border: 0;
+  border-radius: 0;
+  padding: 0;
+  background: transparent;
+  box-shadow: none;
+}
+
+.form [data-slot="card-content"],
+.form [data-slot="card-footer"] {
+  padding: 0;
+}
+
+.form [data-slot="card-footer"] {
+  padding-top: 1.25rem;
+}
+
+.form input {
+  min-height: 2.875rem;
+  background-color: var(--card);
+}
+
+.form button[type="submit"] {
+  min-height: 2.875rem;
+}

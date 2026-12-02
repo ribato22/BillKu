@@ -129,6 +129,10 @@
     "failed": "Kuitansi belum dapat dimuat"
   },
   "customerInvoice": {
+    "accountNumber": "Nomor rekening",
+    "copyAccountNumber": "Salin nomor rekening",
+    "accountCopied": "Nomor rekening tersalin.",
+    "copyAccountManually": "Nomor rekening sudah dipilih. Gunakan perintah Salin pada perangkat Anda.",
     "amounts": "Ringkasan tagihan",
     "open": "Buka faktur pelanggan",
     "copy": "Salin tautan faktur",
@@ -238,59 +242,69 @@
     "payment": "Pembayaran",
     "invoice": "Invoice",
     "stockIn": "Stok Masuk",
-    "stockOut": "Stok Keluar"
+    "stockOut": "Stok Keluar",
+    "changeLanguage": "Pilih bahasa, saat ini {language}"
   },
   "landing": {
     "hero": {
-      "title": "Kelola Bisnis Lebih Mudah",
-      "titleHighlight": "dengan BillKu",
-      "subtitle": "Pendaftaran uji coba publik BillKu dibuka. Buat faktur, catat cicilan, dan bagikan kuitansi kepada pelanggan.",
+      "title": "Kelola tagihan",
+      "titleHighlight": "sampai lunas.",
+      "subtitle": "Buat faktur, catat cicilan, dan kirim kuitansi kepada pelanggan dari satu tempat.",
+      "selfHost": "Pasang di server sendiri",
+      "selfHostDetails": "Simpan data usaha di komputer atau server yang Anda kelola dengan Docker Compose.",
+      "demo": "Coba versi demo",
+      "demoDetails": "Demo publik menyimpan data di server BillKu. Gunakan data contoh.",
       "cta": "Daftar",
       "login": "Masuk"
     },
     "features": {
-      "title": "Semua yang Anda Butuhkan",
+      "title": "Perangkat untuk usaha Anda",
       "subtitle": "Fitur lengkap untuk mengelola bisnis Anda",
       "invoice": {
-        "title": "Invoice & Penagihan",
-        "desc": "Buat dan kirim invoice profesional dalam hitungan detik"
+        "title": "Faktur dan penagihan",
+        "desc": "Rincikan barang, jasa, dan tanggal jatuh tempo dalam satu faktur."
       },
       "receivables": {
-        "title": "Piutang & Aging",
-        "desc": "Pantau piutang dan aging report secara real-time"
+        "title": "Piutang pelanggan",
+        "desc": "Lihat sisa tagihan setiap pelanggan setelah cicilan dan nota kredit."
       },
       "reports": {
-        "title": "Laporan Keuangan",
-        "desc": "Laba rugi, neraca, dan analisis bisnis otomatis"
+        "title": "Laporan keuangan",
+        "desc": "Tinjau pembayaran, laba rugi, dan neraca usaha."
       },
       "whatsapp": {
-        "title": "Integrasi WhatsApp",
-        "desc": "Hubungkan perangkat WhatsApp usaha Anda untuk mengirim pengingat tagihan"
+        "title": "Pengingat WhatsApp",
+        "desc": "Hubungkan perangkat usaha untuk mengirim pengingat jatuh tempo."
       },
       "offline": {
-        "title": "Offline First",
-        "desc": "Tetap bekerja meskipun tidak ada koneksi internet"
+        "title": "Pencatatan offline",
+        "desc": "Catat produk saat offline dan sinkronkan kembali saat terhubung."
       },
       "team": {
-        "title": "Multi-User & Tim",
-        "desc": "Kelola akses tim dengan role & permission"
+        "title": "Akses tim",
+        "desc": "Undang staf dan kelola akses ke arsip usaha."
       }
-    },
-    "cta": {
-      "title": "Buat faktur pertama Anda",
-      "subtitle": "Daftarkan nama usaha dan email Anda, lalu tambahkan pelanggan dan rincian tagihannya.",
-      "button": "Daftar"
     },
     "footer": {
       "copyright": "© {year} BillKu. Perangkat lunak sumber terbuka.",
       "madeWith": "Dibuat dengan",
       "forIndonesia": "untuk UMKM Indonesia"
+    },
+    "example": {
+      "caption": "Contoh faktur interaktif",
+      "invoice": "Faktur",
+      "lineItem": "Jasa desain",
+      "received": "Pembayaran diterima",
+      "balance": "Sisa tagihan",
+      "switchLabel": "Simulasikan pembayaran",
+      "paid": "Lunas",
+      "partial": "Cicilan"
     }
   },
   "auth": {
     "login": {
       "title": "Masuk ke Akun",
-      "subtitle": "Masukkan email dan password untuk login",
+      "subtitle": "Gunakan email yang terdaftar untuk masuk ke usaha Anda.",
       "emailPlaceholder": "nama@perusahaan.com",
       "passwordLabel": "Password",
       "forgotPassword": "Lupa password?",
@@ -298,11 +312,12 @@
       "success": "Login berhasil!",
       "error": "Email atau password salah",
       "noAccount": "Belum punya akun?",
-      "register": "Daftar gratis"
+      "register": "Buat akun",
+      "requestError": "Belum bisa masuk. Coba lagi sebentar."
     },
     "register": {
       "title": "Buat Akun Baru",
-      "subtitle": "Buat akun usaha untuk mencoba penagihan di uji coba publik BillKu.",
+      "subtitle": "Daftarkan usaha Anda di server BillKu ini. Gunakan data contoh saat mencoba demo publik.",
       "businessName": "Nama Usaha",
       "businessPlaceholder": "Toko Maju Jaya",
       "passwordLabel": "Password",
@@ -315,14 +330,19 @@
       "passwordMismatch": "Password tidak sama",
       "passwordTooShort": "Password minimal 8 karakter",
       "hasAccount": "Sudah punya akun?",
-      "login": "Masuk di sini"
+      "login": "Masuk di sini",
+      "businessNameLength": "Gunakan 2 sampai 100 karakter untuk nama usaha."
     },
     "forgotPassword": {
-      "title": "Reset Password",
-      "subtitle": "Masukkan email untuk menerima link reset password",
-      "checkEmail": "Periksa email Anda",
+      "title": "Pulihkan kata sandi",
+      "subtitle": "Masukkan alamat email yang Anda gunakan untuk masuk.",
+      "checkEmail": "Permintaan diterima",
       "requestError": "Permintaan gagal dikirim. Silakan coba lagi.",
-      "emailSentMessage": "Jika email {email} terdaftar di BillKu, Anda akan menerima email berisi link untuk reset password.",
+      "emailSentMessage": "Jika {email} terdaftar, periksa kotak masuk dan folder spam untuk tautan pemulihan.",
+      "checking": "Memeriksa layanan pemulihan…",
+      "unavailable": "Pemulihan lewat email belum aktif di server ini. Hubungi pengelola BillKu untuk bantuan akses akun.",
+      "statusError": "Status pemulihan belum bisa diperiksa. Periksa koneksi Anda lalu coba lagi.",
+      "retry": "Coba lagi",
       "editEmail": "Ubah alamat email",
       "submit": "Kirim Link Reset",
       "backToLogin": "Kembali ke login"
@@ -350,7 +370,10 @@
       "feature1": "✓ Gratis & Open Source",
       "feature2": "✓ Invoice Profesional",
       "feature3": "✓ Bisa Offline",
-      "feature4": "✓ Integrasi WhatsApp"
+      "feature4": "✓ Integrasi WhatsApp",
+      "sampleInvoice": "Contoh faktur",
+      "showPassword": "Tampilkan kata sandi",
+      "hidePassword": "Sembunyikan kata sandi"
     }
   },
   "nav": {
@@ -380,20 +403,20 @@
   "dashboard": {
     "title": "Dashboard",
     "welcome": "Selamat datang kembali! Berikut ringkasan bisnis Anda.",
-    "totalInvoice": "Total Invoice",
+    "totalInvoice": "Jumlah faktur",
     "totalCustomers": "Total Pelanggan",
-    "revenueThisMonth": "Revenue Bulan Ini",
+    "revenueThisMonth": "Pembayaran bulan ini",
     "totalRevenue": "Total: {amount}",
-    "outstandingReceivables": "Piutang Outstanding",
-    "overdueCount": "{count} jatuh tempo",
+    "outstandingReceivables": "Piutang belum lunas",
+    "overdueCount": "{count} faktur melewati jatuh tempo",
     "noOverdue": "Tidak ada yang jatuh tempo",
-    "revenueTrend": "Tren Revenue (6 Bulan)",
-    "noRevenueData": "Belum ada data revenue",
-    "invoiceStatus": "Status Invoice",
+    "revenueTrend": "Pembayaran 6 bulan terakhir",
+    "noRevenueData": "Belum ada pembayaran",
+    "invoiceStatus": "Status faktur",
     "noInvoices": "Belum ada invoice",
-    "recentInvoices": "Invoice Terbaru",
-    "topDebtors": "Top Piutang Pelanggan",
-    "noOutstandingDebt": "Tidak ada piutang outstanding",
+    "recentInvoices": "Faktur terbaru",
+    "topDebtors": "Piutang per pelanggan",
+    "noOutstandingDebt": "Tidak ada piutang terbuka",
     "overdue": "Jatuh Tempo",
     "loadError": "Gagal memuat data dashboard",
     "statusDraft": "Draft",
@@ -405,7 +428,15 @@
       "billion": "Rp {value} M",
       "million": "Rp {value} jt",
       "thousand": "Rp {value} rb"
-    }
+    },
+    "overviewTitle": "Ringkasan usaha",
+    "startTitle": "Mulai penagihan usaha Anda",
+    "startHint": "Pilih pelanggan dan produk atau jasa, lalu simpan faktur sebagai draf.",
+    "firstInvoice": "Buat faktur pertama",
+    "newInvoice": "Buat faktur",
+    "emptyCurrency": "Belum ada faktur dalam {currency}",
+    "allInvoices": "Lihat semua faktur",
+    "payments": "Pembayaran"
   },
   "customers": {
     "title": "Pelanggan",
@@ -1429,6 +1460,15 @@
     "stockInSuccess": "+{amount} {unit} masuk ke {product}",
     "stockOutSuccess": "-{amount} {unit} keluar dari {product}",
     "allResources": "Semua Resource"
+  },
+  "invoiceCatalog": {
+    "chooseProduct": "Pilih produk atau jasa",
+    "addProduct": "Tambah produk atau jasa",
+    "productSearch": "Cari nama produk atau jasa",
+    "useNew": "Simpan dan gunakan",
+    "contactEmail": "Email (opsional)",
+    "contactPhone": "Telepon (opsional)",
+    "unit": "Satuan (opsional)"
   },
   "invoiceNew": {
     "title": "Buat Invoice",

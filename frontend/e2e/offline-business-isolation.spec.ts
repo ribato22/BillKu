@@ -89,6 +89,65 @@ test("an offline product is visible and synchronized only for the business that 
   await expect.poll(() => serverProducts(request, a), { timeout: 40_000 }).toEqual([productA]);
 });
 
+test("replaying an accepted offline product cannot overwrite, duplicate or resurrect it", async ({ request }) => {
+  const a = await createBusiness(request, "Toko A");
+  const b = await createBusiness(request, "Toko B");
+  const offlineId = randomUUID();
+  const payload = { offlineId, name: "Produk dari perangkat", price: 10000 };
+  const create = (account: typeof a) => request.post("/api/v1/products", { headers: account.headers, data: payload });
+  const responses = await Promise.all([create(a), create(a), create(b)]);
+  for (const response of responses) expect(response.ok()).toBe(true);
+  const [first, retry, other] = await Promise.all(responses.map(async response => (await response.json()).data));
+  expect(first.id).toBe(retry.id);
+  expect(other.id).not.toBe(first.id);
+  const path = "/api/v1/products/" + encodeURIComponent(first.id);
+  expect((await request.patch(path, { headers: a.headers, data: { price: 22000 } })).ok()).toBe(true);
+  expect((await (await create(a)).json()).data.price).toBe(22000);
+  expect(await serverProducts(request, a)).toEqual([payload.name]);
+  expect(await serverProducts(request, b)).toEqual([payload.name]);
+  expect((await request.delete(path, { headers: a.headers })).ok()).toBe(true);
+  expect((await create(a)).status()).toBe(410);
+  expect(await serverProducts(request, a)).toEqual([]);
+});
+
+test("a committed offline product stays a single catalog entry after a lost acknowledgement and reload", async ({ page, context, request }) => {
+  const account = await createBusiness(request, "Toko Melati");
+  const name = "Produk Melati";
+  await signIn(page, account);
+  await page.goto(productsPath);
+  await expect(page.getByText(noProducts)).toBeVisible();
+  await context.setOffline(true);
+  await addProduct(page, name);
+
+  // Deliver the first POST to the server but lose its response. Hold further retries offline
+  // while the catalog fetches the committed server copy and the local queue still contains the draft.
+  const api = "**/api/v1/products";
+  let accepted = false;
+  await page.route(api, async route => {
+    if (route.request().method() !== "POST") return route.continue();
+    if (!accepted) {
+      const response = await route.fetch();
+      expect(response.ok()).toBe(true);
+      accepted = true;
+    }
+    await route.abort("internetdisconnected");
+  });
+  await context.setOffline(false);
+  await expect.poll(() => accepted).toBe(true);
+  await page.reload();
+  const rows = page.getByRole("row").filter({ hasText: name });
+  await expect(rows).toHaveCount(1);
+  await expect(rows).toContainText("Pending");
+  await page.unroute(api);
+  await context.setOffline(true);
+  const replay = page.waitForResponse(response => response.request().method() === "POST" && response.url().endsWith("/products") && response.ok());
+  await context.setOffline(false);
+  await replay;
+  await page.reload();
+  await expect(rows).toHaveCount(1);
+  await expect.poll(() => serverProducts(request, account)).toEqual([name]);
+});
+
 test("upgrading a shared browser preserves unowned records without displaying or uploading them", async ({ page, request }) => {
   test.setTimeout(120_000);
   const business = await createBusiness(request, "Toko Cendana");

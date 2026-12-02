@@ -3,6 +3,7 @@ import {
   UnauthorizedException,
   ConflictException,
   ForbiddenException,
+  ServiceUnavailableException,
 } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
 import * as bcrypt from 'bcrypt';
@@ -175,7 +176,17 @@ export class AuthService {
     return this.startSession(user.id, invite.businessId, user.sessionVersion + (firstPasswordHash ? 1 : 0));
   }
 
+  passwordRecoveryAvailable(): boolean {
+    return this.emailService.isPasswordRecoveryConfigured();
+  }
+
   async forgotPassword(email: string) {
+    if (!this.passwordRecoveryAvailable()) {
+      throw new ServiceUnavailableException({
+        code: 'RECOVERY_UNAVAILABLE',
+        message: 'Email recovery is unavailable on this installation.',
+      });
+    }
     const account = await accountForLogin(this.prisma, email);
     const acknowledgement = { message: 'If the email is registered, a reset link has been requested' };
     if (!account) return acknowledgement;
