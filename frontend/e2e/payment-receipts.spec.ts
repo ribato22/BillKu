@@ -38,7 +38,14 @@ async function issueInvoice(page: Page, currencyCode = "IDR", unitPrice = 100000
   return { invoice, headers };
 }
 
-async function pay(page: Page, id: string, available: string, amount: string) {
+async function pay(page: Page, id: string, headers: Record<string, string>, available: string, amount: string) {
+  const path = "/api/v1/invoices/" + id + "/payments";
+  async function listPayments(): Promise<{ id: string; amount: number; receiptPublicId: string }[]> {
+    const response = await page.request.get(path, { headers });
+    expect(response.ok()).toBe(true);
+    return (await response.json()).data;
+  }
+  const existingIds = new Set((await listPayments()).map(payment => payment.id));
   await page.goto("/dashboard/payments/new?invoiceId=" + id);
   await expect(page.locator("#amount")).toHaveValue(available);
   await page.locator("#amount").fill(amount);
@@ -47,12 +54,17 @@ async function pay(page: Page, id: string, available: string, amount: string) {
   const saved = await response;
   expect(saved.ok()).toBe(true);
   await expect(page.getByRole("heading", { name: confirmed })).toBeVisible();
-  const { data: payment } = await saved.json();
+  // A production navigation may discard the POST response body. Check the committed ledger entry.
+  const newPayments = (await listPayments()).filter(payment => !existingIds.has(payment.id));
+  expect(newPayments).toHaveLength(1);
+  const [payment] = newPayments;
+  expect(payment.amount).toBe(Number(amount));
+  expect(payment.receiptPublicId).toMatch(/^[a-f0-9]{32}$/);
   await expect(page).toHaveURL(url => url.searchParams.get("invoiceId") === id && url.searchParams.get("paymentId") === payment.id);
-  const path = "/r/" + payment.receiptPublicId;
-  await expect(receiptLinks(page)).toHaveAttribute("href", path);
+  const receiptPath = "/r/" + payment.receiptPublicId;
+  await expect(receiptLinks(page)).toHaveAttribute("href", receiptPath);
   await expect(page.getByRole("button", { name: /simpan pembayaran|save payment/i })).toHaveCount(0);
-  return path;
+  return receiptPath;
 }
 
 test("a seller shares each new receipt from the mobile payment confirmation while its historical balance stays intact", async ({ page: seller, context, browser, baseURL }) => {
@@ -73,7 +85,7 @@ test("a seller shares each new receipt from the mobile payment confirmation whil
     } });
   });
   const { invoice, headers } = await issueInvoice(seller, "IDR", 250000);
-  const firstPath = await pay(seller, invoice.id, "250000", "85000");
+  const firstPath = await pay(seller, invoice.id, headers, "250000", "85000");
   await expect(detail(seller, amountReceived)).toHaveText(/85[.,]000/);
   await expect(detail(seller, balanceAfter)).toHaveText(/165[.,]000/);
   const confirmationUrl = seller.url();
@@ -106,7 +118,7 @@ test("a seller shares each new receipt from the mobile payment confirmation whil
     await expect(detail(firstReceipt, currentBalance)).toHaveText(/165[.,]000/);
     await expect(firstReceipt.getByRole("button", { name: /cetak kuitansi|print receipt/i })).toBeVisible();
 
-    const lastPath = await pay(seller, invoice.id, "165000", "165000");
+    const lastPath = await pay(seller, invoice.id, headers, "165000", "165000");
     expect(lastPath).not.toBe(firstPath);
     await expect(detail(seller, amountReceived)).toHaveText(/165[.,]000/);
     await expect(detail(seller, balanceAfter)).toHaveText(/^Rp\s?0$/);
