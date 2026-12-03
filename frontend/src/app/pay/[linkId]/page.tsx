@@ -2,11 +2,14 @@
 
 import { useCallback, useEffect, useState, use } from 'react';
 import Link from 'next/link';
+import Image from 'next/image';
 import { API_BASE_URL } from '@/lib/auth';
+import { Button } from '@/components/ui/button';
+import { checkoutInvoicePath } from '@/lib/checkout-origin';
 import { formatMoney } from '@/lib/money';
 import { receiptPath } from '@/lib/receipts';
-import { useTranslations } from 'next-intl';
-import { CreditCard, Clock, CheckCircle, XCircle, Loader2, Building2, FileText, AlertCircle, ExternalLink } from 'lucide-react';
+import { useLocale, useTranslations } from 'next-intl';
+import { Clock, CheckCircle, XCircle, Loader2, ArrowLeft, ExternalLink, ReceiptText } from 'lucide-react';
 
 interface PaymentLinkData {
   id: string;
@@ -64,6 +67,7 @@ function PublicPayment({ linkId }: { linkId: string }) {
   const t = useTranslations('payLink');
   const bill = useTranslations('customerInvoice');
   const receipt = useTranslations('paymentReceipt');
+  const locale = useLocale();
 
   const [data, setData] = useState<PaymentLinkData | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -71,11 +75,16 @@ function PublicPayment({ linkId }: { linkId: string }) {
   const [checking, setChecking] = useState(false);
   const [refreshCount, setRefreshCount] = useState(0);
   const [awaiting, setAwaiting] = useState(false);
+  const [invoiceOrigin, setInvoiceOrigin] = useState<string | null>(null);
 
   const loadPaymentLink = useCallback(async (signal?: AbortSignal): Promise<PaymentLinkData> => {
     const response = await fetch(`${API_BASE_URL}/pay/${encodeURIComponent(linkId)}`, { cache: 'no-store', credentials: 'omit', signal });
     if (!response.ok) throw new Error(t(response.status === 404 ? 'linkNotFound' : 'generalError'));
-    return response.json();
+    const link: PaymentLinkData = await response.json();
+    if (link.status === 'ACTIVE' && Date.parse(link.expiresAt) <= Date.now()) {
+      return { ...link, status: 'EXPIRED', paymentUrl: null };
+    }
+    return link;
   }, [linkId, t]);
 
   useEffect(() => {
@@ -87,6 +96,7 @@ function PublicPayment({ linkId }: { linkId: string }) {
       try {
         const result = await loadPaymentLink(controller.signal);
         if (controller.signal.aborted) return;
+        setInvoiceOrigin(checkoutInvoicePath(linkId));
         setData(result);
         setError(null);
         const waiting = returned && result.status === 'ACTIVE';
@@ -101,7 +111,26 @@ function PublicPayment({ linkId }: { linkId: string }) {
     }
     void refresh();
     return () => { controller.abort(); clearTimeout(timer); };
-  }, [loadPaymentLink, t, refreshCount]);
+  }, [linkId, loadPaymentLink, t, refreshCount]);
+
+  const activeExpiry = data?.status === 'ACTIVE' ? data.expiresAt : null;
+  useEffect(() => {
+    if (!activeExpiry) return;
+    const deadline = Date.parse(activeExpiry);
+    if (!Number.isFinite(deadline)) return;
+    let timer: ReturnType<typeof setTimeout>;
+    function scheduleExpiry() {
+      const delay = deadline - Date.now();
+      if (delay > 0) {
+        timer = setTimeout(scheduleExpiry, Math.min(delay, 2_147_483_647));
+      } else {
+        setData(current => current?.status === 'ACTIVE' && current.expiresAt === activeExpiry
+          ? { ...current, status: 'EXPIRED', paymentUrl: null } : current);
+      }
+    }
+    scheduleExpiry();
+    return () => clearTimeout(timer);
+  }, [activeExpiry]);
 
   async function startCheckout() {
     setChecking(true);
@@ -123,7 +152,7 @@ function PublicPayment({ linkId }: { linkId: string }) {
   }
 
   function formatDate(date: string): string {
-    return new Date(date).toLocaleDateString('id-ID', {
+    return new Date(date).toLocaleDateString(locale, {
       day: 'numeric',
       month: 'long',
       year: 'numeric',
@@ -176,249 +205,127 @@ function PublicPayment({ linkId }: { linkId: string }) {
     );
   }
 
-  const isExpired = data.status === 'EXPIRED' || (data.status === 'ACTIVE' && new Date(data.expiresAt) < new Date());
   const isPaid = data.status === 'PAID';
-  const isCancelled = data.status === 'CANCELLED';
-  const isActive = data.status === 'ACTIVE' && !isExpired && Boolean(data.paymentUrl);
+  const isExpired = data.status === 'EXPIRED';
+  const isActive = data.status === 'ACTIVE' && Boolean(data.paymentUrl);
+  const invoicePath = data.invoice.publicId ? '/i/' + encodeURIComponent(data.invoice.publicId) : invoiceOrigin;
+  const money = (amount: string) => formatCurrency(amount, data.invoice.currencyCode);
+  const showBalance = data.invoice.remaining !== undefined &&
+    !(data.invoice.status === 'paid' && Number(data.invoice.remaining) > 0);
 
   return (
-    <div className="min-h-screen bg-linear-to-br from-blue-50 via-white to-purple-50">
-      {/* Header */}
-      <div className="bg-white border-b">
-        <div className="max-w-4xl mx-auto px-4 py-4 flex items-center justify-between">
-          <div className="flex items-center gap-3">
-            <div className="h-10 w-10 bg-primary-600 rounded-lg flex items-center justify-center">
-              <CreditCard className="h-5 w-5 text-white" />
-            </div>
+    <main className="min-h-screen bg-muted/70 text-foreground">
+      <header className="border-b bg-card">
+        <div className="mx-auto flex max-w-5xl items-center justify-between gap-3 px-4 py-3 sm:px-6">
+          <div className="flex items-center gap-2.5">
+            <Image src="/icons/icon-192x192.png" alt="" width={32} height={32} />
             <div>
-              <h1 className="font-bold text-gray-900">BillKu</h1>
-              <p className="text-xs text-gray-500">{t('paymentPage')}</p>
+              <p className="font-semibold tracking-tight">BillKu</p>
+              <p className="text-xs text-muted-foreground">{t('paymentPage')}</p>
             </div>
           </div>
-          {data.isSandbox && (
-            <span className="px-3 py-1 bg-yellow-100 text-yellow-800 text-xs font-medium rounded-full">
-              {t('sandboxMode')}
-            </span>
-          )}
+          {data.isSandbox && <span className="rounded-md border px-2 py-1 text-xs font-medium">{t('sandboxMode')}</span>}
         </div>
+      </header>
+
+      <div className="mx-auto grid max-w-5xl items-start gap-4 px-3 py-4 sm:px-6 sm:py-8 md:grid-cols-[minmax(0,3fr)_minmax(17rem,2fr)] md:gap-6">
+        <section aria-labelledby="payment-summary" className="min-w-0 rounded-xl border bg-card p-5 shadow-sm sm:p-6 md:col-start-2 md:row-start-1">
+          <h1 id="payment-summary" className="text-xl font-semibold tracking-tight">{t('paymentSummary')}</h1>
+          <p className="mt-1 truncate text-sm text-muted-foreground" title={data.business.name}>{data.business.name} · {data.invoice.invoiceNumber}</p>
+
+          {isPaid && <div role="status" className="mt-4 flex items-start gap-2 text-primary">
+            <CheckCircle aria-hidden="true" className="mt-0.5 size-5 shrink-0" />
+            <div><p className="font-semibold">{t('paymentSuccess')}</p>
+              {data.paidAt && <p className="text-sm text-muted-foreground">{t('paidOn', { date: formatDate(data.paidAt) })}</p>}
+            </div>
+          </div>}
+          {isExpired && <div role="status" className="mt-4 flex items-start gap-2">
+            <Clock aria-hidden="true" className="mt-0.5 size-5 shrink-0" />
+            <div><p className="font-semibold">{t('linkExpired')}</p><p className="text-sm text-muted-foreground">{t('requestNewLink')}</p></div>
+          </div>}
+          {!isPaid && !isExpired && !isActive && <div role="status" className="mt-4 flex items-start gap-2">
+            <XCircle aria-hidden="true" className="mt-0.5 size-5 shrink-0" />
+            <div><p className="font-semibold">{t('linkInactive')}</p>
+              {data.status === 'CANCELLED' && <p className="text-sm text-muted-foreground">{t('linkCancelled')}</p>}
+            </div>
+          </div>}
+          {isActive && awaiting && <div role="status" className="mt-4 rounded-md bg-muted p-3 text-sm">
+            <p className="font-semibold">{bill('checking')}</p><p>{bill('checkHint')}</p>
+          </div>}
+
+          <dl className="mt-5 space-y-2">
+            <div className="mb-3">
+              <dt className="text-sm font-medium text-muted-foreground">{bill('linkAmount')}</dt>
+              <dd className="break-words text-3xl font-semibold tracking-tight text-primary tabular-nums">{money(data.amount)}</dd>
+            </div>
+            {Number(data.invoice.totalPaid) > 0 && <div className="flex flex-wrap justify-between gap-x-3 text-sm">
+              <dt className="text-muted-foreground">{bill('cash')}</dt><dd className="tabular-nums">{money(data.invoice.totalPaid)}</dd>
+            </div>}
+            {Number(data.invoice.totalCredited) > 0 && <div className="flex flex-wrap justify-between gap-x-3 text-sm">
+              <dt className="text-muted-foreground">{bill('credit')}</dt><dd className="tabular-nums">{money(data.invoice.totalCredited)}</dd>
+            </div>}
+            {showBalance && <div className="flex flex-wrap justify-between gap-x-3 text-sm font-medium">
+              <dt>{bill('due')}</dt><dd className="tabular-nums">{money(data.invoice.remaining)}</dd>
+            </div>}
+          </dl>
+
+          <div className="mt-4">
+            {isActive && <Button type="button" onClick={startCheckout} disabled={checking} className="min-h-11 w-full">
+              {t('payNow')}{checking ? <Loader2 aria-hidden="true" className="animate-spin" /> : <ExternalLink aria-hidden="true" />}
+            </Button>}
+            {isPaid && data.receiptPublicId ? <Button asChild className="min-h-11 w-full">
+              <Link href={receiptPath(data.receiptPublicId)} prefetch={false}><ReceiptText aria-hidden="true" />{receipt('open')}</Link>
+            </Button> : !isActive && invoicePath && <Button asChild variant="outline" className="min-h-11 w-full">
+              <Link href={invoicePath} prefetch={false}><ArrowLeft aria-hidden="true" />{isPaid ? receipt('viewInvoice') : t('backToInvoice')}</Link>
+            </Button>}
+            {error && <p role="alert" className="mt-2 text-sm text-destructive">{error}</p>}
+          </div>
+
+          <div className="mt-4 border-t pt-3 text-sm">
+            <div className="flex flex-wrap justify-between gap-x-3">
+              <span className="text-muted-foreground">{t('method')}</span><span>{data.provider}</span>
+            </div>
+            {isActive && <p className="mt-2 flex items-center gap-2 text-muted-foreground">
+              <Clock aria-hidden="true" className="size-4 shrink-0" />{getTimeRemaining(data.expiresAt)}
+            </p>}
+            <button type="button" className="mt-1 inline-flex min-h-11 items-center rounded-sm font-medium text-primary underline underline-offset-4 focus-visible:outline-2 focus-visible:outline-primary" onClick={() => setRefreshCount(n => n + 1)}>
+              {bill('refresh')}
+            </button>
+          </div>
+        </section>
+
+        <section aria-labelledby="checkout-invoice" className="min-w-0 rounded-xl border bg-card p-5 shadow-sm sm:p-6 md:col-start-1 md:row-start-1">
+          <h2 id="checkout-invoice" className="break-words text-xl font-semibold tracking-tight">{data.invoice.invoiceNumber}</h2>
+          <p className="mt-1 break-words font-medium">{data.business.name}</p>
+          {data.business.address && <p className="mt-1 break-words text-sm text-muted-foreground">{data.business.address}</p>}
+          <dl className="my-5 flex flex-wrap justify-between gap-x-5 gap-y-2 border-y py-3 text-sm">
+            <div className="min-w-0"><dt className="text-muted-foreground">{t('billTo')}</dt><dd className="break-words font-medium">{data.customer.name}</dd></div>
+            <div><dt className="text-muted-foreground">{t('dueDate')}</dt><dd className="font-medium">{formatDate(data.invoice.dueDate)}</dd></div>
+          </dl>
+          <table className="w-full text-left text-sm">
+            <thead className="border-b text-muted-foreground">
+              <tr><th scope="col" className="pb-2 font-medium">{t('itemCol')}</th>
+                <th scope="col" className="hidden pb-2 font-medium sm:table-cell">{t('qtyCol')}</th>
+                <th scope="col" className="hidden pb-2 text-right font-medium sm:table-cell">{t('priceCol')}</th>
+                <th scope="col" className="pb-2 text-right font-medium">{t('totalCol')}</th></tr>
+            </thead>
+            <tbody className="divide-y">
+              {data.invoice.items.map((item, index) => <tr key={index}>
+                <td className="py-2.5 pr-2 align-top [overflow-wrap:anywhere]">{item.description}
+                  <span className="mt-0.5 block text-xs text-muted-foreground tabular-nums sm:hidden">{item.qty} × {money(item.unitPrice)}</span>
+                </td>
+                <td className="hidden py-2.5 align-top tabular-nums sm:table-cell">{item.qty}</td>
+                <td className="hidden py-2.5 text-right align-top tabular-nums sm:table-cell">{money(item.unitPrice)}</td>
+                <td className="py-2.5 pl-2 text-right align-top font-medium whitespace-nowrap tabular-nums">{money(item.total)}</td>
+              </tr>)}
+            </tbody>
+          </table>
+          <dl className="mt-4 space-y-2 border-t pt-3 text-sm">
+            <div className="flex justify-between gap-2"><dt>{t('subtotal')}</dt><dd className="tabular-nums">{money(data.invoice.subtotal)}</dd></div>
+            <div className="flex justify-between gap-2 text-base font-semibold"><dt>{t('total')}</dt><dd className="tabular-nums">{money(data.invoice.total)}</dd></div>
+          </dl>
+        </section>
       </div>
-
-      <div className="max-w-4xl mx-auto px-4 py-8">
-        {/* Status Banner */}
-        {isActive && awaiting && <div role="status" className="mb-6 rounded-xl border bg-white p-4">
-          <p className="font-semibold">{bill('checking')}</p><p>{bill('checkHint')}</p>
-        </div>}
-        {isPaid && (
-          <div className="mb-6 bg-green-50 border border-green-200 rounded-xl p-4 flex items-center gap-3">
-            <CheckCircle className="h-6 w-6 text-green-600" />
-            <div>
-              <p className="font-semibold text-green-800">{t('paymentSuccess')}</p>
-              <p className="text-sm text-green-600">
-                {t('paidOn', { date: data.paidAt ? formatDate(data.paidAt) : 'N/A' })}
-              </p>
-              {data.receiptPublicId ? (
-                <Link href={receiptPath(data.receiptPublicId)} prefetch={false} className="mt-2 inline-block font-medium text-green-800 underline underline-offset-4">
-                  {receipt('open')}
-                </Link>
-              ) : data.invoice.publicId && (
-                <Link href={'/i/' + encodeURIComponent(data.invoice.publicId)} prefetch={false} className="mt-2 inline-block font-medium text-green-800 underline underline-offset-4">
-                  {receipt('viewInvoice')}
-                </Link>
-              )}
-            </div>
-          </div>
-        )}
-
-        {isExpired && !isPaid && (
-          <div className="mb-6 bg-red-50 border border-red-200 rounded-xl p-4 flex items-center gap-3">
-            <XCircle className="h-6 w-6 text-red-600" />
-            <div>
-              <p className="font-semibold text-red-800">{t('linkExpired')}</p>
-              <p className="text-sm text-red-600">
-                {t('requestNewLink')}
-              </p>
-            </div>
-          </div>
-        )}
-
-        {isCancelled && (
-          <div className="mb-6 bg-gray-50 border border-gray-200 rounded-xl p-4 flex items-center gap-3">
-            <AlertCircle className="h-6 w-6 text-gray-600" />
-            <div>
-              <p className="font-semibold text-gray-800">{t('paymentCancelled')}</p>
-              <p className="text-sm text-gray-600">
-                {t('linkCancelled')}
-              </p>
-            </div>
-          </div>
-        )}
-
-        <div className="grid md:grid-cols-3 gap-6">
-          {/* Invoice Details */}
-          <div className="md:col-span-2 space-y-6">
-            {/* Invoice Card */}
-            <div className="bg-white rounded-2xl shadow-lg overflow-hidden">
-              <div className="bg-linear-to-r from-primary-600 to-primary-700 px-6 py-4 text-white">
-                <div className="flex items-center gap-3">
-                  <FileText className="h-6 w-6" />
-                  <h2 className="text-lg font-semibold">Invoice {data.invoice.invoiceNumber}</h2>
-                </div>
-              </div>
-              
-              <div className="p-6 space-y-4">
-                {/* Business Info */}
-                <div className="flex items-start gap-3 pb-4 border-b">
-                  <Building2 className="h-5 w-5 text-gray-400 mt-0.5" />
-                  <div>
-                    <p className="font-semibold text-gray-900">{data.business.name}</p>
-                    {data.business.address && (
-                      <p className="text-sm text-gray-600">{data.business.address}</p>
-                    )}
-                  </div>
-                </div>
-
-                {/* Invoice Meta */}
-                <div className="grid grid-cols-2 gap-4 text-sm">
-                  <div>
-                    <p className="text-gray-500">{t('billTo')}</p>
-                    <p className="font-medium text-gray-900">{data.customer.name}</p>
-                  </div>
-                  <div className="text-right">
-                    <p className="text-gray-500">{t('dueDate')}</p>
-                    <p className="font-medium text-gray-900">{formatDate(data.invoice.dueDate)}</p>
-                  </div>
-                </div>
-
-                {/* Items Table */}
-                <div className="border rounded-lg overflow-hidden">
-                  <table className="w-full text-sm">
-                    <thead className="bg-gray-50">
-                      <tr>
-                        <th className="px-4 py-2 text-left text-gray-600">{t('itemCol')}</th>
-                        <th className="px-4 py-2 text-center text-gray-600">{t('qtyCol')}</th>
-                        <th className="px-4 py-2 text-right text-gray-600">{t('priceCol')}</th>
-                        <th className="px-4 py-2 text-right text-gray-600">{t('totalCol')}</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y">
-                      {data.invoice.items.map((item, index) => (
-                        <tr key={index}>
-                          <td className="px-4 py-3 text-gray-900">{item.description}</td>
-                          <td className="px-4 py-3 text-center text-gray-600">{item.qty}</td>
-                          <td className="px-4 py-3 text-right text-gray-600">
-                            {formatCurrency(item.unitPrice, data.invoice.currencyCode)}
-                          </td>
-                          <td className="px-4 py-3 text-right font-medium text-gray-900">
-                            {formatCurrency(item.total, data.invoice.currencyCode)}
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-
-                {/* Totals */}
-                <div className="bg-gray-50 rounded-lg p-4">
-                  <div className="flex justify-between items-center">
-                    <span className="text-gray-600">{t('subtotal')}</span>
-                    <span className="text-gray-900">{formatCurrency(data.invoice.subtotal, data.invoice.currencyCode)}</span>
-                  </div>
-                  <div className="flex justify-between items-center mt-2 pt-2 border-t border-gray-200">
-                    <span className="text-lg font-bold text-gray-900">{t('total')}</span>
-                    <span className="text-lg font-bold text-primary-600">
-                      {formatCurrency(data.invoice.total, data.invoice.currencyCode)}
-                    </span>
-                  </div>
-                </div>
-              </div>
-            </div>
-          </div>
-
-          {/* Payment Action Card */}
-          <div className="space-y-4">
-            <div className="bg-white rounded-2xl shadow-lg p-6 sticky top-8">
-              <h3 className="font-semibold text-gray-900 mb-4">{t('paymentSummary')}</h3>
-              
-              <div className="space-y-3 mb-6">
-                <div className="flex justify-between text-sm">
-                  <span className="text-gray-600">{bill('linkAmount')}</span>
-                  <span className="font-semibold text-gray-900">
-                    {formatCurrency(data.amount, data.invoice.currencyCode)}
-                  </span>
-                </div>
-                {data.invoice.totalPaid !== undefined && <div className="flex justify-between text-sm">
-                  <span>{bill('cash')}</span><span>{formatCurrency(data.invoice.totalPaid, data.invoice.currencyCode)}</span>
-                </div>}
-                {Number(data.invoice.totalCredited) > 0 && <div className="flex justify-between text-sm">
-                  <span>{bill('credit')}</span><span>{formatCurrency(data.invoice.totalCredited, data.invoice.currencyCode)}</span>
-                </div>}
-                {data.invoice.remaining !== undefined && !(data.invoice.status === 'paid' && Number(data.invoice.remaining) > 0) &&
-                  <div className="flex justify-between text-sm font-semibold">
-                    <span>{bill('due')}</span><span>{formatCurrency(data.invoice.remaining, data.invoice.currencyCode)}</span>
-                  </div>}
-                <div className="flex justify-between text-sm">
-                  <span className="text-gray-600">{t('method')}</span>
-                  <span className="text-gray-900">{data.provider}</span>
-                </div>
-                {isActive && (
-                  <div className="flex items-center gap-2 text-sm text-orange-600">
-                    <Clock className="h-4 w-4" />
-                    <span>{getTimeRemaining(data.expiresAt)}</span>
-                  </div>
-                )}
-              </div>
-
-              {isActive && (
-                <button
-                  type="button"
-                  onClick={startCheckout}
-                  disabled={checking}
-                  className="w-full flex items-center justify-center gap-2 px-6 py-3 bg-linear-to-r from-primary-600 to-primary-700 text-white font-semibold rounded-xl hover:from-primary-700 hover:to-primary-800 transition-all shadow-lg hover:shadow-xl"
-                >
-                  {t('payNow')}
-                  {checking ? <Loader2 className="h-4 w-4 animate-spin" /> : <ExternalLink className="h-4 w-4" />}
-                </button>
-              )}
-
-              {isPaid && (
-                <div className="text-center py-3 bg-green-50 rounded-xl">
-                  <CheckCircle className="h-8 w-8 text-green-600 mx-auto mb-2" />
-                  <p className="font-semibold text-green-800">{t('alreadyPaid')}</p>
-                </div>
-              )}
-
-              {error && <p role="alert" className="mt-2 text-sm text-red-700">{error}</p>}
-              <button type="button" className="mt-3 text-sm underline" onClick={() => setRefreshCount(n => n + 1)}>
-                {bill('refresh')}
-              </button>
-
-              {!isActive && !isPaid && (
-                <div className="text-center py-3 bg-gray-50 rounded-xl">
-                  <XCircle className="h-8 w-8 text-gray-400 mx-auto mb-2" />
-                  <p className="text-gray-600">{t('linkInactive')}</p>
-                </div>
-              )}
-            </div>
-
-            {/* Security Note */}
-            <div className="bg-blue-50 border border-blue-100 rounded-xl p-4 text-sm">
-              <p className="text-blue-800">
-                <strong>{t('secureTrusted')}</strong>
-              </p>
-              <p className="text-blue-600 mt-1">
-                {t('secureDescription', { provider: data.provider })}
-              </p>
-            </div>
-          </div>
-        </div>
-      </div>
-
-      {/* Footer */}
-      <div className="border-t bg-white mt-12">
-        <div className="max-w-4xl mx-auto px-4 py-6 text-center text-sm text-gray-500">
-          <p>{t('poweredBy')} <strong>BillKu</strong> - {t('tagline')}</p>
-        </div>
-      </div>
-    </div>
+    </main>
   );
 }
