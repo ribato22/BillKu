@@ -5,6 +5,21 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.0] - 2026-12-03
+
+### Billing
+
+- Save an invoice draft, issue it and share its customer link from the same screen. On phones, customers see the checkout amount and payment action before the invoice items.
+- Each recorded payment, including an installment, has its own customer receipt. The receipt shows the amount received and the current invoice balance.
+- Review customer statements, find overdue invoices from the dashboard and match incoming bank transfers from a CSV to invoice payments.
+- Add a customer to the customer list using just their name, or clear a saved email address when editing the customer.
+
+### Self-hosting
+
+- Install with Docker Compose on Windows, Linux or macOS. Versioned API and web images are available as a pair.
+- Verify and restore SQLite backups, configure password recovery by email and invite staff to the business invoice archive.
+- Existing v1.1.1 SQLite installations require a backup and a one-time migration baseline. Keep the original volumes and a private copy of the configuration. [Upgrade guide](docs/instalasi-mandiri.md#upgrade-dari-v111-ke-v120)
+
 ## [1.1.1] - 2026-02-17
 
 ### Fixed

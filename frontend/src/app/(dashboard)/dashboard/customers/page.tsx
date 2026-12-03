@@ -115,11 +115,12 @@ export default function CustomersPage() {
     }
 
     try {
+      const body = JSON.stringify({ ...formData, email: formData.email.trim() || null });
       if (editingCustomer) {
         const res = await authService.fetchWithAuth(`/customers/${editingCustomer.id}`, {
           method: "PATCH",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(formData),
+          body,
         });
         if (!res.ok) throw new Error("Failed");
         toast.success(t("updateSuccess"));
@@ -127,7 +128,7 @@ export default function CustomersPage() {
         const res = await authService.fetchWithAuth("/customers", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(formData),
+          body,
         });
         if (!res.ok) throw new Error("Failed");
         toast.success(t("addSuccess"));

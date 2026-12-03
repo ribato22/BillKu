@@ -268,6 +268,8 @@ Use a generated `JWT_SECRET` unique to the installation and keep it stable acros
 
 The API includes a command for online SQLite snapshots, checksum verification and recovery into an empty volume. The operator guide covers Railway and Docker Compose. [Panduan cadangan dan pemulihan](docs/pemulihan-cadangan.md)
 
+To use the published v1.2.0 API and web images, combine `docker-compose.yaml` with `compose.release.yaml`. The override pins both services to the release and retains the installation's volumes, ports and environment. [Install or upgrade using the release images](docs/instalasi-mandiri.md#image-docker-v120)
+
 #### Upgrading a v1.1.1 SQLite volume
 
 v1.1.1 created the SQLite schema without recording Prisma migrations. Before upgrading an existing volume, stop BillKu and take a backup of the SQLite database. Keep the same Compose project and volume. From the updated checkout, with the existing `.env` in place:
