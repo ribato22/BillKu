@@ -14,6 +14,36 @@ async function register(page: Page) {
   return { Authorization: `Bearer ${(await response.json()).data.accessToken}` };
 }
 
+mobile("the customer directory accepts a name alone and can clear a saved email", async ({ page }) => {
+  const headers = await register(page);
+  const api = "/api/v1/customers";
+  await page.goto("/dashboard/customers");
+  await page.getByRole("button", { name: /tambah pelanggan|add customer/i }).first().click();
+  const dialog = page.getByRole("dialog");
+  await dialog.locator("#name").fill("Pelanggan tanpa email");
+  const created = page.waitForResponse(r => new URL(r.url()).pathname === api && r.request().method() === "POST");
+  await dialog.getByRole("button", { name: /^(tambah|add)$/i }).click();
+  expect((await created).status()).toBe(201);
+  const row = page.getByRole("row").filter({ hasText: "Pelanggan tanpa email" });
+  await expect(row).toBeVisible();
+  const list = await page.request.get(api, { headers });
+  const [customer] = (await list.json()).data;
+  expect(customer).toMatchObject({ name: "Pelanggan tanpa email", email: null });
+
+  const address = "billing@example.test";
+  await row.getByRole("button", { name: /^edit$/i }).click();
+  await dialog.locator("#email").fill(address);
+  await dialog.getByRole("button", { name: /^(simpan|save)$/i }).click();
+  await expect(row.getByText(address)).toBeVisible();
+
+  await row.getByRole("button", { name: /^edit$/i }).click();
+  await dialog.locator("#email").fill("");
+  await dialog.getByRole("button", { name: /^(simpan|save)$/i }).click();
+  await expect(dialog).toHaveCount(0);
+  const saved = await page.request.get(api + "/" + customer.id, { headers });
+  expect((await saved.json()).data.email).toBeNull();
+});
+
 mobile("a first invoice can create its customer and service without losing the draft", async ({ page }) => {
   const headers = await register(page);
   await page.goto("/dashboard/invoices");

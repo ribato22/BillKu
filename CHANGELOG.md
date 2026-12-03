@@ -12,6 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Save an invoice draft, issue it and share its customer link from the same screen. On phones, customers see the checkout amount and payment action before the invoice items.
 - Each recorded payment, including an installment, has its own customer receipt. The receipt shows the amount received and the current invoice balance.
 - Review customer statements, find overdue invoices from the dashboard and match incoming bank transfers from a CSV to invoice payments.
+- Add a customer to the customer list using just their name, or clear a saved email address when editing the customer.
 
 ### Self-hosting
 
