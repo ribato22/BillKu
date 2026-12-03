@@ -10,6 +10,7 @@ import { Input } from "@/components/ui/input";
 import { CustomerDocument } from "@/components/customer-document";
 import { API_BASE_URL } from "@/lib/auth";
 import { formatMoney } from "@/lib/money";
+import { rememberCheckoutInvoice } from "@/lib/checkout-origin";
 import { receiptDate, receiptPath, type ReceiptListItem } from "@/lib/receipts";
 
 interface CustomerInvoice {
@@ -136,7 +137,10 @@ function PublicInvoice({ publicId }: { publicId: string }) {
         {review && <p>{t("review")}</p>}
         <div className="flex flex-wrap gap-2 print:hidden">
           {invoice.paymentLinkId && <Button asChild className="min-h-11">
-            <Link href={"/pay/" + encodeURIComponent(invoice.paymentLinkId)}>{t("checkout")}<ArrowRight aria-hidden="true" /></Link>
+            <Link href={"/pay/" + encodeURIComponent(invoice.paymentLinkId)}
+              onNavigate={() => { if (invoice.paymentLinkId) rememberCheckoutInvoice(invoice.paymentLinkId, publicId); }}>
+              {t("checkout")}<ArrowRight aria-hidden="true" />
+            </Link>
           </Button>}
           <Button variant="outline" className="min-h-11" onClick={reload}><RefreshCw aria-hidden="true" />{t("refresh")}</Button>
         </div>
