@@ -51,7 +51,7 @@ Buka `/register` di alamat web instalasi. Kedua image menggunakan tag `v1.2.0`. 
 
 ## Upgrade dari v1.1.1 ke v1.2.0
 
-1. Di instalasi lama, catat jumlah faktur dan pembayaran serta saldo beberapa faktur, termasuk yang sudah dicicil. Hentikan penulisan dengan `docker compose stop`. Cadangkan seluruh isi volume data SQLite, volume sesi WhatsApp jika digunakan, dan `.env` ke lokasi privat. Periksa bahwa salinan database bisa dibuka dan hasilnya cocok dengan catatan tadi. Simpan cadangan ini untuk pemulihan.
+1. Di setiap peramban yang dipakai secara luring, sambungkan kembali dan cocokkan transaksi dengan data di server. Simpan salinan transaksi yang masih tertunda. Antrean lokal v1.1.1 tersimpan di peramban, di luar cadangan SQLite. Catat jumlah faktur dan pembayaran serta saldo beberapa faktur, termasuk yang sudah dicicil. Hentikan penulisan dengan `docker compose stop`. Cadangkan seluruh isi volume data SQLite, volume sesi WhatsApp jika digunakan, dan `.env` ke lokasi privat. Periksa bahwa salinan database bisa dibuka dan hasilnya cocok dengan catatan tadi. Simpan cadangan ini untuk pemulihan.
 2. Di folder proyek yang sama, jalankan `git fetch origin tag v1.2.0` dan `git switch --detach v1.2.0`. Pertahankan nama proyek Compose, volume, serta konfigurasi lokal. Jika instalasi sebelumnya memakai kunci sesi contoh, buat `JWT_SECRET` privat dan minta pengguna masuk kembali.
 3. Tarik kedua image, lalu catat riwayat migrasi SQLite v1.1.1 dengan perintah berikut. Perintah baseline memeriksa kecocokan skema sebelum menulis riwayat. Jika pemeriksaan gagal, tinjau perbedaannya sebelum menyalakan layanan.
 
