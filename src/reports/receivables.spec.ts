@@ -5,6 +5,8 @@ import { join, resolve } from 'node:path';
 import { PrismaService } from '../prisma/prisma.service';
 import { ReceivablesService } from '../receivables/receivables.service';
 import { ReportsService } from './reports.service';
+import { AuditService } from '../audit/audit.service';
+import { ProductsService } from '../products/products.service';
 
 describe('receivables across reports', () => {
   const day = 86_400_000;
@@ -40,6 +42,7 @@ describe('receivables across reports', () => {
   beforeEach(async () => {
     await db.creditNote.deleteMany();
     await db.invoice.deleteMany();
+    await db.product.deleteMany();
   });
 
   afterAll(async () => {
@@ -58,6 +61,55 @@ describe('receivables across reports', () => {
       payments: payment ? { create: { amount: payment, date: new Date(), currencyCode: 'IDR', method: 'transfer' } } : undefined,
     } });
   }
+
+  it('uses recorded acquisition costs for stocked units and identifies incomplete valuations', async () => {
+    const products = new ProductsService(db, new AuditService(db));
+    const { userId } = await db.business.findUniqueOrThrow({ where: { id: businessId } });
+    const stock = { price: 100_000, trackStock: true, currentStock: 3 };
+    const known = await products.create(businessId, userId, { ...stock, name: 'Known', unitCost: 70_000 });
+    const legacy = await products.create(businessId, userId, { ...stock, name: 'Legacy' });
+    await products.create(businessId, userId, { ...stock, name: 'Gift', unitCost: 0 });
+    await products.create(businessId, userId, { ...stock, name: 'Out of stock', currentStock: 0 });
+    await products.create(businessId, userId, { ...stock, name: 'Service', trackStock: false });
+    const another = await db.business.create({ data: {
+      name: 'Other inventory', user: { create: { email: 'other-inventory@example.test', passwordHash: 'fixture' } },
+    } });
+    await products.create(another.id, another.userId, { ...stock, name: 'Other', unitCost: 40_000 });
+
+    expect(known).toMatchObject({ price: 100_000, unitCost: 70_000, unitCostCurrencyCode: 'IDR' });
+    expect(legacy).toMatchObject({ unitCost: null, unitCostCurrencyCode: null });
+    expect(await reports.getBalanceSheet(businessId)).toMatchObject({
+      assets: { inventory: 210_000, total: 210_000 }, equity: 210_000,
+      inventoryValuation: { basis: 'unitCost', applicable: true, missingCostCount: 1 },
+    });
+    expect(await reports.getBalanceSheet(businessId, 'USD')).toMatchObject({
+      assets: { inventory: 0 }, inventoryValuation: { applicable: false, missingCostCount: 0 },
+    });
+    await products.update(businessId, known.id, { price: 200_000 });
+    expect(await products.findOne(businessId, known.id)).toMatchObject({ price: 200_000, unitCost: 70_000 });
+    await expect(products.update(businessId, known.id, { unitCost: 500, unitCostCurrencyCode: 'ZZZ' }))
+      .rejects.toThrow('Mata uang harga perolehan');
+    await products.update(businessId, legacy.id, { unitCost: 0 });
+    expect((await reports.getBalanceSheet(businessId)).inventoryValuation.missingCostCount).toBe(0);
+
+    try {
+      await db.business.update({ where: { id: businessId }, data: { defaultCurrencyCode: 'USD' } });
+      expect(await products.update(businessId, known.id, { unitCost: 75_000, unitCostCurrencyCode: 'IDR' }))
+        .toMatchObject({ unitCost: 75_000, unitCostCurrencyCode: 'IDR' });
+      expect(await reports.getBalanceSheet(businessId)).toMatchObject({
+        assets: { inventory: 0 }, inventoryValuation: { applicable: true, missingCostCount: 3 },
+      });
+      await products.update(businessId, known.id, { unitCost: 150, unitCostCurrencyCode: 'USD' });
+      expect(await reports.getBalanceSheet(businessId)).toMatchObject({
+        currencyMinorUnit: 2, assets: { inventory: 450 }, inventoryValuation: { missingCostCount: 2 },
+      });
+      expect(await products.update(businessId, known.id, { unitCost: null })).toMatchObject({
+        unitCost: null, unitCostCurrencyCode: null,
+      });
+    } finally {
+      await db.business.update({ where: { id: businessId }, data: { defaultCurrencyCode: 'IDR' } });
+    }
+  });
 
   it('reports the unpaid part of an installment invoice and the actual cash collected', async () => {
     const invoice = await createInvoice('PARTIAL', 'partial', 1_000_000, 9, 400_000);

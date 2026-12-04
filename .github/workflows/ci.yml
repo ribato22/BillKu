@@ -28,7 +28,7 @@ jobs:
         run: npx prisma generate
 
       - name: Test numbering and SQLite data upgrades
-        run: node --test tests/invoice-numbering.test.js tests/billing-stage2-migration.test.js tests/staff-migration.test.js tests/payment-receipts-migration.test.js tests/customer-statements-migration.test.js tests/bank-reconciliation-migration.test.js
+        run: node --test tests/invoice-numbering.test.js tests/billing-stage2-migration.test.js tests/staff-migration.test.js tests/payment-receipts-migration.test.js tests/customer-statements-migration.test.js tests/bank-reconciliation-migration.test.js tests/product-cost-migration.test.js
 
       - name: Run backend tests
         run: npm test -- --runInBand
@@ -38,6 +38,9 @@ jobs:
 
       - name: Restore an online SQLite backup into a fresh API installation
         run: node --test tests/sqlite-snapshot.test.js tests/railway-backup.test.js tests/encrypted-railway-backup.test.js
+
+      - name: Verify cloud backup delivery and Railway usage monitoring
+        run: node --test tests/cloud-backup.test.js tests/google-cloud-backup.test.js tests/railway-cloud-usage.test.js
 
       - name: Test SQLite startup and v1.1.1 upgrade
         run: sh tests/docker-migration.sh

@@ -4,19 +4,19 @@ import { expect, test, type Page } from "@playwright/test";
 const password = "BillKu-browser-test-only";
 
 for (const locale of ["id", "en"]) {
-  test(`the homepage distinguishes self-hosting, the public demo and local signup in ${locale}`, async ({ page, context, baseURL }) => {
+  test(`the homepage offers registration on this installation and the self-hosting guide in ${locale}`, async ({ page, context, baseURL }) => {
     await context.addCookies([{ name: "NEXT_LOCALE", value: locale, url: baseURL! }]);
     await page.setViewportSize({ width: 360, height: 800 });
     await page.goto("/");
     const main = page.getByRole("main");
     const install = main.getByRole("link", { name: /pasang di server sendiri|install on your own server/i });
-    const demo = main.getByRole("link", { name: /coba versi demo|try the demo/i });
+    const signup = main.getByRole("link", { name: /daftarkan usaha di sini|register your business here/i });
     await expect(install).toBeInViewport();
-    await expect(demo).toBeInViewport();
+    await expect(signup).toBeInViewport();
     await expect(install).toHaveAttribute("href", "https://github.com/ribato22/BillKu#quick-start");
     await expect(install).toHaveAccessibleDescription(/Docker Compose/);
-    await expect(demo).toHaveAttribute("href", "https://web-production-f92324ef.up.railway.app/register");
-    await expect(demo).toHaveAccessibleDescription(/data contoh|sample data/i);
+    await expect(signup).toHaveAttribute("href", "/register");
+    await expect(signup).toHaveAccessibleDescription(/server ini|this server/i);
     await expect(page.getByRole("navigation").getByRole("link", { name: /daftar|sign up/i })).toHaveAttribute("href", "/register");
     await page.emulateMedia({ reducedMotion: "reduce" });
     const example = main.getByRole("figure");
@@ -28,6 +28,9 @@ for (const locale of ["id", "en"]) {
     await expect(balance).toContainText(/Rp\s*0\b/);
     await example.getByRole("button", { name: /cicilan|installment/i }).click();
     await expect(balance).toContainText(/800[.,]000/);
+    await signup.click();
+    await expect(page).toHaveURL(baseURL + "/register");
+    await expect(page.getByText(/server tempat Anda mendaftar|server where you sign up/i)).toBeVisible();
   });
 }
 

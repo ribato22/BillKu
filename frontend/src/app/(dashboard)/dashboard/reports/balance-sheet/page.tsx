@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
+import Link from "next/link";
 import { useTranslations } from "next-intl";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -12,6 +13,8 @@ import { formatMoney } from "@/lib/money";
 import { authService } from "@/lib/auth";
 
 interface BalanceSheetData extends ReportCurrency {
+  defaultCurrencyCode: string;
+  inventoryValuation?: { basis: "unitCost"; applicable: boolean; missingCostCount: number };
   assets: { cash: number; receivables: number; inventory: number; total: number };
   liabilities: { expenses: number; taxCollected: number; taxFromReceivables: number; total: number };
   equity: number;
@@ -59,9 +62,16 @@ function Report({ currency, setCurrency }: { currency: string; setCurrency: (cod
     );
   }
 
+  const valuation = data?.inventoryValuation;
+  const partial = Boolean(valuation?.applicable && valuation.missingCostCount > 0);
+  const inventoryLabel = t(partial ? "knownInventory" : "inventory");
+  const equityLabel = t(partial ? "knownEquity" : "equity");
+  const inventoryAmount = valuation?.applicable && data ? formatCurrency(data.assets.inventory) : "—";
+  const equityAmount = valuation && data ? formatCurrency(data.equity) : "—";
+
   return (
     <div className="space-y-6">
-      <div className="flex items-center justify-between">
+      <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
           <h1 className="text-2xl font-bold tracking-tight">{t("title")}</h1>
           {data && <CurrencyPicker value={data.currencyCode} options={data.availableCurrencies} onChange={setCurrency} />}
@@ -72,6 +82,10 @@ function Report({ currency, setCurrency }: { currency: string; setCurrency: (cod
 
       {data && (
         <>
+          {partial && valuation && <div role="status" className="rounded-lg border border-amber-300 bg-amber-50 p-4 text-sm text-amber-950 dark:border-amber-800 dark:bg-amber-950 dark:text-amber-100">
+            <p>{t("missingCosts", { count: valuation.missingCostCount, currency: data.defaultCurrencyCode })}</p>
+            <Link href="/dashboard/products" className="mt-2 inline-block font-medium underline underline-offset-4">{t("reviewProductCosts")}</Link>
+          </div>}
           <div className="grid gap-4 sm:grid-cols-4">
             <Card>
               <CardHeader className="flex flex-row items-center justify-between pb-2">
@@ -92,19 +106,23 @@ function Report({ currency, setCurrency }: { currency: string; setCurrency: (cod
             </Card>
             <Card>
               <CardHeader className="flex flex-row items-center justify-between pb-2">
-                <CardTitle className="text-sm font-medium text-muted-foreground">{t("inventory")}</CardTitle>
+                <CardTitle className="text-sm font-medium text-muted-foreground">{inventoryLabel}</CardTitle>
                 <Package className="h-4 w-4 text-purple-500" />
               </CardHeader>
-              <CardContent><div className="text-xl font-bold text-purple-600">{formatCurrency(data.assets.inventory)}</div></CardContent>
+              <CardContent>
+                <div className="text-xl font-bold text-purple-600">{inventoryAmount}</div>
+                <p className="mt-1 text-xs text-muted-foreground">{!valuation ? t("basisUnavailable") : valuation.applicable
+                  ? t("costBasis") : t("inventoryCurrency", { currency: data.defaultCurrencyCode })}</p>
+              </CardContent>
             </Card>
             <Card className={data.equity >= 0 ? "border-green-200 bg-green-50/50" : "border-red-200 bg-red-50/50"}>
               <CardHeader className="flex flex-row items-center justify-between pb-2">
-                <CardTitle className="text-sm font-medium text-muted-foreground">{t("equity")}</CardTitle>
+                <CardTitle className="text-sm font-medium text-muted-foreground">{equityLabel}</CardTitle>
                 <DollarSign className={`h-4 w-4 ${data.equity >= 0 ? "text-green-500" : "text-red-500"}`} />
               </CardHeader>
               <CardContent>
                 <div className={`text-xl font-bold ${data.equity >= 0 ? "text-green-600" : "text-red-600"}`}>
-                  {formatCurrency(data.equity)}
+                  {equityAmount}
                 </div>
               </CardContent>
             </Card>
@@ -127,12 +145,12 @@ function Report({ currency, setCurrency }: { currency: string; setCurrency: (cod
                     <span className="font-medium text-blue-600">{formatCurrency(data.assets.receivables)}</span>
                   </div>
                   <div className="flex justify-between py-2 border-b">
-                    <span>{t("inventory")}</span>
-                    <span className="font-medium text-purple-600">{formatCurrency(data.assets.inventory)}</span>
+                    <span>{inventoryLabel}</span>
+                    <span className="font-medium text-purple-600">{inventoryAmount}</span>
                   </div>
                   <div className="flex justify-between py-2 font-semibold">
-                    <span>{t("totalAssets")}</span>
-                    <span className="text-green-700">{formatCurrency(data.assets.total)}</span>
+                    <span>{t(partial ? "knownAssets" : "totalAssets")}</span>
+                    <span className="text-green-700">{valuation ? formatCurrency(data.assets.total) : "—"}</span>
                   </div>
                 </div>
               </div>
@@ -170,8 +188,8 @@ function Report({ currency, setCurrency }: { currency: string; setCurrency: (cod
               <div className={`flex justify-between py-3 text-lg font-bold rounded-lg px-3 ${
                 data.equity >= 0 ? "bg-green-50 text-green-700" : "bg-red-50 text-red-700"
               }`}>
-                <span>{t("equity").toUpperCase()} ({t("assets")} - {t("liabilities")})</span>
-                <span>{formatCurrency(data.equity)}</span>
+                <span>{equityLabel} ({t("assets")} - {t("liabilities")})</span>
+                <span>{equityAmount}</span>
               </div>
             </CardContent>
           </Card>

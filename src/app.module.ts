@@ -34,8 +34,10 @@ import { PosModule } from './pos/pos.module';
 import { HrModule } from './hr/hr.module';
 import { MeteraiModule } from './meterai/meterai.module';
 import { MarketplaceModule } from './marketplace/marketplace.module';
+import { CloudBackupController } from './cloud-backup/cloud-backup.controller';
 
 @Module({
+  controllers: [CloudBackupController],
   imports: [
     ScheduleModule.forRoot(),
     PrismaModule,

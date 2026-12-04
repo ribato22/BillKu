@@ -52,10 +52,12 @@ export default function ProductsPage() {
   const [searchQuery, setSearchQuery] = useState("");
   const [isDialogOpen, setIsDialogOpen] = useState(false);
   const [editingProduct, setEditingProduct] = useState<Product | null>(null);
+  const [costEdited, setCostEdited] = useState(false);
   const [formData, setFormData] = useState({
     name: "",
     description: "",
     price: "",
+    unitCost: "",
     unit: "pcs",
     sku: "",
     isActive: true,
@@ -93,10 +95,12 @@ export default function ProductsPage() {
 
   function openCreateDialog() {
     setEditingProduct(null);
+    setCostEdited(false);
     setFormData({
       name: "",
       description: "",
       price: "",
+      unitCost: "",
       unit: "pcs",
       sku: "",
       isActive: true,
@@ -109,16 +113,19 @@ export default function ProductsPage() {
 
   function openEditDialog(product: Product) {
     setEditingProduct(product);
+    setCostEdited(false);
     setFormData({
       name: product.name,
       description: product.description || "",
       price: currency ? String(product.price / 10 ** currency.minorUnit) : "",
+      unitCost: currency && product.unitCost != null && product.unitCostCurrencyCode === currency.code
+        ? String(product.unitCost / 10 ** currency.minorUnit) : "",
       unit: product.unit,
       sku: product.sku || "",
       isActive: product.isActive,
-      trackStock: (product as unknown as Record<string, unknown>).trackStock as boolean || false,
-      currentStock: (product as unknown as Record<string, unknown>).currentStock as number || 0,
-      lowStockAlert: ((product as unknown as Record<string, unknown>).lowStockAlert as number)?.toString() || "",
+      trackStock: product.trackStock ?? false,
+      currentStock: product.currentStock ?? 0,
+      lowStockAlert: product.lowStockAlert?.toString() ?? "",
     });
     setIsDialogOpen(true);
   }
@@ -128,16 +135,24 @@ export default function ProductsPage() {
       toast.error(t("nameRequired"));
       return;
     }
-    const price = currency ? toMinorUnits(formData.price, currency.minorUnit) : NaN;
+    if (!currency) return;
+    const price = toMinorUnits(formData.price, currency.minorUnit);
     if (!Number.isSafeInteger(price)) {
       toast.error(t("priceRequired"));
+      return;
+    }
+    const { unitCost: costInput, ...fields } = formData;
+    const unitCost = costInput === "" ? null : toMinorUnits(costInput.replace(",", "."), currency.minorUnit);
+    if (unitCost !== null && !Number.isSafeInteger(unitCost)) {
+      toast.error(t("invalidUnitCost", { currency: currency.code }));
       return;
     }
 
     try {
       const productData = {
-        ...formData,
+        ...fields,
         price,
+        ...(costEdited ? { unitCost, unitCostCurrencyCode: currency.code } : {}),
         lowStockAlert: formData.lowStockAlert ? Number(formData.lowStockAlert) : null,
       };
 
@@ -204,7 +219,7 @@ export default function ProductsPage() {
               <Plus className="mr-2 h-4 w-4" /> {t("addProduct")}
             </Button>
           </DialogTrigger>
-          <DialogContent className="sm:max-w-md">
+          <DialogContent className="max-h-[90dvh] overflow-y-auto sm:max-w-md">
             <DialogHeader>
               <DialogTitle>
                 {editingProduct ? t("editProduct") : t("addNew")}
@@ -240,7 +255,7 @@ export default function ProductsPage() {
               </div>
               <div className="grid grid-cols-2 gap-4">
                 <div className="space-y-2">
-                  <Label htmlFor="price">{tc("price")} ({currency?.code ?? "…"}) *</Label>
+                  <Label htmlFor="price">{t("sellingPrice")} ({currency?.code ?? "…"}) *</Label>
                   <Input
                     id="price"
                     type="number"
@@ -289,6 +304,20 @@ export default function ProductsPage() {
               </div>
               {formData.trackStock && (
                 <div className="grid grid-cols-2 gap-4">
+                  <div className="col-span-2 space-y-2">
+                    <Label htmlFor="unitCost">{t("unitCost")} ({currency?.code ?? "…"})</Label>
+                    <Input id="unitCost" type="text" inputMode="decimal" disabled={!currency}
+                      aria-describedby="unitCostHint" value={formData.unitCost}
+                      onChange={e => {
+                        setCostEdited(true);
+                        setFormData({ ...formData, unitCost: e.target.value });
+                      }} />
+                    <p id="unitCostHint" className="text-xs text-muted-foreground">
+                      {currency && editingProduct?.unitCost != null && editingProduct.unitCostCurrencyCode && editingProduct.unitCostCurrencyCode !== currency.code
+                        ? t("oldUnitCost", { amount: formatMoney(editingProduct.unitCost, editingProduct.unitCostCurrencyCode), currency: currency.code })
+                        : t("unitCostHint")}
+                    </p>
+                  </div>
                   <div className="space-y-2">
                     <Label htmlFor="currentStock">{t("initialStock")}</Label>
                     <Input
@@ -326,7 +355,7 @@ export default function ProductsPage() {
               <Button variant="outline" onClick={() => setIsDialogOpen(false)}>
                 {tc("cancel")}
               </Button>
-              <Button onClick={handleSubmit}>
+              <Button disabled={!currency} onClick={handleSubmit}>
                 {editingProduct ? tc("save") : tc("add")}
               </Button>
             </DialogFooter>
@@ -384,7 +413,7 @@ export default function ProductsPage() {
                 <TableRow>
                   <TableHead>{tc("name")}</TableHead>
                   <TableHead>{t("sku")}</TableHead>
-                  <TableHead className="text-right">{tc("price")}</TableHead>
+                  <TableHead className="text-right">{t("sellingPrice")}</TableHead>
                   <TableHead>{tc("unit")}</TableHead>
                   <TableHead>{t("syncStatus")}</TableHead>
                   {canEdit && <TableHead className="w-[100px]">{tc("actions")}</TableHead>}
@@ -406,6 +435,10 @@ export default function ProductsPage() {
                     <TableCell>{product.sku || "-"}</TableCell>
                     <TableCell className="text-right font-medium">
                       {currency ? formatMoney(product.price, currency.code, currency.minorUnit) : "—"}
+                      {product.trackStock && <p className="text-xs font-normal text-muted-foreground">
+                        {t("costValue", { value: product.unitCost == null || !product.unitCostCurrencyCode ? t("missingUnitCost") :
+                          formatMoney(product.unitCost, product.unitCostCurrencyCode, product.unitCostCurrencyCode === currency?.code ? currency.minorUnit : undefined) })}
+                      </p>}
                     </TableCell>
                     <TableCell>{product.unit}</TableCell>
                     <TableCell>{getSyncBadge(product.syncStatus)}</TableCell>
@@ -415,6 +448,7 @@ export default function ProductsPage() {
                           variant="ghost"
                           size="icon"
                           aria-label={tc("edit")}
+                          disabled={!currency}
                           onClick={() => openEditDialog(product)}
                         >
                           <Pencil className="h-4 w-4" />

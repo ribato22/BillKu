@@ -248,6 +248,8 @@ model Product {
   businessId    String   @map("business_id")
   name          String
   price         BigInt   @default(0)
+  unitCost      BigInt?  @map("unit_cost")
+  unitCostCurrencyCode String? @map("unit_cost_currency_code")
   unit          String   @default("pcs")
   trackStock    Boolean  @default(false) @map("track_stock")
   currentStock  Int      @default(0) @map("current_stock")

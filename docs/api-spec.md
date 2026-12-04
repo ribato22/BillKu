@@ -119,6 +119,10 @@ The public response contains `data.businessName`, `data.customerName` and `data.
 - Request: `name`, `price`, `unit`
 - Response: product
 
+On create or update, `unitCost` is the optional acquisition cost per unit, expressed as a nonnegative integer in the currency's minor unit. Zero records a known zero cost. Send `null` to clear the cost or omit it on update to keep the stored value. Send `unitCostCurrencyCode` with the amount when saving offline. The server keeps that currency even if the business changes its default before synchronization. An amount sent without a currency uses the current business default.
+
+`GET /reports/balance-sheet` values positive tracked stock using the stored unit cost in the business's default currency. The response includes `inventoryValuation` with `basis: "unitCost"`, `applicable` and `missingCostCount`. When the count is positive, inventory, total assets and equity are subtotals for the known amounts. A report in another currency omits inventory and sets `applicable` to false.
+
 `DELETE /products/:id`
 - Response: `{ "success": true }`
 

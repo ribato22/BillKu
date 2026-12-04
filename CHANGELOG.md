@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.3.0] - 2026-12-04
+
+- The public website offers online invoicing and installation on your own server, with the hosted pilot's limits explained before registration.
+- The release includes the encrypted Google Drive backup service, the private Apps Script schedule, Railway usage monitoring and their verification tests. Operators can set them up with the [cloud backup guide](docs/cadangan-google-drive.md).
+- Products can record a unit acquisition cost. The balance sheet uses that cost for stocked products and identifies incomplete valuations. Existing products start with an unknown cost so owners can enter the actual amount.
+
 ## [1.2.0] - 2026-12-03
 
 ### Billing

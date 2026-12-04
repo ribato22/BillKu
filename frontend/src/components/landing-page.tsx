@@ -83,8 +83,8 @@ export function LandingPage({ languageControl, homeHref = "/", publicSite = fals
           </Link>
           <nav className="ml-auto flex items-center gap-1 sm:gap-3">
             {languageControl}
-            <Button variant="ghost" className={publicSite ? "px-2 sm:px-4" : undefined} asChild><Link href={accountBase + "/login"}>{t(publicSite ? "hero.demoLogin" : "hero.login")}</Link></Button>
-            <Button className={publicSite ? "px-2 sm:px-4" : undefined} asChild><Link href={accountBase + "/register"}>{t(publicSite ? "hero.demoSignup" : "hero.cta")}</Link></Button>
+            <Button variant="ghost" className={publicSite ? "px-2 sm:px-4" : undefined} asChild><Link href={accountBase + "/login"}>{t("hero.login")}</Link></Button>
+            <Button className={publicSite ? "px-2 sm:px-4" : undefined} asChild><Link href={accountBase + "/register"}>{t("hero.cta")}</Link></Button>
           </nav>
         </div>
       </header>
@@ -98,19 +98,19 @@ export function LandingPage({ languageControl, homeHref = "/", publicSite = fals
             <div className="mt-8 grid max-w-xl gap-4 border-t pt-5 sm:grid-cols-2 sm:gap-6">
               <div>
                 <Button size="lg" className="h-auto min-h-12 w-full whitespace-normal text-center sm:w-auto" asChild>
+                  <Link href={accountBase + "/register"} aria-describedby="account-details">
+                    {t(publicSite ? "hero.online" : "hero.registerHere")} <ArrowRight aria-hidden />
+                  </Link>
+                </Button>
+                <p id="account-details" className="mt-2 text-sm leading-relaxed text-muted-foreground">{t(publicSite ? "hero.onlineDetails" : "hero.registerHereDetails")}</p>
+              </div>
+              <div>
+                <Button size="lg" variant="outline" className="h-auto min-h-12 w-full whitespace-normal sm:w-auto" asChild>
                   <a href={publicSite ? "/panduan/" : "https://github.com/ribato22/BillKu#quick-start"} aria-describedby="self-host-details">
                     {t("hero.selfHost")} <ArrowUpRight aria-hidden />
                   </a>
                 </Button>
                 <p id="self-host-details" className="mt-2 text-sm leading-relaxed text-muted-foreground">{t("hero.selfHostDetails")}</p>
-              </div>
-              <div>
-                <Button size="lg" variant="outline" className="h-auto min-h-12 w-full whitespace-normal sm:w-auto" asChild>
-                  <a href={publicSite ? pilotOrigin + "/" : pilotOrigin + "/register"} aria-describedby="demo-details">
-                    {t("hero.demo")} <ArrowRight aria-hidden />
-                  </a>
-                </Button>
-                <p id="demo-details" className="mt-2 text-sm leading-relaxed text-muted-foreground">{t("hero.demoDetails")}</p>
               </div>
             </div>
           </div>

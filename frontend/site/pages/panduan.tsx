@@ -20,7 +20,7 @@ export default function Guide({ title, sections, html }: Awaited<ReturnType<type
           <Link href="/" className="inline-flex items-center gap-2 text-xl font-bold">
             <Image src="/icons/icon-192x192.png" alt="" width={32} height={32} />BillKu
           </Link>
-          <a className="inline-flex min-h-11 items-center gap-2 text-sm font-medium text-primary hover:underline" href={pilotOrigin + "/login"}>Masuk ke demo <ArrowUpRight size={16} aria-hidden /></a>
+          <a className="inline-flex min-h-11 items-center gap-2 text-sm font-medium text-primary hover:underline" href={pilotOrigin + "/login"}>Masuk ke BillKu online <ArrowUpRight size={16} aria-hidden /></a>
         </div>
       </header>
       <main className="mx-auto grid max-w-6xl gap-7 px-5 py-7 md:grid-cols-[13rem_minmax(0,1fr)] md:gap-10 md:py-12 lg:px-10">
