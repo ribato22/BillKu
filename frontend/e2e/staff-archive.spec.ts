@@ -40,12 +40,9 @@ async function accept(page: Page, link: string, email: string) {
   await page.locator("#password").fill(password);
   const accepted = page.waitForResponse(response => response.url().endsWith("/auth/accept-invite") && response.request().method() === "POST");
   await page.locator("button[type=submit]").click();
-  const response = await accepted;
-  expect(response.status()).toBe(200);
-  const { data } = await response.json();
+  expect((await accepted).status()).toBe(200);
   await expect(page).toHaveURL(/\/dashboard(?:\/invoices)?$/);
   await page.goto("/dashboard/invoices");
-  return { Authorization: "Bearer " + data.accessToken };
 }
 
 test("a new staff member accepts an invitation, sees the issuer's archive and loses access after removal", async ({ page: owner, browser, baseURL }) => {
@@ -55,9 +52,12 @@ test("a new staff member accepts an invitation, sees the issuer's archive and lo
   const staff = await browser.newContext({ baseURL });
   try {
     const page = await staff.newPage();
-    const staffHeaders = await accept(page, link, email);
+    await accept(page, link, email);
     await expect(page.getByRole("row").filter({ hasText: shop.invoice.invoiceNumber })).toContainText("Pelanggan Arsip Staf");
+    const detailRequest = page.waitForRequest(request =>
+      new URL(request.url()).pathname === "/api/v1/invoices/" + shop.invoice.id && !!request.headers().authorization);
     await page.goto("/dashboard/invoices/" + shop.invoice.id);
+    const staffHeaders = { Authorization: (await detailRequest).headers().authorization };
     await expect(page.getByRole("heading", { name: shop.invoice.invoiceNumber })).toBeVisible();
     const line = page.getByRole("row").filter({ hasText: "Pelanggan Arsip Staf" });
     await expect(line.getByRole("cell").last()).toHaveText(/450[.,]000/);
