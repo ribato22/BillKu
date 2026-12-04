@@ -5,7 +5,6 @@ import Link from "next/link";
 import { liveQuery, type Subscription } from "dexie";
 import { useTranslations } from "next-intl";
 import { ArrowLeft, Loader2 } from "lucide-react";
-import { useAuth } from "@/components/auth-provider";
 import { useSync } from "@/components/sync-provider";
 import { useBusinessCurrency, type InvoiceCurrency } from "@/components/use-business-currency";
 import { Button } from "@/components/ui/button";
@@ -17,7 +16,6 @@ import { formatMoney, toMinorUnits } from "@/lib/money";
 
 export function MissingProductCosts() {
   const t = useTranslations("products");
-  const { role } = useAuth();
   const { isOnline } = useSync();
   const [products, setProducts] = useState<Product[] | null>(null);
   const [failed, setFailed] = useState(false);
@@ -28,13 +26,12 @@ export function MissingProductCosts() {
   useEffect(() => {
     let active = true;
     let subscription: Subscription | undefined;
-    setFailed(false);
     async function load() {
       const db = getBusinessDb();
       await refreshProducts(true);
       if (!active) return;
       subscription = liveQuery(() => db.products.orderBy("name").toArray()).subscribe({
-        next: setProducts,
+        next: products => { setProducts(products); setFailed(false); },
         error: () => setFailed(true),
       });
     }
@@ -50,9 +47,9 @@ export function MissingProductCosts() {
   const pending = products?.some(product => product.syncStatus !== "synced");
 
   return <section className="max-w-3xl space-y-4">
-    <Link href={role === "owner" ? "/dashboard/reports/balance-sheet" : "/dashboard/products"}
+    <Link href="/dashboard/reports/balance-sheet"
       className="inline-flex min-h-11 items-center gap-2 text-sm font-medium text-primary underline-offset-4 hover:underline">
-      <ArrowLeft className="size-4" aria-hidden />{t(role === "owner" ? "backToBalanceSheet" : "backToProducts")}
+      <ArrowLeft className="size-4" aria-hidden />{t("backToBalanceSheet")}
     </Link>
     <h1 className="text-2xl font-bold tracking-tight">{t("costReviewTitle")}</h1>
     {failed || (products !== null && !currency) ? <div role="status" className="space-y-2">
@@ -74,7 +71,7 @@ export function MissingProductCosts() {
             {product.unitCost != null && product.unitCostCurrencyCode && <p className="text-sm text-muted-foreground">
               {t("oldUnitCost", { amount: formatMoney(product.unitCost, product.unitCostCurrencyCode), currency: currency.code })}
             </p>}
-            {(role === "owner" || role === "admin") && <CostEditor key={currency.code} product={product} currency={currency} />}
+            <CostEditor key={currency.code} product={product} currency={currency} />
           </li>)}
         </ul> : <p>{t("noMatchingCosts")}</p>}
       </>}

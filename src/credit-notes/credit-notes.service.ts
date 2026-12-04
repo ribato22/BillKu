@@ -2,6 +2,7 @@ import { Injectable, NotFoundException, BadRequestException } from '@nestjs/comm
 import { CreditNote, CreditNoteItem, CreditNoteStatus, Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { getInvoiceBalance, invoiceBalanceSelect, statusAfterSettlementChange } from '../invoices/invoice-balance';
+import { captureIssuedCosts } from '../invoices/invoice-margin';
 import { CreateCreditNoteDto, UpdateCreditNoteDto } from './dto';
 
 function ownedNote(businessId: string): Prisma.CreditNoteWhereInput {
@@ -119,6 +120,7 @@ export class CreditNotesService {
           if (invoice.status === 'paid' && before.remaining > 0n) {
             throw new BadRequestException('Rekonsiliasi tagihan lama ini sebelum membatalkan nota kredit.');
           }
+          await captureIssuedCosts(tx, note.invoiceId, businessId, invoice.status);
           await tx.invoice.update({ where: { id: note.invoiceId }, data: { status: statusAfterSettlementChange(invoice) } });
         }
       }
@@ -159,6 +161,7 @@ export class CreditNotesService {
         await tx.creditNote.update({
           where: { id }, data: { status: 'applied', invoiceId, appliedAmount: note.total, appliedAt: new Date() },
         });
+        await captureIssuedCosts(tx, invoiceId, businessId, invoice.status);
         await tx.invoice.update({ where: { id: invoiceId }, data: { status: note.total === remaining ? 'paid' : 'partial' } });
       }
       return {

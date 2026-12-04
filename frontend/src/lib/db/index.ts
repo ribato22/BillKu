@@ -109,6 +109,8 @@ class BillKuDB extends Dexie {
   syncQueue!: EntityTable<SyncQueue, "id">;
   idMappings!: EntityTable<IdMapping, "id">;
 
+  get ownerCatalog() { return this.cacheScope === this.businessId; }
+
   constructor(readonly businessId: string, readonly cacheScope: string) {
     super(`BillKuDB:${cacheScope}`);
 
@@ -151,6 +153,21 @@ class BillKuDB extends Dexie {
       payments: "id, invoiceId, paymentDate, syncStatus",
       syncQueue: "++id, entityType, entityId, operation, createdAt",
       idMappings: "++id, [entityType+localId], [entityType+backendId], createdAt",
+    });
+
+    this.version(5).stores({}).upgrade(async transaction => {
+      if (this.ownerCatalog) return;
+      await transaction.table<Product>("products").toCollection().modify(product => {
+        delete product.unitCost;
+        delete product.unitCostCurrencyCode;
+      });
+      await transaction.table<SyncQueue>("syncQueue").where("entityType").equals("product").modify(item => {
+        if (item.data && typeof item.data === "object") {
+          const product = item.data as Partial<Product>;
+          delete product.unitCost;
+          delete product.unitCostCurrencyCode;
+        }
+      });
     });
   }
 }

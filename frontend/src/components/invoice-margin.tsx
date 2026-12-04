@@ -1,0 +1,73 @@
+"use client";
+
+import { useEffect, useState } from "react";
+import { useLocale, useTranslations } from "next-intl";
+import { Button } from "@/components/ui/button";
+import { Card } from "@/components/ui/card";
+import { authService } from "@/lib/auth";
+import { formatMoney } from "@/lib/money";
+
+interface InvoiceMargin {
+  status: "draft" | "historical" | "incomplete" | "complete" | "out_of_range";
+  currencyCode: string;
+  currencyMinorUnit: number;
+  netSales: number | null;
+  totalCost: number | null;
+  grossProfit: number | null;
+  marginPercent: number | null;
+  missingCostCount: number;
+}
+
+export function InvoiceMarginCard({ invoiceId }: { invoiceId: string }) {
+  const t = useTranslations("invoiceMargin");
+  const locale = useLocale();
+  const [margin, setMargin] = useState<InvoiceMargin | null>(null);
+  const [failed, setFailed] = useState(false);
+  const [attempt, setAttempt] = useState(0);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    async function load() {
+      const response = await authService.fetchWithAuth("/invoices/" + encodeURIComponent(invoiceId) + "/margin", {
+        signal: controller.signal, cache: "no-store",
+      });
+      if (!response.ok) throw new Error("Invoice margin unavailable");
+      const { data } = await response.json();
+      if (!controller.signal.aborted) setMargin(data);
+    }
+    void load().catch(() => { if (!controller.signal.aborted) setFailed(true); });
+    return () => controller.abort();
+  }, [invoiceId, attempt]);
+
+  if (margin?.status === "draft") return null;
+  const money = (value: number | null) => value === null || !margin
+    ? t("unavailable")
+    : formatMoney(value, margin.currencyCode, margin.currencyMinorUnit);
+
+  return <section aria-labelledby="invoice-margin-title" className="print:hidden">
+    <Card className="gap-4 p-4 sm:p-6">
+      <div>
+        <h2 id="invoice-margin-title" className="font-semibold">{t("title")}</h2>
+        <p className="mt-1 text-sm text-muted-foreground">{t("basis")}</p>
+      </div>
+      {failed ? <div className="space-y-2">
+        <p role="alert" className="text-sm">{t("loadError")}</p>
+        <Button type="button" variant="outline" onClick={() => { setFailed(false); setAttempt(n => n + 1); }}>{t("retry")}</Button>
+      </div> : !margin ? <p role="status" className="text-sm text-muted-foreground">{t("loading")}</p> : <>
+        <dl className="grid gap-3 text-sm sm:grid-cols-3">
+          <div><dt className="text-muted-foreground">{t("sales")}</dt><dd className="font-medium tabular-nums">{money(margin.netSales)}</dd></div>
+          <div><dt className="text-muted-foreground">{t("cost")}</dt><dd className="font-medium tabular-nums">{margin.totalCost === null && margin.status !== "out_of_range" ? t("unknownCost") : money(margin.totalCost)}</dd></div>
+          <div><dt className="text-muted-foreground">{t("profit")}</dt><dd className="font-semibold tabular-nums">
+            {money(margin.grossProfit)}
+            {margin.marginPercent !== null && <span className="ml-2 text-sm font-normal text-muted-foreground">
+              {new Intl.NumberFormat(locale, { style: "percent", maximumFractionDigits: 2 }).format(margin.marginPercent / 100)}
+            </span>}
+          </dd></div>
+        </dl>
+        {margin.status === "historical" && <p className="text-sm text-muted-foreground">{t("historical")}</p>}
+        {margin.status === "out_of_range" && <p className="text-sm text-muted-foreground">{t("outOfRange")}</p>}
+        {margin.status === "incomplete" && <p className="text-sm text-muted-foreground">{t("incomplete", { count: margin.missingCostCount })}</p>}
+      </>}
+    </Card>
+  </section>;
+}

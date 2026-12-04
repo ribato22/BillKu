@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
+import Link from "next/link";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -22,31 +23,26 @@ import {
 import { toast } from "sonner";
 import { authService } from "@/lib/auth";
 import { useAuth } from "@/components/auth-provider";
-import { useTranslations } from "next-intl";
+import { getBusinessCurrency, type InvoiceCurrency } from "@/components/use-business-currency";
+import { getServerProducts, type ServerProduct as Product } from "@/lib/db/remote-cache";
+import { formatMinor } from "@/lib/money";
+import { useLocale, useTranslations } from "next-intl";
 
-interface Product {
-  id: string;
-  name: string;
-  sku?: string;
-  price: number;
-  unit: string;
-  trackStock: boolean;
-  currentStock: number;
-  lowStockAlert: number | null;
-  isLowStock: boolean;
+function stockCost(product: Product, currency: string) {
+  if (product.currentStock <= 0) return BigInt(0);
+  if (product.unitCost == null || product.unitCostCurrencyCode !== currency) return null;
+  return BigInt(product.currentStock) * BigInt(product.unitCost);
 }
 
-interface StockSummary {
-  totalTracked: number;
-  lowStockCount: number;
-  lowStockProducts: { id: string; name: string; currentStock: number; lowStockAlert: number; unit: string }[];
+function potentialSales(product: Product) {
+  return BigInt(Math.max(product.currentStock, 0)) * BigInt(product.price);
 }
 
 type StockLevel = "critical" | "low" | "normal" | "high";
 
 function getStockLevel(product: Product): StockLevel {
-  if (product.lowStockAlert === null) return "normal";
   if (product.currentStock <= 0) return "critical";
+  if (product.lowStockAlert === null) return "normal";
   if (product.currentStock <= product.lowStockAlert) return "low";
   if (product.currentStock >= product.lowStockAlert * 3) return "high";
   return "normal";
@@ -104,7 +100,7 @@ function StockBar({ product }: { product: Product }) {
       <div className="h-2 w-full rounded-full bg-gray-100 dark:bg-gray-800 overflow-hidden">
         <div
           className={`h-full rounded-full transition-all duration-500 ease-out ${config.barColor}`}
-          style={{ width: `${Math.max(percentage, 2)}%` }}
+          style={{ width: `${product.currentStock > 0 ? Math.max(percentage, 2) : 0}%` }}
         />
       </div>
     </div>
@@ -112,11 +108,18 @@ function StockBar({ product }: { product: Product }) {
 }
 
 export default function StockManagementPage() {
+  const { business, role } = useAuth();
+  if (!business || !role) return null;
+  return <StockInventory key={business.id + role} businessId={business.id} owner={role === "owner"} />;
+}
+
+function StockInventory({ businessId, owner }: { businessId: string; owner: boolean }) {
   const t = useTranslations('stock');
   const tc = useTranslations('common');
-  const { isAuthenticated, isLoading: authLoading } = useAuth();
+  const locale = useLocale();
   const [products, setProducts] = useState<Product[]>([]);
-  const [summary, setSummary] = useState<StockSummary | null>(null);
+  const [currency, setCurrency] = useState<InvoiceCurrency | null>(null);
+  const [revision, setRevision] = useState(0);
   const [loading, setLoading] = useState(true);
   const [showAdjust, setShowAdjust] = useState(false);
   const [adjustTarget, setAdjustTarget] = useState<Product | null>(null);
@@ -126,29 +129,24 @@ export default function StockManagementPage() {
   const [filter, setFilter] = useState("all");
   const [search, setSearch] = useState("");
 
-  useEffect(() => {
-    if (!authLoading && isAuthenticated) loadData();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [authLoading, isAuthenticated]);
-
-  async function loadData() {
-    try {
-      setLoading(true);
-      const [productsRes, summaryRes] = await Promise.all([
-        authService.fetchWithAuth("/products"),
-        authService.fetchWithAuth("/products/stock-summary"),
-      ]);
-      const productsData = await productsRes.json();
-      const summaryData = await summaryRes.json();
-      const tracked = (productsData.data || []).filter((p: Product) => p.trackStock);
-      setProducts(tracked);
-      setSummary(summaryData.data || null);
-    } catch {
-      toast.error(t('loadError'));
-    } finally {
-      setLoading(false);
-    }
+  function refresh() {
+    setLoading(true);
+    setRevision(value => value + 1);
   }
+
+  useEffect(() => {
+    const controller = new AbortController();
+    Promise.all([getServerProducts(controller.signal), getBusinessCurrency(businessId, controller.signal)])
+      .then(([catalog, baseCurrency]) => {
+        if (controller.signal.aborted) return;
+        if (catalog.some(product => product.businessId !== businessId)) throw new Error("Business changed");
+        setProducts(catalog.filter(product => product.trackStock));
+        setCurrency(baseCurrency);
+      })
+      .catch(() => { if (!controller.signal.aborted) setCurrency(null); })
+      .finally(() => { if (!controller.signal.aborted) setLoading(false); });
+    return () => controller.abort();
+  }, [businessId, revision]);
 
   async function handleAdjust() {
     if (!adjustTarget || !adjustAmount) return;
@@ -183,7 +181,7 @@ export default function StockManagementPage() {
       setAdjustTarget(null);
       setAdjustAmount("");
       setAdjustReason("");
-      loadData();
+      refresh();
     } catch (error) {
       toast.error(error instanceof Error ? error.message : t('adjustError'));
     }
@@ -206,12 +204,6 @@ export default function StockManagementPage() {
     return matchSearch;
   });
 
-  // Compute totals
-  const totalStockValue = products.reduce((sum, p) => sum + p.currentStock * p.price, 0);
-  const totalUnits = products.reduce((sum, p) => sum + p.currentStock, 0);
-  const criticalCount = products.filter((p) => p.currentStock <= 0).length;
-  const lowCount = summary?.lowStockCount || 0;
-
   if (loading) {
     return (
       <div className="flex items-center justify-center py-24">
@@ -221,6 +213,31 @@ export default function StockManagementPage() {
         </div>
       </div>
     );
+  }
+
+  if (!currency) return <div role="alert" className="space-y-3">
+    <h1 className="text-2xl font-bold">{t('title')}</h1>
+    <p>{t('loadError')}</p>
+    <Button variant="outline" onClick={refresh}>{tc('tryAgain')}</Button>
+  </div>;
+
+  const formatter = new Intl.NumberFormat(locale, {
+    style: "currency", currency: currency.code, minimumFractionDigits: currency.minorUnit, maximumFractionDigits: currency.minorUnit,
+  });
+  const money = (value: bigint) => formatMinor(value.toString(), currency.minorUnit, formatter);
+  const totalUnits = products.reduce((sum, product) => sum + product.currentStock, 0);
+  const criticalCount = products.filter(product => product.currentStock <= 0).length;
+  const lowStockProducts = products.filter(product => product.isLowStock).sort((a, b) => a.currentStock - b.currentStock);
+  const lowCount = lowStockProducts.length;
+  const totalSales = products.reduce((sum, product) => sum + potentialSales(product), BigInt(0));
+  let totalCost = BigInt(0);
+  let missingCosts = 0;
+  if (owner) {
+    for (const product of products) {
+      const cost = stockCost(product, currency.code);
+      if (cost === null) missingCosts++;
+      else totalCost += cost;
+    }
   }
 
   return (
@@ -234,7 +251,7 @@ export default function StockManagementPage() {
       </div>
 
       {/* Summary Cards */}
-      <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+      <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-3">
         <Card>
           <CardHeader className="flex flex-row items-center justify-between pb-2">
             <CardTitle className="text-sm font-medium text-muted-foreground">{t('totalTracked')}</CardTitle>
@@ -246,16 +263,29 @@ export default function StockManagementPage() {
           </CardContent>
         </Card>
 
+        {owner && <Card>
+          <CardHeader className="pb-2">
+            <CardTitle className="text-sm font-medium text-muted-foreground">{t(missingCosts ? 'knownStockCost' : 'stockCost')}</CardTitle>
+          </CardHeader>
+          <CardContent>
+            <div className="text-2xl font-bold tabular-nums">{money(totalCost)}</div>
+            <p className="mt-1 text-xs text-muted-foreground">{missingCosts
+              ? t('missingCosts', { count: missingCosts, currency: currency.code })
+              : t('stockCostDesc')}</p>
+            {missingCosts > 0 && <Link href="/dashboard/products?filter=missing-cost"
+              className="mt-2 inline-block text-sm font-medium underline underline-offset-4">{t('reviewCosts')}</Link>}
+          </CardContent>
+        </Card>}
         <Card>
           <CardHeader className="flex flex-row items-center justify-between pb-2">
-            <CardTitle className="text-sm font-medium text-muted-foreground">{t('stockValue')}</CardTitle>
+            <CardTitle className="text-sm font-medium text-muted-foreground">{t('potentialSales')}</CardTitle>
             <BarChart3 className="h-4 w-4 text-emerald-500" />
           </CardHeader>
           <CardContent>
             <div className="text-2xl font-bold">
-              Rp {totalStockValue.toLocaleString("id-ID")}
+              {money(totalSales)}
             </div>
-            <p className="text-xs text-muted-foreground mt-1">{t('stockValueDesc')}</p>
+            <p className="text-xs text-muted-foreground mt-1">{t('potentialSalesDesc')}</p>
           </CardContent>
         </Card>
 
@@ -291,7 +321,7 @@ export default function StockManagementPage() {
       </div>
 
       {/* Low Stock Alert Banner */}
-      {summary && summary.lowStockCount > 0 && (
+      {lowCount > 0 && (
         <Card className="border-orange-200 dark:border-orange-800 bg-orange-50/50 dark:bg-orange-950/20">
           <CardContent className="py-4">
             <div className="flex items-start gap-3">
@@ -300,10 +330,10 @@ export default function StockManagementPage() {
               </div>
               <div className="flex-1">
                 <h4 className="font-semibold text-orange-800 dark:text-orange-300 text-sm">
-                  {t('lowStockWarning', { count: summary.lowStockCount })}
+                  {t('lowStockWarning', { count: lowCount })}
                 </h4>
                 <div className="flex flex-wrap gap-2 mt-2">
-                  {summary.lowStockProducts.map((p) => (
+                  {lowStockProducts.map((p) => (
                     <Badge key={p.id} variant="outline" className="border-orange-300 dark:border-orange-700 text-orange-700 dark:text-orange-300 font-normal">
                       {p.name}: <span className="font-bold ml-1">{p.currentStock}</span>/{p.lowStockAlert} {p.unit}
                     </Badge>
@@ -364,7 +394,8 @@ export default function StockManagementPage() {
                   <TableHead>{t('stockLevelColumn')}</TableHead>
                   <TableHead className="text-right">{t('qtyColumn')}</TableHead>
                   <TableHead className="text-right">{t('minThreshold')}</TableHead>
-                  <TableHead className="text-right">{t('valueColumn')}</TableHead>
+                  {owner && <TableHead className="text-right">{t('stockCost')}</TableHead>}
+                  <TableHead className="text-right">{t('potentialSales')}</TableHead>
                   <TableHead>{t('statusColumn')}</TableHead>
                   <TableHead className="text-right">{t('actionsColumn')}</TableHead>
                 </TableRow>
@@ -374,7 +405,7 @@ export default function StockManagementPage() {
                   const level = getStockLevel(product);
                   const config = getStockLevelConfig(level);
                   const StatusIcon = config.icon;
-                  const stockValue = product.currentStock * product.price;
+                  const cost = owner ? stockCost(product, currency.code) : null;
 
                   return (
                     <TableRow key={product.id} className={level === "critical" ? "bg-red-50/50 dark:bg-red-950/10" : level === "low" ? "bg-orange-50/30 dark:bg-orange-950/10" : ""}>
@@ -398,9 +429,10 @@ export default function StockManagementPage() {
                       <TableCell className="text-right text-muted-foreground">
                         {product.lowStockAlert !== null ? `${product.lowStockAlert} ${product.unit}` : "—"}
                       </TableCell>
-                      <TableCell className="text-right font-mono text-sm">
-                        Rp {stockValue.toLocaleString("id-ID")}
-                      </TableCell>
+                      {owner && <TableCell className="text-right tabular-nums">{cost === null
+                        ? <span className="text-muted-foreground">{t('costUnavailable', { currency: currency.code })}</span>
+                        : money(cost)}</TableCell>}
+                      <TableCell className="text-right tabular-nums">{money(potentialSales(product))}</TableCell>
                       <TableCell>
                         <Badge className={`${config.bg} ${config.color} ${config.border} border gap-1`} variant="outline">
                           <StatusIcon className="h-3 w-3" />

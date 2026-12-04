@@ -54,7 +54,10 @@ test("a new staff member accepts an invitation, sees the issuer's archive and lo
     const page = await staff.newPage();
     await accept(page, link, email);
     await expect(page.getByRole("row").filter({ hasText: shop.invoice.invoiceNumber })).toContainText("Pelanggan Arsip Staf");
+    const detailRequest = page.waitForRequest(request =>
+      new URL(request.url()).pathname === "/api/v1/invoices/" + shop.invoice.id && !!request.headers().authorization);
     await page.goto("/dashboard/invoices/" + shop.invoice.id);
+    const staffHeaders = { Authorization: (await detailRequest).headers().authorization };
     await expect(page.getByRole("heading", { name: shop.invoice.invoiceNumber })).toBeVisible();
     const line = page.getByRole("row").filter({ hasText: "Pelanggan Arsip Staf" });
     await expect(line.getByRole("cell").last()).toHaveText(/450[.,]000/);
@@ -67,6 +70,8 @@ test("a new staff member accepts an invitation, sees the issuer's archive and lo
     await expect(page.getByRole("heading", { name: shop.invoice.invoiceNumber })).toBeVisible();
     await expect(page.getByRole("button", { name: /salin tautan pelanggan|copy customer link/i })).toHaveCount(0);
     await expect(page.getByRole("link", { name: /buka faktur pelanggan|open customer invoice/i })).toHaveCount(0);
+    await expect(page.getByRole("region", { name: /margin saat faktur terbit|margin at issue/i })).toHaveCount(0);
+    expect((await page.request.get("/api/v1/invoices/" + shop.invoice.id + "/margin", { headers: staffHeaders })).status()).toBe(403);
     const list = await owner.request.get("/api/v1/team", { headers: shop.headers });
     expect(list.ok()).toBe(true);
     const member = (await list.json()).data.find((item: { user: { email: string } }) => item.user.email === email);

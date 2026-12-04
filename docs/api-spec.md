@@ -208,6 +208,12 @@ date,reference,description,amount,currency
 
 Use a unique bank transaction reference within each account. Reusing the same transaction reference and data does not create another transaction. When a transfer has already been entered on an invoice, linking the existing payment retains its original receipt, including on a fully paid invoice. Recording a new transfer applies the full incoming amount to one invoice in the same currency and supports installments. The server rechecks the invoice and payment when confirming the selection.
 
+### Invoice margin at issue
+
+Owners can request `GET /invoices/:id/margin`. Net sales use the issued invoice after discount and before tax. Payments and credits recorded later do not change this figure. Monetary amounts use the invoice currency's minor unit. A margin percentage of 30 means 30%.
+
+Issued invoices with known costs return `complete`. A missing cost or a cost in a different currency returns `incomplete`. An invoice issued before cost snapshots were introduced returns `historical`. The response uses null for unavailable costs and profit, and `out_of_range` for an amount that cannot be displayed with integer precision. Customer documents omit this information.
+
 ### Credit notes
 
 Create a draft with `POST /credit-notes` and the invoice ID, customer ID, issue date, reason and line items. Send prices in integer minor units of the invoice currency. Apply the draft with `POST /credit-notes/:id/apply/:invoiceId`. The full credit must fit within the remaining balance for the same business, customer and currency. To reverse it, send `PATCH /credit-notes/:id` with `{"status":"cancelled"}`. Repeating a completed apply or reversal leaves the balance intact.

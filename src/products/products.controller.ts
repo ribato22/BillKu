@@ -9,12 +9,25 @@ import {
   Body,
   Query,
   UseGuards,
+  ForbiddenException,
 } from '@nestjs/common';
 import { ProductsService } from './products.service';
 import { CreateProductDto, UpdateProductDto, AdjustStockDto } from './dto';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { CurrentUser, CurrentUserData } from '../auth/decorators';
 import { AuditService } from '../audit/audit.service';
+
+function catalogView<T extends { unitCost: number | null; unitCostCurrencyCode: string | null }>(user: CurrentUserData, product: T) {
+  if (user.role === 'owner') return product;
+  const { unitCost, unitCostCurrencyCode, ...sellingDetails } = product;
+  return sellingDetails;
+}
+
+function checkCostEdit(user: CurrentUserData, dto: UpdateProductDto) {
+  if (user.role !== 'owner' && (dto.unitCost !== undefined || dto.unitCostCurrencyCode !== undefined)) {
+    throw new ForbiddenException('Hanya pemilik yang dapat mengubah harga perolehan.');
+  }
+}
 
 @Controller('products')
 @UseGuards(JwtAuthGuard)
@@ -37,12 +50,13 @@ export class ProductsController {
     @Query('search') search?: string,
     @Query('lowStock') lowStock?: string,
   ) {
-    return this.productsService.findAll(user.businessId, {
+    const result = await this.productsService.findAll(user.businessId, {
       page,
       pageSize,
       search,
       lowStock: lowStock === 'true',
     });
+    return { ...result, data: result.data.map(product => catalogView(user, product)) };
   }
 
   /**
@@ -67,7 +81,7 @@ export class ProductsController {
     @Param('id') id: string,
   ) {
     const product = await this.productsService.findOne(user.businessId, id);
-    return { data: product };
+    return { data: catalogView(user, product) };
   }
 
   /**
@@ -80,8 +94,9 @@ export class ProductsController {
     @CurrentUser() user: CurrentUserData,
     @Body() dto: CreateProductDto,
   ) {
+    checkCostEdit(user, dto);
     const product = await this.productsService.create(user.businessId, user.userId, dto);
-    return { data: product };
+    return { data: catalogView(user, product) };
   }
 
   /**
@@ -95,6 +110,7 @@ export class ProductsController {
     @Param('id') id: string,
     @Body() dto: UpdateProductDto,
   ) {
+    checkCostEdit(user, dto);
     const product = await this.productsService.update(user.businessId, id, dto);
     await this.auditService.log({
       businessId: user.businessId,
@@ -104,7 +120,7 @@ export class ProductsController {
       resourceId: id,
       changes: dto as unknown as Record<string, unknown>,
     });
-    return { data: product };
+    return { data: catalogView(user, product) };
   }
 
   /**

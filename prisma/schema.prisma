@@ -323,6 +323,7 @@ model Invoice {
   customer          Customer      @relation(fields: [customerId], references: [id])
   currency          Currency      @relation(fields: [currencyCode], references: [code])
   items             InvoiceItem[]
+  costSnapshot      InvoiceCostSnapshot?
   payments          Payment[]
   cancelledPayments CancelledPayment[]
   reversedPaymentRequests ReversedPaymentRequest[]
@@ -349,9 +350,30 @@ model InvoiceItem {
 
   invoice     Invoice  @relation(fields: [invoiceId], references: [id], onDelete: Cascade)
   product     Product? @relation(fields: [productId], references: [id])
+  issuedCost  InvoiceItemCost?
 
   @@index([invoiceId])
   @@map("invoice_items")
+}
+
+model InvoiceCostSnapshot {
+  invoiceId String            @id @map("invoice_id")
+  invoice   Invoice           @relation(fields: [invoiceId], references: [id], onDelete: Cascade)
+  items     InvoiceItemCost[]
+
+  @@map("invoice_cost_snapshots")
+}
+
+model InvoiceItemCost {
+  itemId       String              @id @map("item_id")
+  invoiceId    String              @map("invoice_id")
+  unitCost     BigInt?             @map("unit_cost")
+  currencyCode String?             @map("currency_code")
+  item         InvoiceItem         @relation(fields: [itemId], references: [id], onDelete: Cascade)
+  snapshot     InvoiceCostSnapshot @relation(fields: [invoiceId], references: [invoiceId], onDelete: Cascade)
+
+  @@index([invoiceId])
+  @@map("invoice_item_costs")
 }
 
 model Payment {

@@ -10,6 +10,7 @@ import { nanoid } from 'nanoid';
 import { InvoiceStatus, DiscountType, Prisma } from '@prisma/client';
 import { getInvoiceBalance, invoiceBalanceRelations } from './invoice-balance';
 import { paymentViewSelect, receiptNumber } from '../payments/payment-receipt';
+import { captureIssuedCosts } from './invoice-margin';
 
 @Injectable()
 export class InvoicesService {
@@ -85,7 +86,7 @@ export class InvoicesService {
         },
         customer: true,
         currency: true,
-        items: { include: { product: true } },
+        items: { include: { product: { omit: { unitCost: true, unitCostCurrencyCode: true } } } },
         payments: { select: paymentViewSelect },
         creditNotes: {
           select: {
@@ -372,8 +373,9 @@ export class InvoicesService {
       if (!sendingDraft && !closingZeroInvoice) {
         throw new BadRequestException(`Cannot transition from ${existing.status} to ${status}`);
       }
+      await captureIssuedCosts(tx, id, businessId, existing.status);
       return tx.invoice.update({
-        where: { id },
+        where: { id, businessId, status: existing.status },
         data: { status: status as InvoiceStatus },
         include: { customer: true, currency: true },
       });

@@ -7,6 +7,17 @@ import { minorUnits } from "@/lib/money";
 
 export interface InvoiceCurrency { code: string; minorUnit: number }
 
+export async function getBusinessCurrency(businessId: string, signal?: AbortSignal): Promise<InvoiceCurrency> {
+  const response = await authService.fetchWithAuth("/business", { signal });
+  if (!response.ok) throw new Error("Currency unavailable");
+  const { data } = await response.json();
+  const currency = data?.defaultCurrency;
+  if (data?.id !== businessId || !currency?.code || !Number.isInteger(currency.minorUnit)) {
+    throw new Error("Currency unavailable");
+  }
+  return currency;
+}
+
 export function useBusinessCurrency(revision = 0) {
   const { business } = useAuth();
   const [result, setResult] = useState<{ businessId: string; currency: InvoiceCurrency } | null>(null);
@@ -15,12 +26,8 @@ export function useBusinessCurrency(revision = 0) {
     const { id, defaultCurrencyCode } = business;
     let active = true;
     async function load() {
-      const response = await authService.fetchWithAuth("/business");
-      if (!response.ok) throw new Error("Currency unavailable");
-      const { data } = await response.json();
-      if (active && data.id === id && data.defaultCurrency) {
-        setResult({ businessId: data.id, currency: data.defaultCurrency });
-      }
+      const currency = await getBusinessCurrency(id);
+      if (active) setResult({ businessId: id, currency });
     }
     load().catch(() => {
       if (active && !navigator.onLine && defaultCurrencyCode) {

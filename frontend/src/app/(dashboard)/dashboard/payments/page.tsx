@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useLocale, useTranslations } from "next-intl";
-import { AlertCircle, Calendar, CreditCard, Landmark, Loader2, MoreHorizontal, Plus, Search, Undo2 } from "lucide-react";
+import { AlertCircle, Calendar, CreditCard, Download, Landmark, Loader2, MoreHorizontal, Plus, Search, Undo2 } from "lucide-react";
 import { useAuth } from "@/components/auth-provider";
 import { CancelPaymentDialog } from "@/components/cancel-payment-dialog";
 import { CustomerDocumentLinks } from "@/components/customer-document-links";
@@ -15,10 +15,8 @@ import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigge
 import { Input } from "@/components/ui/input";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { formatMoney } from "@/lib/money";
-import { readOfflineHistory, readServerHistory, type HistoryPayment } from "@/lib/payment-history";
+import { filteredPaymentTotal, jakartaDay, paymentHistoryCsv, readOfflineHistory, readServerHistory, type HistoryPayment } from "@/lib/payment-history";
 import { receiptDate } from "@/lib/receipts";
-
-const jakartaDay = new Intl.DateTimeFormat("sv-SE", { timeZone: "Asia/Jakarta", year: "numeric", month: "2-digit", day: "2-digit" });
 
 export default function PaymentsPage() {
   const t = useTranslations("payments");
@@ -87,6 +85,21 @@ export default function PaymentsPage() {
   const cell = "min-w-0 whitespace-normal p-0 md:p-2";
   function resetFilters() { setSearch(""); setFrom(""); setTo(""); }
 
+  function downloadFiltered() {
+    const csv = paymentHistoryCsv(filtered, {
+      headers: [t("csvDate"), t("invoiceNumber"), tc("customer"), t("method"), t("csvCurrency"), tc("amount"), tc("status"), t("csvReceived")],
+      method: method => tr("methods." + method), active: tc("active"), cancelled: t("cancelled"),
+    });
+    const url = URL.createObjectURL(new Blob([csv], { type: "text/csv;charset=utf-8" }));
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = ["billku-payments", currency, jakartaDay.format(new Date()), ...(source === "offline" ? ["offline"] : [])].join("-") + ".csv";
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
   return <div className="min-w-0 space-y-5">
     <header className="flex flex-wrap items-center justify-between gap-3">
       <div>
@@ -132,6 +145,15 @@ export default function PaymentsPage() {
         {filtersUsed && <Button variant="ghost" className="col-span-2 justify-self-start md:col-span-1" onClick={resetFilters}>{t("clearFilters")}</Button>}
       </section>}
 
+      {rows.length > 0 && !invalidRange && <div className="flex flex-wrap items-center justify-between gap-3 border-b pb-3">
+        <div>
+          <p className="text-sm text-muted-foreground">{t("filteredTotal")}</p>
+          <output aria-label={t("filteredTotal")} className="font-semibold tabular-nums">{filteredPaymentTotal(filtered, currency)}</output>
+        </div>
+        <Button type="button" variant="outline" disabled={!filtered.length} onClick={downloadFiltered}>
+          <Download aria-hidden />{t(source === "offline" ? "downloadLocalCsv" : "downloadCsv")}
+        </Button>
+      </div>}
       {invalidRange ? <p role="alert" className="text-sm text-destructive">{t("dateRangeError")}</p> :
         filtered.length === 0 ? <Card className="items-center gap-2 px-4 py-8 text-center">
           <CreditCard className="size-6 text-muted-foreground" aria-hidden />
