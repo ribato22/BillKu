@@ -15,7 +15,9 @@ function supportsSharing() {
     (!navigator.canShare || navigator.canShare({ title: "BillKu", text: "BillKu", url: window.location.origin }));
 }
 
-function ReceiptShareButton({ receipt }: { receipt: PublicReceipt }) {
+type ShareableReceipt = Pick<PublicReceipt, "publicId" | "invoiceNumber" | "date"> & { cancelled?: boolean };
+
+function ReceiptShareButton({ receipt, confirmation }: { receipt: ShareableReceipt; confirmation?: PublicReceipt }) {
   const t = useTranslations("paymentReceipt");
   const locale = useLocale();
   const sharing = useRef(false);
@@ -28,15 +30,12 @@ function ReceiptShareButton({ receipt }: { receipt: PublicReceipt }) {
     setBusy(true);
     setFailed(false);
     try {
-      const money = (value: number) => formatMoney(value, receipt.currencyCode, receipt.currencyMinorUnit);
-      const title = t("shareTitle", { number: receipt.receiptNumber });
-      const lines = [
-        title,
-        t("shareInvoice", { number: receipt.invoiceNumber, date: receiptDate(receipt.date, locale) }),
-        t("shareReceived", { amount: money(receipt.amount) }),
-      ];
-      if (receipt.remainingAfter !== null) {
-        lines.push(t("shareRemainingAfter", { amount: money(receipt.remainingAfter) }));
+      const title = confirmation ? t("shareTitle", { number: confirmation.receiptNumber }) : t(receipt.cancelled ? "cancelledTitle" : "column");
+      const lines = [title, t("shareInvoice", { number: receipt.invoiceNumber, date: receiptDate(receipt.date, locale) })];
+      if (confirmation) {
+        const money = (value: number) => formatMoney(value, confirmation.currencyCode, confirmation.currencyMinorUnit);
+        lines.push(t("shareReceived", { amount: money(confirmation.amount) }));
+        if (confirmation.remainingAfter !== null) lines.push(t("shareRemainingAfter", { amount: money(confirmation.remainingAfter) }));
       }
       const data = { title, text: lines.join("\n"), url: new URL(receiptPath(receipt.publicId), window.location.origin).href };
       if (navigator.canShare && !navigator.canShare(data)) {
@@ -52,8 +51,8 @@ function ReceiptShareButton({ receipt }: { receipt: PublicReceipt }) {
     }
   }
 
-  return <div className="w-full min-w-0 sm:w-auto sm:max-w-sm">
-    <Button type="button" size="lg" className="min-h-11 w-full sm:w-auto"
+  return <div className={confirmation ? "w-full min-w-0 sm:w-auto sm:max-w-sm" : "min-w-0"}>
+    <Button type="button" size={confirmation ? "lg" : "sm"} className="min-h-11 w-full sm:w-auto"
       aria-busy={busy} aria-disabled={busy} onClick={shareReceipt}>
       <Share2 aria-hidden="true" />{t("share")}
     </Button>
@@ -63,6 +62,7 @@ function ReceiptShareButton({ receipt }: { receipt: PublicReceipt }) {
 
 type DocumentLinksProps = (
   { kind: "invoice" | "receipt"; publicId: string } |
+  { kind: "receiptHistory"; receipt: ShareableReceipt } |
   { kind: "receiptConfirmation"; receipt: PublicReceipt }
 ) & { focusPrimary?: boolean };
 
@@ -72,7 +72,8 @@ export function CustomerDocumentLinks(props: DocumentLinksProps) {
   const receipt = useTranslations("paymentReceipt");
   const compact = kind === "receipt";
   const nativeShare = useSyncExternalStore(subscribe, supportsSharing, () => false) && !compact;
-  const publicId = props.kind === "receiptConfirmation" ? props.receipt.publicId : props.publicId;
+  const history = kind === "receiptHistory";
+  const publicId = "receipt" in props ? props.receipt.publicId : props.publicId;
   const path = kind === "invoice" ? "/i/" + encodeURIComponent(publicId) : receiptPath(publicId);
   const open = kind === "invoice" ? invoice("open") : receipt("open");
   const copy = kind === "invoice" ? invoice("copy") : receipt("copy");
@@ -103,17 +104,17 @@ export function CustomerDocumentLinks(props: DocumentLinksProps) {
     </Button>
   );
   const copyButton = (
-    <Button variant={compact || nativeShare ? "outline" : "default"} type="button" size={compact ? "icon-sm" : "lg"}
-      className={compact ? undefined : "min-h-11 w-full sm:w-auto"} onClick={copyLink}
+    <Button variant={compact || nativeShare ? "outline" : "default"} type="button" size={compact || (history && nativeShare) ? "icon-sm" : history ? "sm" : "lg"}
+      className={compact ? undefined : history ? "min-h-11" : "min-h-11 w-full sm:w-auto"} onClick={copyLink}
       autoFocus={focusPrimary && !nativeShare} aria-label={copy} title={copy}>
       {copied ? <Check aria-hidden="true" /> : <Copy aria-hidden="true" />}
-      {!compact && (copied ? invoice("copied") : copy)}
+      {!compact && !(history && nativeShare) && (copied ? invoice("copied") : copy)}
     </Button>
   );
 
-  return <div className={compact ? "flex flex-wrap items-center gap-2" : "flex min-w-0 flex-col items-center gap-1 sm:flex-row sm:flex-wrap sm:gap-2"}>
-    {nativeShare && (props.kind === "receiptConfirmation"
-      ? <ReceiptShareButton receipt={props.receipt} />
+  return <div className={compact || history ? "flex min-w-0 flex-wrap items-center gap-2" : "flex min-w-0 flex-col items-center gap-1 sm:flex-row sm:flex-wrap sm:gap-2"}>
+    {nativeShare && ("receipt" in props
+      ? <ReceiptShareButton receipt={props.receipt} confirmation={props.kind === "receiptConfirmation" ? props.receipt : undefined} />
       : <InvoiceShareButton publicId={publicId} path={path} autoFocus={focusPrimary} />)}
     {compact ? <>{openLink}{copyButton}</> : <>{copyButton}{openLink}</>}
     <span role="status" className="sr-only">{copied ? invoice("copied") : ""}</span>

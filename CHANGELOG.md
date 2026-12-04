@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.0] - 2026-12-04
+
+- Owners can cancel a manual payment with a private reason. The invoice balance is recalculated and the original customer link shows a cancellation notice. Payments previously deleted by older releases have no cancellation archive.
+- On mobile, find a payment by customer, invoice number and payment date, then open or share its receipt. History distinguishes offline data, an empty result and a failed request.
+- Open the missing-cost count on the balance sheet to review just the stocked products that need a cost in the business currency. Fill in costs and return to the report.
+
 ## [1.3.0] - 2026-12-04
 
 - The public website offers online invoicing and installation on your own server, with the hosted pilot's limits explained before registration.

@@ -1,335 +1,185 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
-import { useTranslations } from "next-intl";
-import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
-import {
-  Table,
-  TableBody,
-  TableCell,
-  TableHead,
-  TableHeader,
-  TableRow,
-} from "@/components/ui/table";
-import { Badge } from "@/components/ui/badge";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
-import {
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuItem,
-  DropdownMenuTrigger,
-} from "@/components/ui/dropdown-menu";
-import {
-  Plus,
-  Search,
-  CreditCard,
-  Loader2,
-  MoreHorizontal,
-  Eye,
-  Trash2,
-  TrendingUp,
-  Calendar,
-  Landmark,
-} from "lucide-react";
-import { toast } from "sonner";
-import { paymentService } from "@/lib/db/payments";
-import { invoiceService } from "@/lib/db/invoices";
-import { CurrencyPicker } from "@/components/report-currency";
+import { useLocale, useTranslations } from "next-intl";
+import { AlertCircle, Calendar, CreditCard, Landmark, Loader2, MoreHorizontal, Plus, Search, Undo2 } from "lucide-react";
+import { useAuth } from "@/components/auth-provider";
+import { CancelPaymentDialog } from "@/components/cancel-payment-dialog";
 import { CustomerDocumentLinks } from "@/components/customer-document-links";
+import { CurrencyPicker } from "@/components/report-currency";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Card } from "@/components/ui/card";
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
+import { Input } from "@/components/ui/input";
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { formatMoney } from "@/lib/money";
-import { authService } from "@/lib/auth";
-import type { Payment, Invoice } from "@/lib/db";
+import { readOfflineHistory, readServerHistory, type HistoryPayment } from "@/lib/payment-history";
+import { receiptDate } from "@/lib/receipts";
 
-type Receipt = Payment & { currencyCode?: string; gatewayLinkId?: string | null; receiptPublicId?: string | null };
-type InvoiceRef = Pick<Invoice, "invoiceNumber" | "currencyCode" | "currencyMinorUnit">;
+const jakartaDay = new Intl.DateTimeFormat("sv-SE", { timeZone: "Asia/Jakarta", year: "numeric", month: "2-digit", day: "2-digit" });
 
 export default function PaymentsPage() {
   const t = useTranslations("payments");
-  const tReceipt = useTranslations("paymentReceipt");
-  const reconciliation = useTranslations("bankReconciliation");
+  const tr = useTranslations("paymentReceipt");
   const tc = useTranslations("common");
-  const [allPayments, setPayments] = useState<Receipt[]>([]);
+  const reconciliation = useTranslations("bankReconciliation");
+  const locale = useLocale();
+  const owner = useAuth().role === "owner";
+  const [rows, setRows] = useState<HistoryPayment[]>([]);
+  const [source, setSource] = useState<"loading" | "online" | "offline" | "error">("loading");
   const [selectedCurrency, setCurrency] = useState("");
-  const [onlineSource, setOnlineSource] = useState(false);
-  const [invoices, setInvoices] = useState<Map<string, InvoiceRef>>(new Map());
-  const [loading, setLoading] = useState(true);
-  const [searchQuery, setSearchQuery] = useState("");
-  const currencyFor = (p: Receipt) => p.currencyCode ?? invoices.get(p.invoiceId)?.currencyCode ?? "IDR";
-  const currencies = [...new Set(allPayments.map(currencyFor))].sort();
-  const currency = currencies.includes(selectedCurrency) ? selectedCurrency : (currencies.includes("IDR") ? "IDR" : currencies[0] ?? "IDR");
-  const rows = allPayments.filter(row => currencyFor(row) === currency);
-  const payments = rows.filter(row => !searchQuery.trim() || invoices.get(row.invoiceId)?.invoiceNumber.toLowerCase().includes(searchQuery.trim().toLowerCase()));
-  const now = new Date();
-  const monthly = rows.filter(row => { const date = new Date(row.paymentDate); return date.getMonth() === now.getMonth() && date.getFullYear() === now.getFullYear(); });
-  const sum = (list: Receipt[]) => list.reduce((total, row) => total + Number(row.amount), 0);
-  const stats = { total: rows.length, totalAmount: sum(rows), thisMonth: monthly.length, thisMonthAmount: sum(monthly) };
-  const money = (amount: number) => formatMoney(amount, currency, rows.length ? invoices.get(rows[0].invoiceId)?.currencyMinorUnit : undefined);
+  const [search, setSearch] = useState("");
+  const [from, setFrom] = useState("");
+  const [to, setTo] = useState("");
+  const [cancelling, setCancelling] = useState<HistoryPayment | null>(null);
+  const activeRead = useRef<AbortController | null>(null);
+  const serverRowsLoaded = useRef(false);
 
-  useEffect(() => {
-    loadData();
+  const load = useCallback(async () => {
+    activeRead.current?.abort();
+    const controller = new AbortController();
+    activeRead.current = controller;
+    const online = navigator.onLine;
+    if (!online && serverRowsLoaded.current) {
+      setSource("offline");
+      return;
+    }
+    setSource("loading");
+    try {
+      const result = online ? await readServerHistory(controller.signal) : await readOfflineHistory();
+      if (controller.signal.aborted) return;
+      setRows(result);
+      serverRowsLoaded.current = online;
+      setSource(online ? "online" : "offline");
+    } catch {
+      if (!controller.signal.aborted) setSource("error");
+    }
   }, []);
 
-  async function loadData() {
-    try {
-      setLoading(true);
-
-      if (navigator.onLine) {
-        const response = await authService.fetchWithAuth("/payments");
-        if (response.ok) {
-          type ServerReceipt = Receipt & { date: string; method: Payment["paymentMethod"]; note?: string; invoice: InvoiceRef };
-          const { data } = await response.json() as { data: ServerReceipt[] };
-          setInvoices(new Map(data.map(row => [row.invoiceId, row.invoice])));
-          setPayments(data.map(row => ({ ...row, paymentDate: new Date(row.date), paymentMethod: row.method, notes: row.note })));
-          setOnlineSource(true);
-          return;
-        }
-        throw new Error(t("loadError"));
-      }
-      const [localPayments, localInvoices] = await Promise.all([paymentService.getAll(), invoiceService.getAll()]);
-      setOnlineSource(false);
-      setInvoices(new Map(localInvoices.map(row => [row.id!, row])));
-      setPayments(localPayments);
-    } catch (error) {
-      console.error("Failed to load data:", error);
-      toast.error(t("loadError"));
-    } finally {
-      setLoading(false);
-    }
-  }
-
-  async function handleDelete(payment: Payment) {
-    const invoice = invoices.get(payment.invoiceId);
-    if (
-      !confirm(
-        t("deleteConfirm", { amount: money(payment.amount), invoice: invoice?.invoiceNumber || "invoice" })
-      )
-    )
-      return;
-
-    try {
-      if (onlineSource) {
-        const response = await authService.fetchWithAuth("/invoices/" + payment.invoiceId + "/payments/" + payment.id, { method: "DELETE" });
-        if (!response.ok) throw new Error(t("deleteError"));
-      } else {
-        await paymentService.delete(payment.id!);
-      }
-      toast.success(t("deleteSuccess"));
-      loadData();
-    } catch (error) {
-      console.error("Failed to delete payment:", error);
-      toast.error(t("deleteError"));
-    }
-  }
-
-  function getMethodBadge(method: Payment["paymentMethod"]) {
-    const styles: Record<string, "default" | "secondary" | "outline"> = {
-      cash: "default",
-      transfer: "secondary",
-      qris: "outline",
-      other: "outline",
+  useEffect(() => {
+    void load();
+    window.addEventListener("online", load);
+    window.addEventListener("offline", load);
+    return () => {
+      activeRead.current?.abort();
+      window.removeEventListener("online", load);
+      window.removeEventListener("offline", load);
     };
-    return (
-      <Badge variant={styles[method] || "outline"}>
-        {paymentService.getMethodLabel(method)}
-      </Badge>
-    );
-  }
+  }, [load]);
 
-  return (
-    <div className="space-y-6">
-      {/* Header */}
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h1 className="text-2xl font-bold tracking-tight">{t("title")}</h1>
-          <p className="text-muted-foreground">
-            {t("subtitle")}
-          </p>
-        </div>
-        <div className="flex flex-wrap gap-2">
-          <Button variant="outline" asChild>
-            <Link href="/dashboard/payments/reconciliation"><Landmark />{reconciliation("title")}</Link>
-          </Button>
-          <Button asChild>
-            <Link href="/dashboard/payments/new"><Plus />{t("addPayment")}</Link>
-          </Button>
-        </div>
+  const currencies = [...new Set(rows.map(row => row.currencyCode))].sort();
+  const currency = currencies.includes(selectedCurrency) ? selectedCurrency : currencies.includes("IDR") ? "IDR" : currencies[0] ?? "IDR";
+  const currencyRows = rows.filter(row => row.currencyCode === currency);
+  const active = currencyRows.filter(row => row.status !== "cancelled");
+  const month = jakartaDay.format(new Date()).slice(0, 7);
+  const monthly = active.filter(row => jakartaDay.format(new Date(row.date)).startsWith(month));
+  const invalidRange = Boolean(from && to && from > to);
+  const query = search.trim().toLocaleLowerCase(locale);
+  const filtered = currencyRows.filter(row => {
+    const day = jakartaDay.format(new Date(row.date));
+    return (!from || day >= from) && (!to || day <= to) &&
+      [row.invoiceNumber, row.customerName].some(value => value.toLocaleLowerCase(locale).includes(query));
+  });
+  const filtersUsed = Boolean(query || from || to);
+  const ready = source === "online" || source === "offline";
+  const cell = "min-w-0 whitespace-normal p-0 md:p-2";
+  function resetFilters() { setSearch(""); setFrom(""); setTo(""); }
+
+  return <div className="min-w-0 space-y-5">
+    <header className="flex flex-wrap items-center justify-between gap-3">
+      <div>
+        <h1 className="text-2xl font-bold tracking-tight">{t("title")}</h1>
+        <p className="text-sm text-muted-foreground">{t("subtitle")}</p>
       </div>
+      {owner && <div className="flex flex-wrap gap-2">
+        <Button variant="outline" asChild><Link href="/dashboard/payments/reconciliation"><Landmark />{reconciliation("title")}</Link></Button>
+        <Button asChild><Link href="/dashboard/payments/new"><Plus />{t("addPayment")}</Link></Button>
+      </div>}
+    </header>
 
-      {currencies.length > 0 && <CurrencyPicker value={currency} options={currencies} onChange={setCurrency} />}
-      {/* Stats */}
-      <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
-        <Card>
-          <CardHeader className="flex flex-row items-center justify-between pb-2">
-            <CardTitle className="text-sm font-medium text-muted-foreground">
-              {t("totalPayments")}
-            </CardTitle>
-            <CreditCard className="h-4 w-4 text-muted-foreground" />
-          </CardHeader>
-          <CardContent>
-            <div className="text-2xl font-bold">{stats.total}</div>
-            <p className="text-xs text-muted-foreground">
-              {money(stats.totalAmount)}
-            </p>
-          </CardContent>
-        </Card>
+    {source === "loading" && <p role="status" className="flex items-center gap-2 py-8"><Loader2 className="size-4 animate-spin" />{tc("loading")}</p>}
+    {source === "error" && <Card className="gap-3 p-5">
+      <p role="alert" className="flex items-center gap-2 font-medium"><AlertCircle className="size-4" />{t("loadError")}</p>
+      <Button variant="outline" className="w-fit" onClick={load}>{tc("tryAgain")}</Button>
+    </Card>}
+    {ready && <>
+      {source === "offline" && <p role="status" className="rounded-md border p-3 text-sm">{t("offlineHistory")}</p>}
+      {currencies.length > 1 && <CurrencyPicker value={currency} options={currencies} onChange={setCurrency} />}
+      {rows.length > 0 && <section aria-label={t("totals")} className="grid grid-cols-2 gap-2 sm:gap-4">
+        {[{ label: t("totalPayments"), records: active, Icon: CreditCard }, { label: t("thisMonth"), records: monthly, Icon: Calendar }].map(({ label, records, Icon }) => {
+          const total = records.reduce((sum, row) => sum + row.amount, 0);
+          const money = (amount: number) => formatMoney(amount, currency, currencyRows[0]?.currencyMinorUnit);
+          return <Card key={label} className="min-w-0 gap-1 p-3 sm:p-4">
+            <h2 className="flex items-center gap-2 text-sm text-muted-foreground"><Icon className="hidden size-4 sm:block" />{label}</h2>
+            <p className="break-all text-lg font-semibold tabular-nums sm:text-2xl">{money(total)}</p>
+            <p className="text-xs text-muted-foreground">{t("count", { count: records.length })}</p>
+            {records.length > 0 && <p className="hidden text-xs text-muted-foreground sm:block">{t("average")} · {money(Math.round(total / records.length))}</p>}
+          </Card>;
+        })}
+      </section>}
 
-        <Card>
-          <CardHeader className="flex flex-row items-center justify-between pb-2">
-            <CardTitle className="text-sm font-medium text-muted-foreground">
-              {t("thisMonth")}
-            </CardTitle>
-            <Calendar className="h-4 w-4 text-green-600" />
-          </CardHeader>
-          <CardContent>
-            <div className="text-2xl font-bold text-green-600">
-              {stats.thisMonth}
-            </div>
-            <p className="text-xs text-muted-foreground">
-              {money(stats.thisMonthAmount)}
-            </p>
-          </CardContent>
-        </Card>
+      {rows.length > 0 && <section className="grid min-w-0 grid-cols-2 items-end gap-3 md:grid-cols-[minmax(14rem,1fr)_auto_auto_auto]" aria-label={tc("filter")}>
+        <label className="col-span-2 min-w-0 space-y-1 text-sm md:col-span-1">
+          <span>{tc("search")}</span>
+          <span className="relative block"><Search className="absolute left-3 top-3 size-4 text-muted-foreground" aria-hidden />
+            <Input value={search} onChange={e => setSearch(e.target.value)} className="min-h-10 pl-9" placeholder={t("searchPlaceholder")} />
+          </span>
+        </label>
+        <label className="min-w-0 space-y-1 text-sm">{t("fromDate")}<Input type="date" className="w-full min-w-0" value={from} max={to || undefined} onChange={e => setFrom(e.target.value)} /></label>
+        <label className="min-w-0 space-y-1 text-sm">{t("toDate")}<Input type="date" className="w-full min-w-0" value={to} min={from || undefined} onChange={e => setTo(e.target.value)} /></label>
+        {filtersUsed && <Button variant="ghost" className="col-span-2 justify-self-start md:col-span-1" onClick={resetFilters}>{t("clearFilters")}</Button>}
+      </section>}
 
-        <Card>
-          <CardHeader className="flex flex-row items-center justify-between pb-2">
-            <CardTitle className="text-sm font-medium text-muted-foreground">
-              {t("average")}
-            </CardTitle>
-            <TrendingUp className="h-4 w-4 text-blue-600" />
-          </CardHeader>
-          <CardContent>
-            <div className="text-2xl font-bold text-blue-600">
-              {money(
-                stats.total > 0 ? Math.round(stats.totalAmount / stats.total) : 0
-              )}
-            </div>
-            <p className="text-xs text-muted-foreground">{t("perTransaction")}</p>
-          </CardContent>
-        </Card>
-
-        <Card>
-          <CardHeader className="flex flex-row items-center justify-between pb-2">
-            <CardTitle className="text-sm font-medium text-muted-foreground">
-              {t("avgThisMonth")}
-            </CardTitle>
-            <TrendingUp className="h-4 w-4 text-purple-600" />
-          </CardHeader>
-          <CardContent>
-            <div className="text-2xl font-bold text-purple-600">
-              {money(
-                stats.thisMonth > 0
-                  ? Math.round(stats.thisMonthAmount / stats.thisMonth)
-                  : 0
-              )}
-            </div>
-            <p className="text-xs text-muted-foreground">{t("perTransaction")}</p>
-          </CardContent>
-        </Card>
-      </div>
-
-      {/* Search */}
-      <div className="relative max-w-sm">
-        <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
-        <Input
-          placeholder={t("searchPlaceholder")}
-          className="pl-10"
-          value={searchQuery}
-          onChange={(e) => setSearchQuery(e.target.value)}
-        />
-      </div>
-
-      {/* Table */}
-      <Card>
-        <CardContent className="p-0">
-          {loading ? (
-            <div className="flex items-center justify-center py-12">
-              <Loader2 className="h-6 w-6 animate-spin text-muted-foreground" />
-            </div>
-          ) : payments.length === 0 ? (
-            <div className="flex flex-col items-center justify-center py-12 text-center">
-              <CreditCard className="h-12 w-12 text-muted-foreground/50" />
-              <h3 className="mt-4 text-lg font-semibold">
-                {t("noPayments")}
-              </h3>
-              <p className="text-muted-foreground">
-                {t("addFirst")}
-              </p>
-              <Link href="/dashboard/payments/new">
-                <Button className="mt-4">
-                  <Plus className="mr-2 h-4 w-4" /> {t("addPayment")}
-                </Button>
-              </Link>
-            </div>
-          ) : (
-            <Table>
-              <TableHeader>
-                <TableRow>
-                  <TableHead>{t("invoiceNumber")}</TableHead>
-                  <TableHead>{t("paymentDate")}</TableHead>
-                  <TableHead>{t("method")}</TableHead>
-                  <TableHead className="text-right">{tc("amount")}</TableHead>
-                  <TableHead>{tc("notes")}</TableHead>
-                  <TableHead>{tReceipt("column")}</TableHead>
-                  <TableHead className="w-[80px]">{tc("actions")}</TableHead>
-                </TableRow>
-              </TableHeader>
-              <TableBody>
-                {payments.map((payment) => {
-                  const invoice = invoices.get(payment.invoiceId);
-                  return (
-                    <TableRow key={payment.id}>
-                      <TableCell className="font-medium">
-                        <Link
-                          href={`/dashboard/invoices/${payment.invoiceId}`}
-                          className="hover:underline text-primary"
-                        >
-                          {invoice?.invoiceNumber || "—"}
-                        </Link>
-                      </TableCell>
-                      <TableCell>
-                        {paymentService.formatDate(payment.paymentDate)}
-                      </TableCell>
-                      <TableCell>{getMethodBadge(payment.paymentMethod)}</TableCell>
-                      <TableCell className="text-right font-medium">
-                        {money(payment.amount)}
-                      </TableCell>
-                      <TableCell className="max-w-[200px] truncate text-muted-foreground">
-                        {payment.notes || "—"}
-                      </TableCell>
-                      <TableCell>{payment.receiptPublicId
-                        ? <CustomerDocumentLinks publicId={payment.receiptPublicId} kind="receipt" /> : "—"}</TableCell>
-                      <TableCell>
-                        <DropdownMenu>
-                          <DropdownMenuTrigger asChild>
-                            <Button variant="ghost" size="icon">
-                              <MoreHorizontal className="h-4 w-4" />
-                            </Button>
-                          </DropdownMenuTrigger>
-                          <DropdownMenuContent align="end">
-                            <DropdownMenuItem asChild>
-                              <Link href={`/dashboard/invoices/${payment.invoiceId}`}>
-                                <Eye className="mr-2 h-4 w-4" /> {t("viewInvoice")}
-                              </Link>
-                            </DropdownMenuItem>
-                            {!payment.gatewayLinkId && <DropdownMenuItem
-                              className="text-destructive"
-                              onClick={() => handleDelete(payment)}
-                            >
-                              <Trash2 className="mr-2 h-4 w-4" /> {tc("delete")}
-                            </DropdownMenuItem>}
-                          </DropdownMenuContent>
-                        </DropdownMenu>
-                      </TableCell>
-                    </TableRow>
-                  );
-                })}
-              </TableBody>
-            </Table>
-          )}
-        </CardContent>
-      </Card>
-    </div>
-  );
+      {invalidRange ? <p role="alert" className="text-sm text-destructive">{t("dateRangeError")}</p> :
+        filtered.length === 0 ? <Card className="items-center gap-2 px-4 py-8 text-center">
+          <CreditCard className="size-6 text-muted-foreground" aria-hidden />
+          <h2 className="font-semibold">{filtersUsed ? tc("noResults") : source === "offline" ? t("noLocalPayments") : t("noPayments")}</h2>
+          {filtersUsed ? <p className="text-sm text-muted-foreground">{t("adjustFilters")}</p> :
+            source === "online" && owner && <Button variant="link" asChild><Link href="/dashboard/payments/new">{t("addFirst")}</Link></Button>}
+        </Card> : <Table className="block w-full md:table">
+          <TableHeader className="sr-only md:not-sr-only md:table-header-group">
+            <TableRow>{[tc("invoice"), t("paymentDate"), t("method"), tc("amount"), tr("column"), tc("actions")].map(label => <TableHead key={label}>{label}</TableHead>)}</TableRow>
+          </TableHeader>
+          <TableBody className="grid gap-3 md:table-row-group">
+            {filtered.map(row => {
+              const cancelled = row.status === "cancelled";
+              return <TableRow key={row.id} className="grid grid-cols-[minmax(0,1fr)_auto] items-start gap-x-2 gap-y-2 rounded-lg border bg-card p-3 md:table-row md:rounded-none md:border-x-0 md:border-t-0 md:bg-transparent md:p-0">
+                <TableCell className={cell + " order-1 break-words"}>
+                  {row.customerName && <p className="font-medium">{row.customerName}</p>}
+                  <Link href={"/dashboard/invoices/" + encodeURIComponent(row.invoiceId)} className="text-primary hover:underline">{row.invoiceNumber || t("viewInvoice")}</Link>
+                  {row.note && <p className="mt-1 break-all text-xs text-muted-foreground">{row.note}</p>}
+                  {cancelled && <div className="mt-2 space-y-1 text-xs">
+                    <Badge variant="secondary">{t("cancelled")}</Badge>
+                    {row.cancelledAt && <p className="break-words text-muted-foreground">{t("cancelledDetails", { actor: row.cancelledBy ?? "—", at: new Intl.DateTimeFormat(locale, { timeZone: "Asia/Jakarta", dateStyle: "medium", timeStyle: "short" }).format(new Date(row.cancelledAt)) })}</p>}
+                    {row.cancellationReason && <p className="break-all">{row.cancellationReason}</p>}
+                  </div>}
+                </TableCell>
+                <TableCell className={cell + " order-3 text-xs text-muted-foreground md:text-sm"}>{receiptDate(row.date, locale)}</TableCell>
+                <TableCell className={cell + " order-4 text-right text-xs md:text-left md:text-sm"}>{tr("methods." + row.method)}</TableCell>
+                <TableCell className={cell + " order-2 text-right font-semibold tabular-nums md:text-left" + (cancelled ? " text-muted-foreground line-through" : "")}>
+                  {formatMoney(row.amount, row.currencyCode, row.currencyMinorUnit)}
+                </TableCell>
+                <TableCell className={cell + " order-5 col-span-2 md:max-w-80"}>
+                  {row.receiptPublicId && <CustomerDocumentLinks kind="receiptHistory" receipt={{ publicId: row.receiptPublicId, invoiceNumber: row.invoiceNumber, date: row.date, cancelled }} />}
+                </TableCell>
+                <TableCell className={cell + " order-6 col-span-2 md:text-right"}>
+                  {owner && !cancelled && !row.gatewayLinkId && source === "online" && <DropdownMenu>
+                    <DropdownMenuTrigger asChild><Button type="button" variant="ghost" size="sm" aria-label={tc("actions") + " · " + row.invoiceNumber}>
+                      <MoreHorizontal /> <span className="md:hidden">{tc("actions")}</span>
+                    </Button></DropdownMenuTrigger>
+                    <DropdownMenuContent align="end"><DropdownMenuItem onSelect={() => setCancelling(row)} className="text-destructive">
+                      <Undo2 />{t("cancelPayment")}
+                    </DropdownMenuItem></DropdownMenuContent>
+                  </DropdownMenu>}
+                </TableCell>
+              </TableRow>;
+            })}
+          </TableBody>
+        </Table>}
+    </>}
+    {cancelling && <CancelPaymentDialog payment={cancelling} online={source === "online"} onClose={() => setCancelling(null)}
+      onSaved={() => { serverRowsLoaded.current = false; setCancelling(null); void load(); }} />}
+  </div>;
 }

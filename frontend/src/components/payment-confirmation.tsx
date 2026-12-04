@@ -8,7 +8,7 @@ import { CustomerDocumentLinks } from "@/components/customer-document-links";
 import { Button } from "@/components/ui/button";
 import { API_BASE_URL, authService } from "@/lib/auth";
 import { formatMoney } from "@/lib/money";
-import type { PublicReceipt } from "@/lib/receipts";
+import { receiptPath, type PublicReceiptDocument } from "@/lib/receipts";
 
 export interface RecordedPayment {
   id: string;
@@ -26,7 +26,7 @@ export function PaymentConfirmation({ invoiceId, paymentId, initialPayment, over
   const r = useTranslations("paymentReceipt");
   const common = useTranslations("common");
   const [payment, setPayment] = useState(initialPayment);
-  const [receipt, setReceipt] = useState<PublicReceipt | null>(null);
+  const [receipt, setReceipt] = useState<PublicReceiptDocument | null>(null);
   const [error, setError] = useState<"missing" | "load" | null>(null);
   const [revision, setRevision] = useState(0);
   const heading = useRef<HTMLHeadingElement>(null);
@@ -58,9 +58,9 @@ export function PaymentConfirmation({ invoiceId, paymentId, initialPayment, over
           signal, cache: "no-store", credentials: "omit",
         });
         if (!response.ok) throw new Error();
-        const { data } = await response.json() as { data: PublicReceipt };
-        if (data.publicId !== recorded.receiptPublicId || data.amount !== recorded.amount ||
-          data.currencyCode !== recorded.currencyCode) throw new Error();
+        const { data } = await response.json() as { data: PublicReceiptDocument };
+        if (data.publicId !== recorded.receiptPublicId || data.currencyCode !== recorded.currencyCode ||
+          (data.status !== "cancelled" && data.amount !== recorded.amount)) throw new Error();
         if (!signal.aborted) setReceipt(data);
       } catch {
         if (!signal.aborted) setError("load");
@@ -89,6 +89,12 @@ export function PaymentConfirmation({ invoiceId, paymentId, initialPayment, over
       <h1 className="text-2xl font-semibold" role="alert">{t(error === "missing" ? "confirmationUnavailable" : "failedLoadData")}</h1>
       {error === "load" && <Button type="button" onClick={retry}>{common("tryAgain")}</Button>}
     </> : <p role="status">{common("loading")}</p>}
+    {onward}
+  </section>;
+
+  if (receipt?.status === "cancelled") return <section className="mx-auto w-full max-w-xl space-y-4 py-4">
+    <h1 className="text-2xl font-semibold">{r("cancelledTitle")}</h1>
+    <Button asChild className="min-h-11"><Link href={receiptPath(receipt.publicId)}>{r("open")}</Link></Button>
     {onward}
   </section>;
 

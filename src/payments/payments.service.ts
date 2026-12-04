@@ -6,9 +6,15 @@ import {
 } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
-import { CreatePaymentDto } from './dto';
+import { CancelPaymentDto, CreatePaymentDto } from './dto';
 import { getInvoiceBalance, invoiceBalanceSelect, statusAfterSettlementChange } from '../invoices/invoice-balance';
 import { paymentViewSelect, receiptNumber, receiptPartiesSelect, receiptSnapshot } from './payment-receipt';
+import type { CurrentUserData } from '../auth/decorators';
+
+const historyInvoiceSelect = {
+  id: true, invoiceNumber: true, status: true, total: true, currencyCode: true, currencyMinorUnit: true,
+  customer: { select: { name: true } },
+} as const;
 
 @Injectable()
 export class PaymentsService {
@@ -17,58 +23,63 @@ export class PaymentsService {
   async findPublicReceipt(publicId: string) {
     const missing = () => new NotFoundException('Kuitansi tidak tersedia.');
     if (!/^[a-f0-9]{32}$/.test(publicId)) throw missing();
-    const payment = await this.prisma.payment.findUnique({
-      where: { receiptPublicId: publicId },
-      select: {
-        date: true, amount: true, method: true, currencyCode: true, receiptRemainingAfter: true,
-        receiptInvoiceNumber: true, receiptBusinessName: true, receiptCustomerName: true, receiptInvoiceTotal: true,
-        invoice: { select: {
-          ...invoiceBalanceSelect, ...receiptPartiesSelect, publicId: true, invoiceNumber: true,
-          currencyMinorUnit: true, status: true,
-        } },
-      },
-    });
+    const where = { receiptPublicId: publicId };
+    const select = {
+      amount: true, currencyCode: true, receiptInvoiceNumber: true, receiptBusinessName: true, receiptCustomerName: true,
+      invoice: { select: {
+        ...invoiceBalanceSelect, ...receiptPartiesSelect, publicId: true, invoiceNumber: true,
+        currencyMinorUnit: true, status: true,
+      } },
+    } as const;
+    const active = await this.prisma.payment.findUnique({ where, select: {
+      ...select, date: true, method: true, receiptRemainingAfter: true, receiptInvoiceTotal: true,
+    } });
+    const payment = active ?? await this.prisma.cancelledPayment.findUnique({ where, select: { ...select, cancelledAt: true } });
     if (!payment || payment.amount <= 0n) throw missing();
     const invoice = payment.invoice;
     if (invoice.status === 'draft' || invoice.businessId !== invoice.customer.businessId ||
         invoice.currencyCode !== payment.currencyCode) throw missing();
-    return {
+    const document = {
       publicId, receiptNumber: receiptNumber(publicId), invoicePublicId: invoice.publicId,
       invoiceNumber: payment.receiptInvoiceNumber ?? invoice.invoiceNumber,
       businessName: payment.receiptBusinessName ?? invoice.business.name,
       customerName: payment.receiptCustomerName ?? invoice.customer.name,
-      date: payment.date, amount: Number(payment.amount), method: payment.method,
       currencyCode: payment.currencyCode, currencyMinorUnit: invoice.currencyMinorUnit,
+      currentRemaining: Number(getInvoiceBalance(invoice).remaining),
+    };
+    if ('cancelledAt' in payment) return { ...document, status: 'cancelled', cancelledAt: payment.cancelledAt };
+    return {
+      ...document, date: payment.date, amount: Number(payment.amount), method: payment.method,
       invoiceTotal: Number(payment.receiptInvoiceTotal ?? invoice.total),
       remainingAfter: payment.receiptRemainingAfter === null ? null : Number(payment.receiptRemainingAfter),
-      currentRemaining: Number(getInvoiceBalance(invoice).remaining),
     };
   }
 
   /**
    * List all payments for a business
    */
-  async findAll(businessId: string) {
-    const payments = await this.prisma.payment.findMany({
-      where: {
-        invoice: { businessId },
-      },
-      select: {
-        ...paymentViewSelect,
-        invoice: {
-          select: { id: true, invoiceNumber: true, status: true, total: true, currencyCode: true, currencyMinorUnit: true },
-        },
-      },
-      orderBy: { date: 'desc' },
+  async findAll(businessId: string, includeCancelled = false) {
+    const where = { invoice: { businessId, customer: { businessId } } };
+    const invoice = { select: historyInvoiceSelect };
+    const activeQuery = this.prisma.payment.findMany({
+      where, select: { ...paymentViewSelect, invoice }, orderBy: [{ date: 'desc' }, { createdAt: 'desc' }, { id: 'desc' }],
     });
-
-    return payments.map((p) => ({
-      ...p,
-      amount: Number(p.amount),
-      invoice: p.invoice
-        ? { ...p.invoice, total: Number(p.invoice.total) }
-        : null,
+    const [payments, cancellations] = includeCancelled ? await this.prisma.$transaction([
+      activeQuery,
+      this.prisma.cancelledPayment.findMany({ where, select: {
+        id: true, invoiceId: true, amount: true, currencyCode: true, method: true, date: true, note: true, createdAt: true,
+        receiptPublicId: true, cancelledAt: true, cancelledBy: true, cancellationReason: true, invoice,
+      } }),
+    ]) : [await activeQuery, []];
+    const active = payments.map(p => ({
+      ...p, status: 'active', amount: Number(p.amount), invoice: { ...p.invoice, total: Number(p.invoice.total) },
     }));
+    if (!cancellations.length) return active;
+    const cancelled = cancellations.map(p => ({
+      ...p, status: 'cancelled', gatewayLinkId: null, amount: Number(p.amount), invoice: { ...p.invoice, total: Number(p.invoice.total) },
+    }));
+    return [...active, ...cancelled].sort((a, b) =>
+      b.date.getTime() - a.date.getTime() || b.createdAt.getTime() - a.createdAt.getTime() || b.id.localeCompare(a.id));
   }
 
   /**
@@ -157,30 +168,54 @@ export class PaymentsService {
   }
 
   /**
-   * Delete a payment
+   * Cancel a manual payment and keep its original receipt link as a cancellation notice.
    */
-  async remove(businessId: string, invoiceId: string, paymentId: string) {
+  async cancel(
+    businessId: string, invoiceId: string, paymentId: string,
+    actor: Pick<CurrentUserData, 'userId' | 'email'>, request: CancelPaymentDto | null,
+  ) {
+    const reason = request?.reason;
+    if (request !== null && (typeof reason !== 'string' || !reason.trim() || reason.trim().length > 500)) {
+      throw new BadRequestException('Isi alasan pembatalan, maksimal 500 karakter.');
+    }
+    const cancellationReason = reason?.trim() ?? null;
     return this.prisma.$transaction(async (tx) => {
       const invoice = await tx.invoice.findFirst({
-        where: { id: invoiceId, businessId },
-        select: { ...invoiceBalanceSelect, status: true },
+        where: { id: invoiceId, businessId, customer: { businessId } },
+        select: { ...invoiceBalanceSelect, ...receiptPartiesSelect, invoiceNumber: true, status: true },
       });
       if (!invoice) throw new NotFoundException('Invoice not found');
-      const payment = await tx.payment.findFirst({ where: { id: paymentId, invoiceId }, select: { gatewayLinkId: true, idempotencyKey: true } });
-      if (!payment) throw new NotFoundException('Payment not found');
-      if (payment.gatewayLinkId) throw new BadRequestException('Penerimaan yang telah dikonfirmasi oleh penyedia pembayaran tidak dapat dihapus.');
+      const where = { id: paymentId, invoiceId };
+      const payment = await tx.payment.findUnique({ where });
+      if (!payment) {
+        if (await tx.cancelledPayment.findUnique({ where, select: { id: true } })) return { success: true };
+        throw new NotFoundException('Payment not found');
+      }
+      const { idempotencyKey, gatewayLinkId, ...original } = payment;
+      if (gatewayLinkId) throw new BadRequestException('Penerimaan yang telah dikonfirmasi oleh penyedia pembayaran tidak dapat dibatalkan.');
       if (invoice.status === 'paid' && getInvoiceBalance(invoice).remaining > 0n) {
         throw new BadRequestException('Rekonsiliasi tagihan lama ini sebelum mengubah pembayaran.');
       }
-      await tx.payment.delete({ where: { id: paymentId } });
-      if (payment.idempotencyKey) {
-        await tx.reversedPaymentRequest.create({ data: { invoiceId, idempotencyKey: payment.idempotencyKey } });
+      await tx.cancelledPayment.create({ data: {
+        ...original,
+        receiptInvoiceNumber: payment.receiptInvoiceNumber ?? invoice.invoiceNumber,
+        receiptBusinessName: payment.receiptBusinessName ?? invoice.business.name,
+        receiptCustomerName: payment.receiptCustomerName ?? invoice.customer.name,
+        cancelledByUserId: actor.userId, cancelledBy: actor.email, cancellationReason,
+      } });
+      await tx.payment.delete({ where });
+      if (idempotencyKey) {
+        await tx.reversedPaymentRequest.create({ data: { invoiceId, idempotencyKey } });
       }
 
       if (invoice.status === 'partial' || invoice.status === 'paid') {
         const updated = await tx.invoice.findUniqueOrThrow({ where: { id: invoiceId }, select: invoiceBalanceSelect });
         await tx.invoice.update({ where: { id: invoiceId }, data: { status: statusAfterSettlementChange(updated) } });
       }
+      await tx.auditLog.create({ data: {
+        businessId, userId: actor.userId, action: 'cancel', resource: 'payment', resourceId: paymentId,
+        changes: JSON.stringify({ invoiceId, amount: Number(payment.amount), currencyCode: payment.currencyCode, reason: cancellationReason }),
+      } });
       return { success: true };
     });
   }

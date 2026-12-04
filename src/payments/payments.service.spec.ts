@@ -18,6 +18,7 @@ describe('invoice payments', () => {
   let invoices: InvoicesService;
   let payments: PaymentsService;
   let businessId: string;
+  let actor: {userId: string; email: string};
   let customerId: string;
   const date = '2026-12-02';
 
@@ -33,6 +34,7 @@ describe('invoice payments', () => {
       name: 'Usaha Uji', user: { create: { email: 'sales@example.test', passwordHash: 'fixture' } },
     } });
     businessId = business.id;
+    actor = { userId: business.userId, email: 'sales@example.test' };
     customerId = (await db.customer.create({ data: { businessId, name: 'Pelanggan Uji' } })).id;
     invoices = new InvoicesService(db, new InvoiceNumberingService(db));
     payments = new PaymentsService(db);
@@ -74,8 +76,13 @@ describe('invoice payments', () => {
       currencyCode: 'IDR', currencyMinorUnit: 0, invoiceTotal: 1000000, remainingAfter: 600000, currentRemaining: 0,
     });
     expect(await payments.findPublicReceipt(second.receiptPublicId)).toMatchObject({ remainingAfter: 0, currentRemaining: 0 });
-    await payments.remove(businessId, id, first.id);
-    await expect(payments.findPublicReceipt(first.receiptPublicId)).rejects.toMatchObject({ status: 404 });
+    await payments.cancel(businessId, id, first.id, actor, { reason: 'Salah nominal' });
+    expect(await payments.findPublicReceipt(first.receiptPublicId)).toEqual({
+      publicId: first.receiptPublicId, receiptNumber: expect.stringMatching(/^KWT-[A-F0-9]+$/),
+      invoicePublicId: invoice.publicId, invoiceNumber: invoice.invoiceNumber, businessName: 'Usaha Uji',
+      customerName: 'Pelanggan Uji', currencyCode: 'IDR', currencyMinorUnit: 0, currentRemaining: 400000,
+      status: 'cancelled', cancelledAt: expect.any(Date),
+    });
     expect(await payments.findPublicReceipt(second.receiptPublicId)).toMatchObject({ remainingAfter: 0, currentRemaining: 400000 });
     expect((await invoices.findByPublicId(invoice.publicId)).receipts).toHaveLength(1);
   });
@@ -107,7 +114,7 @@ describe('invoice payments', () => {
     await expect(payments.create(businessId, id, { ...input, amount: 100000 })).rejects.toMatchObject({ status: 409 });
     await transfer(id, 600000);
     expect(await retry()).toEqual(first);
-    await payments.remove(businessId, id, first.id);
+    await payments.cancel(businessId, id, first.id, actor, null);
     await expect(retry()).rejects.toMatchObject({ status: 409 });
     expect(await payments.getSummary(businessId, id)).toMatchObject({ remaining: 400000, paymentCount: 1 });
   });
@@ -183,7 +190,7 @@ describe('invoice payments', () => {
     expect(attempts.map(result => result.appliedAmount)).toEqual([600000, 600000]);
     expect(await payments.getSummary(businessId, id)).toMatchObject({ totalPaid: 400000, totalCredited: 600000, paymentCount: 1, remaining: 0 });
     expect((await invoices.findOne(businessId, id)).status).toBe('paid');
-    await payments.remove(businessId, id, cash.id);
+    await payments.cancel(businessId, id, cash.id, actor, null);
     expect((await invoices.findOne(businessId, id)).status).toBe('partial');
     expect(await payments.getSummary(businessId, id)).toMatchObject({ totalPaid: 0, totalCredited: 600000, remaining: 400000 });
     await notes.update(businessId, note.id, {status: 'cancelled'});
@@ -222,10 +229,24 @@ describe('invoice payments', () => {
     expect(await payments.getSummary(businessId, id)).toMatchObject({ remaining: 600000, totalPaid: 400000, overpaid: 0 });
     const second = await transfer(id, 600000);
     expect((await invoices.findOne(businessId, id)).status).toBe('paid');
-    await payments.remove(businessId, id, second.id);
+    await payments.cancel(businessId, id, second.id, actor, null);
     expect((await invoices.findOne(businessId, id)).status).toBe('partial');
-    await payments.remove(businessId, id, first.id);
+    await payments.cancel(businessId, id, first.id, actor, null);
     expect((await invoices.findOne(businessId, id)).status).toBe('sent');
+  });
+
+  it('keeps the active payment, receipt and invoice balance when writing the cancellation audit fails', async () => {
+    const id = await draft(100000);
+    const payment = await transfer(id, 100000);
+    await db.$executeRawUnsafe("CREATE TRIGGER interrupt_cancel BEFORE INSERT ON audit_logs WHEN NEW.action='cancel' BEGIN SELECT RAISE(ABORT, 'interrupted'); END");
+    try {
+      await expect(payments.cancel(businessId, id, payment.id, actor, {reason:'wrong amount'})).rejects.toThrow();
+    } finally {
+      await db.$executeRawUnsafe('DROP TRIGGER interrupt_cancel');
+    }
+    expect(await db.cancelledPayment.count({where:{id:payment.id}})).toBe(0);
+    expect(await payments.getSummary(businessId, id)).toMatchObject({remaining:0,totalPaid:100000,paymentCount:1});
+    expect(await payments.findPublicReceipt(payment.receiptPublicId)).toMatchObject({amount:100000,currentRemaining:0});
   });
 
   it('requires a receipt to settle a nonzero invoice while allowing a zero-value invoice to close', async () => {

@@ -1,6 +1,8 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { Suspense, useEffect, useState } from "react";
+import { useSearchParams } from "next/navigation";
+import { MissingProductCosts } from "./missing-product-costs";
 import { useAuth } from "@/components/auth-provider";
 import { useBusinessCurrency } from "@/components/use-business-currency";
 import { formatMoney, toMinorUnits } from "@/lib/money";
@@ -42,6 +44,15 @@ import { productService } from "@/lib/db/products";
 import type { Product } from "@/lib/db";
 
 export default function ProductsPage() {
+  return <Suspense><ProductsView /></Suspense>;
+}
+
+function ProductsView() {
+  const params = useSearchParams();
+  return params.get("filter") === "missing-cost" ? <MissingProductCosts /> : <ProductCatalog />;
+}
+
+function ProductCatalog() {
   const t = useTranslations("products");
   const tc = useTranslations("common");
   const { role } = useAuth();

@@ -11,6 +11,7 @@ import { toast } from "sonner";
 import { CurrencyPicker, type ReportCurrency } from "@/components/report-currency";
 import { formatMoney } from "@/lib/money";
 import { authService } from "@/lib/auth";
+import { useSync } from "@/components/sync-provider";
 
 interface BalanceSheetData extends ReportCurrency {
   defaultCurrencyCode: string;
@@ -31,24 +32,28 @@ function Report({ currency, setCurrency }: { currency: string; setCurrency: (cod
   const t = useTranslations("reports.balanceSheet");
   const [data, setData] = useState<BalanceSheetData | null>(null);
   const [loading, setLoading] = useState(true);
+  const [revision, setRevision] = useState(0);
+  const { lastSyncResult } = useSync();
 
   useEffect(() => {
-    loadReport();
-  }, []);
-
-  async function loadReport() {
-    try {
-      setLoading(true);
-      const res = await authService.fetchWithAuth("/reports/balance-sheet" + (currency ? "?currencyCode=" + currency : ""));
-      if (!res.ok) throw new Error(t("loadError"));
-      const json = await res.json();
-      setData(json.data || null);
-    } catch {
-      toast.error(t("loadError"));
-    } finally {
-      setLoading(false);
+    const controller = new AbortController();
+    async function load() {
+      try {
+        setLoading(true);
+        const res = await authService.fetchWithAuth("/reports/balance-sheet" + (currency ? "?currencyCode=" + currency : ""),
+          { signal: controller.signal });
+        if (!res.ok) throw new Error(t("loadError"));
+        const json = await res.json();
+        if (!controller.signal.aborted) setData(json.data || null);
+      } catch {
+        if (!controller.signal.aborted) toast.error(t("loadError"));
+      } finally {
+        if (!controller.signal.aborted) setLoading(false);
+      }
     }
-  }
+    void load();
+    return () => controller.abort();
+  }, [currency, revision, lastSyncResult, t]);
 
   function formatCurrency(amount: number) {
     return formatMoney(amount, data?.currencyCode, data?.currencyMinorUnit);
@@ -77,14 +82,14 @@ function Report({ currency, setCurrency }: { currency: string; setCurrency: (cod
           {data && <CurrencyPicker value={data.currencyCode} options={data.availableCurrencies} onChange={setCurrency} />}
           <p className="text-muted-foreground">{t("subtitle")}</p>
         </div>
-        <Button variant="outline" onClick={loadReport}>{t("generateReport")}</Button>
+        <Button variant="outline" onClick={() => setRevision(value => value + 1)}>{t("generateReport")}</Button>
       </div>
 
       {data && (
         <>
           {partial && valuation && <div role="status" className="rounded-lg border border-amber-300 bg-amber-50 p-4 text-sm text-amber-950 dark:border-amber-800 dark:bg-amber-950 dark:text-amber-100">
             <p>{t("missingCosts", { count: valuation.missingCostCount, currency: data.defaultCurrencyCode })}</p>
-            <Link href="/dashboard/products" className="mt-2 inline-block font-medium underline underline-offset-4">{t("reviewProductCosts")}</Link>
+            <Link href="/dashboard/products?filter=missing-cost" className="mt-2 inline-block font-medium underline underline-offset-4">{t("reviewProductCosts")}</Link>
           </div>}
           <div className="grid gap-4 sm:grid-cols-4">
             <Card>

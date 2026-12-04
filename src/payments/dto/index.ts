@@ -8,7 +8,17 @@ import {
   IsUUID,
   Min,
   MaxLength,
+  IsNotEmpty,
 } from 'class-validator';
+import { Transform } from 'class-transformer';
+
+export class CancelPaymentDto {
+  @Transform(({ obj }) => typeof obj.reason === 'string' ? obj.reason.trim() : obj.reason)
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(500)
+  reason!: string;
+}
 
 export class CreatePaymentDto {
   @IsOptional()
