@@ -42,6 +42,8 @@ describe('active business role access', () => {
   it.each(['admin', 'staff', undefined])('%s cannot record payments, issue invoices or access sender configuration', async role => {
     for (const [controller, method] of [
       [PaymentsController, PaymentsController.prototype.create],
+      [PaymentsController, PaymentsController.prototype.cancel],
+      [PaymentsController, PaymentsController.prototype.remove],
       [InvoicesController, InvoicesController.prototype.updateStatus],
       [EmailConfigController, EmailConfigController.prototype.getConfig],
       [PaymentGatewayController, PaymentGatewayController.prototype.getConfigs],

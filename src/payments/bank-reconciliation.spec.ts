@@ -127,7 +127,47 @@ describe('bank reconciliation over HTTP', () => {
     expect((await fetch(origin+'/invoices/'+inv.id+'/payments/'+payments[0].id,{method:'DELETE',headers:{Authorization:'Bearer '+owner}})).status).toBe(200);
     expect(await getRow('REF-IN')).toMatchObject({status:'reversed',receiptPublicId:null});
     expect((await call(path+'/confirm','POST',{invoiceId:inv.id})).status).toBe(409);
-    expect((await fetch(origin+'/receipts/public/'+matched.receiptPublicId)).status).toBe(404);
+    const cancelled = await fetch(origin+'/receipts/public/'+matched.receiptPublicId);
+    expect(cancelled.status).toBe(200);
+    expect((await cancelled.json()).data).toMatchObject({status:'cancelled',currentRemaining:1000000});
+  });
+
+  it('lets only the owner cancel a manual receipt with a reason and keeps internal details in the owner history', async () => {
+    const inv = await invoice('CANCELLED-PARTIAL', 100000n, 'partial');
+    const payment = await db.payment.create({ data: {
+      invoiceId: inv.id, currencyCode: 'IDR', date, amount: 25000n, method: 'cash', note: 'Private payment note',
+    } });
+    const cancel = (token: string, body: object) => fetch(origin + '/invoices/' + inv.id + '/payments/' + payment.id + '/cancel', {
+      method: 'POST', headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+    });
+    async function historyRow(token: string, query = '') {
+      const response = await fetch(origin + '/payments' + query, { headers: { Authorization: 'Bearer ' + token } });
+      expect(response.status).toBe(200);
+      const { data } = await response.json() as { data: Array<{ id: string; cancelledAt?: string }> };
+      return data.find(row => row.id === payment.id);
+    }
+    for (const token of [staff, admin]) expect((await cancel(token, { reason: 'correction' })).status).toBe(403);
+    expect((await cancel(otherOwner, { reason: 'correction' })).status).toBe(404);
+    for (const invalid of [{}, { reason: null }, { reason: '  ' }, { reason: 'a'.repeat(501) }, { reason: 42 }]) {
+      expect((await cancel(owner, invalid)).status).toBe(400);
+    }
+    const responses = await Promise.all([1, 2].map(() => cancel(owner, { reason: '  Duplicate receipt  ' })));
+    expect(responses.map(r => r.status)).toEqual([200, 200]);
+    expect((await cancel(owner, { reason: 'A later request' })).status).toBe(200);
+    expect(await db.auditLog.count({ where: { resourceId: payment.id, action: 'cancel' } })).toBe(1);
+    expect(await historyRow(owner)).toBeUndefined();
+    expect(await historyRow(otherOwner, '?includeCancelled=true')).toBeUndefined();
+    const history = await historyRow(owner, '?includeCancelled=true');
+    expect(history).toMatchObject({
+      status: 'cancelled', amount: 25000, cancellationReason: 'Duplicate receipt', cancelledBy: expect.stringMatching(/@example\.test$/i),
+      cancelledAt: expect.any(String), receiptPublicId: payment.receiptPublicId, invoice: { customer: { name: 'Buyer CANCELLED-PARTIAL' } },
+    });
+    const publicReceipt = await fetch(origin + '/receipts/public/' + payment.receiptPublicId);
+    expect(publicReceipt.headers.get('cache-control')).toContain('no-store');
+    const { data: notice } = await publicReceipt.json();
+    expect(notice).toMatchObject({ status: 'cancelled', currentRemaining: 100000, cancelledAt: history?.cancelledAt });
+    for (const key of ['amount','method','cancelledBy','cancelledByUserId','cancellationReason','note']) expect(notice).not.toHaveProperty(key);
+    expect((await fetch(origin + '/receipts/public/' + 'a'.repeat(32))).status).toBe(404);
   });
   it('links existing transfers on paid invoices once, and rechecks changed balances',async()=>{
     const paid=await invoice('BANK-PAID',8500n,'paid','USD');

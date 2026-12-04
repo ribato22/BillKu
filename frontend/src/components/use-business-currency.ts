@@ -7,7 +7,7 @@ import { minorUnits } from "@/lib/money";
 
 export interface InvoiceCurrency { code: string; minorUnit: number }
 
-export function useBusinessCurrency() {
+export function useBusinessCurrency(revision = 0) {
   const { business } = useAuth();
   const [result, setResult] = useState<{ businessId: string; currency: InvoiceCurrency } | null>(null);
   useEffect(() => {
@@ -28,7 +28,7 @@ export function useBusinessCurrency() {
       }
     });
     return () => { active = false; };
-  }, [business]);
+  }, [business, revision]);
   if (result && result.businessId === business?.id) return result.currency;
   return null;
 }

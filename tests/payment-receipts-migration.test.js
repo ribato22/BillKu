@@ -4,7 +4,7 @@ const { DatabaseSync } = require("node:sqlite");
 const { readdirSync, readFileSync } = require("node:fs");
 const path = require("node:path");
 
-test("issuing receipt links on upgrade preserves past payments, gateway references and invoice balances", () => {
+test("receipt links and the cancellation archive preserve past payments, reversals and invoice balances on upgrade", () => {
   const db = new DatabaseSync(":memory:");
   const dir = path.join(__dirname, "../prisma/migrations");
   const receipts = "20261202080000_payment_receipts";
@@ -37,6 +37,18 @@ test("issuing receipt links on upgrade preserves past payments, gateway referenc
       assert.match(row.receipt_public_id, /^[a-f0-9]{32}$/);
       assert.equal(row.receipt_remaining_after, null);
     }
+    const archive = "20261204010000_cancelled_payments";
+    const afterReceipts = readdirSync(dir, { withFileTypes: true })
+      .filter(entry => entry.isDirectory() && entry.name > receipts && entry.name < archive)
+      .map(entry => entry.name).sort();
+    afterReceipts.forEach(run);
+    db.exec("INSERT INTO reversed_payment_requests (invoice_id, idempotency_key) VALUES ('legacy-invoice','historical-request')");
+    const activeRows = db.prepare("SELECT * FROM payments ORDER BY id").all();
+    run(archive);
+    assert.deepEqual(db.prepare("SELECT * FROM payments ORDER BY id").all(), activeRows);
+    assert.equal(db.prepare("SELECT COUNT(*) AS count FROM cancelled_payments").get().count, 0);
+    assert.equal(db.prepare("SELECT idempotency_key FROM reversed_payment_requests").get().idempotency_key, "historical-request");
+    assert.equal(balance(), 105000);
     assert.deepEqual(db.prepare("PRAGMA foreign_key_check").all(), []);
     assert.equal(db.prepare("PRAGMA integrity_check").get().integrity_check, "ok");
   } finally {

@@ -174,15 +174,20 @@ On create or update, `unitCost` is the optional acquisition cost per unit, expre
 
 - Returns `data` with `total`, `totalPaid`, `totalCredited`, `remaining`, `overpaid`, `isPaid`, `paymentCount` and `invoiceId`. For a total of 1,000,000 IDR and a payment of 400,000 IDR, `remaining` is 600,000. If verified receipts exceed the invoice total, `remaining` is zero and `overpaid` shows the excess.
 
-`DELETE /invoices/:id/payments/:paymentId`
+`POST /invoices/:id/payments/:paymentId/cancel`
 
-- Returns `{ "data": { "success": true } }` and recalculates the invoice status. Confirmed gateway receipts are retained.
+- The business owner supplies `{ "reason": "Incorrect amount entered" }` to cancel a manual payment. The archive records the original payment, the operator, the reason and the cancellation time. The invoice balance and status are recalculated in the same transaction. Send the request again after an interrupted response to confirm the same cancellation. Provider-confirmed payments cannot be cancelled here.
+- The previous `DELETE /invoices/:id/payments/:paymentId` route accepts requests from older clients and keeps the public cancellation notice. Older clients do not supply a reason.
+
+`GET /payments?includeCancelled=true`
+
+- The owner's history includes active and cancelled entries with their invoice and customer. Cancelled entries carry the original amount, `cancelledAt`, `cancelledBy` and `cancellationReason`. The default list and invoice payment totals continue to count active payments.
 
 `GET /receipts/public/:publicId`
 
 - Anyone holding the receipt link can open it without signing in. The response includes the amount, currency, payment date and method, invoice and receipt numbers, and the names of the business and customer.
 - `remainingAfter` is the invoice balance immediately after posting that payment. Older payments have a link and return `null` for this field when the historical balance was not recorded. `currentRemaining` is recalculated from the current invoice ledger.
-- The public invoice lists its receipts. A settled checkout includes `receiptPublicId` when a recorded provider payment matches that checkout. Removing a manual payment invalidates its receipt link.
+- The public invoice lists active receipts. A settled checkout includes `receiptPublicId` when a recorded provider payment matches that checkout. After a cancellation, the original receipt link returns `status: "cancelled"`, the cancellation date, document references and the current invoice balance. The reason and operator are private. Records deleted before the cancellation archive was introduced cannot be reconstructed from the archive.
 
 ### Bank statement reconciliation
 

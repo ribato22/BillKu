@@ -72,12 +72,11 @@ test("catalog costs sync after an offline edit and distinguish unknown, zero and
   await page.getByRole("combobox").selectOption("USD");
   await page.getByRole("link", { name: /lengkapi harga perolehan|update costs/i }).click();
 
-  await edit("Stok lama");
-  await expect(dialog.locator("#unitCost")).toHaveValue("");
-  await dialog.locator("#unitCost").fill("0");
-  await save.click();
+  const oldStock = page.getByRole("listitem").filter({ hasText: "Stok lama" });
+  await oldStock.getByRole("textbox").fill("0");
+  await oldStock.getByRole("button", { name: /^(simpan|save)$/i }).click();
   await expect.poll(() => storedProduct("Stok lama")).toMatchObject({ unitCost: 0, unitCostCurrencyCode: "USD" });
-  await page.goto(report);
+  await page.getByRole("link", { name: /kembali ke neraca|back to balance sheet/i }).click();
   await expect(page.getByText(/jumlah stok dikalikan|quantity on hand multiplied/i)).toBeVisible();
   await expect(warning).toHaveCount(0);
   await checkReport(2175, 0);
@@ -108,4 +107,74 @@ test("catalog costs sync after an offline edit and distinguish unknown, zero and
   await context.setOffline(false);
   await expect.poll(() => storedProduct("Kopi baru")).toMatchObject({ unitCost: 9000, unitCostCurrencyCode: "IDR" });
   await checkReport(0, 2);
+});
+
+test("the balance sheet links to exactly the stocked products needing a cost and updates after the last save", async ({ page, context }) => {
+  const registration = await page.request.post("/api/v1/auth/register", { data: {
+    businessName: "Katalog Neraca", email: `cost-list-${randomUUID()}@example.test`, password: "BillKu-browser-test",
+  } });
+  expect(registration.ok()).toBe(true);
+  const headers = { Authorization: "Bearer " + (await registration.json()).data.accessToken };
+  const catalog = [
+    { name: "Kopi", currentStock: 2 },
+    { name: "Teh", currentStock: 1, unitCost: 123, unitCostCurrencyCode: "USD" },
+    { name: "Gula", currentStock: 4 },
+    { name: "Bonus", currentStock: 1, unitCost: 0 },
+    { name: "Susu", currentStock: 2, unitCost: 1000 },
+    { name: "Habis", currentStock: 0 },
+    { name: "Jasa", currentStock: 5, trackStock: false },
+  ];
+  for (const product of catalog) {
+    const result = await page.request.post("/api/v1/products", { headers,
+      data: { price: 15000, trackStock: true, ...product } });
+    expect(result.ok()).toBe(true);
+  }
+  await page.goto("/dashboard/reports/balance-sheet");
+  await expect(page.getByText(/harga perolehan dalam IDR belum tersedia|no acquisition cost in IDR/i)).toContainText(/3 produk|3 products/i);
+  const catalogRequests = "**/api/v1/products?*";
+  await page.route(catalogRequests, route => route.fulfill({ status: 503, body: "{}" }));
+  await page.getByRole("link", { name: /lengkapi harga perolehan|update costs/i }).click();
+  await expect(page).toHaveURL(/\/products\?filter=missing-cost$/);
+  await expect(page.getByText(/gagal memuat data produk|failed to load product data/i)).toBeVisible();
+  await page.unroute(catalogRequests);
+  await page.getByRole("button", { name: /coba lagi|try again/i }).click();
+  const entries = page.locator("section ul").getByRole("listitem");
+  await expect(entries).toHaveCount(3);
+  await expect(entries).toHaveText([/Gula/, /Kopi/, /Teh/]);
+  const businessRequest = "**/api/v1/business";
+  await page.route(businessRequest, route => route.fulfill({ status: 503, body: "{}" }));
+  await Promise.all([
+    page.waitForResponse(response => new URL(response.url()).pathname === "/api/v1/business" && response.status() === 503),
+    page.waitForResponse(response => new URL(response.url()).pathname === "/api/v1/products" && response.ok()),
+    page.reload(),
+  ]);
+  await expect(page.getByText(/menunggu mata uang dasar usaha|waiting for the business currency/i)).toBeVisible();
+  await expect(entries).toHaveCount(0);
+  await page.unroute(businessRequest);
+  await page.getByRole("button", { name: /coba lagi|try again/i }).click();
+  await expect(entries).toHaveCount(3);
+  const search = page.getByRole("searchbox");
+  await search.fill("Kopi");
+  await expect(entries).toHaveCount(1);
+  await expect(page.getByText(/3 produk berstok|3 stocked products/i)).toBeVisible();
+  const save = async (name: string, value: string) => {
+    const row = entries.filter({ hasText: name });
+    await row.getByRole("textbox").fill(value);
+    await row.getByRole("button", { name: /^(simpan|save)$/i }).click();
+    await expect(row).toHaveCount(0);
+  };
+  await save("Kopi", "7000");
+  await expect(page.getByText(/2 produk berstok|2 stocked products/i)).toBeVisible();
+  await expect(page.getByText(/tidak ada hasil|no products match/i)).toBeVisible();
+  await search.fill("");
+  await save("Teh", "0");
+  await context.setOffline(true);
+  await save("Gula", "500");
+  await expect(page.getByText(/seluruh harga perolehan dalam katalog tersimpan|every stocked product in the saved catalog/i)).toBeVisible();
+  await expect(page.getByText(/menunggu sinkronisasi|waiting to sync/i)).toBeVisible();
+  await context.setOffline(false);
+  await page.getByRole("link", { name: /kembali ke neraca|back to balance sheet/i }).click();
+  const inventoryCard = page.locator('[data-slot="card"]').filter({ hasText: /jumlah stok dikalikan|quantity on hand multiplied/i });
+  await expect(inventoryCard).toContainText(/18[.,]000/);
+  await expect(page.getByRole("link", { name: /lengkapi harga perolehan|update costs/i })).toHaveCount(0);
 });

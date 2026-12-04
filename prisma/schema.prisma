@@ -324,6 +324,7 @@ model Invoice {
   currency          Currency      @relation(fields: [currencyCode], references: [code])
   items             InvoiceItem[]
   payments          Payment[]
+  cancelledPayments CancelledPayment[]
   reversedPaymentRequests ReversedPaymentRequest[]
   reminderLogs      ReminderLog[]
   paymentLinks      PaymentLink[]
@@ -413,6 +414,34 @@ model ReversedPaymentRequest {
 
   @@id([invoiceId, idempotencyKey])
   @@map("reversed_payment_requests")
+}
+
+// Moving a manual payment here keeps its document address and correction history
+// while existing cash, invoice and report queries continue to count active payments.
+model CancelledPayment {
+  id                     String   @id
+  invoiceId              String   @map("invoice_id")
+  receiptPublicId        String   @unique @map("receipt_public_id")
+  date                   DateTime
+  amount                 BigInt
+  currencyCode           String   @map("currency_code")
+  method                 PaymentMethod
+  note                   String?
+  createdAt              DateTime @map("created_at")
+  receiptInvoiceNumber   String   @map("receipt_invoice_number")
+  receiptBusinessName    String   @map("receipt_business_name")
+  receiptCustomerName    String   @map("receipt_customer_name")
+  receiptRemainingAfter  BigInt?  @map("receipt_remaining_after")
+  receiptInvoiceTotal    BigInt?  @map("receipt_invoice_total")
+  cancelledAt            DateTime @default(now()) @map("cancelled_at")
+  cancelledByUserId      String   @map("cancelled_by_user_id")
+  cancelledBy            String   @map("cancelled_by")
+  cancellationReason     String?  @map("cancellation_reason")
+
+  invoice Invoice @relation(fields: [invoiceId], references: [id], onDelete: Cascade)
+
+  @@index([invoiceId, date])
+  @@map("cancelled_payments")
 }
 
 model ReminderTemplate {

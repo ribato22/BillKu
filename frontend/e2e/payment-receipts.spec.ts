@@ -157,6 +157,48 @@ test("a seller shares each new receipt from the mobile payment confirmation whil
   }
 });
 
+test("the original public receipt explains a cancellation and follows the corrected invoice balance", async ({ page, browser, baseURL }) => {
+  const { invoice, headers } = await issueInvoice(page, "IDR", 250000);
+  const payments = "/api/v1/invoices/" + invoice.id + "/payments";
+  const record = (amount: number) => page.request.post(payments, { headers, data: {
+    amount, date: "2026-12-04", method: "transfer", idempotencyKey: randomUUID(),
+  } });
+  const original = await record(250000);
+  expect(original.ok()).toBe(true);
+  const { id, receiptPublicId } = (await original.json()).data;
+  const context = await browser.newContext({ baseURL, viewport: { width: 360, height: 640 }, serviceWorkers: "block" });
+  try {
+    const customer = await context.newPage();
+    const receiptUrl = "/r/" + receiptPublicId;
+    await customer.goto(receiptUrl);
+    await expect(detail(customer, currentBalance)).toHaveText(/^Rp\s?0$/);
+    const reason = "Catatan internal koreksi pembukuan";
+    const cancelled = await page.request.post(payments + "/" + id + "/cancel", { headers, data: { reason } });
+    expect(cancelled.ok()).toBe(true);
+    await customer.getByRole("button", { name: /perbarui saldo|refresh balance/i }).click();
+    await expect(customer.getByRole("heading", { name: /kuitansi dibatalkan|receipt cancelled/i })).toBeVisible();
+    await expect(detail(customer, currentBalance)).toHaveText(/250[.,]000/);
+    await expect(detail(customer, amountReceived)).toHaveCount(0);
+    await expect(customer.getByRole("button", { name: /cetak|print/i })).toHaveCount(0);
+    const publicResponse = await customer.request.get("/api/v1/receipts/public/" + receiptPublicId);
+    const { data } = await publicResponse.json();
+    expect(data.status).toBe("cancelled");
+    expect(data.cancelledAt).toBeTruthy();
+    for (const key of ["amount", "cancelledBy", "cancellationReason", "note"]) expect(data).not.toHaveProperty(key);
+    expect(JSON.stringify(data)).not.toContain(reason);
+
+    const replacement = await record(40000);
+    expect(replacement.ok()).toBe(true);
+    const newId = (await replacement.json()).data.receiptPublicId;
+    expect(newId).not.toBe(receiptPublicId);
+    await customer.reload();
+    await expect(detail(customer, currentBalance)).toHaveText(/210[.,]000/);
+    await customer.getByRole("link", { name: /lihat faktur|view invoice/i }).click();
+    await expect(receiptLinks(customer)).toHaveCount(1);
+    await expect(receiptLinks(customer)).toHaveAttribute("href", "/r/" + newId);
+  } finally { await context.close(); }
+});
+
 test("retrying one USD payment issues a single receipt in the invoice currency", async ({ page, browser, baseURL }) => {
   const { invoice, headers } = await issueInvoice(page, "USD", 12035);
   const path = "/api/v1/invoices/" + invoice.id + "/payments";

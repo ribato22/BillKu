@@ -2,17 +2,19 @@ import { Roles } from '../roles/decorators/roles.decorator';
 import {
   Controller,
   Get,
+  Header,
+  HttpCode,
   Post,
   Delete,
   Param,
+  Query,
   Body,
   UseGuards,
 } from '@nestjs/common';
 import { PaymentsService } from './payments.service';
-import { CreatePaymentDto } from './dto';
+import { CancelPaymentDto, CreatePaymentDto } from './dto';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { CurrentUser, CurrentUserData } from '../auth/decorators';
-import { AuditService } from '../audit/audit.service';
 import { Public } from '../auth/decorators/public.decorator';
 
 @Controller('receipts')
@@ -21,6 +23,7 @@ export class PublicReceiptController {
 
   @Public()
   @Get('public/:publicId')
+  @Header('Cache-Control', 'private, no-store')
   async find(@Param('publicId') publicId: string) {
     return { data: await this.paymentsService.findPublicReceipt(publicId) };
   }
@@ -35,8 +38,8 @@ export class PaymentsListController {
   constructor(private readonly paymentsService: PaymentsService) {}
 
   @Get()
-  async findAll(@CurrentUser() user: CurrentUserData) {
-    const payments = await this.paymentsService.findAll(user.businessId);
+  async findAll(@CurrentUser() user: CurrentUserData, @Query('includeCancelled') includeCancelled?: string) {
+    const payments = await this.paymentsService.findAll(user.businessId, includeCancelled === 'true');
     return { data: payments };
   }
 }
@@ -44,10 +47,7 @@ export class PaymentsListController {
 @Controller('invoices/:invoiceId/payments')
 @UseGuards(JwtAuthGuard)
 export class PaymentsController {
-  constructor(
-    private readonly paymentsService: PaymentsService,
-    private readonly auditService: AuditService,
-  ) {}
+  constructor(private readonly paymentsService: PaymentsService) {}
 
   /**
    * GET /invoices/:invoiceId/payments
@@ -97,25 +97,24 @@ export class PaymentsController {
     return { data: payment };
   }
 
-  /**
-   * DELETE /invoices/:invoiceId/payments/:id
-   * Delete a payment
-   */
+  @Post(':id/cancel')
+  @HttpCode(200)
+  async cancel(
+    @CurrentUser() user: CurrentUserData,
+    @Param('invoiceId') invoiceId: string,
+    @Param('id') id: string,
+    @Body() dto: CancelPaymentDto,
+  ) {
+    return { data: await this.paymentsService.cancel(user.businessId, invoiceId, id, user, { reason: dto?.reason }) };
+  }
+
+  // Older clients cannot supply a reason. Preserve their receipt and identify the reason as unavailable.
   @Delete(':id')
   async remove(
     @CurrentUser() user: CurrentUserData,
     @Param('invoiceId') invoiceId: string,
     @Param('id') id: string,
   ) {
-    await this.paymentsService.remove(user.businessId, invoiceId, id);
-    await this.auditService.log({
-      businessId: user.businessId,
-      userId: user.userId,
-      action: 'delete',
-      resource: 'payment',
-      resourceId: id,
-      changes: { invoiceId },
-    });
-    return { data: { success: true } };
+    return { data: await this.paymentsService.cancel(user.businessId, invoiceId, id, user, null) };
   }
 }

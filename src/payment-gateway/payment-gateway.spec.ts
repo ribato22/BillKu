@@ -232,7 +232,8 @@ describe('Midtrans invoice checkout', () => {
     expect(await servicePayments.findPublicReceipt(historical.receiptPublicId)).toMatchObject({
       amount: 75000, remainingAfter: null, currentRemaining: 0,
     });
-    await expect(new PaymentsService(db).remove('legacy-business', 'legacy-invoice', receipt.id)).rejects.toMatchObject({status: 400});
+    await expect(new PaymentsService(db).cancel('legacy-business', 'legacy-invoice', receipt.id,
+      {userId:'legacy-owner',email:'owner@example.test'}, {reason:'Payment correction'})).rejects.toMatchObject({status: 400});
     expect(await db.invoice.findUniqueOrThrow({ where: { id: 'legacy-invoice' } })).toMatchObject({
       status: 'paid',
     });

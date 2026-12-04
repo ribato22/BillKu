@@ -89,7 +89,7 @@ async function mergeRows<S extends ServerRow, L extends Entity>(
   await db.idMappings.bulkAdd(mappings);
 }
 
-async function refreshCache(load: (db: Database) => Promise<void>) {
+async function refreshCache(load: (db: Database) => Promise<void>, requireFresh = false) {
   const db = getBusinessDb();
   if (!navigator.onLine) return;
   try {
@@ -97,13 +97,13 @@ async function refreshCache(load: (db: Database) => Promise<void>) {
       if (authService.getCacheScope() === db.cacheScope) await load(db);
     });
   } catch (error) {
-    if (authService.getCacheScope() !== db.cacheScope) throw error;
+    if (requireFresh || authService.getCacheScope() !== db.cacheScope) throw error;
     // Keep the last complete snapshot on a failed or interrupted refresh.
     console.warn("Gagal memperbarui data offline usaha:", error);
   }
 }
 
-export function refreshProducts() {
+export function refreshProducts(requireFresh = false) {
   return refreshCache(async db => {
     const products = await fetchRows<ServerProduct>("/products");
     await db.transaction("rw", db.products, db.idMappings, db.syncQueue, async () => {
@@ -115,7 +115,7 @@ export function refreshProducts() {
         createdAt: new Date(row.createdAt), updatedAt: new Date(row.updatedAt), syncStatus: "synced",
       }));
     });
-  });
+  }, requireFresh);
 }
 
 export function getServerCustomers() {
