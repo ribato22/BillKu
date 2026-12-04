@@ -54,7 +54,7 @@ export const syncService = {
     // Entity-specific allowed fields
     const allowedFields: Record<string, string[]> = {
       customer: ['name', 'email', 'phone', 'address'],
-      product: ['name', 'price', 'unit', 'trackStock', 'currentStock', 'lowStockAlert'],
+      product: ['name', 'price', 'unitCost', 'unitCostCurrencyCode', 'unit', 'trackStock', 'currentStock', 'lowStockAlert'],
       invoice: ['customerId', 'issueDate', 'dueDate', 'items', 'taxEnabled', 'taxRateBps'],
       payment: ['date', 'amount', 'method', 'note'],
     };
@@ -100,6 +100,8 @@ export const syncService = {
         sanitized[backendField] = data[reverseMap[backendField]];
       }
     });
+    // An explicitly blank cost clears the stored amount. Older queued updates omit the field.
+    if (entityType === 'product' && data.unitCost === null) sanitized.unitCost = null;
     
     // Special handling for invoice
     if (entityType === 'invoice') {

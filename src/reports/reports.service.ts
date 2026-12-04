@@ -278,15 +278,17 @@ export class ReportsService {
   async getBalanceSheet(businessId: string, requested?: string) {
     const scope = await reportCurrency(this.prisma, businessId, requested);
     const { currencyCode } = scope;
+    const inventoryApplies = scope.defaultCurrencyCode === currencyCode;
     const [invoices, spent, products] = await Promise.all([
       this.prisma.invoice.findMany({
         where: { businessId, currencyCode }, select: { businessId: true, customerId: true, currencyCode: true,
           total: true, taxAmount: true, status: true, ...invoiceBalanceRelations },
       }),
       this.prisma.expense.aggregate({ where: { businessId, currencyCode }, _sum: { amount: true } }),
-      scope.defaultCurrencyCode === currencyCode ? this.prisma.product.findMany({
-        where: { businessId, trackStock: true }, select: { currentStock: true, price: true },
-      }) : Promise.resolve<Array<{ currentStock: number; price: bigint }>>([]),
+      inventoryApplies ? this.prisma.product.findMany({
+        where: { businessId, trackStock: true, currentStock: { gt: 0 } },
+        select: { currentStock: true, unitCost: true, unitCostCurrencyCode: true },
+      }) : [],
     ]);
     let receipts = 0n, open = 0n, collectedTax = 0n, openTax = 0n;
     let outstanding = 0, paid = 0;
@@ -303,10 +305,20 @@ export class ReportsService {
     }
     const expenses = Number(spent._sum.amount ?? 0n);
     const cash = Number(receipts) - expenses;
-    const inventory = Number(products.reduce((sum, row) => sum + BigInt(row.currentStock) * row.price, 0n));
+    let valuedStock = 0n;
+    let missingCostCount = 0;
+    for (const product of products) {
+      if (product.unitCost === null || product.unitCostCurrencyCode !== currencyCode) {
+        missingCostCount++;
+      } else {
+        valuedStock += BigInt(product.currentStock) * product.unitCost;
+      }
+    }
+    const inventory = Number(valuedStock);
     const total = cash + Number(open) + inventory, tax = Number(collectedTax);
     return {
       ...scope, asOf: new Date(), assets: { cash, receivables: Number(open), inventory, total },
+      inventoryValuation: { basis: 'unitCost', applicable: inventoryApplies, missingCostCount },
       liabilities: { expenses, taxCollected: tax, taxFromReceivables: Number(openTax), total: tax },
       equity: total - tax, tax: { collected: tax, outstanding: Number(openTax), totalTaxLiability: tax },
       invoiceCounts: { paid, outstanding },

@@ -45,10 +45,16 @@ try {
   for (const locale of ["id", "en"]) {
     await expect(page.locator("html")).toHaveAttribute("lang", locale);
     const nav = page.getByRole("navigation");
-    await expect(nav.getByRole("link", { name: /masuk demo|demo login/i })).toHaveAttribute("href", pilot + "/login");
-    await expect(nav.getByRole("link", { name: /daftar demo|demo sign-up/i })).toHaveAttribute("href", pilot + "/register");
-    await expect(page.getByRole("link", { name: /coba versi demo|try the demo/i })).toHaveAttribute("href", pilot + "/");
-    await expect(page.getByRole("link", { name: /pasang di server|install on your own/i })).toHaveAttribute("href", "/panduan/");
+    await expect(nav.getByRole("link", { name: /^(masuk|sign in)$/i })).toHaveAttribute("href", pilot + "/login");
+    await expect(nav.getByRole("link", { name: /^(daftar|sign up)$/i })).toHaveAttribute("href", pilot + "/register");
+    const online = page.getByRole("link", { name: /gunakan billku online|use billku online/i });
+    const selfHost = page.getByRole("link", { name: /pasang di server|install on your own/i });
+    await expect(online).toBeInViewport();
+    await expect(online).toHaveAttribute("href", pilot + "/register");
+    await expect(online).toHaveAccessibleDescription(/pilot.+(kuota bulanan|monthly quota)/i);
+    await expect(selfHost).toBeInViewport();
+    await expect(selfHost).toHaveAttribute("href", "/panduan/");
+    await expect(selfHost).toHaveAccessibleDescription(/Docker Compose.+(cadangan|backups)/i);
     await expect(page.getByRole("figure").locator('[aria-live]')).toContainText(/800[.,]000/);
     await page.getByRole("button", { name: /lunas|paid in full/i }).click();
     await expect(page.getByRole("figure").locator('[aria-live]')).toContainText(/Rp\s*0\b/);
@@ -58,6 +64,7 @@ try {
   await page.getByRole("link", { name: "Install on your own server" }).click();
   await expect(page.locator("html")).toHaveAttribute("lang", "id");
   await expect(page.getByRole("heading", { level: 1 })).toHaveText("Pasang BillKu di server sendiri");
+  await expect(page.getByRole("link", { name: "Masuk ke BillKu online" })).toHaveAttribute("href", pilot + "/login");
   await expect(page.locator("article")).toContainText("install.ps1");
   await expect(page.locator("article")).toContainText("install.sh");
   await expect(page.getByRole("link", { name: "pendaftaran di komputer ini" })).toHaveAttribute("href", "http://localhost:4001/register");
@@ -66,7 +73,7 @@ try {
   }
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
   assert.deepEqual(errors, []);
-  console.log("PASS static homepage in Indonesian and English, demo destinations, invoice interaction, mobile guide, assets and no API dependency");
+  console.log("PASS static homepage in Indonesian and English, pilot signup and limits, self-hosting guide, invoice interaction, mobile layout, assets and no API dependency");
 } finally {
   await browser?.close();
   await new Promise(resolve => server.close(resolve));

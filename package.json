@@ -1,6 +1,6 @@
 {
   "name": "billku",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "description": "Open-Source Billing & Business Management Platform for SMEs — Invoicing, CRM, POS, HR & Payroll, Reports",
   "author": "BillKu <hello@billku.id> (https://billku.id)",
   "private": false,
@@ -63,6 +63,7 @@
     "class-transformer": "^0.5.1",
     "class-validator": "^0.14.1",
     "cookie-parser": "^1.4.7",
+    "google-auth-library": "^11.3.4",
     "nanoid": "^3.3.11",
     "nodemailer": "^10.6.2",
     "passport": "^0.7.0",

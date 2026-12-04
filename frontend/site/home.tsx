@@ -26,7 +26,7 @@ export function Home({ locale, messages }: HomeProps) {
   return (
     <>
       <Head>
-        <title>{english ? "BillKu · Self-hosted invoicing" : "BillKu · Penagihan di server sendiri"}</title>
+        <title>{english ? "BillKu · Invoices and installments for small businesses" : "BillKu · Faktur dan cicilan untuk UMKM"}</title>
         <meta name="description" content={messages.landing.hero.subtitle} />
         <link rel="canonical" href={english ? "https://billku.id/en/" : "https://billku.id/"} />
         <link rel="alternate" hrefLang="id" href="https://billku.id/" />

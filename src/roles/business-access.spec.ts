@@ -2,6 +2,7 @@ import { ExecutionContext } from '@nestjs/common';
 import { Reflector } from '@nestjs/core';
 import { AuthGuard } from '@nestjs/passport';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
+import { GoogleBackupGuard } from '../cloud-backup/google-backup.guard';
 import { InvoicesController } from '../invoices/invoices.controller';
 import { CustomersController } from '../customers/customers.controller';
 import { ProductsController } from '../products/products.controller';
@@ -89,7 +90,8 @@ it('requires an authentication guard on each tenant HTTP handler', () => {
         const route = controller.name + '.' + name;
         if (publicGatewayHandlers.has(route) || Reflect.getMetadata(IS_PUBLIC_KEY, handler)) continue;
         const guards = [...(Reflect.getMetadata(GUARDS_METADATA, controller) ?? []), ...(Reflect.getMetadata(GUARDS_METADATA, handler) ?? [])];
-        if (!guards.includes(JwtAuthGuard)) unguarded.push(route);
+        const requiredGuard = route === 'CloudBackupController.backup' ? GoogleBackupGuard : JwtAuthGuard;
+        if (!guards.includes(requiredGuard)) unguarded.push(route);
       }
     }
   }

@@ -5,10 +5,24 @@ import {
   IsInt,
   IsUUID,
   IsBoolean,
+  Matches,
+  Max,
   Min,
 } from 'class-validator';
 
-export class CreateProductDto {
+class ProductCostDto {
+  @IsOptional()
+  @IsInt()
+  @Min(0)
+  @Max(Number.MAX_SAFE_INTEGER)
+  unitCost?: number | null;
+
+  @IsOptional()
+  @Matches(/^[A-Z]{3}$/)
+  unitCostCurrencyCode?: string | null;
+}
+
+export class CreateProductDto extends ProductCostDto {
   @IsOptional()
   @IsUUID('4')
   offlineId?: string;
@@ -41,7 +55,7 @@ export class CreateProductDto {
   lowStockAlert?: number;
 }
 
-export class UpdateProductDto {
+export class UpdateProductDto extends ProductCostDto {
   @IsOptional()
   @IsString()
   @MaxLength(100)

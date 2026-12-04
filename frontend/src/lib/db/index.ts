@@ -21,6 +21,11 @@ export interface Product {
   name: string;
   description?: string;
   price: number;
+  unitCost?: number | null;
+  unitCostCurrencyCode?: string | null;
+  trackStock?: boolean;
+  currentStock?: number;
+  lowStockAlert?: number | null;
   unit: string;
   sku?: string;
   isActive: boolean;

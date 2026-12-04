@@ -27,13 +27,13 @@
 
 BillKu is a comprehensive, self-hosted billing and business management platform designed for small and medium enterprises (SMEs). Built with modern technologies, it provides enterprise-grade features including invoicing, CRM, POS, HR & payroll, inventory management, and financial reporting — all in a single, unified platform.
 
-## Try the public pilot
+## Use BillKu online or host it yourself
 
-Anyone can create a business account, issue a sample invoice, record an installment and open the customer's receipt from a separate browser. Use the same account to review outstanding balances and import incoming transfers from a CSV. [Create a BillKu account](https://billku.id/register)
+**Online.** Create a business account, send a customer an invoice link, record an installment and share the receipt. Customers can open their documents on a phone without signing in. From the dashboard you can see overdue invoices and the balance still due. [Use BillKu online](https://billku.id/register)
 
-The hosted pilot runs on Railway's trial. Use sample customer details when evaluating the service. The pilot has daily encrypted database backups. If you forget your password, select **Forgot password** on the sign-in page to receive a recovery link by email. [Sign in to BillKu](https://billku.id/login)
+The public pilot stores business records on BillKu's server. It runs on Railway Free and may pause if the hosting allowance runs out. Encrypted database backups are scheduled daily. If you forget your password, select **Forgot password** on the sign-in page to receive a recovery link by email. [Sign in to BillKu](https://billku.id/login)
 
-For your own deployment, follow the [self-hosting instructions](#quick-start) and the [backup and restore guide](docs/pemulihan-cadangan.md).
+**Your own server.** Install BillKu with Docker to manage your own data, availability and backups. [Self-hosting instructions](#quick-start) · [Backup and restore guide](docs/pemulihan-cadangan.md)
 
 ---
 
@@ -268,7 +268,7 @@ Use a generated `JWT_SECRET` unique to the installation and keep it stable acros
 
 The API includes a command for online SQLite snapshots, checksum verification and recovery into an empty volume. The operator guide covers Railway and Docker Compose. [Panduan cadangan dan pemulihan](docs/pemulihan-cadangan.md)
 
-To use the published v1.2.0 API and web images, combine `docker-compose.yaml` with `compose.release.yaml`. The override pins both services to the release and retains the installation's volumes, ports and environment. [Install or upgrade using the release images](docs/instalasi-mandiri.md#image-docker-v120)
+To use the v1.3.0 API and web images, combine `docker-compose.yaml` with `compose.release.yaml`. The override pins both services to the release and retains the installation's volumes, ports and environment. [Install or upgrade using the release images](docs/instalasi-mandiri.md#image-docker-v130)
 
 #### Upgrading a v1.1.1 SQLite volume
 

@@ -67,6 +67,7 @@ WORKDIR /app
 
 # Install Chromium and dependencies for Puppeteer
 RUN apt-get update && apt-get install -y \
+    openssl \
     chromium \
     fonts-liberation \
     libasound2 \
@@ -101,6 +102,7 @@ RUN addgroup --system --gid 1001 nodejs && \
 COPY --from=deps /app/node_modules ./node_modules
 COPY --from=builder /app/dist ./dist
 COPY --from=builder /app/prisma ./prisma
+COPY scripts/cloud-backup.js scripts/encrypted-railway-backup.js scripts/railway-backup.js ./scripts/
 COPY --from=builder /app/node_modules/.prisma ./node_modules/.prisma
 # Keep the native Prisma engines so migrations can run without network access.
 COPY --from=builder /app/node_modules/@prisma/engines ./node_modules/@prisma/engines

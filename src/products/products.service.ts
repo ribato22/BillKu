@@ -1,8 +1,34 @@
 import { Injectable, NotFoundException, BadRequestException, GoneException } from '@nestjs/common';
-import { Prisma } from '@prisma/client';
+import { Prisma, Product } from '@prisma/client';
 import { AuditService } from '../audit/audit.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { CreateProductDto, UpdateProductDto } from './dto';
+
+function serializeProduct(product: Product) {
+  return {
+    ...product,
+    price: Number(product.price),
+    unitCost: product.unitCost === null ? null : Number(product.unitCost),
+  };
+}
+
+async function unitCostFields(
+  tx: Prisma.TransactionClient, businessId: string, data: Pick<UpdateProductDto, 'unitCost' | 'unitCostCurrencyCode'>,
+) {
+  if (data.unitCost === undefined) {
+    if (data.unitCostCurrencyCode != null) throw new BadRequestException('Sertakan harga perolehan saat mengubah mata uangnya.');
+    return {};
+  }
+  if (data.unitCost === null) return { unitCost: null, unitCostCurrencyCode: null };
+  let currencyCode = data.unitCostCurrencyCode;
+  if (currencyCode == null) {
+    const business = await tx.business.findUniqueOrThrow({ where: { id: businessId }, select: { defaultCurrencyCode: true } });
+    currencyCode = business.defaultCurrencyCode;
+  } else if (!await tx.currency.findUnique({ where: { code: currencyCode }, select: { code: true } })) {
+    throw new BadRequestException('Mata uang harga perolehan tidak dikenal.');
+  }
+  return { unitCost: BigInt(data.unitCost), unitCostCurrencyCode: currencyCode };
+}
 
 @Injectable()
 export class ProductsService {
@@ -34,8 +60,7 @@ export class ProductsService {
     ]);
 
     let result = products.map((p) => ({
-      ...p,
-      price: Number(p.price),
+      ...serializeProduct(p),
       isLowStock: p.trackStock && p.lowStockAlert ? p.currentStock <= p.lowStockAlert : false,
     }));
 
@@ -63,8 +88,7 @@ export class ProductsService {
     }
 
     return {
-      ...product,
-      price: Number(product.price),
+      ...serializeProduct(product),
       isLowStock: product.trackStock && product.lowStockAlert
         ? product.currentStock <= product.lowStockAlert
         : false,
@@ -80,20 +104,21 @@ export class ProductsService {
       const product = await this.prisma.$transaction(async tx => {
         const row = await tx.product.create({ data: {
           id, businessId, name: data.name, price: BigInt(data.price), unit: data.unit || 'pcs',
+          ...await unitCostFields(tx, businessId, data),
           trackStock: data.trackStock ?? false, currentStock: data.currentStock ?? 0,
           lowStockAlert: data.lowStockAlert || null,
         } });
         // Retain the creation identity in the audit log even if the product is later deleted.
         await this.audit.log({ id, businessId, userId, action: 'create', resource: 'product',
-          resourceId: row.id, changes: { name: data.name, price: data.price } }, tx);
+          resourceId: row.id, changes: { name: data.name, price: data.price, unitCost: data.unitCost, unitCostCurrencyCode: row.unitCostCurrencyCode } }, tx);
         return row;
       });
-      return { ...product, price: Number(product.price) };
+      return serializeProduct(product);
     } catch (error) {
       if (!id || !(error instanceof Prisma.PrismaClientKnownRequestError) || error.code !== 'P2002') throw error;
       const existing = await this.prisma.product.findFirst({ where: { id, businessId } });
       if (!existing) throw new GoneException('Produk ini sudah dihapus.');
-      return { ...existing, price: Number(existing.price) };
+      return serializeProduct(existing);
     }
   }
 
@@ -101,30 +126,23 @@ export class ProductsService {
    * Update a product
    */
   async update(businessId: string, id: string, data: UpdateProductDto) {
-    const existing = await this.prisma.product.findFirst({
-      where: { id, businessId },
+    const product = await this.prisma.$transaction(async tx => {
+      const existing = await tx.product.findFirst({ where: { id, businessId }, select: { id: true } });
+      if (!existing) throw new NotFoundException('Product not found');
+      return tx.product.update({
+        where: { id, businessId },
+        data: {
+          name: data.name,
+          price: data.price !== undefined ? BigInt(data.price) : undefined,
+          ...await unitCostFields(tx, businessId, data),
+          unit: data.unit,
+          trackStock: data.trackStock,
+          currentStock: data.currentStock,
+          lowStockAlert: data.lowStockAlert,
+        },
+      });
     });
-
-    if (!existing) {
-      throw new NotFoundException('Product not found');
-    }
-
-    const product = await this.prisma.product.update({
-      where: { id },
-      data: {
-        name: data.name,
-        price: data.price !== undefined ? BigInt(data.price) : undefined,
-        unit: data.unit,
-        trackStock: data.trackStock,
-        currentStock: data.currentStock,
-        lowStockAlert: data.lowStockAlert,
-      },
-    });
-
-    return {
-      ...product,
-      price: Number(product.price),
-    };
+    return serializeProduct(product);
   }
 
   /**
@@ -154,8 +172,7 @@ export class ProductsService {
     });
 
     return {
-      ...updated,
-      price: Number(updated.price),
+      ...serializeProduct(updated),
       previousStock: product.currentStock,
       adjustment,
       reason: reason || null,

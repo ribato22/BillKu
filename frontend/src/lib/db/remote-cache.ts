@@ -9,7 +9,8 @@ const tables = { product: "products", customer: "customers", invoice: "invoices"
 interface ServerRow { id: string; createdAt: string }
 interface BusinessRow extends ServerRow { businessId: string; updatedAt: string }
 interface ServerProduct extends BusinessRow {
-  name: string; price: number; unit: string; trackStock: boolean; currentStock: number; lowStockAlert: number | null;
+  name: string; price: number; unitCost?: number | null; unitCostCurrencyCode?: string | null;
+  unit: string; trackStock: boolean; currentStock: number; lowStockAlert: number | null;
 }
 interface ServerCustomer extends BusinessRow { name: string; email?: string; phone?: string; address?: string }
 interface ServerInvoice extends BusinessRow {
@@ -108,7 +109,8 @@ export function refreshProducts() {
     await db.transaction("rw", db.products, db.idMappings, db.syncQueue, async () => {
       const context = await mergeContext(db);
       await mergeRows<ServerProduct, Product>(db, context, "product", products, (row, local) => ({
-        name: row.name, price: row.price, unit: row.unit, isActive: local?.isActive ?? true,
+        name: row.name, price: row.price, unitCost: row.unitCost, unitCostCurrencyCode: row.unitCostCurrencyCode,
+        unit: row.unit, isActive: local?.isActive ?? true,
         trackStock: row.trackStock, currentStock: row.currentStock, lowStockAlert: row.lowStockAlert,
         createdAt: new Date(row.createdAt), updatedAt: new Date(row.updatedAt), syncStatus: "synced",
       }));
