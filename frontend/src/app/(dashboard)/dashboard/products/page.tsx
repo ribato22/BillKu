@@ -49,7 +49,8 @@ export default function ProductsPage() {
 
 function ProductsView() {
   const params = useSearchParams();
-  return params.get("filter") === "missing-cost" ? <MissingProductCosts /> : <ProductCatalog />;
+  const { role } = useAuth();
+  return role === "owner" && params.get("filter") === "missing-cost" ? <MissingProductCosts /> : <ProductCatalog />;
 }
 
 function ProductCatalog() {
@@ -129,7 +130,7 @@ function ProductCatalog() {
       name: product.name,
       description: product.description || "",
       price: currency ? String(product.price / 10 ** currency.minorUnit) : "",
-      unitCost: currency && product.unitCost != null && product.unitCostCurrencyCode === currency.code
+      unitCost: role === "owner" && currency && product.unitCost != null && product.unitCostCurrencyCode === currency.code
         ? String(product.unitCost / 10 ** currency.minorUnit) : "",
       unit: product.unit,
       sku: product.sku || "",
@@ -163,7 +164,7 @@ function ProductCatalog() {
       const productData = {
         ...fields,
         price,
-        ...(costEdited ? { unitCost, unitCostCurrencyCode: currency.code } : {}),
+        ...(role === "owner" && costEdited ? { unitCost, unitCostCurrencyCode: currency.code } : {}),
         lowStockAlert: formData.lowStockAlert ? Number(formData.lowStockAlert) : null,
       };
 
@@ -315,7 +316,7 @@ function ProductCatalog() {
               </div>
               {formData.trackStock && (
                 <div className="grid grid-cols-2 gap-4">
-                  <div className="col-span-2 space-y-2">
+                  {role === "owner" && <div className="col-span-2 space-y-2">
                     <Label htmlFor="unitCost">{t("unitCost")} ({currency?.code ?? "…"})</Label>
                     <Input id="unitCost" type="text" inputMode="decimal" disabled={!currency}
                       aria-describedby="unitCostHint" value={formData.unitCost}
@@ -328,7 +329,7 @@ function ProductCatalog() {
                         ? t("oldUnitCost", { amount: formatMoney(editingProduct.unitCost, editingProduct.unitCostCurrencyCode), currency: currency.code })
                         : t("unitCostHint")}
                     </p>
-                  </div>
+                  </div>}
                   <div className="space-y-2">
                     <Label htmlFor="currentStock">{t("initialStock")}</Label>
                     <Input
@@ -446,7 +447,7 @@ function ProductCatalog() {
                     <TableCell>{product.sku || "-"}</TableCell>
                     <TableCell className="text-right font-medium">
                       {currency ? formatMoney(product.price, currency.code, currency.minorUnit) : "—"}
-                      {product.trackStock && <p className="text-xs font-normal text-muted-foreground">
+                      {role === "owner" && product.trackStock && <p className="text-xs font-normal text-muted-foreground">
                         {t("costValue", { value: product.unitCost == null || !product.unitCostCurrencyCode ? t("missingUnitCost") :
                           formatMoney(product.unitCost, product.unitCostCurrencyCode, product.unitCostCurrencyCode === currency?.code ? currency.minorUnit : undefined) })}
                       </p>}

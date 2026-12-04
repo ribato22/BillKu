@@ -8,9 +8,10 @@ const tables = { product: "products", customer: "customers", invoice: "invoices"
 
 interface ServerRow { id: string; createdAt: string }
 interface BusinessRow extends ServerRow { businessId: string; updatedAt: string }
-interface ServerProduct extends BusinessRow {
+export interface ServerProduct extends BusinessRow {
   name: string; price: number; unitCost?: number | null; unitCostCurrencyCode?: string | null;
   unit: string; trackStock: boolean; currentStock: number; lowStockAlert: number | null;
+  isLowStock: boolean; sku?: string;
 }
 interface ServerCustomer extends BusinessRow { name: string; email?: string; phone?: string; address?: string }
 interface ServerInvoice extends BusinessRow {
@@ -23,12 +24,12 @@ interface ServerPayment extends ServerRow {
   invoiceId: string; amount: number; date: string; method: Payment["paymentMethod"]; note?: string;
 }
 
-async function fetchRows<T extends ServerRow>(path: string, paginated = true): Promise<T[]> {
+async function fetchRows<T extends ServerRow>(path: string, paginated = true, signal?: AbortSignal): Promise<T[]> {
   const rows: T[] = [];
   const pageSize = 100;
   for (let page = 1; ; page++) {
     const endpoint = paginated ? `${path}?page=${page}&pageSize=${pageSize}` : path;
-    const response = await authService.fetchWithAuth(endpoint);
+    const response = await authService.fetchWithAuth(endpoint, { signal });
     if (!response.ok) throw new Error(`Gagal memuat ${path} (HTTP ${response.status})`);
     const { data, meta } = await response.json();
     if (!Array.isArray(data) || (paginated && !Number.isFinite(meta?.total))) {
@@ -103,13 +104,19 @@ async function refreshCache(load: (db: Database) => Promise<void>, requireFresh 
   }
 }
 
+export function getServerProducts(signal?: AbortSignal) {
+  return fetchRows<ServerProduct>("/products", true, signal);
+}
+
 export function refreshProducts(requireFresh = false) {
   return refreshCache(async db => {
-    const products = await fetchRows<ServerProduct>("/products");
+    const products = await getServerProducts();
     await db.transaction("rw", db.products, db.idMappings, db.syncQueue, async () => {
       const context = await mergeContext(db);
       await mergeRows<ServerProduct, Product>(db, context, "product", products, (row, local) => ({
-        name: row.name, price: row.price, unitCost: row.unitCost, unitCostCurrencyCode: row.unitCostCurrencyCode,
+        name: row.name, price: row.price,
+        unitCost: db.ownerCatalog ? row.unitCost : undefined,
+        unitCostCurrencyCode: db.ownerCatalog ? row.unitCostCurrencyCode : undefined,
         unit: row.unit, isActive: local?.isActive ?? true,
         trackStock: row.trackStock, currentStock: row.currentStock, lowStockAlert: row.lowStockAlert,
         createdAt: new Date(row.createdAt), updatedAt: new Date(row.updatedAt), syncStatus: "synced",

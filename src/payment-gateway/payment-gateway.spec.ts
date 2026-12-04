@@ -10,6 +10,7 @@ import { CreditNotesService } from '../credit-notes/credit-notes.service';
 import { InvoicesService } from '../invoices/invoices.service';
 import { InvoiceNumberingService } from '../invoice-numbering/invoice-numbering.service';
 import { publicInvoiceUrl } from '../invoices/public-invoice-url';
+import { readInvoiceMargin } from '../invoices/invoice-margin';
 
 describe('Midtrans invoice checkout', () => {
   let db: PrismaService;
@@ -245,6 +246,28 @@ describe('Midtrans invoice checkout', () => {
     );
     await service.processWebhook(provider, notification);
     expect((await db.paymentLink.findUniqueOrThrow({ where: { id: link.id } })).status).toBe('PAID');
+  });
+
+  it('captures draft costs once when a confirmed provider payment issues the invoice', async () => {
+    const invoices = new InvoicesService(db, new InvoiceNumberingService(db));
+    const product = await db.product.create({ data: {
+      businessId: 'legacy-business', name: 'Gateway fixture', price: 125000, unitCost: 75000, unitCostCurrencyCode: 'IDR',
+    } });
+    const draft = await invoices.create('legacy-business', {
+      customerId: 'legacy-customer', issueDate: '2026-12-04', dueDate: '2026-12-04',
+      items: [{ productId: product.id, description: 'Fixture', qty: 1, unitPrice: 125000 }],
+    });
+    await db.paymentLink.create({ data: {
+      invoiceId: draft.id, configId: 'config', externalId: 'order-local', amount: 125000,
+      expiresAt: new Date(Date.now() + 60000), paymentUrl: 'https://example.test/checkout',
+    } });
+    jest.mocked(fetch).mockImplementation(async () => Response.json({ ...notification, fraud_status: 'accept', payment_type: 'qris' }));
+    await service.processWebhook(provider, notification);
+    await db.product.update({ where: { id: product.id }, data: { unitCost: null } });
+    await service.processWebhook(provider, notification);
+    expect(await readInvoiceMargin(db, draft.id, 'legacy-business', 'legacy-user')).toMatchObject({
+      status: 'complete', totalCost: 75000, grossProfit: 50000, marginPercent: 40,
+    });
   });
 
   it('retires an old checkout after a credit and charges the smaller balance without creating cash', async () => {

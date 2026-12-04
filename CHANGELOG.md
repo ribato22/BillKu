@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.5.0] - 2026-12-04
+
+- Stock shows inventory at acquisition cost and potential sales at catalog selling prices in the business currency. Owners can identify products missing a cost.
+- Payment history totals and CSV downloads follow the selected customer or invoice search, dates and currency. Cancelled rows contribute zero to receipts.
+- Owners can view net sales, cost of sales and gross profit at invoice issuance. The original costs survive later catalog edits and payments. Previously issued invoices have no historical cost snapshot.
+
 ## [1.4.0] - 2026-12-04
 
 - Owners can cancel a manual payment with a private reason. The invoice balance is recalculated and the original customer link shows a cancellation notice. Payments previously deleted by older releases have no cancellation archive.

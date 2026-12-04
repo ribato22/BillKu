@@ -19,6 +19,7 @@ import { PaymentAdapterFactory, PaymentStatus } from './adapters';
 import { CreateGatewayConfigDto, UpdateGatewayConfigDto, CreatePaymentLinkDto } from './dto';
 import { randomUUID } from 'node:crypto';
 import { getInvoiceBalance, invoiceBalanceRelations } from '../invoices/invoice-balance';
+import { captureIssuedCosts } from '../invoices/invoice-margin';
 import { receiptPartiesSelect, receiptSnapshot } from '../payments/payment-receipt';
 import { checkoutReturnUrl } from '../invoices/public-invoice-url';
 
@@ -425,6 +426,7 @@ export class PaymentGatewayService {
               note: `Paid via ${link.config.provider} - ${verified.paymentMethod || 'unknown'} (${verified.externalId})`,
             },
           });
+          await captureIssuedCosts(tx, invoice.id, invoice.businessId, invoice.status);
           await tx.invoice.update({
             where: { id: invoice.id },
             data: {

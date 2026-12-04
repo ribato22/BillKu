@@ -8,6 +8,9 @@ import { RecurringService } from '../recurring/recurring.service';
 import { MarketplaceService } from '../marketplace/marketplace.service';
 import { SalesOrdersService } from '../sales-orders/sales-orders.service';
 import { QuotationsService } from './quotations.service';
+import { readInvoiceMargin } from '../invoices/invoice-margin';
+import { PaymentsService } from '../payments/payments.service';
+import { CreditNotesService } from '../credit-notes/credit-notes.service';
 
 jest.mock('../whatsapp/whatsapp.service', () => ({ WhatsAppService: class {} }));
 
@@ -48,6 +51,80 @@ describe('invoice issuance', () => {
     customerId, issueDate: '2025-12-03', validUntil: '2025-12-25', currencyCode: 'USD', items: [item],
   });
 
+  it('freezes product costs when issued, rounds each line, and uses discounted sales before tax and payments', async () => {
+    const { userId } = await db.business.findUniqueOrThrow({ where: { id: businessId } });
+    const product = await db.product.create({ data: {
+      businessId, name: 'Consultation', price: 2000, unitCost: 800, unitCostCurrencyCode: 'USD',
+    } });
+    const invoice = await invoices.create(businessId, {
+      customerId, currencyCode: 'USD', issueDate: '2026-12-04', dueDate: '2026-12-04',
+      items: [{ ...item, productId: product.id, qty: 1.5, unitPrice: 2000 }],
+      discountType: 'amount', discountValue: 300, taxEnabled: true, taxRateBps: 1000,
+    });
+    const read = () => readInvoiceMargin(db, invoice.id, businessId, userId);
+    expect(await read()).toMatchObject({ status: 'draft', totalCost: null });
+    await db.product.update({ where: { id: product.id }, data: { unitCost: 1001 } });
+    await invoices.updateStatus(businessId, invoice.id, 'sent');
+    expect(await read()).toEqual({
+      status: 'complete', netSales: 2700, totalCost: 1502, grossProfit: 1198, marginPercent: 44.37,
+      itemCount: 1, missingCostCount: 0, currencyCode: 'USD', currencyMinorUnit: 2,
+    });
+    await db.product.update({ where: { id: product.id }, data: { unitCost: 9999 } });
+    await new PaymentsService(db).create(businessId, invoice.id, { amount: 100, date: '2026-12-04', method: 'cash' });
+    expect(await read()).toMatchObject({ totalCost: 1502, grossProfit: 1198, marginPercent: 44.37 });
+    expect((await invoices.findOne(businessId, invoice.id)).items[0].product).not.toHaveProperty('unitCost');
+    const guest = await invoices.findByPublicId(invoice.publicId);
+    expect(guest).toMatchObject({ total: 2970, remaining: 2870 });
+    expect(guest).not.toHaveProperty('costSnapshot');
+    expect(guest.items[0]).not.toHaveProperty('issuedCost');
+    await expect(readInvoiceMargin(db, invoice.id, businessId, 'other-user')).rejects.toMatchObject({ status: 404 });
+    await expect(readInvoiceMargin(db, invoice.id, 'other-business', userId)).rejects.toMatchObject({ status: 404 });
+  });
+
+  it('distinguishes historical, incomplete and zero costs; issuing implicitly from a payment or credit captures costs', async () => {
+    const { userId } = await db.business.findUniqueOrThrow({ where: { id: businessId } });
+    const product = await db.product.create({ data: { businessId, name: 'Gift', price: 50, unitCost: 0, unitCostCurrencyCode: 'USD' } });
+    const make = (items: { description: string; productId?: string; qty: number; unitPrice: number }[]) =>
+      invoices.create(businessId, { customerId, issueDate: '2026-12-04', dueDate: '2026-12-04', currencyCode: 'USD', items });
+    const read = (id: string) => readInvoiceMargin(db, id, businessId, userId);
+    const line = { productId: product.id, description: 'Gift', qty: 1, unitPrice: 50 };
+    const free = await make([{ ...line, unitPrice: 0 }]);
+    await invoices.updateStatus(businessId, free.id, 'paid');
+    expect(await read(free.id)).toMatchObject({ status: 'complete', totalCost: 0, grossProfit: 0, marginPercent: null });
+    const settled = await make([line]);
+    await new PaymentsService(db).create(businessId, settled.id, { amount: 10, date: '2026-12-04', method: 'cash' });
+    expect(await read(settled.id)).toMatchObject({ status: 'complete', grossProfit: 50, marginPercent: 100 });
+    const credited = await make([line]);
+    const credits = new CreditNotesService(db);
+    const note = await credits.create(businessId, { customerId, invoiceId: credited.id, issueDate: '2026-12-04',
+      items: [{ description: 'Credit', qty: 1, unitPrice: 10 }] });
+    await credits.applyToInvoice(businessId, note.id, credited.id);
+    expect(await read(credited.id)).toMatchObject({ status: 'complete', grossProfit: 50, marginPercent: 100 });
+    await db.product.update({ where: { id: product.id }, data: { unitCostCurrencyCode: 'IDR' } });
+    const mixed = await make([line, item]);
+    await invoices.updateStatus(businessId, mixed.id, 'sent');
+    await db.product.update({ where: { id: product.id }, data: { unitCostCurrencyCode: 'USD' } });
+    expect(await read(mixed.id)).toMatchObject({ status: 'incomplete', totalCost: null, grossProfit: null, missingCostCount: 2 });
+    const historical = await make([line]);
+    await db.invoice.update({ where: { id: historical.id }, data: { status: 'sent' } });
+    await new PaymentsService(db).create(businessId, historical.id, { amount: 10, date: '2026-12-04', method: 'cash' });
+    expect(await read(historical.id)).toMatchObject({ status: 'historical', grossProfit: null });
+    await db.invoice.update({ where: { id: historical.id }, data: { subtotal: 9007199254740993n } });
+    expect(await read(historical.id)).toMatchObject({ status: 'historical', netSales: null });
+    await db.product.update({ where: { id: product.id }, data: { unitCost: 90 } });
+    const loss = await make([line]);
+    await invoices.updateStatus(businessId, loss.id, 'sent');
+    expect(await read(loss.id)).toMatchObject({ status: 'complete', grossProfit: -40, marginPercent: -80 });
+    await db.product.update({ where: { id: product.id }, data: { unitCost: BigInt(Number.MAX_SAFE_INTEGER) } });
+    const outOfRange = await make([{ ...line, qty: 2 }]);
+    await invoices.updateStatus(businessId, outOfRange.id, 'sent');
+    expect(await read(outOfRange.id)).toMatchObject({ status: 'out_of_range', totalCost: null, grossProfit: null });
+    await db.product.update({ where: { id: product.id }, data: { unitCost: 8500000000000001n } });
+    const fractional = await make([{ ...line, qty: 0.999999999999999 }]);
+    await invoices.updateStatus(businessId, fractional.id, 'sent');
+    expect(await read(fractional.id)).toMatchObject({ totalCost: 8499999999999992 });
+  });
+
   it('converts once under simultaneous requests and uses the normal numbering rule and currency', async () => {
     await numbering.upsertRule(businessId, 'B-{YYYY}-{SEQ:3}', 'yearly');
     const offer = await quote();
@@ -63,19 +140,22 @@ describe('invoice issuance', () => {
 
   it('shares a sequence across order and invoice entry points and snapshots the default currency', async () => {
     const now = new Date().toISOString();
-    await db.business.update({ where: { id: businessId }, data: { defaultCurrencyCode: 'USD' } });
+    const { userId } = await db.business.update({ where: { id: businessId }, data: { defaultCurrencyCode: 'USD' } });
+    const product = await db.product.create({ data: { businessId, name: 'Service', price: 2500, unitCost: 75, unitCostCurrencyCode: 'USD' } });
+    const catalogLine = { ...item, productId: product.id };
     await numbering.upsertRule(businessId, 'BOOK-{SEQ:2}', 'none');
-    const q = await quotes.create(businessId, { customerId, issueDate: now, validUntil: now, items: [item] });
+    const q = await quotes.create(businessId, { customerId, issueDate: now, validUntil: now, items: [catalogLine] });
     expect(q.currencyCode).toBe('USD');
     const html = quotes.getQuotationHtml(await quotes.findOneForExport(businessId, q.id));
     expect(html).toContain('USD37,50');
     expect(html).not.toContain('Rp');
-    const recurring = await new RecurringService(db, invoices).create(businessId, {
-      customerId, frequency: 'monthly', nextDueDate: now, items: [item],
+    const recurringService = new RecurringService(db, invoices);
+    const recurring = await recurringService.create(businessId, {
+      customerId, frequency: 'monthly', nextDueDate: now, items: [catalogLine],
     });
     expect(recurring.currencyCode).toBe('USD');
     const sales = new SalesOrdersService(db, numbering);
-    const so = await sales.create(businessId, { customerId, orderDate: now, items: [{ ...item, qty: 2 }] });
+    const so = await sales.create(businessId, { customerId, orderDate: now, items: [{ ...catalogLine, qty: 2 }] });
     const marketplace = new MarketplaceService(db, numbering);
     const connection = await db.marketplaceConnection.create({ data: { businessId, platform: 'shopee', shopName: 'Pilot' } });
     const sync = await marketplace.syncOrders(businessId, connection.id, [{
@@ -92,6 +172,15 @@ describe('invoice issuance', () => {
     expect(drafts.map(row => [row.currencyCode, row.currencyMinorUnit, row.total])).toEqual([
       ['USD', 2, 3750n], ['USD', 2, 5000n], ['USD', 2, 500n],
     ]);
+    const generated = await recurringService.generateInvoice(recurring.id, businessId);
+    const converted = await quotes.convertToInvoice(businessId, q.id);
+    await db.product.update({ where: { id: product.id }, data: { unitCost: 100 } });
+    for (const [id, totalCost] of [[order.invoiceId, 200], [converted.id, 150], [generated.id, 150], [mp.invoiceId, null]] as const) {
+      await invoices.updateStatus(businessId, id, 'sent');
+      expect(await readInvoiceMargin(db, id, businessId, userId)).toMatchObject({
+        status: totalCost === null ? 'incomplete' : 'complete', currencyCode: 'USD', totalCost,
+      });
+    }
   });
 
   it('continues each issue-date period and previews numbers around old converted invoices', async () => {

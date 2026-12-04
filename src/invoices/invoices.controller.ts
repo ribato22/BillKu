@@ -21,6 +21,7 @@ import { CreateInvoiceDto, UpdateInvoiceDto, UpdateInvoiceStatusDto } from './dt
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { CurrentUser, CurrentUserData, Public } from '../auth/decorators';
 import { AuditService } from '../audit/audit.service';
+import { readInvoiceMargin } from './invoice-margin';
 
 @Controller('invoices')
 @UseGuards(JwtAuthGuard)
@@ -150,6 +151,13 @@ export class InvoicesController {
   ) {
     const invoice = await this.invoicesService.findOne(user.businessId, id);
     return { data: invoice };
+  }
+
+  @Get(':id/margin')
+  @Roles('owner')
+  @Header('Cache-Control', 'private, no-store')
+  async margin(@CurrentUser() user: CurrentUserData, @Param('id') id: string) {
+    return { data: await readInvoiceMargin(this.prisma, id, user.businessId, user.userId) };
   }
 
   /**

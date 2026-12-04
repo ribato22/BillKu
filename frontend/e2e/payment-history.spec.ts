@@ -1,6 +1,64 @@
 import { randomUUID } from "node:crypto";
 import { expect, test } from "@playwright/test";
 
+test("CSV and active receipts reflect the same customer, Jakarta date range and currency as the list", async ({ page, context, baseURL }) => {
+  await context.addCookies([{ name: "NEXT_LOCALE", value: "id", url: baseURL! }]);
+  await page.setViewportSize({ width: 360, height: 740 });
+  const signup = await page.request.post("/api/v1/auth/register", { data: {
+    email: randomUUID() + "@example.test", password: "History-test-password", businessName: "Export test",
+  } });
+  expect(signup.ok()).toBe(true);
+  const customer = '=1+2, "Mawar"\n日本';
+  function payment(id: string, name: string, date: string, amount: number, currencyCode = "USD", status = "active") {
+    return {
+      id, invoiceId: "private-invoice-id-" + id, date, amount, currencyCode, method: "transfer", status,
+      receiptPublicId: "private-link-" + id, cancelledBy: "private-actor@example.test", cancellationReason: "private-correction", note: "private-note",
+      invoice: { invoiceNumber: "INV-" + id, customer: { name }, currencyMinorUnit: currencyCode === "USD" ? 2 : 0 },
+    };
+  }
+  const records = [
+    payment("ALPHA", customer, "2026-12-02T17:00:00.000Z", 1234),
+    payment("BETA", customer, "2026-12-03T16:59:59.999Z", 725, "USD", "cancelled"),
+    payment("BEFORE", customer, "2026-12-02T16:59:59.999Z", 750),
+    payment("AFTER", customer, "2026-12-03T17:00:00.000Z", 750),
+    payment("OTHER", "Other customer", "2026-12-03T00:00:00.000Z", 250),
+    payment("IDR", customer, "2026-12-03T00:00:00.000Z", 50000, "IDR"),
+  ];
+  await page.route("**/api/v1/payments?includeCancelled=true", route => route.fulfill({ json: { data: records } }));
+  await page.goto("/dashboard/payments");
+  await page.getByLabel("Mata uang").selectOption("USD");
+  await page.getByPlaceholder(/nama pelanggan atau nomor faktur/i).fill("Mawar");
+  await page.getByLabel("Dari tanggal").fill("2026-12-03");
+  await page.getByLabel("Sampai tanggal").fill("2026-12-03");
+  await expect(page.locator("tbody tr")).toHaveCount(2);
+  const total = page.getByLabel("Penerimaan aktif hasil filter");
+  await expect(total).toContainText(/12,34/);
+  const getExport = async (label: string) => {
+    const event = page.waitForEvent("download");
+    await page.getByRole("button", { name: label, exact: true }).click();
+    const download = await event;
+    const stream = await download.createReadStream();
+    const chunks: Buffer[] = [];
+    for await (const chunk of stream!) chunks.push(Buffer.from(chunk));
+    return { name: download.suggestedFilename(), csv: Buffer.concat(chunks).toString("utf8") };
+  };
+  const { name, csv } = await getExport("Unduh CSV");
+  expect(name).toMatch(/^billku-payments-USD-[\d-]+\.csv$/);
+  expect(csv).toBe('\uFEFF"Tanggal pembayaran (WIB)","No. Invoice","Pelanggan","Metode","Mata uang","Jumlah","Status","Penerimaan aktif"\r\n' +
+    '"2026-12-03","INV-ALPHA","\'=1+2, ""Mawar""\n日本","Transfer bank","USD","12.34","Aktif","12.34"\r\n' +
+    '"2026-12-03","INV-BETA","\'=1+2, ""Mawar""\n日本","Transfer bank","USD","7.25","Dibatalkan","0"\r\n');
+  await page.getByLabel("Mata uang").selectOption("IDR");
+  await expect(total).toContainText(/50\.000/);
+  await context.setOffline(true);
+  const localExport = await getExport("Unduh CSV luring");
+  expect(localExport.name).toMatch(/IDR-.*-offline\.csv$/);
+  expect(localExport.csv).toContain('"IDR","50000","Aktif","50000"');
+  expect(localExport.csv).not.toContain('"USD"');
+  await page.getByPlaceholder(/nama pelanggan atau nomor faktur/i).fill("no matches");
+  await expect(page.getByRole("button", { name: "Unduh CSV luring" })).toBeDisabled();
+  await expect(total).toHaveText(/Rp\s*0/);
+});
+
 test("a phone user finds and shares a receipt, then cancels a manual installment with a recorded reason", async ({ page, context, browser, baseURL }) => {
   await page.setViewportSize({ width: 360, height: 740 });
   const shared: ShareData[] = [];

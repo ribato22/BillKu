@@ -10,6 +10,7 @@ import { CancelPaymentDto, CreatePaymentDto } from './dto';
 import { getInvoiceBalance, invoiceBalanceSelect, statusAfterSettlementChange } from '../invoices/invoice-balance';
 import { paymentViewSelect, receiptNumber, receiptPartiesSelect, receiptSnapshot } from './payment-receipt';
 import type { CurrentUserData } from '../auth/decorators';
+import { captureIssuedCosts } from '../invoices/invoice-margin';
 
 const historyInvoiceSelect = {
   id: true, invoiceNumber: true, status: true, total: true, currencyCode: true, currencyMinorUnit: true,
@@ -154,6 +155,7 @@ export class PaymentsService {
         currencyCode: invoice.currencyCode, method: data.method, note: data.note,
       }, select: paymentViewSelect,
     });
+    await captureIssuedCosts(tx, invoiceId, businessId, invoice.status);
     await tx.invoice.update({
       where: { id: invoiceId },
       data: { status: amount === remaining ? 'paid' : 'partial' },

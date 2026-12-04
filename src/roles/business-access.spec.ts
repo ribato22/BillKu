@@ -45,6 +45,7 @@ describe('active business role access', () => {
       [PaymentsController, PaymentsController.prototype.cancel],
       [PaymentsController, PaymentsController.prototype.remove],
       [InvoicesController, InvoicesController.prototype.updateStatus],
+      [InvoicesController, InvoicesController.prototype.margin],
       [EmailConfigController, EmailConfigController.prototype.getConfig],
       [PaymentGatewayController, PaymentGatewayController.prototype.getConfigs],
     ]) {
@@ -57,6 +58,31 @@ describe('active business role access', () => {
     await expect(invoke('staff', ProductsController, ProductsController.prototype.update)).rejects.toMatchObject({ status: 403 });
     await expect(invoke('admin', CustomersController, CustomersController.prototype.remove)).rejects.toMatchObject({ status: 403 });
     await expect(invoke('owner', CustomersController, CustomersController.prototype.remove)).resolves.toBe(true);
+  });
+
+  it('withholds acquisition costs from catalog reads and admin writes, including explicit removal', async () => {
+    const product = { id: 'product', name: 'Lamp', price: 1200, unitCost: 750, unitCostCurrencyCode: 'USD' };
+    const service = {
+      findOne: jest.fn().mockResolvedValue(product), findAll: jest.fn().mockResolvedValue({ data: [product], meta: { total: 1 } }),
+      update: jest.fn().mockResolvedValue(product), create: jest.fn().mockResolvedValue(product),
+    };
+    const audit = { log: jest.fn() };
+    const catalog = new ProductsController(service as never, audit as never);
+    const account = { businessId: 'shop', userId: 'member', email: 'member@example.test' };
+    for (const role of ['staff', 'admin'] as const) {
+      const member = { ...account, role };
+      expect((await catalog.findAll(member)).data).toEqual([{ id: 'product', name: 'Lamp', price: 1200 }]);
+      expect((await catalog.findOne(member, product.id)).data).not.toHaveProperty('unitCostCurrencyCode');
+      await expect(catalog.update(member, product.id, { unitCost: null })).rejects.toMatchObject({ status: 403 });
+      await expect(catalog.create(member, { name: 'Test', price: 2, unitCost: 0 })).rejects.toMatchObject({ status: 403 });
+    }
+    expect(service.update).not.toHaveBeenCalled();
+    expect(service.create).not.toHaveBeenCalled();
+    const admin = { ...account, role: 'admin' as const };
+    expect((await catalog.update(admin, product.id, { price: 1200 })).data).not.toHaveProperty('unitCost');
+    expect(service.update).toHaveBeenCalledWith('shop', 'product', { price: 1200 });
+    expect((await catalog.create(admin, { name: 'Lamp', price: 1200 })).data).not.toHaveProperty('unitCost');
+    expect((await catalog.findOne({ ...account, role: 'owner' }, product.id)).data).toEqual(product);
   });
 
   it('returns the minimal active business profile to staff instead of owner settings', async () => {
