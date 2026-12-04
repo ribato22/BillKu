@@ -7,6 +7,71 @@ const importButton = /impor mutasi|import transactions/i;
 const select = /pilih faktur|select invoice/i;
 const openReceipt = /buka kuitansi|open receipt/i;
 
+test("a mobile owner previews a three-column Indonesian statement and reuses only the account mapping", async ({page,context,baseURL}) => {
+  await context.addCookies([{name:"NEXT_LOCALE",value:"id",url:baseURL!}]);
+  await page.setViewportSize({width:390,height:844});
+  const { api, invoice } = await business(page);
+  const billed = await invoice(250000);
+  const csv = "Tanggal;Keterangan;Kredit\n02/03/2026;TRANSFER-PRIVATE-NOTE;250.000,00";
+  await page.goto("/dashboard/payments/reconciliation");
+  const account = page.getByLabel("Nama rekening");
+  const file = page.getByLabel("Berkas CSV");
+  const preview = page.getByRole("button",{name:"Pratinjau mutasi",exact:true});
+  const submit = page.getByRole("button",{name:importButton});
+  const review = page.getByRole("region",{name:"Pratinjau mutasi",exact:true});
+  const dateFormat = page.getByLabel("Format tanggal");
+  const numbers = page.getByLabel("Format angka");
+  const reference = page.getByLabel("Referensi manual baris 2");
+  async function selectFile() {
+    await file.setInputFiles({name:"mutasi.csv",mimeType:"text/csv",buffer:Buffer.from(csv)});
+  }
+  await account.fill("Bank Koperasi");
+  await selectFile();
+  await dateFormat.selectOption("dmy");
+  await numbers.selectOption("id");
+  await preview.click();
+  await expect(review).toContainText("2026-03-02");
+  await expect(review).toContainText(/Rp\s*250\.000/);
+  await expect(review).toContainText(/tanpa referensi/i);
+  await expect(submit).toBeDisabled();
+  await reference.fill("MANUAL-MAR-02");
+  await expect(submit).toHaveCount(0);
+  await preview.click();
+  await expect(review).toContainText(/1 siap diimpor/);
+  expect(await api("GET",base)).toHaveLength(0);
+  await submit.click();
+  await expect(page.getByRole("region",{name:"MANUAL-MAR-02",exact:true})).toBeVisible();
+  expect(await api("GET","/invoices/"+billed.id+"/payments")).toHaveLength(0);
+  const persisted = await page.evaluate(() => Object.keys(localStorage).filter(key => key.startsWith("billku:bank-csv:")).map(key=>localStorage.getItem(key)));
+  expect(persisted).toHaveLength(1);
+  expect(persisted[0]).not.toMatch(/MANUAL-MAR-02|TRANSFER-PRIVATE-NOTE|250\.000/);
+
+  await page.reload();
+  await account.fill("  BANK KOPERASI  ");
+  await selectFile();
+  await expect(dateFormat).toHaveValue("dmy");
+  await expect(numbers).toHaveValue("id");
+  await preview.click();
+  await expect(reference).toHaveValue("");
+  await reference.fill("MANUAL-MAR-02");
+  await preview.click();
+  await expect(review).toContainText(/1 duplikat/);
+  await submit.click();
+  await expect(page.getByRole("status").filter({hasText:/0 mutasi baru, 1 duplikat/i})).toBeVisible();
+  expect(await api("GET",base)).toHaveLength(1);
+  expect(await api("GET","/invoices/"+billed.id+"/payments")).toHaveLength(0);
+  await account.fill("Rekening lain");
+  await selectFile();
+  await expect(dateFormat).toHaveValue("iso");
+  await expect(numbers).toHaveValue("plain");
+  await business(page);
+  await page.reload();
+  await account.fill("Bank Koperasi");
+  await selectFile();
+  await expect(dateFormat).toHaveValue("iso");
+  await expect(numbers).toHaveValue("plain");
+});
+
 async function business(page: Page) {
   const registered = await page.request.post("/api/v1/auth/register", { data: {
     email: randomUUID() + "@example.test", password: "Reconciliation-test", businessName: "Usaha Mutasi",
@@ -33,6 +98,7 @@ async function upload(page: Page, account: string, csv: string) {
   await page.getByLabel(/berkas csv|csv file/i).setInputFiles({
     name: "mutasi.csv", mimeType: "text/csv", buffer: Buffer.from(csv),
   });
+  await page.getByRole("button", { name: /pratinjau mutasi|preview transactions/i }).click();
   const completed = page.waitForResponse(r => r.url().endsWith(base + "/import") && r.request().method() === "POST");
   await page.getByRole("button", { name: importButton }).click();
   const response = await completed;

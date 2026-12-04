@@ -126,6 +126,18 @@ On create or update, `unitCost` is the optional acquisition cost per unit, expre
 `DELETE /products/:id`
 - Response: `{ "success": true }`
 
+### Import a customer directory or product catalog
+
+Owners and admins can preview a UTF-8 spreadsheet export before adding it to the current business. Use a comma or semicolon separator. A file can contain up to 200 data records and 60,000 characters. Quote fields containing the separator, quotes, or newlines. Use two consecutive quotes to represent one literal quote.
+
+| Request | Result |
+| --- | --- |
+| `POST /customers/import/preview` or `POST /products/import/preview` | Send `{csv}`. Returns row numbers, statuses, normalized details and totals without writing records. |
+| `POST /customers/import/confirm` | Send the same `{csv}`. The server checks it again and saves eligible rows. |
+| `POST /products/import/confirm` | Send `{csv, currencyCode, currencyMinorUnit}` using the currency from the preview. A change to the business currency requires a fresh preview. |
+
+For customers, start with `name,email,phone,address`. For products, use `name,price,unit`. Put selling prices in the business currency's **major units** without thousands separators, for example `12500` for IDR 12,500 or `12.50` for USD 12.50. The result in `data.summary` counts ready, duplicate, invalid and imported rows. Existing records are preserved. The original `POST /customers/import` route remains available for existing clients.
+
 ## Invoices
 
 `GET /invoices`
@@ -201,10 +213,14 @@ date,reference,description,amount,currency
 
 | Method and path | Operation |
 | --- | --- |
-| `POST /bank-reconciliation/import` | Send `{account, csv}` to import transactions for review. Importing leaves invoice balances and receipts unchanged. |
+| `POST /bank-reconciliation/columns` | Send `{csv}` to inspect the header and get suggested columns. |
+| `POST /bank-reconciliation/preview` | Send `{account, csv, mapping}` to inspect parsed dates, references, amounts and import status before saving. |
+| `POST /bank-reconciliation/import` | Send the same `{account, csv, mapping}` to save the incoming entries. Existing clients can send `{account, csv}` for the five-column format above. Importing leaves invoice balances and receipts unchanged. |
 | `GET /bank-reconciliation` | List the business's imported transactions and their reconciliation status. Use `?status=unmatched` for the outstanding queue. `meta.unmatched` gives the count across all accounts and pages of this business. |
 | `GET /bank-reconciliation/:id/candidates` | Review eligible invoices and existing bank-transfer payments. The owner chooses the match. |
 | `POST /bank-reconciliation/:id/confirm` | Send `{invoiceId}` to record the incoming transfer on the selected invoice, or `{invoiceId, paymentId}` to link a transfer that was already posted. |
+
+For a mapped file, adapt the suggested `mapping.columns` to the exact headers and choose `signed` amounts or `split` credit/debit columns. Set the date format (`iso`, `dmy`, `mdy`), number format (`plain`, `id`, `en`) and fallback currency. An incoming row without a bank reference is skipped unless the owner supplies one. Include an optional `references` object, such as `{"2":"TRANSFER-001"}`, on both preview and import. Its keys are the record numbers returned in the preview. Use the same reference on subsequent imports. The web app retains column and format choices for the business and account in the current browser.
 
 Use a unique bank transaction reference within each account. Reusing the same transaction reference and data does not create another transaction. When a transfer has already been entered on an invoice, linking the existing payment retains its original receipt, including on a fully paid invoice. Recording a new transfer applies the full incoming amount to one invoice in the same currency and supports installments. The server rechecks the invoice and payment when confirming the selection.
 

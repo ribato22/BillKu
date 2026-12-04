@@ -1,95 +1,15 @@
 "use client";
 
-import { useRef, useState, type FormEvent } from "react";
+import { useState } from "react";
 import Link from "next/link";
 import { useLocale, useTranslations } from "next-intl";
-import { ArrowLeft, FileDown } from "lucide-react";
+import { ArrowLeft } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
-import { Input } from "@/components/ui/input";
-import { Label } from "@/components/ui/label";
 import { CustomerDocumentLinks } from "@/components/customer-document-links";
-import { authService } from "@/lib/auth";
+import ImportForm from "./import-form";
 import MatchDialog from "./match-dialog";
 import { base, money, pageSize, Pagination, useLedgerPage, type BankEntry } from "./reconciliation";
-
-const csvExample = "date,reference,description,amount,currency\r\n2026-12-01,TRX-1042,INV-1042,250000,IDR\r\n";
-
-function ImportForm({ accounts, onImport }: { accounts: string[]; onImport: () => void }) {
-  const t = useTranslations("bankReconciliation");
-  const [account, setAccount] = useState("");
-  const [file, setFile] = useState<File | null>(null);
-  const picker = useRef<HTMLInputElement>(null);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
-  const [result, setResult] = useState<{ imported: number; duplicates: number } | null>(null);
-
-  async function importFile(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    if (!file || !account.trim() || busy) return;
-    setError("");
-    setResult(null);
-    setBusy(true);
-    try {
-      // The server bounds the decoded text to 60,000 characters.
-      if (file.size > 240000) { setError(t("fileSize")); return; }
-      let csv: string;
-      try { csv = new TextDecoder("utf-8", { fatal: true }).decode(await file.arrayBuffer()); }
-      catch { setError(t("fileEncoding")); return; }
-      if (csv.length > 60000) { setError(t("fileSize")); return; }
-      const response = await authService.fetchWithAuth(base + "/import", { method: "POST", body: JSON.stringify({ account: account.trim(), csv }) });
-      if (response.status === 409) { setError(t("duplicateConflict")); return; }
-      if (response.status === 413) { setError(t("fileSize")); return; }
-      if (response.status === 400 || response.status === 422) {
-        const details = await response.json().catch(() => ({}));
-        const message = Array.isArray(details.message) ? details.message.join(" ") : details.message;
-        setError([t("invalidCsv"), typeof message === "string" && message].filter(Boolean).join(" "));
-        return;
-      }
-      if (!response.ok) throw new Error();
-      const { data } = await response.json();
-      setResult(data);
-      setFile(null);
-      if (picker.current) picker.current.value = "";
-      onImport();
-    } catch { setError(t("importError")); }
-    finally { setBusy(false); }
-  }
-
-  return <Card>
-    <CardHeader><CardTitle>{t("importTitle")}</CardTitle></CardHeader>
-    <CardContent className="space-y-4">
-      <form onSubmit={importFile} className="flex flex-wrap items-end gap-3">
-        <div className="min-w-0 grow space-y-1.5 sm:basis-48">
-          <Label htmlFor="bank-account">{t("account")}</Label>
-          <Input id="bank-account" required maxLength={80} autoComplete="off" list="bank-account-options" value={account} onChange={e => setAccount(e.target.value)}
-            aria-describedby="bank-account-hint" disabled={busy} placeholder={t("accountExample")} />
-          <datalist id="bank-account-options">{accounts.map(name => <option key={name} value={name} />)}</datalist>
-        </div>
-        <div className="w-full min-w-0 space-y-1.5 sm:w-auto sm:flex-1 sm:basis-56">
-          <Label htmlFor="statement-csv">{t("file")}</Label>
-          <Input id="statement-csv" ref={picker} type="file" accept=".csv,text/csv" required disabled={busy}
-            onChange={event => { setFile(event.target.files?.[0] ?? null); setResult(null); setError(""); }} />
-        </div>
-        <Button type="submit" disabled={!file || !account.trim() || busy}>{t(busy ? "importing" : "import")}</Button>
-      </form>
-      <p id="bank-account-hint" className="text-sm text-muted-foreground">{t("accountHint")}</p>
-      <details className="text-sm">
-        <summary className="cursor-pointer font-medium text-primary">{t("formatTitle")}</summary>
-        <div className="mt-2 space-y-2">
-          <p>{t("formatHint")}</p>
-          <pre dir="ltr" className="overflow-x-auto rounded-md bg-muted px-3 py-2 text-xs">{csvExample.trim()}</pre>
-          <Button variant="outline" size="sm" asChild><a href={"data:text/csv;charset=utf-8," + encodeURIComponent(csvExample)} download="billku-mutasi.csv">
-            <FileDown />{t("download")}
-          </a></Button>
-        </div>
-      </details>
-      {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
-      {result && <p role="status" className="text-sm">{t("importResult", result)}</p>}
-    </CardContent>
-  </Card>;
-}
 
 export default function ReconciliationPage() {
   const t = useTranslations("bankReconciliation");

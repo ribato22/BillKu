@@ -5,6 +5,7 @@ import { useSearchParams } from "next/navigation";
 import { MissingProductCosts } from "./missing-product-costs";
 import { useAuth } from "@/components/auth-provider";
 import { useBusinessCurrency } from "@/components/use-business-currency";
+import { CatalogCsvImport } from "@/components/catalog-csv-import";
 import { formatMoney, toMinorUnits } from "@/lib/money";
 import { useTranslations } from "next-intl";
 import { Button } from "@/components/ui/button";
@@ -57,7 +58,8 @@ function ProductCatalog() {
   const t = useTranslations("products");
   const tc = useTranslations("common");
   const { role } = useAuth();
-  const currency = useBusinessCurrency();
+  const [currencyRevision, setCurrencyRevision] = useState(0);
+  const currency = useBusinessCurrency(currencyRevision);
   const [products, setProducts] = useState<Product[]>([]);
   const canEdit = role === "owner" || role === "admin";
   const [loading, setLoading] = useState(true);
@@ -218,14 +220,21 @@ function ProductCatalog() {
   return (
     <div className="space-y-6">
       {/* Header */}
-      <div className="flex items-center justify-between">
+      <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
           <h1 className="text-2xl font-bold tracking-tight">{t("title")}</h1>
           <p className="text-muted-foreground">
             {t("subtitle")}
           </p>
         </div>
-        {canEdit && <Dialog open={isDialogOpen} onOpenChange={setIsDialogOpen}>
+        {canEdit && <div className="flex flex-wrap gap-2">
+          <CatalogCsvImport kind="products" owner={role === "owner"} currency={currency} onImported={async () => {
+            setCurrencyRevision(value => value + 1);
+            const rows = await productService.getAll(true);
+            setProducts(rows);
+            setSearchQuery("");
+          }} />
+          <Dialog open={isDialogOpen} onOpenChange={setIsDialogOpen}>
           <DialogTrigger asChild>
             <Button onClick={openCreateDialog}>
               <Plus className="mr-2 h-4 w-4" /> {t("addProduct")}
@@ -314,9 +323,8 @@ function ProductCatalog() {
                 />
                 <Label htmlFor="trackStock">{t("trackStock")}</Label>
               </div>
-              {formData.trackStock && (
-                <div className="grid grid-cols-2 gap-4">
-                  {role === "owner" && <div className="col-span-2 space-y-2">
+              {role === "owner" && (formData.trackStock || editingProduct?.unitCost != null) &&
+                  <div className="space-y-2">
                     <Label htmlFor="unitCost">{t("unitCost")} ({currency?.code ?? "…"})</Label>
                     <Input id="unitCost" type="text" inputMode="decimal" disabled={!currency}
                       aria-describedby="unitCostHint" value={formData.unitCost}
@@ -330,6 +338,8 @@ function ProductCatalog() {
                         : t("unitCostHint")}
                     </p>
                   </div>}
+              {formData.trackStock && (
+                <div className="grid grid-cols-2 gap-4">
                   <div className="space-y-2">
                     <Label htmlFor="currentStock">{t("initialStock")}</Label>
                     <Input
@@ -372,7 +382,8 @@ function ProductCatalog() {
               </Button>
             </DialogFooter>
           </DialogContent>
-        </Dialog>}
+          </Dialog>
+        </div>}
       </div>
 
       {/* Stats */}
@@ -447,7 +458,7 @@ function ProductCatalog() {
                     <TableCell>{product.sku || "-"}</TableCell>
                     <TableCell className="text-right font-medium">
                       {currency ? formatMoney(product.price, currency.code, currency.minorUnit) : "—"}
-                      {role === "owner" && product.trackStock && <p className="text-xs font-normal text-muted-foreground">
+                      {role === "owner" && (product.trackStock || product.unitCost != null) && <p className="text-xs font-normal text-muted-foreground">
                         {t("costValue", { value: product.unitCost == null || !product.unitCostCurrencyCode ? t("missingUnitCost") :
                           formatMoney(product.unitCost, product.unitCostCurrencyCode, product.unitCostCurrencyCode === currency?.code ? currency.minorUnit : undefined) })}
                       </p>}

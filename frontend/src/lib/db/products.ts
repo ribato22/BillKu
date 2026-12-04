@@ -3,8 +3,8 @@ import { refreshProducts } from "./remote-cache";
 
 export const productService = {
   // Get all products
-  async getAll(): Promise<Product[]> {
-    await refreshProducts();
+  async getAll(requireFresh = false): Promise<Product[]> {
+    await refreshProducts(requireFresh);
     return getBusinessDb().products.orderBy("name").toArray();
   },
 

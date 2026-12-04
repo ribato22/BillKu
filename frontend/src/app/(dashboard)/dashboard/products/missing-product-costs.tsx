@@ -28,7 +28,7 @@ export function MissingProductCosts() {
     let subscription: Subscription | undefined;
     async function load() {
       const db = getBusinessDb();
-      await refreshProducts(true);
+      await refreshProducts(isOnline);
       if (!active) return;
       subscription = liveQuery(() => db.products.orderBy("name").toArray()).subscribe({
         next: products => { setProducts(products); setFailed(false); },

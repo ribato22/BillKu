@@ -1,15 +1,24 @@
 import { Body, Controller, Get, Param, Post, Query, UseGuards } from '@nestjs/common';
-import { IsNotEmpty, IsOptional, IsString, MaxLength } from 'class-validator';
+import { IsNotEmpty, IsObject, IsOptional, IsString, MaxLength } from 'class-validator';
 import { CurrentUser, CurrentUserData } from '../auth/decorators';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { BankReconciliationService } from './bank-reconciliation.service';
+import { type BankMapping, inspectBankCsv } from './bank-csv';
 
-class ImportBankCsvDto {
+class BankFileDto {
+  @IsString() @IsNotEmpty() @MaxLength(60000)
+  csv!: string;
+}
+
+class ImportBankCsvDto extends BankFileDto {
   @IsString() @IsNotEmpty() @MaxLength(80)
   account!: string;
 
-  @IsString() @IsNotEmpty() @MaxLength(60000)
-  csv!: string;
+  @IsOptional() @IsObject()
+  mapping?: BankMapping;
+
+  @IsOptional() @IsObject()
+  references?: Record<string, string>;
 }
 
 class ConfirmBankMatchDto {
@@ -27,7 +36,17 @@ export class BankReconciliationController {
 
   @Post('import')
   async importCsv(@CurrentUser() user: CurrentUserData, @Body() dto: ImportBankCsvDto) {
-    return { data: await this.bank.importCsv(user.businessId, user.userId, dto.account, dto.csv) };
+    return { data: await this.bank.importCsv(user.businessId, user.userId, dto.account, dto.csv, dto.mapping, false, dto.references) };
+  }
+
+  @Post('columns')
+  columns(@Body() dto: BankFileDto) {
+    return { data: inspectBankCsv(dto.csv) };
+  }
+
+  @Post('preview')
+  async preview(@CurrentUser() user: CurrentUserData, @Body() dto: ImportBankCsvDto) {
+    return { data: await this.bank.importCsv(user.businessId, user.userId, dto.account, dto.csv, dto.mapping, true, dto.references) };
   }
 
   @Get()
