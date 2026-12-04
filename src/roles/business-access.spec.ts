@@ -4,6 +4,7 @@ import { AuthGuard } from '@nestjs/passport';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { GoogleBackupGuard } from '../cloud-backup/google-backup.guard';
 import { InvoicesController } from '../invoices/invoices.controller';
+import { ReceivablesController } from '../receivables/receivables.controller';
 import { CustomersController } from '../customers/customers.controller';
 import { ProductsController } from '../products/products.controller';
 import { PaymentsController } from '../payments/payments.controller';
@@ -46,6 +47,7 @@ describe('active business role access', () => {
       [PaymentsController, PaymentsController.prototype.remove],
       [InvoicesController, InvoicesController.prototype.updateStatus],
       [InvoicesController, InvoicesController.prototype.margin],
+      [ReceivablesController, ReceivablesController.prototype.getAging],
       [EmailConfigController, EmailConfigController.prototype.getConfig],
       [PaymentGatewayController, PaymentGatewayController.prototype.getConfigs],
     ]) {

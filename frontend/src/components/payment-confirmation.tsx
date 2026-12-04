@@ -19,8 +19,9 @@ export interface RecordedPayment {
   currencyMinorUnit?: number;
 }
 
-export function PaymentConfirmation({ invoiceId, paymentId, initialPayment, overdueList }: {
-  invoiceId: string; paymentId: string; initialPayment?: RecordedPayment; overdueList?: string;
+export function PaymentConfirmation({ invoiceId, paymentId, initialPayment, returnHref, returnLabel }: {
+  invoiceId: string; paymentId: string; initialPayment?: RecordedPayment;
+  returnHref: string; returnLabel: "continueAging" | "continueOverdue" | "viewPayments";
 }) {
   const t = useTranslations("paymentNew");
   const r = useTranslations("paymentReceipt");
@@ -80,8 +81,8 @@ export function PaymentConfirmation({ invoiceId, paymentId, initialPayment, over
   }
 
   const onward = <Button asChild variant="outline" className="min-h-11 w-full sm:w-auto">
-    <Link href={overdueList ?? "/dashboard/payments"} replace>
-      {t(overdueList ? "continueOverdue" : "viewPayments")} <ArrowRight aria-hidden="true" />
+    <Link href={returnHref} replace>
+      {t(returnLabel)} <ArrowRight aria-hidden="true" />
     </Link>
   </Button>;
   if (!payment) return <section className="mx-auto w-full max-w-xl space-y-4 py-4">

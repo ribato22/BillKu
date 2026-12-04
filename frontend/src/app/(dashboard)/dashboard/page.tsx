@@ -9,7 +9,7 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { ArrowRight, FilePlus2, FileText, Plus, RefreshCw, TrendingUp, Users, Wallet } from "lucide-react";
 import { CurrencyPicker, type ReportCurrency } from "@/components/report-currency";
 import { formatMoney } from "@/lib/money";
-import { calendarDaysPastDue, invoiceListHref, reportUtcDay } from "@/lib/invoice-list";
+import { calendarDaysPastDue, invoiceListHref, reportJakartaDay } from "@/lib/invoice-list";
 import { authService } from "@/lib/auth";
 import { useAuth } from "@/components/auth-provider";
 import {
@@ -141,7 +141,7 @@ function Report({ currency, setCurrency }: { currency: string; setCurrency: (cod
           setDashboard(summary.data);
           setChartData(charts.data);
           setRecentInvoices(recent.data);
-          setToday(reportUtcDay(responses[0]));
+          setToday(reportJakartaDay(responses[0]));
         }
       } catch {
         if (!controller.signal.aborted) setError(t("loadError"));

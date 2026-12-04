@@ -1,8 +1,9 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { Suspense, useEffect, useState } from "react";
 import Link from "next/link";
-import { useFormatter, useTranslations } from "next-intl";
+import { useRouter, useSearchParams } from "next/navigation";
+import { useFormatter, useLocale, useTranslations } from "next-intl";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import {
@@ -25,49 +26,64 @@ import {
   ArrowRight,
 } from "lucide-react";
 import { CurrencyPicker, type ReportCurrency } from "@/components/report-currency";
-import { formatMoney } from "@/lib/money";
+import { formatMinor } from "@/lib/money";
 import { authService } from "@/lib/auth";
 import { useAuth } from "@/components/auth-provider";
 import { CustomerStatementLink } from "@/components/customer-statement-link";
-
-interface AgingBucket {
-  label: string;
-  count: number;
-  totalAmount: number;
-}
+import { agingReportHref, isAgingKey, type AgingKey } from "@/lib/receivables-aging";
+import { AgingGroups, type AgingGroup } from "./aging-groups";
 
 interface ReceivablesSummary extends ReportCurrency {
   reconciliation: { id: string; invoiceNumber: string; customerName: string; remaining: number }[];
-  totalOutstanding: number;
-  totalOverdue: number;
-  totalCurrent: number;
   customerCount: number;
-  invoiceCount: number;
-  overdueCount: number;
   currencyCode: string;
   topDebtors: {
     customerId: string;
     customerName: string;
     invoiceCount: number;
     remainingAmount: number;
+    remainingAmountExact?: string;
   }[];
 }
 
 export default function ReceivablesPage() {
-  const { business } = useAuth();
-  return business ? <ReceivablesReport key={business.id} /> : null;
+  return <Suspense><ReceivablesView /></Suspense>;
 }
 
-function ReceivablesReport() {
+function ReceivablesView() {
+  const { business } = useAuth();
+  const params = useSearchParams();
+  const router = useRouter();
+  const requested = params.get("currencyCode") ?? "";
+  const currency = /^[A-Z]{3}$/.test(requested) ? requested : "";
+  const group = params.get("aging");
+  const selected = isAgingKey(group) ? group : null;
+
+  function changeGroup(key: AgingKey | null) {
+    const query = new URLSearchParams();
+    if (key) query.set("aging", key);
+    if (currency) query.set("currencyCode", currency);
+    router.replace("/dashboard/receivables" + (query.size ? "?" + query : ""), { scroll: false });
+  }
+  function changeCurrency(code: string) {
+    router.replace(selected ? agingReportHref(selected, code) : "/dashboard/receivables?currencyCode=" + encodeURIComponent(code), { scroll: false });
+  }
+  return business ? <ReceivablesReport key={business.id + ":" + currency} currency={currency} selected={selected}
+    onCurrencyChange={changeCurrency} onSelect={changeGroup} /> : null;
+}
+
+function ReceivablesReport({ currency, selected, onCurrencyChange, onSelect }: {
+  currency: string; selected: AgingKey | null; onCurrencyChange: (code: string) => void; onSelect: (key: AgingKey | null) => void;
+}) {
   const { role } = useAuth();
   const t = useTranslations("receivables");
   const tc = useTranslations("common");
   const tl = useTranslations("billingLedger");
-  const [currency, setCurrency] = useState("");
   const [working, setWorking] = useState(false);
   const [actionError, setActionError] = useState("");
   const format = useFormatter();
-  const [report, setReport] = useState<{ summary: ReceivablesSummary; buckets: AgingBucket[] } | null>(null);
+  const locale = useLocale();
+  const [report, setReport] = useState<{ summary: ReceivablesSummary; groups: AgingGroup[] } | null>(null);
   const [failed, setFailed] = useState(false);
   const [retry, setRetry] = useState(0);
 
@@ -75,14 +91,20 @@ function ReceivablesReport() {
     const controller = new AbortController();
     async function loadReport() {
       try {
-        const [summary, aging] = await Promise.all(
-          ["/receivables/summary", "/receivables/aging"].map(async (path) => {
-            const response = await authService.fetchWithAuth(path + (currency ? "?currencyCode=" + encodeURIComponent(currency) : ""), { signal: controller.signal });
-            if (!response.ok) throw new Error("Failed to load receivables");
-            return (await response.json()).data;
-          }),
-        );
-        if (!controller.signal.aborted) setReport({ summary, buckets: aging.buckets });
+        const params = new URLSearchParams();
+        if (currency) params.set("currencyCode", currency);
+        const summaryUrl = "/receivables/summary" + (params.size ? "?" + params : "");
+        params.set("details", "true");
+        const [summary, aging] = await Promise.all([summaryUrl, "/receivables/aging?" + params].map(async path => {
+          const response = await authService.fetchWithAuth(path, { signal: controller.signal, cache: "no-store" });
+          if (!response.ok) throw new Error("Failed to load receivables");
+          return (await response.json()).data;
+        }));
+        if (summary.currencyCode !== aging.currencyCode || !Array.isArray(aging.groups) || aging.groups.length !== 5
+          || !aging.groups.every((group: AgingGroup) => isAgingKey(group.key) && Array.isArray(group.invoices))) {
+          throw new Error("Incomplete aging report");
+        }
+        if (!controller.signal.aborted) setReport({ summary, groups: aging.groups });
       } catch {
         if (!controller.signal.aborted) setFailed(true);
       }
@@ -90,17 +112,6 @@ function ReceivablesReport() {
     void loadReport();
     return () => controller.abort();
   }, [retry, currency]);
-
-  function getBucketColor(index: number): string {
-    const colors = [
-      "bg-green-500",
-      "bg-yellow-500",
-      "bg-orange-500",
-      "bg-red-500",
-      "bg-red-700",
-    ];
-    return colors[index] || "bg-gray-500";
-  }
 
   if (failed) {
     return (
@@ -116,30 +127,27 @@ function ReceivablesReport() {
   if (!report) {
     return (
       <div className="flex items-center justify-center min-h-[400px]">
-        <Loader2 className="h-8 w-8 animate-spin text-muted-foreground" />
+        <Loader2 aria-label={tc("loading")} role="status" className="h-8 w-8 animate-spin text-muted-foreground" />
       </div>
     );
   }
 
-  const { summary, buckets } = report;
+  const { summary, groups } = report;
   const topDebtors = summary.topDebtors;
-  const agingLabels: Record<string, string> = {
-    "< 7 days": t("under7Days"),
-    "7-14 days": t("days7to14"),
-    "15-30 days": t("days15to30"),
-    "> 30 days": t("over30Days"),
-  };
-  const agingBuckets = [
-    { label: t("notYetDue"), totalAmount: summary.totalCurrent, count: summary.invoiceCount - summary.overdueCount },
-    ...buckets.map((bucket) => ({ ...bucket, label: agingLabels[bucket.label] ?? bucket.label })),
-  ];
-  function formatCurrency(amount: number) {
-    return formatMoney(amount, summary.currencyCode, summary.currencyMinorUnit);
+  const currentGroup = groups.find(group => group.key === "current");
+  const totalCurrent = BigInt(currentGroup?.totalAmount ?? 0);
+  const totalOutstanding = groups.reduce((sum, group) => sum + BigInt(group.totalAmount), BigInt(0));
+  const totalOverdue = totalOutstanding - totalCurrent;
+  const invoiceCount = groups.reduce((sum, group) => sum + group.count, 0);
+  const overdueCount = invoiceCount - (currentGroup?.count ?? 0);
+  const digits = summary.currencyMinorUnit;
+  const formatter = new Intl.NumberFormat(locale, {
+    style: "currency", currency: summary.currencyCode, minimumFractionDigits: digits, maximumFractionDigits: digits,
+  });
+  function formatCurrency(amount: number | string | bigint) {
+    return formatMinor(String(amount), digits, formatter);
   }
-  const overduePercent =
-    summary.totalOutstanding > 0
-      ? (summary.totalOverdue / summary.totalOutstanding) * 100
-      : 0;
+  const overduePercent = totalOutstanding ? Number(totalOverdue) / Number(totalOutstanding) * 100 : 0;
 
   return (
     <div className="space-y-6">
@@ -151,7 +159,7 @@ function ReceivablesReport() {
         </p>
       </div>
 
-      <CurrencyPicker value={summary.currencyCode} options={summary.availableCurrencies} onChange={code => { setReport(null); setCurrency(code); }} />
+      <CurrencyPicker value={summary.currencyCode} options={summary.availableCurrencies} onChange={onCurrencyChange} />
       {!!summary.reconciliation?.length && <Card><CardHeader><CardTitle>{tl("review")}</CardTitle><p>{tl("reviewHint")}</p></CardHeader>
         <CardContent className="space-y-3">{summary.reconciliation.map(row => <div key={row.id} className="flex flex-wrap items-center justify-between gap-2 border-t pt-3">
           <Link className="underline" href={"/dashboard/invoices/" + row.id}>{row.invoiceNumber}</Link><span>{row.customerName}</span>
@@ -161,9 +169,12 @@ function ReceivablesReport() {
             try {
               const response = await authService.fetchWithAuth("/receivables/reconciliation/" + row.id + "/reopen", { method: "POST" });
               if (!response.ok) throw new Error();
-              setRetry(n => n + 1);
+              setReport(null); setRetry(n => n + 1);
             } catch { setActionError(tl("failed")); } finally { setWorking(false); }
           }}>{tl("reopen")}</Button></div>)}{actionError && <p role="alert">{actionError}</p>}</CardContent></Card>}
+
+      <AgingGroups groups={groups} selected={selected} onSelect={onSelect} owner={role === "owner"}
+        currency={summary.currencyCode} digits={digits} total={totalOutstanding} money={formatCurrency} />
 
       {/* Summary Cards */}
       <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
@@ -175,11 +186,11 @@ function ReceivablesReport() {
             <TrendingUp className="h-4 w-4 text-primary" />
           </CardHeader>
           <CardContent>
-            <div className="text-2xl font-bold">
-              {formatCurrency(summary.totalOutstanding)}
+            <div className="wrap-anywhere text-2xl font-bold">
+              {formatCurrency(totalOutstanding)}
             </div>
             <p className="text-xs text-muted-foreground">
-              {t("unpaidInvoices", { count: summary.invoiceCount })}
+              {t("unpaidInvoices", { count: invoiceCount })}
             </p>
           </CardContent>
         </Card>
@@ -192,11 +203,11 @@ function ReceivablesReport() {
             <AlertTriangle className="h-4 w-4 text-destructive" />
           </CardHeader>
           <CardContent>
-            <div className="text-2xl font-bold text-destructive">
-              {formatCurrency(summary.totalOverdue)}
+            <div className="wrap-anywhere text-2xl font-bold text-destructive">
+              {formatCurrency(totalOverdue)}
             </div>
             <p className="text-xs text-muted-foreground">
-              {t("overdueInvoices", { count: summary.overdueCount })}
+              {t("overdueInvoices", { count: overdueCount })}
             </p>
           </CardContent>
         </Card>
@@ -209,11 +220,11 @@ function ReceivablesReport() {
             <Clock className="h-4 w-4 text-green-600" />
           </CardHeader>
           <CardContent>
-            <div className="text-2xl font-bold text-green-600">
-              {formatCurrency(summary.totalCurrent)}
+            <div className="wrap-anywhere text-2xl font-bold text-green-600">
+              {formatCurrency(totalCurrent)}
             </div>
             <p className="text-xs text-muted-foreground">
-              {format.number(summary.totalOutstanding > 0 ? summary.totalCurrent / summary.totalOutstanding : 0, { style: "percent" })}{" "}
+              {format.number(totalOutstanding ? Number(totalCurrent) / Number(totalOutstanding) : 0, { style: "percent" })}{" "}
               {t("ofTotal")}
             </p>
           </CardContent>
@@ -238,7 +249,7 @@ function ReceivablesReport() {
       </div>
 
       {/* Overdue Progress */}
-      {summary.totalOutstanding > 0 && (
+      {totalOutstanding > BigInt(0) && (
         <Card>
           <CardHeader>
             <CardTitle className="text-base">{t("overdueRatio")}</CardTitle>
@@ -247,8 +258,8 @@ function ReceivablesReport() {
             <div className="flex justify-between text-sm">
               <span className="text-muted-foreground">
                 {t("overdueOf", {
-                  overdue: formatCurrency(summary.totalOverdue),
-                  total: formatCurrency(summary.totalOutstanding),
+                  overdue: formatCurrency(totalOverdue),
+                  total: formatCurrency(totalOutstanding),
                 })}
               </span>
               <span className="font-medium">
@@ -268,54 +279,6 @@ function ReceivablesReport() {
           </CardContent>
         </Card>
       )}
-
-      <div className="grid gap-6 lg:grid-cols-2">
-        {/* Aging Buckets */}
-        <Card>
-          <CardHeader>
-            <CardTitle className="flex items-center gap-2">
-              <Clock className="h-5 w-5" />
-              {t("agingReport")}
-            </CardTitle>
-          </CardHeader>
-          <CardContent>
-            <div className="space-y-4">
-              {agingBuckets.map((bucket, index) => {
-                const percent =
-                  summary.totalOutstanding > 0
-                    ? (bucket.totalAmount / summary.totalOutstanding) * 100
-                    : 0;
-
-                return (
-                  <div key={bucket.label} className="space-y-1">
-                    <div className="flex justify-between text-sm">
-                      <span className="flex items-center gap-2">
-                        <div
-                          className={`w-3 h-3 rounded-full ${getBucketColor(index)}`}
-                        />
-                        {bucket.label}
-                      </span>
-                      <span className="font-medium">
-                        {formatCurrency(bucket.totalAmount)}
-                      </span>
-                    </div>
-                    <div className="flex items-center gap-2">
-                      <div className="flex-1 bg-muted rounded-full h-2 overflow-hidden">
-                        <div
-                          className={`h-full ${getBucketColor(index)}`}
-                          style={{ width: `${percent}%` }}
-                        />
-                      </div>
-                      <span className="text-xs text-muted-foreground w-12 text-right">
-                        {bucket.count} inv
-                      </span>
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          </CardContent>
-        </Card>
 
         {/* Top Debtors */}
         <Card>
@@ -349,7 +312,7 @@ function ReceivablesReport() {
                       </TableCell>
                       <TableCell className="text-right">
                         <span className="font-medium text-orange-600">
-                          {formatCurrency(debtor.remainingAmount)}
+                          {formatCurrency(debtor.remainingAmountExact ?? debtor.remainingAmount)}
                         </span>
                       </TableCell>
                       <TableCell className="text-center">
@@ -362,8 +325,6 @@ function ReceivablesReport() {
             )}
           </CardContent>
         </Card>
-      </div>
-
       {/* Quick Actions */}
       <Card>
         <CardHeader>

@@ -30,8 +30,8 @@ export class ReceivablesController {
    * Get aging buckets report
    */
   @Get('aging')
-  async getAging(@CurrentUser() user: CurrentUserData, @Query('currencyCode') currency?: string) {
-    const aging = await this.receivablesService.getAging(user.businessId, currency);
+  async getAging(@CurrentUser() user: CurrentUserData, @Query('currencyCode') currency?: string, @Query('details') details?: string) {
+    const aging = await this.receivablesService.getAging(user.businessId, currency, details === 'true');
     return { data: aging };
   }
 

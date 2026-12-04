@@ -40,7 +40,7 @@ import { CurrencyPicker, type ReportCurrency } from "@/components/report-currenc
 import { formatMoney } from "@/lib/money";
 import { authService } from "@/lib/auth";
 import { useAuth } from "@/components/auth-provider";
-import { calendarDaysPastDue, getInvoiceList, invoiceListHref, payableStatuses, reportUtcDay, type InvoiceListItem } from "@/lib/invoice-list";
+import { calendarDaysPastDue, getInvoiceList, invoiceListHref, payableStatuses, reportJakartaDay, type InvoiceListItem } from "@/lib/invoice-list";
 
 function getStatusVariant(
   status: string
@@ -135,7 +135,7 @@ function InvoiceList({ currency, initialSearch, statusFilter, select }: {
         if (!receivablesRes.ok) throw new Error("Failed to load receivables");
         const { data: receivables } = await receivablesRes.json();
         if (signal.aborted) return;
-        setReport({ ...receivables, today: reportUtcDay(receivablesRes) });
+        setReport({ ...receivables, today: reportJakartaDay(receivablesRes) });
         const allInvoices = rows.filter(row => row.currencyCode === receivables.currencyCode);
         setInvoices(allInvoices);
         const paidInvoices = allInvoices.filter(invoice => invoice.status === "paid");
