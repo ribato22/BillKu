@@ -7,8 +7,7 @@ const recordPayment = /catat pembayaran|record payment/i;
 const customerName = "Atelier Nusa Reka Bentuk dan Komunikasi Visual Indonesia";
 
 function dateOffset(days: number) {
-  const date = new Date();
-  date.setUTCDate(date.getUTCDate() + days);
+  const date = new Date(Date.now() + 7 * 3_600_000 + days * 86_400_000);
   return date.toISOString().slice(0, 10);
 }
 

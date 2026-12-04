@@ -22,6 +22,7 @@ import { authService } from "@/lib/auth";
 import { generateId } from "@/lib/id";
 import { formatMoney, minorUnits, toMinorUnits } from "@/lib/money";
 import { getInvoiceList, invoiceListHref, payableStatuses, type InvoiceListItem } from "@/lib/invoice-list";
+import { agingReportHref, isAgingKey } from "@/lib/receivables-aging";
 import { useAuth } from "@/components/auth-provider";
 import { PaymentConfirmation, type RecordedPayment } from "@/components/payment-confirmation";
 
@@ -34,20 +35,28 @@ function NewPaymentPageContent() {
   const paymentId = params.get("paymentId");
   const currency = params.get("currencyCode") ?? "";
   const search = params.get("q") ?? "";
-  const overdueList = preselectedInvoiceId && params.get("from") === "overdue" && /^[A-Z]{3}$/.test(currency)
-    ? invoiceListHref("overdue", currency, search) : undefined;
+  const origin = preselectedInvoiceId && /^[A-Z]{3}$/.test(currency) ? params.get("from") : null;
+  const key = params.get("aging");
+  const aging = origin === "receivables" && isAgingKey(key) ? key : null;
+  const returnHref = aging ? agingReportHref(aging, currency)
+    : origin === "overdue" ? invoiceListHref("overdue", currency, search) : "/dashboard/payments";
   if (!business || !user) return null;
   const scope = `${user.id}:${business.id}`;
   if (paymentId) {
     const initialPayment = saved?.scope === scope && saved.payment.id === paymentId &&
       saved.payment.invoiceId === preselectedInvoiceId ? saved.payment : undefined;
     return <PaymentConfirmation key={`${scope}:${preselectedInvoiceId}:${paymentId}`}
-      invoiceId={preselectedInvoiceId} paymentId={paymentId} initialPayment={initialPayment} overdueList={overdueList} />;
+      invoiceId={preselectedInvoiceId} paymentId={paymentId} initialPayment={initialPayment}
+      returnHref={returnHref} returnLabel={aging ? "continueAging" : origin === "overdue" ? "continueOverdue" : "viewPayments"} />;
   }
   function openConfirmation(payment: RecordedPayment) {
     setSaved({ scope, payment });
     const query = new URLSearchParams({ invoiceId: payment.invoiceId, paymentId: payment.id });
-    if (overdueList) {
+    if (aging) {
+      query.set("from", "receivables");
+      query.set("aging", aging);
+      query.set("currencyCode", currency);
+    } else if (origin === "overdue") {
       query.set("from", "overdue");
       query.set("currencyCode", currency);
       if (search) query.set("q", search);
@@ -55,11 +64,11 @@ function NewPaymentPageContent() {
     router.replace("/dashboard/payments/new?" + query.toString());
   }
   return <PaymentForm key={`${scope}:${preselectedInvoiceId}`} preselectedInvoiceId={preselectedInvoiceId}
-    overdueList={overdueList} onRecorded={openConfirmation} />;
+    returnHref={returnHref} onRecorded={openConfirmation} />;
 }
 
-function PaymentForm({ preselectedInvoiceId, overdueList, onRecorded }: {
-  preselectedInvoiceId: string; overdueList?: string; onRecorded: (payment: RecordedPayment) => void;
+function PaymentForm({ preselectedInvoiceId, returnHref, onRecorded }: {
+  preselectedInvoiceId: string; returnHref: string; onRecorded: (payment: RecordedPayment) => void;
 }) {
   const t = useTranslations("paymentNew");
   const tc = useTranslations("common");
@@ -240,7 +249,7 @@ function PaymentForm({ preselectedInvoiceId, overdueList, onRecorded }: {
       {/* Header */}
       <div className="flex items-center gap-4">
         <Button asChild variant="ghost" size="icon" className="size-11 shrink-0">
-          <Link href={overdueList ?? "/dashboard/payments"} aria-label={tc("back")}>
+          <Link href={returnHref} aria-label={tc("back")}>
             <ArrowLeft aria-hidden className="h-4 w-4" />
           </Link>
         </Button>

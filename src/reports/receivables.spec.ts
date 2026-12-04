@@ -54,7 +54,8 @@ describe('receivables across reports', () => {
     number: string, status: InvoiceStatus, total: number, daysOverdue: number, payment?: number,
     owner = { businessId, customerId },
   ) {
-    const dueDate = new Date(Math.floor(Date.now() / day) * day - daysOverdue * day);
+    const todayInJakarta = Math.floor((Date.now() + 7 * 3_600_000) / day);
+    const dueDate = new Date((todayInJakarta - daysOverdue) * day);
     return db.invoice.create({ data: {
       ...owner, invoiceNumber: number, publicId: number, issueDate: dueDate, dueDate,
       status, currencyCode: 'IDR', currencyMinorUnit: 0, total,
@@ -148,6 +149,68 @@ describe('receivables across reports', () => {
     expect((await receivables.getAging(businessId)).buckets.every(bucket => bucket.count === 0)).toBe(true);
   });
 
+  it('drills down all five aging groups on the Jakarta date and keeps the original four-bucket response', async () => {
+    // At 17:00 UTC, Jakarta has just moved to 5 December.
+    const clock = jest.spyOn(Date, 'now').mockReturnValue(Date.parse('2026-12-04T17:00:00.000Z'));
+    try {
+      for (const days of [-1, 0, 1, 6, 7, 14, 15, 30, 31]) {
+        await createInvoice('AGE-' + days, 'sent', 1000, days);
+      }
+      const part = await createInvoice('AGE-1-B', 'partial', 1000, 1, 200);
+      await db.creditNote.create({ data: {
+        invoiceId: part.id, businessId, customerId, status: 'applied', appliedAmount: 150, total: 150,
+        issueDate: new Date(), creditNoteNumber: 'AGING-CREDIT',
+      } });
+      await createInvoice('DRAFT-IGNORED', 'draft', 1000, 10);
+      await createInvoice('PAID-IGNORED', 'paid', 1000, 10);
+      await createInvoice('COVERED-IGNORED', 'partial', 1000, 10, 1000);
+      const detailed = await receivables.getAging(businessId, 'IDR', true);
+      const groups = detailed.groups!;
+      expect(groups.map(group => [group.key, group.count, group.totalAmount, group.invoices.map(row => row.invoiceNumber)])).toEqual([
+        ['current', 2, 2000, ['AGE-0', 'AGE--1']], ['days1_6', 3, 2650, ['AGE-6', 'AGE-1', 'AGE-1-B']],
+        ['days7_14', 2, 2000, ['AGE-14', 'AGE-7']], ['days15_30', 2, 2000, ['AGE-30', 'AGE-15']],
+        ['days31_plus', 1, 1000, ['AGE-31']],
+      ]);
+      for (const group of groups) {
+        expect(group.count).toBe(group.invoices.length);
+        expect(BigInt(group.totalAmount)).toBe(group.invoices.reduce((sum, row) => sum + BigInt(row.remaining), 0n));
+      }
+      expect(groups[1].invoices[2]).toEqual({
+        id: part.id, invoiceNumber: 'AGE-1-B', customerName: 'Pelanggan', dueDate: new Date('2026-12-04'),
+        daysOverdue: 1, remaining: 650,
+      });
+      const original = await receivables.getAging(businessId, 'IDR');
+      expect(original).not.toHaveProperty('groups');
+      expect(detailed.buckets).toEqual(original.buckets);
+      expect(original.buckets.map(b => b.label)).toEqual(['< 7 days', '7-14 days', '15-30 days', '> 30 days']);
+      expect(original.buckets.map(b => b.invoiceIds)).toEqual(groups.slice(1).map(g => g.invoices.map(row => row.id)));
+      expect(groups.reduce((sum, group) => sum + BigInt(group.totalAmount), 0n)).toBe(BigInt((await receivables.getSummary(businessId)).totalOutstanding));
+      clock.mockReturnValue(Date.parse('2026-12-04T16:59:59.999Z'));
+      const beforeMidnight = await receivables.getAging(businessId, 'IDR', true);
+      expect(beforeMidnight.groups![0].invoices).toContainEqual(expect.objectContaining({ id: part.id, daysOverdue: 0 }));
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it('returns exact minor units when a group or an individual legacy balance exceeds safe JSON precision', async () => {
+    await createInvoice('LARGE', 'sent', Number.MAX_SAFE_INTEGER, 3);
+    await createInvoice('PLUS-TWO', 'sent', 2, 2);
+    const other = await db.customer.create({ data: { businessId, name: 'Large legacy balance' } });
+    const historical = await createInvoice('LEGACY-LARGE', 'sent', 0, 20, undefined, { businessId, customerId: other.id });
+    await db.invoice.update({ where: { id: historical.id }, data: { total: 9007199254740995n } });
+    const { groups, buckets } = await receivables.getAging(businessId, undefined, true);
+    expect(groups![1].totalAmount).toBe('9007199254740993');
+    expect(groups![1].invoices.map(row => row.remaining)).toEqual([Number.MAX_SAFE_INTEGER, 2]);
+    expect(groups![3]).toMatchObject({
+      totalAmount: '9007199254740995', invoices: [{ remaining: '9007199254740995' }],
+    });
+    expect(typeof buckets[0].totalAmount).toBe('number');
+    expect((await receivables.getSummary(businessId)).topDebtors).toMatchObject([
+      { customerId: other.id, remainingAmountExact: '9007199254740995' }, { customerId, remainingAmountExact: '9007199254740993' },
+    ]);
+  });
+
   it('keeps foreign currency, noncash credits and unsupported paid flags out of rupiah receipts', async () => {
     const invoice = await createInvoice('LOCAL', 'partial', 1_000_000, 10, 400_000);
     const usd = await createInvoice('DOLLARS', 'partial', 9_900, 12);
@@ -170,6 +233,10 @@ describe('receivables across reports', () => {
       currencyCode: 'USD', currencyMinorUnit: 2, availableCurrencies: ['IDR', 'USD'],
       totalOutstanding: 7_400, reconciliation: [],
     });
+    const dollarGroups = (await receivables.getAging(businessId, 'USD', true)).groups!;
+    expect(dollarGroups.flatMap(group => group.invoices.map(row => row.id))).toEqual([usd.id]);
+    expect(dollarGroups[2]).toMatchObject({ count: 1, totalAmount: 7400 });
+    expect(dollarGroups.filter(group => group !== dollarGroups[2]).every(group => group.count === 0 && group.totalAmount === 0)).toBe(true);
     expect((await reports.getDashboard(businessId, 'USD')).revenue).toMatchObject({ total: 2_500, outstanding: 7_400 });
     expect(await reports.getGeneralLedger(businessId)).toMatchObject({ undatedCredits: { count: 1, total: 200_000 } });
     expect(await reports.getBalanceSheet(businessId, 'USD')).toMatchObject({
@@ -258,6 +325,8 @@ describe('receivables across reports', () => {
         { customerId, remainingAmount: 75_000, invoiceCount: 2, oldestDueDate: oldest.dueDate },
       ],
     });
+    const detail = (await receivables.getAging(businessId, 'IDR', true)).groups!;
+    expect(detail.flatMap(group => group.invoices.map(row => row.invoiceNumber)).sort()).toEqual(['ADDITIONAL', 'INSTALLMENT', 'UNPAID']);
     const balance = await reports.getBalanceSheet(businessId);
     expect(balance.assets).toMatchObject({ cash: 475_000, receivables: 175_000 });
   });

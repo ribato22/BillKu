@@ -268,7 +268,7 @@ Use a generated `JWT_SECRET` unique to the installation and keep it stable acros
 
 The API includes a command for online SQLite snapshots, checksum verification and recovery into an empty volume. The operator guide covers Railway and Docker Compose. [Panduan cadangan dan pemulihan](docs/pemulihan-cadangan.md)
 
-To use the v1.5.0 API and web images, combine `docker-compose.yaml` with `compose.release.yaml`. The override pins both services to the release and retains the installation's volumes, ports and environment. [Install or upgrade using the release images](docs/instalasi-mandiri.md#image-docker-v150)
+To use the v1.6.0 API and web images, combine `docker-compose.yaml` with `compose.release.yaml`. The override pins both services to the release and retains the installation's volumes, ports and environment. [Install or upgrade using the release images](docs/instalasi-mandiri.md#image-docker-v160)
 
 #### Upgrading a v1.1.1 SQLite volume
 

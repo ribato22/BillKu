@@ -233,10 +233,11 @@ Under **Settings → Payment gateway**, enter the Server Key for API access and 
 `GET /receivables/summary`
 - Returns `data` with `totalOutstanding`, `totalOverdue`, `totalCurrent`, `invoiceCount`, `overdueCount`, `customerCount`, `topDebtors` and `currencyCode`. Open invoices contribute their remaining balance.
 
-`GET /receivables/aging`
-- Response: buckets `<7`, `7-14`, `15-30`, `>30` with `amount` and `count`
+`GET /receivables/aging` returns four overdue buckets with `label`, `count`, `totalAmount` and `invoiceIds`.
 
-Supply the optional `currencyCode` query parameter on receivables and report endpoints to select one currency. The default is the business currency. Report amounts use integer minor units. Profit and loss recognizes receipts by payment date after their proportional tax, and expenses by expense date.
+Owners can add `details=true` to include five `groups` for the requested currency. The keys are `current` (due today or later), `days1_6`, `days7_14`, `days15_30` and `days31_plus`. Ages follow the Jakarta calendar. Each group includes its count, total outstanding and an `invoices` array sorted by due date, oldest first. Each row contains the invoice ID, invoice number, customer name, due date, days overdue and remaining balance after active payments and credits. Fully covered invoices and drafts are excluded. Empty groups have a zero total and an empty array.
+
+Supply the optional `currencyCode` query parameter on receivables and report endpoints to select one currency. The default is the business currency. Report amounts use integer minor units. Extended aging groups encode balances and subtotals beyond JavaScript's safe integer range as decimal strings. Top debtors with such a balance include an additional `remainingAmountExact` string in the summary. Profit and loss recognizes receipts by payment date after their proportional tax, and expenses by expense date.
 
 The `reconciliation` list in the receivables summary contains previously paid invoices with insufficient recorded receipts or applied credits. After checking the original records, the owner can reopen an invoice using `POST /receivables/reconciliation/:id/reopen`. This action records an audit entry and returns the uncovered amount to collection.
 

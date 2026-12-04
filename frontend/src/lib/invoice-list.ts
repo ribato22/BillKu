@@ -27,10 +27,11 @@ export function invoiceListHref(status: string | null, currency: string, searchQ
   return search ? "/dashboard/invoices?" + search : "/dashboard/invoices";
 }
 
-// Receivables are aged by UTC calendar date, using the server clock when available.
-export function reportUtcDay(response: Response) {
+// The business day changes at midnight in Jakarta; due dates are stored as calendar dates.
+export function reportJakartaDay(response: Response) {
   const timestamp = Date.parse(response.headers.get("Date") ?? "");
-  return Math.floor((Number.isFinite(timestamp) ? timestamp : Date.now()) / 86_400_000);
+  const now = Number.isFinite(timestamp) ? timestamp : Date.now();
+  return Math.floor((now + 7 * 3_600_000) / 86_400_000);
 }
 
 export function calendarDaysPastDue(dueDate: string, today: number) {
