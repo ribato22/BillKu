@@ -29,7 +29,7 @@ async function fetchRows<T extends ServerRow>(path: string, paginated = true, si
   const pageSize = 100;
   for (let page = 1; ; page++) {
     const endpoint = paginated ? `${path}?page=${page}&pageSize=${pageSize}` : path;
-    const response = await authService.fetchWithAuth(endpoint, { signal });
+    const response = await authService.fetchWithAuth(endpoint, { signal, cache: "no-store" });
     if (!response.ok) throw new Error(`Gagal memuat ${path} (HTTP ${response.status})`);
     const { data, meta } = await response.json();
     if (!Array.isArray(data) || (paginated && !Number.isFinite(meta?.total))) {
@@ -92,10 +92,15 @@ async function mergeRows<S extends ServerRow, L extends Entity>(
 
 async function refreshCache(load: (db: Database) => Promise<void>, requireFresh = false) {
   const db = getBusinessDb();
-  if (!navigator.onLine) return;
+  if (!navigator.onLine) {
+    if (requireFresh) throw new Error("Sambungkan ke internet untuk memperbarui katalog.");
+    return;
+  }
   try {
     await withBusinessLock(db.cacheScope, async () => {
-      if (authService.getCacheScope() === db.cacheScope) await load(db);
+      if (authService.getCacheScope() !== db.cacheScope) throw new Error("Sesi usaha telah berubah.");
+      await load(db);
+      if (authService.getCacheScope() !== db.cacheScope) throw new Error("Sesi usaha telah berubah.");
     });
   } catch (error) {
     if (requireFresh || authService.getCacheScope() !== db.cacheScope) throw error;
@@ -129,6 +134,27 @@ export function getServerCustomers() {
   return fetchRows<ServerCustomer>("/customers");
 }
 
+function mergeCustomers(db: Database, context: MergeContext, customers: ServerCustomer[]) {
+  return mergeRows<ServerCustomer, Customer>(db, context, "customer", customers, row => ({
+    name: row.name, email: row.email, phone: row.phone, address: row.address,
+    createdAt: new Date(row.createdAt), updatedAt: new Date(row.updatedAt), syncStatus: "synced",
+  }));
+}
+
+// Keep server IDs for the customer page while preserving pending local edits and ID mappings.
+export async function refreshCustomerCatalog() {
+  const db = getBusinessDb();
+  return withBusinessLock(db.cacheScope, async () => {
+    if (authService.getCacheScope() !== db.cacheScope) throw new Error("Sesi usaha telah berubah.");
+    const customers = await getServerCustomers();
+    if (authService.getCacheScope() !== db.cacheScope) throw new Error("Sesi usaha telah berubah.");
+    await db.transaction("rw", db.customers, db.idMappings, db.syncQueue, async () => {
+      await mergeCustomers(db, await mergeContext(db), customers);
+    });
+    return customers;
+  });
+}
+
 export function refreshReminderLedger() {
   return refreshCache(async db => {
     const [customers, invoices, payments] = await Promise.all([
@@ -136,10 +162,7 @@ export function refreshReminderLedger() {
     ]);
     await db.transaction("rw", [db.customers, db.invoices, db.payments, db.idMappings, db.syncQueue], async () => {
       const context = await mergeContext(db);
-      await mergeRows<ServerCustomer, Customer>(db, context, "customer", customers, row => ({
-        name: row.name, email: row.email, phone: row.phone, address: row.address,
-        createdAt: new Date(row.createdAt), updatedAt: new Date(row.updatedAt), syncStatus: "synced",
-      }));
+      await mergeCustomers(db, context, customers);
       await mergeRows<ServerInvoice, Invoice>(db, context, "invoice", invoices, (row, local) => ({
         invoiceNumber: row.invoiceNumber, publicId: row.publicId, customerId: context.localId("customer", row.customerId),
         issueDate: new Date(row.issueDate), dueDate: new Date(row.dueDate), status: row.status,

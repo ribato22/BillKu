@@ -9,8 +9,6 @@ import {
   Body,
   Query,
   UseGuards,
-  HttpCode,
-  HttpStatus,
 } from '@nestjs/common';
 import { CustomersService } from './customers.service';
 import { CreateCustomerDto, UpdateCustomerDto } from './dto';
@@ -80,63 +78,6 @@ export class CustomersController {
       changes: { name: dto.name, email: dto.email },
     });
     return { data: customer };
-  }
-
-  /**
-   * POST /customers/import
-   * Import customers from CSV text
-   * Expected CSV format: name,email,phone,address (first row = header)
-   */
-  @Post('import')
-  @HttpCode(HttpStatus.OK)
-  async importCsv(
-    @CurrentUser() user: CurrentUserData,
-    @Body() body: { csv: string },
-  ) {
-    const lines = body.csv.trim().split('\n');
-    if (lines.length < 2) {
-      return { data: { imported: 0, errors: ['CSV must have header + at least 1 data row'] } };
-    }
-
-    // Parse header to detect delimiter
-    const delimiter = lines[0].includes(';') ? ';' : ',';
-    const headers = lines[0].split(delimiter).map((h) => h.trim().toLowerCase().replace(/"/g, ''));
-
-    const nameIdx = headers.findIndex((h) => h === 'name' || h === 'nama');
-    const emailIdx = headers.findIndex((h) => h === 'email');
-    const phoneIdx = headers.findIndex((h) => h === 'phone' || h === 'telepon' || h === 'hp' || h === 'no_hp');
-    const addressIdx = headers.findIndex((h) => h === 'address' || h === 'alamat');
-
-    if (nameIdx === -1) {
-      return { data: { imported: 0, errors: ['CSV must have a "name" or "nama" column'] } };
-    }
-
-    const errors: string[] = [];
-    let imported = 0;
-
-    for (let i = 1; i < lines.length; i++) {
-      const cols = lines[i].split(delimiter).map((c) => c.trim().replace(/^"|"$/g, ''));
-      const name = cols[nameIdx];
-
-      if (!name) {
-        errors.push(`Row ${i + 1}: name is empty`);
-        continue;
-      }
-
-      try {
-        await this.customersService.create(user.businessId, {
-          name,
-          email: emailIdx >= 0 ? cols[emailIdx] || undefined : undefined,
-          phone: phoneIdx >= 0 ? cols[phoneIdx] || undefined : undefined,
-          address: addressIdx >= 0 ? cols[addressIdx] || undefined : undefined,
-        } as CreateCustomerDto);
-        imported++;
-      } catch (err) {
-        errors.push(`Row ${i + 1}: ${err instanceof Error ? err.message : 'Unknown error'}`);
-      }
-    }
-
-    return { data: { imported, total: lines.length - 1, errors } };
   }
 
   /**

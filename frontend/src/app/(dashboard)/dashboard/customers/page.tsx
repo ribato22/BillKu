@@ -33,9 +33,10 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import { authService } from "@/lib/auth";
-import { getServerCustomers } from "@/lib/db/remote-cache";
+import { getServerCustomers, refreshCustomerCatalog } from "@/lib/db/remote-cache";
 import { useAuth } from "@/components/auth-provider";
 import { CustomerStatementLink } from "@/components/customer-statement-link";
+import { CatalogCsvImport } from "@/components/catalog-csv-import";
 
 interface CustomerData {
   id: string;
@@ -160,14 +161,20 @@ export default function CustomersPage() {
   return (
     <div className="space-y-6">
       {/* Header */}
-      <div className="flex items-center justify-between">
+      <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
           <h1 className="text-2xl font-bold tracking-tight">{t("title")}</h1>
           <p className="text-muted-foreground">
             {t("subtitle")}
           </p>
         </div>
-        {canEdit && <Dialog open={isDialogOpen} onOpenChange={setIsDialogOpen}>
+        {canEdit && <div className="flex flex-wrap gap-2">
+          <CatalogCsvImport kind="customers" owner={role === "owner"} onImported={async () => {
+            const rows = await refreshCustomerCatalog();
+            setCustomers(rows);
+            setSearchQuery("");
+          }} />
+          <Dialog open={isDialogOpen} onOpenChange={setIsDialogOpen}>
           <DialogTrigger asChild>
             <Button onClick={openCreateDialog}>
               <Plus className="mr-2 h-4 w-4" /> {t("addCustomer")}
@@ -242,7 +249,8 @@ export default function CustomersPage() {
               </Button>
             </DialogFooter>
           </DialogContent>
-        </Dialog>}
+          </Dialog>
+        </div>}
       </div>
 
       {/* Stats */}

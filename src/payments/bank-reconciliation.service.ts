@@ -2,7 +2,7 @@ import { BadRequestException, ConflictException, Injectable, NotFoundException }
 import { BankStatementEntry, Prisma } from '@prisma/client';
 import { getInvoiceBalance, invoiceBalanceSelect } from '../invoices/invoice-balance';
 import { PrismaService } from '../prisma/prisma.service';
-import { minorAmount, parseBankCsv } from './bank-csv';
+import { type BankMapping, minorAmount, parseBankCsv } from './bank-csv';
 import { receiptNumber } from './payment-receipt';
 import { PaymentsService } from './payments.service';
 
@@ -79,13 +79,13 @@ function choices(row: BankStatementEntry, invoice: Invoice): Candidate[] {
 export class BankReconciliationService {
   constructor(private prisma: PrismaService, private payments: PaymentsService) {}
 
-  async importCsv(businessId: string, userId: string, account: string, csv: string) {
+  async importCsv(businessId: string, userId: string, account: string, csv: string, mapping?: BankMapping, previewOnly = false, references?: Record<string,string>) {
     if (typeof account !== 'string' || !account.trim() || account.length > 80 || /[\u0000-\u001f]/.test(account)) {
       throw new BadRequestException('Isi nama rekening yang sama pada setiap impor (maksimal 80 karakter).');
     }
     account = account.trim();
     const accountKey = account.normalize('NFKC').replace(/\s+/g, ' ').toLowerCase();
-    const rows = parseBankCsv(csv);
+    const rows = parseBankCsv(csv, mapping, references);
     return this.prisma.$transaction(async tx => {
       const currencies = await tx.currency.findMany({ where: { code: { in: rows.map(r => r.currency) } }, select: { code: true, minorUnit: true } });
       const precision = new Map(currencies.map(c => [c.code, c.minorUnit]));
@@ -94,28 +94,36 @@ export class BankReconciliationService {
       });
       const seen = new Map<string, Prisma.BankStatementEntryCreateManyInput>(existing.map(r => [r.reference, r]));
       const pending: Prisma.BankStatementEntryCreateManyInput[] = [];
-      for (const [i, row] of rows.entries()) {
+      const preview = [];
+      let duplicates = 0;
+      for (const row of rows) {
         const known = seen.get(row.reference);
         const digits = known?.currencyCode === row.currency ? known.currencyMinorUnit : precision.get(row.currency);
-        if (digits === undefined) throw new BadRequestException('Baris ' + (i + 2) + ': mata uang tidak tersedia.');
+        if (digits === undefined) throw new BadRequestException('Baris ' + row.line + ': mata uang tidak tersedia.');
         const date = new Date(row.date + 'T00:00:00Z');
-        const amount = minorAmount(row.amount, digits, i + 2);
+        const amount = row.excluded === 'zero' ? 0n : minorAmount(row.amount, digits, row.line);
+        preview.push({ line: row.line, date: row.date, reference: row.reference, description: row.description,
+          referenceEditable: row.referenceEditable, amount: Number(amount),
+          currencyCode: row.currency, currencyMinorUnit: digits, status: row.excluded ?? (known ? 'duplicate' : 'new') });
+        if (row.excluded) continue;
         if (known) {
           if (known.amount !== amount || known.currencyCode !== row.currency || new Date(known.date).getTime() !== date.getTime() || known.description !== row.description) {
-            throw new ConflictException('Baris ' + (i + 2) + ': referensi pada rekening ini sudah memiliki rincian berbeda.');
+            throw new ConflictException('Baris ' + row.line + ': referensi pada rekening ini sudah memiliki rincian berbeda.');
           }
+          duplicates++;
         } else {
           const record = { businessId, account, accountKey, date, reference: row.reference, description: row.description, amount, currencyCode: row.currency, currencyMinorUnit: digits };
           seen.set(row.reference, record);
           pending.push(record);
         }
       }
+      if (previewOnly) return { rows: preview, ready: pending.length, duplicates, excluded: rows.length - pending.length - duplicates };
       if (pending.length) {
         await tx.bankStatementEntry.createMany({ data: pending });
         await tx.auditLog.create({ data: { businessId, userId, action: 'import', resource: 'bank-reconciliation', resourceId: businessId,
           changes: JSON.stringify({ imported: pending.length }) } });
       }
-      return { imported: pending.length, duplicates: rows.length - pending.length };
+      return { imported: pending.length, duplicates, ...(mapping && { excluded: rows.length - pending.length - duplicates }) };
     });
   }
 

@@ -5,6 +5,11 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.7.0] - 2026-12-04
+
+- Import customers and products from a CSV on the corresponding catalog page. Preview names, contact details and selling prices, review invalid or duplicate rows, then save eligible records and select them on an invoice.
+- Match bank statement columns to BillKu, choose date and number formats, and review incoming transfers before importing. The browser remembers the column settings for that business and bank account.
+
 ## [1.6.0] - 2026-12-04
 
 - Open any receivables aging group to see its outstanding invoices in the selected currency. Owners can preview a reminder or record an installment and return to the same group with updated balances.

@@ -101,6 +101,48 @@ describe('bank reconciliation over HTTP', () => {
     expect((await call('','GET',undefined,otherOwner)).body.data).toEqual([]);
     expect(await db.payment.count()).toBe(0);
   });
+  it('previews mapped bank exports and never turns debit or unreferenced rows into payments', async () => {
+    const csv = 'Tanggal;Keterangan;Kredit;Debet;Nomor referensi\n02/03/2026;Uang masuk;250.000,00;;\n03/03/2026;Pembelian;;10.000,00;OUT-1\n04/03/2026;Transfer;12.500,00;;BANK-1\n05/03/2026;Lain;1,00;;';
+    const info = await call('/columns', 'POST', { csv });
+    expect(info.body.data.mapping).toMatchObject({ mode: 'split', columns: { credit: 'Kredit', debit: 'Debet', reference: 'Nomor referensi' } });
+    const mapping = { ...info.body.data.mapping, dateFormat: 'dmy', numberFormat: 'id' };
+    const body = { account: 'Mapped A', csv, mapping };
+    const beforePayments = await db.payment.count();
+    expect((await call('/preview','POST',body,staff)).status).toBe(403);
+    const preview = (await call('/preview','POST',body)).body.data;
+    expect(preview).toMatchObject({ ready: 1, excluded: 3, rows: [
+      {date:'2026-03-02',amount:250000,status:'noReference',referenceEditable:true},
+      {amount:10000,status:'outgoing',referenceEditable:false},
+      {amount:12500,status:'new'},
+      {amount:1,status:'noReference'},
+    ] });
+    expect(await db.bankStatementEntry.count({where:{account:body.account}})).toBe(0);
+    const explicit = {...body, references:{'2':'MARCH-002'}};
+    expect((await call('/preview','POST',explicit)).body.data).toMatchObject({ready:2,excluded:2});
+    expect((await call('/import','POST',explicit)).body.data).toEqual({imported:2,duplicates:0,excluded:2});
+    expect((await call('/import','POST',explicit)).body.data).toEqual({imported:0,duplicates:2,excluded:2});
+    expect(await db.bankStatementEntry.count({where:{account:body.account,invoiceId:null,paymentId:null}})).toBe(2);
+    expect(await db.payment.count()).toBe(beforePayments);
+    for (const references of [{'2':'BANK-1'}, {'2':'SAME','5':'SAME'}, {'3':'outgoing'}, {'4':'replace'}]) {
+      expect((await call('/import','POST',{...body,references})).status).toBe(400);
+    }
+    expect((await call('/import','POST',{...explicit,csv:csv.replace('250.000','500.000')})).status).toBe(409);
+    expect((await call('/preview','POST',{...body,csv:csv.replace('02/03','31/02')})).status).toBe(400);
+    expect((await call('/preview','POST',{...body,csv:csv.replace('12.500,00','12.50,00')})).status).toBe(400);
+    expect((await call('/preview','POST',{...body,csv:csv.replace('Pembelian;;','Pembelian;1;')})).status).toBe(400);
+  });
+
+  it('reads explicit US dates, decimals, signed debits and direction markers', async () => {
+    const csv = 'When;Memo;ID;Value;DC\n12/31/2026;a;C1;1,234.56;CR\n12/31/2026;b;D1;-123.10;DB\n12/31/2026;c;D2;3.45;DEBIT';
+    const mapping = {mode:'signed',dateFormat:'mdy',numberFormat:'en',defaultCurrency:'USD',
+      columns:{date:'When',description:'Memo',reference:'ID',amount:'Value',direction:'DC'}};
+    const input = {account:'Mapped B',csv,mapping};
+    expect((await call('/preview','POST',input)).body.data).toMatchObject({ready:1,excluded:2,rows:[
+      {date:'2026-12-31',amount:123456,currencyCode:'USD',status:'new'},{amount:12310,status:'outgoing'},{amount:345,status:'outgoing'},
+    ]});
+    expect((await call('/preview','POST',{...input,csv:csv.replace(';CR',';OTHER')})).status).toBe(400);
+  });
+
   it('books exactly one installment, updates the receipt and leaves reversed matches closed',async()=>{
     const inv = await invoice('INV-21',1000000n);
     const exact=await invoice('INV-1',400000n);
