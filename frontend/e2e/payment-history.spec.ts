@@ -35,12 +35,14 @@ test("a phone user finds and shares a receipt, then cancels a manual installment
   const first = await prepare("Toko Melati", "2026-12-02", 75000, 200000);
   await prepare("Warung Mawar", "2026-12-03", 25000, 80000);
 
-  await page.route("**/api/v1/payments?includeCancelled=true", route => route.fulfill({ status: 503, json: {} }), { times: 1 });
+  const historyEndpoint = "**/api/v1/payments?includeCancelled=true";
+  await page.route(historyEndpoint, route => route.fulfill({ status: 503, json: {} }));
   await page.goto("/dashboard/payments");
   await expect(page.getByRole("alert").filter({ hasText: /gagal memuat|failed to load/i })).toBeVisible();
   await expect(page.getByRole("heading", { name: /belum ada pembayaran|no payments yet/i })).toHaveCount(0);
   await expect(page.getByRole("region", { name: /ringkasan pembayaran aktif|active payment totals/i })).toHaveCount(0);
   await expect(page.getByPlaceholder(/nama pelanggan atau nomor faktur|customer or invoice number/i)).toHaveCount(0);
+  await page.unroute(historyEndpoint);
   await page.getByRole("button", { name: /coba lagi|try again/i }).click();
   const rows = page.locator("tbody tr");
   await expect(rows).toHaveCount(2);
