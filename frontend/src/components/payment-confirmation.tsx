@@ -7,7 +7,7 @@ import { ArrowRight, CircleCheck } from "lucide-react";
 import { CustomerDocumentLinks } from "@/components/customer-document-links";
 import { Button } from "@/components/ui/button";
 import { API_BASE_URL, authService } from "@/lib/auth";
-import { formatMoney } from "@/lib/money";
+import { formatMoney, type MinorAmount } from "@/lib/money";
 import { receiptPath, type PublicReceiptDocument } from "@/lib/receipts";
 
 export interface RecordedPayment {
@@ -15,6 +15,7 @@ export interface RecordedPayment {
   invoiceId: string;
   receiptPublicId: string | null;
   amount: number;
+  amountExact?: string;
   currencyCode: string;
   currencyMinorUnit?: number;
 }
@@ -61,7 +62,7 @@ export function PaymentConfirmation({ invoiceId, paymentId, initialPayment, retu
         if (!response.ok) throw new Error();
         const { data } = await response.json() as { data: PublicReceiptDocument };
         if (data.publicId !== recorded.receiptPublicId || data.currencyCode !== recorded.currencyCode ||
-          (data.status !== "cancelled" && data.amount !== recorded.amount)) throw new Error();
+          (data.status !== "cancelled" && String(data.amount) !== String(recorded.amountExact ?? recorded.amount))) throw new Error();
         if (!signal.aborted) setReceipt(data);
       } catch {
         if (!signal.aborted) setError("load");
@@ -100,7 +101,7 @@ export function PaymentConfirmation({ invoiceId, paymentId, initialPayment, retu
   </section>;
 
   const digits = receipt?.currencyMinorUnit ?? payment.currencyMinorUnit;
-  const money = (value: number) => formatMoney(value, payment.currencyCode, digits);
+  const money = (value: MinorAmount) => formatMoney(value, payment.currencyCode, digits);
   return <section className="mx-auto w-full max-w-xl space-y-5 py-2">
     <header className="flex items-center gap-3">
       <CircleCheck className="size-6 shrink-0 text-primary" aria-hidden="true" />
@@ -110,7 +111,7 @@ export function PaymentConfirmation({ invoiceId, paymentId, initialPayment, retu
       <dl className="space-y-3">
         {digits !== undefined && <div>
           <dt className="text-sm text-muted-foreground">{r("received")}</dt>
-          <dd className="wrap-anywhere text-3xl font-semibold tracking-tight text-primary tabular-nums">{money(payment.amount)}</dd>
+          <dd className="wrap-anywhere text-3xl font-semibold tracking-tight text-primary tabular-nums">{money(payment.amountExact ?? payment.amount)}</dd>
         </div>}
         {receipt && <>
           {receipt.remainingAfter !== null && <div className="flex flex-wrap items-baseline justify-between gap-x-4 border-b pb-3">

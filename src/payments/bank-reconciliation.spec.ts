@@ -1,4 +1,4 @@
-import { INestApplication } from '@nestjs/common';
+import { INestApplication, ServiceUnavailableException } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
 import { Test } from '@nestjs/testing';
 import { InvoiceStatus } from '@prisma/client';
@@ -10,6 +10,9 @@ import { getJwtSecret } from '../auth/session-token';
 import { PrismaModule } from '../prisma/prisma.module';
 import { PrismaService } from '../prisma/prisma.service';
 import { PaymentsModule } from './payments.module';
+import { PaymentsService } from './payments.service';
+import { InvoicesModule } from '../invoices/invoices.module';
+import { PdfModule } from '../pdf/pdf.module';
 
 describe('bank reconciliation over HTTP', () => {
   let app: INestApplication;
@@ -51,7 +54,7 @@ describe('bank reconciliation over HTTP', () => {
       return jwt.sign({ sub: record.userId, businessId, membershipId: record.id, type: 'access', sessionVersion: 0 });
     }
     staff = await member('staff'); admin = await member('admin');
-    const module = await Test.createTestingModule({ imports: [PrismaModule, PaymentsModule],
+    const module = await Test.createTestingModule({ imports: [PrismaModule, PaymentsModule, PdfModule, InvoicesModule],
       providers: [JwtStrategy] }).overrideProvider(PrismaService).useValue(db).compile();
     app = module.createNestApplication();
     await app.listen(0, '127.0.0.1');
@@ -249,5 +252,189 @@ describe('bank reconciliation over HTTP', () => {
     expect((await pending()).meta).toMatchObject({ total: newCount - 1, unmatched: newCount - 1 });
     expect((await db.payment.findFirstOrThrow({ where: { invoiceId: inv.id } })).amount).toBe(15n);
     expect((await call('/' + (await getRow('CENTS')).id + '/candidates?q=BANK-OLD')).body.data).toEqual([]);
+  });
+
+  async function bankEntry(reference: string, invoiceId: string, paymentId?: string, amount = 400) {
+    await importRows([`2026-12-02,${reference},Original reference,${amount},IDR`]);
+    const imported = await getRow(reference);
+    const result = await call('/' + imported.id + '/confirm', 'POST', { invoiceId, paymentId });
+    expect(result.status).toBe(201);
+    return { path: '/' + imported.id, matched: result.body.data, imported };
+  }
+
+  async function review(path: string, input: object) {
+    const result = await call(path + '/correction/preview', 'POST', input);
+    expect(result.status).toBe(201);
+    return { view: result.body.data, request: { ...input, reason: 'Alokasi bank salah', reviewVersion: result.body.data.reviewVersion } };
+  }
+
+  async function receipt(publicId: string) {
+    const response = await fetch(origin + '/receipts/public/' + publicId);
+    expect(response.status).toBe(200);
+    return (await response.json()).data;
+  }
+
+  it('moves a bank-created installment atomically, preserves original bank data, and replays the committed result', async () => {
+    const wrong = await invoice('MOVE-WRONG', 700n);
+    const right = await invoice('MOVE-RIGHT', 600n);
+    const { path, matched, imported } = await bankEntry('MONEY-MOVE', wrong.id);
+    const input = { mode: 'move', invoiceId: right.id, expectedVersion: matched.version };
+    for (const token of [staff, admin, otherOwner]) {
+      const expected = token === otherOwner ? 404 : 403;
+      expect((await call(path + '/candidates?correction=move', 'GET', undefined, token)).status).toBe(expected);
+      expect((await call(path + '/correction/preview', 'POST', input, token)).status).toBe(expected);
+      expect((await call(path + '/correction', 'POST', input, token)).status).toBe(expected);
+    }
+    expect((await call(path + '/candidates?correction=move&q=MOVE-')).body.data.map((c: { id: string }) => c.id)).toEqual([right.id]);
+    const { view, request } = await review(path, input);
+    expect(view.source).toMatchObject({ invoiceId: wrong.id, remainingBefore: 300, remainingAfter: 700, receiptEffect: 'cancel', receiptPublicId: matched.receiptPublicId });
+    expect(view.target).toMatchObject({ invoiceId: right.id, remainingBefore: 600, remainingAfter: 200, receiptEffect: 'create', receiptPublicId: null });
+    expect((await call(path + '/correction', 'POST', { ...request, reason: '  ' })).status).toBe(400);
+    for (const mode of ['unlink', 'relink']) {
+      expect((await call(path + '/correction/preview', 'POST', { mode, expectedVersion: matched.version,
+        ...(mode === 'relink' ? { invoiceId: right.id, paymentId: 'unused' } : {}) })).status).toBe(409);
+    }
+    const failed = jest.spyOn(app.get(PaymentsService), 'recordInTransaction').mockRejectedValueOnce(new ServiceUnavailableException('simulated storage failure'));
+    try { expect((await call(path + '/correction', 'POST', request)).status).toBe(503); }
+    finally { failed.mockRestore(); }
+    expect(await getRow('MONEY-MOVE')).toMatchObject({ version: matched.version, invoiceId: wrong.id });
+    expect(await db.cancelledPayment.count({ where: { invoiceId: wrong.id } })).toBe(0);
+    const results = await Promise.all([call(path + '/correction', 'POST', request), call(path + '/correction', 'POST', request)]);
+    expect(results.map(r => r.status)).toEqual([201, 201]);
+    const corrected = results[0].body.data;
+    expect(results[1].body.data).toEqual(corrected);
+    expect(corrected).toMatchObject({ account: imported.account, date: imported.date, reference: imported.reference, description: imported.description,
+      amount: imported.amount, currencyCode: imported.currencyCode, createdPayment: true, status: 'matched', invoiceId: right.id });
+    expect(corrected.receiptPublicId).not.toBe(matched.receiptPublicId);
+    expect((await call(path + '/correction', 'POST', { ...request, reason: 'another request' })).status).toBe(409);
+    const oldNotice = await receipt(matched.receiptPublicId);
+    expect(oldNotice).toMatchObject({ status: 'cancelled', currentRemaining: 700 });
+    expect(JSON.stringify(oldNotice)).not.toContain(request.reason);
+    expect(await receipt(corrected.receiptPublicId)).toMatchObject({ amount: 400, currentRemaining: 200 });
+    expect(await db.invoice.findUnique({ where: { id: wrong.id } })).toMatchObject({ status: 'sent' });
+    expect(await db.invoice.findUnique({ where: { id: right.id } })).toMatchObject({ status: 'partial' });
+    expect(await db.payment.count({ where: { invoiceId: { in: [wrong.id, right.id] } } })).toBe(1);
+    const audits = await db.auditLog.findMany({ where: { resourceId: imported.id, action: 'correct', businessId } });
+    expect(audits).toHaveLength(1);
+    expect(JSON.parse(audits[0].changes!)).toMatchObject({ reason: request.reason, sourceInvoiceId: wrong.id, invoiceId: right.id });
+  });
+
+  it('keeps independent receipts on unlink and relink, rejects delayed confirms, and detects an identical link restored later', async () => {
+    const a = await invoice('LINK-WRONG', 400n, 'paid');
+    const b = await invoice('LINK-RIGHT', 400n, 'paid');
+    const c = await invoice('LINK-NO-RECEIPT', 400n);
+    const transfer = (invoiceId: string) => db.payment.create({ data: { invoiceId, currencyCode: 'IDR', amount: 400n, date, method: 'transfer' } });
+    const [p, q] = await Promise.all([transfer(a.id), transfer(b.id)]);
+    const { path, matched, imported } = await bankEntry('MONEY-LINK', a.id, p.id);
+    expect(matched.createdPayment).toBe(false);
+    const choices = (await call(path + '/candidates?correction=relink&q=LINK-')).body.data;
+    expect(choices.find((row: { id: string }) => row.id === c.id)).toBeUndefined();
+    expect((await call(path + '/correction/preview', 'POST', { expectedVersion: matched.version, mode: 'relink', invoiceId: c.id })).status).toBe(400);
+    const unlink = await review(path, { expectedVersion: matched.version, mode: 'unlink' });
+    expect(unlink.view).toMatchObject({ source: { remainingBefore: 0, remainingAfter: 0, receiptEffect: 'keep' }, target: null });
+    const open = (await call(path + '/correction', 'POST', unlink.request)).body.data;
+    expect(open).toMatchObject({ status: 'unmatched', invoiceId: null, receiptPublicId: null, createdPayment: false });
+    expect((await call(path + '/confirm', 'POST', { invoiceId: a.id, paymentId: p.id })).status).toBe(409);
+    expect((await call(path + '/confirm', 'POST', { invoiceId: a.id, paymentId: p.id, expectedVersion: imported.version })).status).toBe(409);
+    const same = (await call(path + '/confirm', 'POST', { invoiceId: a.id, paymentId: p.id, expectedVersion: open.version })).body.data;
+    expect(same.version).not.toBe(matched.version);
+    expect((await call(path + '/correction', 'POST', unlink.request)).status).toBe(409);
+    const relink = await review(path, { expectedVersion: same.version, mode: 'relink', invoiceId: b.id, paymentId: q.id });
+    expect(relink.view).toMatchObject({ source: { receiptEffect: 'keep' }, target: { receiptEffect: 'keep', remainingAfter: 0 } });
+    const corrected = (await call(path + '/correction', 'POST', relink.request)).body.data;
+    expect(corrected).toMatchObject({ createdPayment: false, receiptPublicId: q.receiptPublicId, invoiceId: b.id });
+    for (const old of [p, q]) expect(await receipt(old.receiptPublicId)).toMatchObject({ amount: 400, currentRemaining: 0 });
+    expect(await db.cancelledPayment.count({ where: { invoiceId: { in: [a.id, b.id] } } })).toBe(0);
+  });
+
+  it('requires a fresh review when either balance changes and only cancels a linked manual receipt on explicit move', async () => {
+    const from = await invoice('STALE-FROM', 1200n);
+    const to = await invoice('STALE-TO', 1000n);
+    const other = await invoice('STALE-FOREIGN', 1000n, 'sent', 'IDR', otherBusinessId);
+    const usd = await invoice('STALE-USD', 1000n, 'sent', 'USD');
+    const draft = await invoice('STALE-DRAFT', 1000n, 'draft');
+    const p = await app.get(PaymentsService).create(businessId, from.id, { date: date.toISOString(), amount: 400, method: 'transfer' });
+    const { path, matched } = await bankEntry('MONEY-STALE', from.id, p.id);
+    const input = { expectedVersion: matched.version, mode: 'move', invoiceId: to.id };
+    for (const [id, status] of [[other.id, 404], [usd.id, 409], [draft.id, 409], [from.id, 409]] as const) {
+      expect((await call(path + '/correction/preview', 'POST', { ...input, invoiceId: id })).status).toBe(status);
+    }
+    const first = await review(path, input);
+    await app.get(PaymentsService).create(businessId, to.id, { date: date.toISOString(), amount: 100, method: 'cash' });
+    expect((await call(path + '/correction', 'POST', first.request)).status).toBe(409);
+    const second = await review(path, input);
+    await db.creditNote.create({ data: { businessId, customerId: from.customerId, invoiceId: from.id, creditNoteNumber: 'STALE-CREDIT',
+      issueDate: date, currencyCode: 'IDR', total: 50n, appliedAmount: 50n, status: 'applied' } });
+    expect((await call(path + '/correction', 'POST', second.request)).status).toBe(409);
+    const existing = await app.get(PaymentsService).create(businessId, to.id, { date: date.toISOString(), amount: 400, method: 'transfer' });
+    expect((await call(path + '/correction/preview', 'POST', input)).status).toBe(409);
+    const final = await review(path, { ...input, paymentId: existing.id });
+    expect(final.view).toMatchObject({ source: { remainingBefore: 750, remainingAfter: 1150, receiptEffect: 'cancel' },
+      target: { remainingBefore: 500, remainingAfter: 500, receiptEffect: 'keep' } });
+    expect((await call(path + '/correction', 'POST', final.request)).body.data).toMatchObject({ createdPayment: false, receiptPublicId: existing.receiptPublicId });
+    expect(await receipt(p.receiptPublicId)).toMatchObject({ status: 'cancelled', currentRemaining: 1150 });
+    expect(await receipt(existing.receiptPublicId)).toMatchObject({ amount: 400, currentRemaining: 500 });
+  });
+
+  it('can reassign a pre-release reversed entry, retains its original cancelled receipt and rejects changed or provider-owned transfers', async () => {
+    const old = await invoice('V17-FROM', 600n);
+    const target = await invoice('V17-TO', 400n);
+    const { path, matched } = await bankEntry('MONEY-LEGACY', old.id);
+    const payment = await db.payment.findFirstOrThrow({ where: { invoiceId: old.id } });
+    const actor = await db.user.findFirstOrThrow({ where: { business: { id: businessId } } });
+    // Simulate a genuine v1.7 match with its original audit shape and no revision column value.
+    await db.bankStatementEntry.update({ where: { id: matched.id }, data: { matchVersion: 0 } });
+    await db.auditLog.updateMany({ where: { resourceId: matched.id, action: 'match' }, data: { id: 'legacy-audit-' + matched.id,
+      changes: JSON.stringify({ invoiceId: old.id, paymentId: payment.id, createdPayment: true }) } });
+    await app.get(PaymentsService).cancel(businessId, old.id, payment.id, { userId: actor.id, email: actor.email }, { reason: 'Separate cancellation' });
+    const reversed = await getRow('MONEY-LEGACY');
+    const input = { expectedVersion: reversed.version, mode: 'move', invoiceId: target.id };
+    const { view, request } = await review(path, input);
+    expect(view.source).toMatchObject({ receiptEffect: 'cancelled', receiptPublicId: payment.receiptPublicId, remainingBefore: 600, remainingAfter: 600 });
+    expect((await call(path + '/correction', 'POST', request)).status).toBe(201);
+    expect(await db.cancelledPayment.count({ where: { invoiceId: old.id } })).toBe(1);
+    const active = await db.payment.findFirstOrThrow({ where: { invoiceId: target.id } });
+    const current = await getRow('MONEY-LEGACY');
+    const another = await invoice('V17-LAST', 500n);
+    // A transfer whose facts have diverged from the bank row cannot be silently moved.
+    await db.payment.update({ where: { id: active.id }, data: { date: new Date('2026-12-07') } });
+    expect((await call(path + '/correction/preview', 'POST', { ...input, invoiceId: another.id, expectedVersion: current.version })).status).toBe(409);
+    const config = await db.paymentGatewayConfig.create({ data: { businessId, provider: 'MIDTRANS', serverKey: 'fixture' } });
+    const link = await db.paymentLink.create({ data: { invoiceId: target.id, configId: config.id, amount: 400n,
+      expiresAt: date, paymentUrl: 'https://example.test/payment' } });
+    await db.payment.update({ where: { id: active.id }, data: { date, gatewayLinkId: link.id } });
+    expect((await call(path + '/correction/preview', 'POST', { ...input, invoiceId: another.id, expectedVersion: current.version })).status).toBe(409);
+    expect(await db.payment.count({ where: { id: active.id, gatewayLinkId: link.id } })).toBe(1);
+  });
+
+  it('commits only one competing destination and previews historical precision and large balances exactly', async () => {
+    const source = await invoice('RACE-SOURCE', 9007199254741001n, 'sent', 'USD');
+    const first = await invoice('RACE-A', 100000n, 'sent', 'USD');
+    const second = await invoice('RACE-B', 100000n, 'sent', 'USD');
+    await db.invoice.update({ where: { id: source.id }, data: { currencyMinorUnit: 0 } });
+    await importRows(['2026-12-02,RACE-MOVE,Incoming currency transfer,4.00,USD']);
+    const entry = await getRow('RACE-MOVE');
+    const path = '/' + entry.id;
+    const match = (await call(path + '/confirm', 'POST', { invoiceId: source.id })).body.data;
+    expect(await receipt(match.receiptPublicId)).toMatchObject({ amount: 4, invoiceTotal: '9007199254741001',
+      remainingAfter: '9007199254740997', currentRemaining: '9007199254740997' });
+    const publicInvoice = async () => (await (await fetch(origin + '/invoices/public/' + source.publicId)).json()).data;
+    expect(await publicInvoice()).toMatchObject({ total: '9007199254741001', remaining: '9007199254740997', receipts: [{ amount: 4 }] });
+    const targets = await Promise.all([first, second].map(target => review(path, {
+      mode: 'move', invoiceId: target.id, expectedVersion: match.version,
+    })));
+    for (const target of targets) {
+      expect(target.view.source).toMatchObject({ currencyMinorUnit: 0, remainingBefore: '9007199254740997', remainingAfter: '9007199254741001' });
+      expect(target.view.target).toMatchObject({ currencyMinorUnit: 2, remainingBefore: 100000, remainingAfter: 99600 });
+    }
+    const results = await Promise.all(targets.map(target => call(path + '/correction', 'POST', target.request)));
+    expect(results.map(result => result.status).sort()).toEqual([201, 409]);
+    const active = await db.payment.findMany({ where: { invoiceId: { in: [first.id, second.id] } } });
+    expect(active).toHaveLength(1);
+    expect(active[0].amount).toBe(400n);
+    expect(await db.cancelledPayment.count({ where: { invoiceId: source.id, amount: 4n } })).toBe(1);
+    expect(await db.auditLog.count({ where: { resourceId: entry.id, action: 'correct' } })).toBe(1);
+    expect(await receipt(match.receiptPublicId)).toMatchObject({ status: 'cancelled', currentRemaining: '9007199254741001' });
+    expect(await publicInvoice()).toMatchObject({ remaining: '9007199254741001', receipts: [] });
   });
 });

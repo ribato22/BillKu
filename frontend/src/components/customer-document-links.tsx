@@ -7,7 +7,7 @@ import { Check, Copy, ExternalLink, Share2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { InvoiceShareButton } from "@/components/invoice-share-button";
 import { receiptDate, receiptPath, type PublicReceipt } from "@/lib/receipts";
-import { formatMoney } from "@/lib/money";
+import { formatMoney, type MinorAmount } from "@/lib/money";
 
 const subscribe = () => () => {};
 function supportsSharing() {
@@ -33,7 +33,7 @@ function ReceiptShareButton({ receipt, confirmation }: { receipt: ShareableRecei
       const title = confirmation ? t("shareTitle", { number: confirmation.receiptNumber }) : t(receipt.cancelled ? "cancelledTitle" : "column");
       const lines = [title, t("shareInvoice", { number: receipt.invoiceNumber, date: receiptDate(receipt.date, locale) })];
       if (confirmation) {
-        const money = (value: number) => formatMoney(value, confirmation.currencyCode, confirmation.currencyMinorUnit);
+        const money = (value: MinorAmount) => formatMoney(value, confirmation.currencyCode, confirmation.currencyMinorUnit);
         lines.push(t("shareReceived", { amount: money(confirmation.amount) }));
         if (confirmation.remainingAfter !== null) lines.push(t("shareRemainingAfter", { amount: money(confirmation.remainingAfter) }));
       }

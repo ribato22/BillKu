@@ -9,18 +9,18 @@ import { Badge } from "@/components/ui/badge";
 import { Input } from "@/components/ui/input";
 import { CustomerDocument } from "@/components/customer-document";
 import { API_BASE_URL } from "@/lib/auth";
-import { formatMoney } from "@/lib/money";
+import { formatMoney, type MinorAmount } from "@/lib/money";
 import { rememberCheckoutInvoice } from "@/lib/checkout-origin";
 import { receiptDate, receiptPath, type ReceiptListItem } from "@/lib/receipts";
 
 interface CustomerInvoice {
   invoiceNumber: string; issueDate: string; dueDate: string; status: "sent" | "partial" | "paid";
   notes: string | null; currencyCode: string; currencyMinorUnit: number;
-  subtotal: number; discountAmount: number; taxAmount: number; total: number;
-  totalPaid: number; totalCredited: number; remaining: number;
+  subtotal: MinorAmount; discountAmount: MinorAmount; taxAmount: MinorAmount; total: MinorAmount;
+  totalPaid: MinorAmount; totalCredited: MinorAmount; remaining: MinorAmount;
   customer: { name: string }; business: { name: string; address: string | null };
   bankTransfer: { bankName: string; accountNumber: string; accountName: string | null } | null;
-  items: { description: string; qty: number; unitPrice: number; total: number }[];
+  items: { description: string; qty: number; unitPrice: MinorAmount; total: MinorAmount }[];
   paymentLinkId: string | null;
   receipts?: ReceiptListItem[];
 }
@@ -106,14 +106,14 @@ function PublicInvoice({ publicId }: { publicId: string }) {
   </main>;
   if (!invoice) return <main role="status" className="p-6 text-center">{common("loading")}</main>;
 
-  const money = (value: number) => formatMoney(value, invoice.currencyCode, invoice.currencyMinorUnit);
+  const money = (value: MinorAmount) => formatMoney(value, invoice.currencyCode, invoice.currencyMinorUnit);
   const date = (value: string) => new Intl.DateTimeFormat(locale, { dateStyle: "long", timeZone: "UTC" }).format(new Date(value));
-  const review = invoice.status === "paid" && invoice.remaining > 0;
-  const amounts: [string, number][] = [[p("subtotal"), invoice.subtotal]];
-  if (invoice.discountAmount > 0) amounts.push([t("discount"), -invoice.discountAmount]);
-  if (invoice.taxAmount > 0) amounts.push([t("tax"), invoice.taxAmount]);
+  const review = invoice.status === "paid" && BigInt(invoice.remaining) > BigInt(0);
+  const amounts: [string, MinorAmount][] = [[p("subtotal"), invoice.subtotal]];
+  if (BigInt(invoice.discountAmount) > BigInt(0)) amounts.push([t("discount"), "-" + invoice.discountAmount]);
+  if (BigInt(invoice.taxAmount) > BigInt(0)) amounts.push([t("tax"), invoice.taxAmount]);
   amounts.push([p("total"), invoice.total], [t("cash"), invoice.totalPaid]);
-  if (invoice.totalCredited > 0) amounts.push([t("credit"), invoice.totalCredited]);
+  if (BigInt(invoice.totalCredited) > BigInt(0)) amounts.push([t("credit"), invoice.totalCredited]);
 
   return <CustomerDocument>
       <header className="space-y-2 border-b pb-5">

@@ -9,7 +9,7 @@ import { CreateInvoiceDto, UpdateInvoiceDto } from './dto';
 import { nanoid } from 'nanoid';
 import { InvoiceStatus, DiscountType, Prisma } from '@prisma/client';
 import { getInvoiceBalance, invoiceBalanceRelations } from './invoice-balance';
-import { paymentViewSelect, receiptNumber } from '../payments/payment-receipt';
+import { documentAmount, paymentViewSelect, receiptNumber } from '../payments/payment-receipt';
 import { captureIssuedCosts } from './invoice-margin';
 
 @Injectable()
@@ -160,26 +160,26 @@ export class InvoicesService {
 
     const { totalPaid, totalCredited, remaining, overpaid } = getInvoiceBalance(invoice);
     const collectible = invoice.status !== 'paid' && remaining > 0n;
-    const link = collectible && invoice.currencyCode === 'IDR' && invoice.currencyMinorUnit === 0
+    const link = collectible && invoice.currencyCode === 'IDR' && invoice.currencyMinorUnit === 0 && remaining <= BigInt(Number.MAX_SAFE_INTEGER)
       ? invoice.paymentLinks.find(entry => entry.config.businessId === invoice.businessId && entry.amount === remaining)
       : undefined;
     return {
       invoiceNumber: invoice.invoiceNumber, issueDate: invoice.issueDate, dueDate: invoice.dueDate,
       status: invoice.status, notes: invoice.notes, currencyCode: invoice.currencyCode, currencyMinorUnit: invoice.currencyMinorUnit,
-      subtotal: Number(invoice.subtotal), discountAmount: Number(invoice.discountAmount), taxAmount: Number(invoice.taxAmount),
-      total: Number(invoice.total), totalPaid: Number(totalPaid), totalCredited: Number(totalCredited),
-      remaining: Number(remaining), overpaid: Number(overpaid), paymentLinkId: link?.id ?? null,
+      subtotal: documentAmount(invoice.subtotal), discountAmount: documentAmount(invoice.discountAmount), taxAmount: documentAmount(invoice.taxAmount),
+      total: documentAmount(invoice.total), totalPaid: documentAmount(totalPaid), totalCredited: documentAmount(totalCredited),
+      remaining: documentAmount(remaining), overpaid: documentAmount(overpaid), paymentLinkId: link?.id ?? null,
       customer: { name: invoice.customer.name },
       business: { name: invoice.business.name, address: invoice.business.address },
       receipts: invoice.payments.filter(p => p.currencyCode === invoice.currencyCode && p.amount > 0n).map(p => ({
         publicId: p.receiptPublicId, receiptNumber: receiptNumber(p.receiptPublicId),
-        date: p.date, amount: Number(p.amount), method: p.method,
+        date: p.date, amount: documentAmount(p.amount), method: p.method,
       })),
       bankTransfer: collectible && invoice.business.bankName && invoice.business.bankAccountNumber ? {
         bankName: invoice.business.bankName, accountNumber: invoice.business.bankAccountNumber, accountName: invoice.business.bankAccountName,
       } : null,
       items: invoice.items.map(item => ({
-        description: item.description, qty: Number(item.qty), unitPrice: Number(item.unitPrice), total: Number(item.total),
+        description: item.description, qty: Number(item.qty), unitPrice: documentAmount(item.unitPrice), total: documentAmount(item.total),
       })),
     };
   }

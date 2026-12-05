@@ -420,6 +420,7 @@ model BankStatementEntry {
   invoiceNumber     String?  @map("invoice_number")
   paymentId         String?  @unique @map("payment_id")
   createdPayment    Boolean  @default(false) @map("created_payment")
+  matchVersion      Int      @default(0) @map("match_version")
   business          Business @relation(fields: [businessId], references: [id], onDelete: Cascade)
   payment           Payment? @relation(fields: [paymentId], references: [id], onDelete: SetNull)
 

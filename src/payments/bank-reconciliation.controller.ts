@@ -1,8 +1,9 @@
 import { Body, Controller, Get, Param, Post, Query, UseGuards } from '@nestjs/common';
-import { IsNotEmpty, IsObject, IsOptional, IsString, MaxLength } from 'class-validator';
+import { IsIn, IsNotEmpty, IsObject, IsOptional, IsString, MaxLength } from 'class-validator';
 import { CurrentUser, CurrentUserData } from '../auth/decorators';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { BankReconciliationService } from './bank-reconciliation.service';
+import type { CorrectionInput, CorrectionMode } from './bank-correction';
 import { type BankMapping, inspectBankCsv } from './bank-csv';
 
 class BankFileDto {
@@ -27,6 +28,18 @@ class ConfirmBankMatchDto {
 
   @IsOptional() @IsString() @IsNotEmpty() @MaxLength(128)
   paymentId?: string;
+
+  @IsOptional() @IsString() @MaxLength(80)
+  expectedVersion?: string;
+}
+
+class CorrectionDto implements CorrectionInput {
+  @IsIn(['unlink', 'relink', 'move']) mode!: CorrectionMode;
+  @IsString() @MaxLength(80) expectedVersion!: string;
+  @IsOptional() @IsString() @MaxLength(128) invoiceId?: string;
+  @IsOptional() @IsString() @MaxLength(128) paymentId?: string;
+  @IsOptional() @IsString() @MaxLength(500) reason?: string;
+  @IsOptional() @IsString() @MaxLength(64) reviewVersion?: string;
 }
 
 @Controller('bank-reconciliation')
@@ -56,12 +69,22 @@ export class BankReconciliationController {
 
   @Get(':id/candidates')
   candidates(@CurrentUser() user: CurrentUserData, @Param('id') id: string, @Query('q') q = '',
-    @Query('page') page = '1', @Query('pageSize') size = '20') {
-    return this.bank.candidates(user.businessId, id, q, Number(page), Number(size));
+    @Query('page') page = '1', @Query('pageSize') size = '20', @Query('correction') correction?: string) {
+    return this.bank.candidates(user.businessId, id, q, Number(page), Number(size), correction);
   }
 
   @Post(':id/confirm')
   async confirm(@CurrentUser() user: CurrentUserData, @Param('id') id: string, @Body() dto: ConfirmBankMatchDto) {
-    return { data: await this.bank.confirm(user.businessId, user.userId, id, dto.invoiceId, dto.paymentId) };
+    return { data: await this.bank.confirm(user.businessId, user.userId, id, dto.invoiceId, dto.paymentId, dto.expectedVersion) };
+  }
+
+  @Post(':id/correction/preview')
+  async previewCorrection(@CurrentUser() user: CurrentUserData, @Param('id') id: string, @Body() dto: CorrectionDto) {
+    return { data: await this.bank.correct(user, id, dto, false) };
+  }
+
+  @Post(':id/correction')
+  async correct(@CurrentUser() user: CurrentUserData, @Param('id') id: string, @Body() dto: CorrectionDto) {
+    return { data: await this.bank.correct(user, id, dto, true) };
   }
 }

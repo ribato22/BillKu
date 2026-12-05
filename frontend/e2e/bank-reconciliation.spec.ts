@@ -6,6 +6,153 @@ const base = "/bank-reconciliation";
 const importButton = /impor mutasi|import transactions/i;
 const select = /pilih faktur|select invoice/i;
 const openReceipt = /buka kuitansi|open receipt/i;
+const correction = /koreksi pencocokan|correct match/i;
+const reviewCorrection = /tinjau koreksi|review correction/i;
+const confirmCorrection = /konfirmasi koreksi|confirm correction/i;
+const finishCorrection = /^(selesai|done)$/i;
+const privateReason = "Referensi pada bukti bank milik pesanan lain";
+
+async function matchedTransfer(page: Page, origin: "bank" | "manual") {
+  const { api, invoice } = await business(page);
+  const source = await invoice(700000);
+  const target = await invoice(500000);
+  const payment = (id: string) => api("POST", "/invoices/" + id + "/payments", {
+    date, amount: 250000, method: "transfer", idempotencyKey: randomUUID(),
+  });
+  const recorded = origin === "manual" ? await payment(source.id) : null;
+  const reference = "REF-KOREKSI";
+  const csv = "date,reference,description,amount,currency\n" + [date, reference, "Transfer masuk", "250000", "IDR"].join(",");
+  await api("POST", base + "/import", { account: "Rekening uji", csv });
+  const [entry] = await api("GET", base);
+  const original = await api("POST", base + "/" + entry.id + "/confirm", {
+    invoiceId: source.id, ...(recorded && { paymentId: recorded.id }),
+  });
+  expect(original.createdPayment).toBe(origin === "bank");
+  const oldReceipt = "/r/" + original.receiptPublicId;
+  return { api, source, target, entryId: entry.id as string, reference, oldReceipt, payment };
+}
+
+const formatRupiah = (amount: number) => new Intl.NumberFormat("id-ID", {
+  style: "currency", currency: "IDR", maximumFractionDigits: 0,
+}).format(amount);
+
+async function guestInvoice(page: Page, invoice: {publicId: string; invoiceNumber: string}, remaining: number, activeReceipt: string | null) {
+  await page.goto("/i/" + invoice.publicId);
+  await expect(page.getByRole("heading", { name: invoice.invoiceNumber, exact: true })).toBeVisible();
+  const due = page.locator("dt").filter({hasText: /^(Sisa tagihan|Amount outstanding)$/i}).locator("../dd");
+  await expect(due).toHaveText(formatRupiah(remaining));
+  const links = page.getByRole("link", {name: openReceipt});
+  await expect(links).toHaveCount(activeReceipt ? 1 : 0);
+  if (activeReceipt) await expect(links).toHaveAttribute("href", activeReceipt);
+}
+
+async function guestReceipt(page: Page, path: string, remaining: number, cancelled = false) {
+  await page.goto(path);
+  await expect(page.getByRole("heading", { name: cancelled ? /kuitansi dibatalkan|receipt cancelled/i : /kuitansi pembayaran|payment receipt/i })).toBeVisible();
+  await expect(page.locator("dt").filter({hasText: /sisa tagihan saat ini|current invoice balance/i}).locator("../dd")).toHaveText(formatRupiah(remaining));
+  await expect(page.getByText(privateReason, {exact: false})).toHaveCount(0);
+  if (!cancelled) await expect(page.locator("dt").filter({hasText: /jumlah diterima|amount received/i}).locator("../dd")).toHaveText(formatRupiah(250000));
+}
+
+test("a lost bank correction acknowledgement leaves one active receipt on the intended invoice", async ({page, context, browser, baseURL}) => {
+  const viewport = {width:390,height:844};
+  await page.setViewportSize(viewport);
+  await context.addCookies([{name:"NEXT_LOCALE",value:"id",url:baseURL!}]);
+  const { api, source, target, entryId, reference, oldReceipt } = await matchedTransfer(page, "bank");
+  const customer = await browser.newContext({baseURL,viewport,serviceWorkers:"block"});
+  try {
+    await customer.addCookies([{name:"NEXT_LOCALE",value:"id",url:baseURL!}]);
+    const guest = await customer.newPage();
+    await guestInvoice(guest, source, 450000, oldReceipt);
+    await guestReceipt(guest, oldReceipt, 450000);
+    await guestInvoice(guest, target, 500000, null);
+    await page.goto("/dashboard/payments/reconciliation");
+    const row = page.getByRole("region",{name:reference,exact:true});
+    await row.getByRole("button",{name:correction}).click();
+    const dialog = page.getByRole("dialog");
+    await dialog.getByLabel(/cari faktur tujuan|search destination invoices/i).fill(target.invoiceNumber);
+    await dialog.getByRole("radio",{name:new RegExp(target.invoiceNumber)}).check();
+    await dialog.getByLabel(/alasan koreksi|reason for correction/i).fill(privateReason);
+    await dialog.getByRole("button",{name:reviewCorrection}).click();
+    await expect(dialog).toContainText(source.invoiceNumber);
+    await expect(dialog).toContainText(target.invoiceNumber);
+    for (const amount of [450000,700000,500000,250000]) await expect(dialog).toContainText(formatRupiah(amount));
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(viewport.width + 1);
+    expect(await api("GET","/invoices/"+target.id+"/payments")).toHaveLength(0);
+
+    const endpoint = "/api/v1" + base + "/" + entryId + "/correction";
+    const submissions: object[] = [];
+    page.on("request", req => {
+      if (new URL(req.url()).pathname === endpoint && req.method() === "POST") submissions.push(req.postDataJSON());
+    });
+    // Commit on the real API, then drop the acknowledgement on the way back to the owner.
+    await page.route("**" + endpoint, async route => {
+      const committed = await route.fetch();
+      expect(committed.ok()).toBe(true);
+      await committed.dispose();
+      await route.abort("connectionreset");
+    }, {times:1});
+    await dialog.getByRole("button",{name:confirmCorrection}).click();
+    await dialog.getByRole("button",{name:/periksa hasil koreksi|check correction result/i}).click();
+    await dialog.getByRole("button",{name:finishCorrection}).click();
+    expect(submissions).toHaveLength(2);
+    expect(submissions[1]).toEqual(submissions[0]);
+    await expect(row).toContainText(target.invoiceNumber);
+    const [payment] = await api("GET","/invoices/"+target.id+"/payments");
+    const newReceipt = "/r/" + payment.receiptPublicId;
+    expect(newReceipt).not.toBe(oldReceipt);
+    await expect(row.getByRole("link",{name:openReceipt})).toHaveAttribute("href", new RegExp(newReceipt + "$"));
+    expect(await api("GET","/invoices/"+source.id+"/payments")).toHaveLength(0);
+    expect(await api("GET","/invoices/"+target.id+"/payments")).toHaveLength(1);
+    await guestInvoice(guest, source, 700000, null);
+    await guestReceipt(guest, oldReceipt, 700000, true);
+    await guestInvoice(guest, target, 250000, newReceipt);
+    await guestReceipt(guest, newReceipt, 250000);
+  } finally { await customer.close(); }
+});
+
+test("correcting just the bank link preserves both independently recorded customer receipts", async ({page, context, browser, baseURL}) => {
+  const viewport = {width:390,height:844};
+  await page.setViewportSize(viewport);
+  await context.addCookies([{name:"NEXT_LOCALE",value:"id",url:baseURL!}]);
+  const { api, source, target, reference, oldReceipt, payment } = await matchedTransfer(page,"manual");
+  const existing = await payment(target.id);
+  const keptReceipt = "/r/" + existing.receiptPublicId;
+  await page.goto("/dashboard/payments/reconciliation");
+  const row = page.getByRole("region",{name:reference,exact:true});
+  const dialog = page.getByRole("dialog");
+  await row.getByRole("button",{name:correction}).click();
+  await dialog.getByRole("radio",{name:/tautkan ke pembayaran lain|link to another payment/i}).check();
+  await dialog.getByRole("radio",{name:new RegExp(target.invoiceNumber)}).check();
+  await dialog.getByLabel(/alasan koreksi|reason for correction/i).fill(privateReason);
+  await dialog.getByRole("button",{name:reviewCorrection}).click();
+  await expect(dialog).toContainText(source.invoiceNumber);
+  await expect(dialog).toContainText(target.invoiceNumber);
+  await dialog.getByRole("button",{name:confirmCorrection}).click();
+  await dialog.getByRole("button",{name:finishCorrection}).click();
+  await expect(row).toContainText(target.invoiceNumber);
+  await expect(row.getByRole("link",{name:openReceipt})).toHaveAttribute("href",new RegExp(keptReceipt + "$"));
+
+  await row.getByRole("button",{name:correction}).click();
+  await dialog.getByRole("radio",{name:/lepas tautan saja|unlink only/i}).check();
+  await dialog.getByLabel(/alasan koreksi|reason for correction/i).fill(privateReason);
+  await dialog.getByRole("button",{name:reviewCorrection}).click();
+  await dialog.getByRole("button",{name:confirmCorrection}).click();
+  await dialog.getByRole("button",{name:finishCorrection}).click();
+  await expect(row.getByRole("button",{name:select})).toBeVisible();
+  await expect(row.getByRole("link",{name:openReceipt})).toHaveCount(0);
+  const customer = await browser.newContext({baseURL,viewport,serviceWorkers:"block"});
+  try {
+    await customer.addCookies([{name:"NEXT_LOCALE",value:"id",url:baseURL!}]);
+    const guest = await customer.newPage();
+    await guestInvoice(guest,source,450000,oldReceipt);
+    await guestReceipt(guest,oldReceipt,450000);
+    await guestInvoice(guest,target,250000,keptReceipt);
+    await guestReceipt(guest,keptReceipt,250000);
+    const targetPayments = await api("GET","/invoices/"+target.id+"/payments");
+    expect(targetPayments.map((p: {id:string})=>p.id)).toEqual([existing.id]);
+  } finally { await customer.close(); }
+});
 
 test("a mobile owner previews a three-column Indonesian statement and reuses only the account mapping", async ({page,context,baseURL}) => {
   await context.addCookies([{name:"NEXT_LOCALE",value:"id",url:baseURL!}]);

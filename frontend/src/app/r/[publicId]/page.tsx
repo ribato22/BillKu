@@ -7,7 +7,7 @@ import { ArrowUpRight, Printer, RefreshCw } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { CustomerDocument } from "@/components/customer-document";
 import { API_BASE_URL } from "@/lib/auth";
-import { formatMoney } from "@/lib/money";
+import { formatMoney, type MinorAmount } from "@/lib/money";
 import { receiptDate, type PublicReceiptDocument } from "@/lib/receipts";
 
 export default function ReceiptPage({ params }: { params: Promise<{ publicId: string }> }) {
@@ -57,7 +57,7 @@ function CustomerReceipt({ publicId }: { publicId: string }) {
   </main>;
   if (!receipt) return <main role="status" className="p-6 text-center">{common("loading")}</main>;
 
-  const money = (value: number) => formatMoney(value, receipt.currencyCode, receipt.currencyMinorUnit);
+  const money = (value: MinorAmount) => formatMoney(value, receipt.currencyCode, receipt.currencyMinorUnit);
   const invoiceUrl = "/i/" + encodeURIComponent(receipt.invoicePublicId);
   return <CustomerDocument>
       <header className="space-y-2 border-b pb-5">

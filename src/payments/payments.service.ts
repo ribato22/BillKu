@@ -8,7 +8,7 @@ import { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { CancelPaymentDto, CreatePaymentDto } from './dto';
 import { getInvoiceBalance, invoiceBalanceSelect, statusAfterSettlementChange } from '../invoices/invoice-balance';
-import { paymentViewSelect, receiptNumber, receiptPartiesSelect, receiptSnapshot } from './payment-receipt';
+import { documentAmount, paymentViewSelect, receiptNumber, receiptPartiesSelect, receiptSnapshot } from './payment-receipt';
 import type { CurrentUserData } from '../auth/decorators';
 import { captureIssuedCosts } from '../invoices/invoice-margin';
 
@@ -46,13 +46,13 @@ export class PaymentsService {
       businessName: payment.receiptBusinessName ?? invoice.business.name,
       customerName: payment.receiptCustomerName ?? invoice.customer.name,
       currencyCode: payment.currencyCode, currencyMinorUnit: invoice.currencyMinorUnit,
-      currentRemaining: Number(getInvoiceBalance(invoice).remaining),
+      currentRemaining: documentAmount(getInvoiceBalance(invoice).remaining),
     };
     if ('cancelledAt' in payment) return { ...document, status: 'cancelled', cancelledAt: payment.cancelledAt };
     return {
-      ...document, date: payment.date, amount: Number(payment.amount), method: payment.method,
-      invoiceTotal: Number(payment.receiptInvoiceTotal ?? invoice.total),
-      remainingAfter: payment.receiptRemainingAfter === null ? null : Number(payment.receiptRemainingAfter),
+      ...document, date: payment.date, amount: documentAmount(payment.amount), method: payment.method,
+      invoiceTotal: documentAmount(payment.receiptInvoiceTotal ?? invoice.total),
+      remainingAfter: payment.receiptRemainingAfter === null ? null : documentAmount(payment.receiptRemainingAfter),
     };
   }
 
@@ -105,6 +105,7 @@ export class PaymentsService {
     return payments.map((p) => ({
       ...p,
       amount: Number(p.amount),
+      ...(p.amount > BigInt(Number.MAX_SAFE_INTEGER) && { amountExact: p.amount.toString() }),
     }));
   }
 
@@ -176,50 +177,55 @@ export class PaymentsService {
     businessId: string, invoiceId: string, paymentId: string,
     actor: Pick<CurrentUserData, 'userId' | 'email'>, request: CancelPaymentDto | null,
   ) {
+    return this.prisma.$transaction(tx => this.cancelInTransaction(tx, businessId, invoiceId, paymentId, actor, request));
+  }
+
+  async cancelInTransaction(
+    tx: Prisma.TransactionClient, businessId: string, invoiceId: string, paymentId: string,
+    actor: Pick<CurrentUserData, 'userId' | 'email'>, request: CancelPaymentDto | null,
+  ) {
     const reason = request?.reason;
     if (request !== null && (typeof reason !== 'string' || !reason.trim() || reason.trim().length > 500)) {
       throw new BadRequestException('Isi alasan pembatalan, maksimal 500 karakter.');
     }
     const cancellationReason = reason?.trim() ?? null;
-    return this.prisma.$transaction(async (tx) => {
-      const invoice = await tx.invoice.findFirst({
-        where: { id: invoiceId, businessId, customer: { businessId } },
-        select: { ...invoiceBalanceSelect, ...receiptPartiesSelect, invoiceNumber: true, status: true },
-      });
-      if (!invoice) throw new NotFoundException('Invoice not found');
-      const where = { id: paymentId, invoiceId };
-      const payment = await tx.payment.findUnique({ where });
-      if (!payment) {
-        if (await tx.cancelledPayment.findUnique({ where, select: { id: true } })) return { success: true };
-        throw new NotFoundException('Payment not found');
-      }
-      const { idempotencyKey, gatewayLinkId, ...original } = payment;
-      if (gatewayLinkId) throw new BadRequestException('Penerimaan yang telah dikonfirmasi oleh penyedia pembayaran tidak dapat dibatalkan.');
-      if (invoice.status === 'paid' && getInvoiceBalance(invoice).remaining > 0n) {
-        throw new BadRequestException('Rekonsiliasi tagihan lama ini sebelum mengubah pembayaran.');
-      }
-      await tx.cancelledPayment.create({ data: {
-        ...original,
-        receiptInvoiceNumber: payment.receiptInvoiceNumber ?? invoice.invoiceNumber,
-        receiptBusinessName: payment.receiptBusinessName ?? invoice.business.name,
-        receiptCustomerName: payment.receiptCustomerName ?? invoice.customer.name,
-        cancelledByUserId: actor.userId, cancelledBy: actor.email, cancellationReason,
-      } });
-      await tx.payment.delete({ where });
-      if (idempotencyKey) {
-        await tx.reversedPaymentRequest.create({ data: { invoiceId, idempotencyKey } });
-      }
-
-      if (invoice.status === 'partial' || invoice.status === 'paid') {
-        const updated = await tx.invoice.findUniqueOrThrow({ where: { id: invoiceId }, select: invoiceBalanceSelect });
-        await tx.invoice.update({ where: { id: invoiceId }, data: { status: statusAfterSettlementChange(updated) } });
-      }
-      await tx.auditLog.create({ data: {
-        businessId, userId: actor.userId, action: 'cancel', resource: 'payment', resourceId: paymentId,
-        changes: JSON.stringify({ invoiceId, amount: Number(payment.amount), currencyCode: payment.currencyCode, reason: cancellationReason }),
-      } });
-      return { success: true };
+    const invoice = await tx.invoice.findFirst({
+      where: { id: invoiceId, businessId, customer: { businessId } },
+      select: { ...invoiceBalanceSelect, ...receiptPartiesSelect, invoiceNumber: true, status: true },
     });
+    if (!invoice) throw new NotFoundException('Invoice not found');
+    const where = { id: paymentId, invoiceId };
+    const payment = await tx.payment.findUnique({ where });
+    if (!payment) {
+      if (await tx.cancelledPayment.findUnique({ where, select: { id: true } })) return { success: true };
+      throw new NotFoundException('Payment not found');
+    }
+    const { idempotencyKey, gatewayLinkId, ...original } = payment;
+    if (gatewayLinkId) throw new BadRequestException('Penerimaan yang telah dikonfirmasi oleh penyedia pembayaran tidak dapat dibatalkan.');
+    if (invoice.status === 'paid' && getInvoiceBalance(invoice).remaining > 0n) {
+      throw new BadRequestException('Rekonsiliasi tagihan lama ini sebelum mengubah pembayaran.');
+    }
+    await tx.cancelledPayment.create({ data: {
+      ...original,
+      receiptInvoiceNumber: payment.receiptInvoiceNumber ?? invoice.invoiceNumber,
+      receiptBusinessName: payment.receiptBusinessName ?? invoice.business.name,
+      receiptCustomerName: payment.receiptCustomerName ?? invoice.customer.name,
+      cancelledByUserId: actor.userId, cancelledBy: actor.email, cancellationReason,
+    } });
+    await tx.payment.delete({ where });
+    if (idempotencyKey) {
+      await tx.reversedPaymentRequest.create({ data: { invoiceId, idempotencyKey } });
+    }
+
+    if (invoice.status === 'partial' || invoice.status === 'paid') {
+      const updated = await tx.invoice.findUniqueOrThrow({ where: { id: invoiceId }, select: invoiceBalanceSelect });
+      await tx.invoice.update({ where: { id: invoiceId }, data: { status: statusAfterSettlementChange(updated) } });
+    }
+    await tx.auditLog.create({ data: {
+      businessId, userId: actor.userId, action: 'cancel', resource: 'payment', resourceId: paymentId,
+      changes: JSON.stringify({ invoiceId, amount: Number(payment.amount), currencyCode: payment.currencyCode, reason: cancellationReason }),
+    } });
+    return { success: true };
   }
 
   /**

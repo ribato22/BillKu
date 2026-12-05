@@ -148,7 +148,7 @@ function PublicPayment({ linkId }: { linkId: string }) {
   }
 
   function formatCurrency(amount: string, currencyCode: string = 'IDR'): string {
-    return formatMoney(Number(amount), currencyCode, data?.invoice.currencyMinorUnit);
+    return formatMoney(amount, currencyCode, data?.invoice.currencyMinorUnit);
   }
 
   function formatDate(date: string): string {

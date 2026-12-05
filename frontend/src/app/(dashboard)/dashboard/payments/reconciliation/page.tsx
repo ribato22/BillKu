@@ -9,10 +9,12 @@ import { Button } from "@/components/ui/button";
 import { CustomerDocumentLinks } from "@/components/customer-document-links";
 import ImportForm from "./import-form";
 import MatchDialog from "./match-dialog";
+import CorrectionDialog from "./correction-dialog";
 import { base, money, pageSize, Pagination, useLedgerPage, type BankEntry } from "./reconciliation";
 
 export default function ReconciliationPage() {
   const t = useTranslations("bankReconciliation");
+  const correct = useTranslations("bankCorrection");
   const common = useTranslations("common");
   const payments = useTranslations("payments");
   const locale = useLocale();
@@ -20,6 +22,7 @@ export default function ReconciliationPage() {
   const [onlyUnmatched, setOnlyUnmatched] = useState(false);
   const [revision, setRevision] = useState(0);
   const [entry, setEntry] = useState<BankEntry | null>(null);
+  const [correction, setCorrection] = useState<BankEntry | null>(null);
   const [notice, setNotice] = useState("");
   const result = useLedgerPage<BankEntry>(base + "?page=" + page + "&pageSize=" + pageSize + (onlyUnmatched ? "&status=unmatched" : ""), revision);
   const refresh = () => setRevision(v => v + 1);
@@ -34,7 +37,7 @@ export default function ReconciliationPage() {
     <ImportForm accounts={[...new Set(result?.data.map(row => row.account))]} onImport={() => { setNotice(""); setPage(1); refresh(); }} />
     <section className="space-y-3" aria-labelledby="bank-ledger-title">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <h2 id="bank-ledger-title" className="text-lg font-semibold">{t("ledger")}</h2>
+        <h2 id="bank-ledger-title" tabIndex={-1} className="text-lg font-semibold">{t("ledger")}</h2>
         <Button variant="outline" size="sm" onClick={refresh}>{common("refresh")}</Button>
       </div>
       <div className="flex flex-wrap items-center justify-between gap-2 text-sm">
@@ -63,14 +66,20 @@ export default function ReconciliationPage() {
             <div className="flex flex-wrap items-center justify-between gap-2 sm:flex-col sm:items-end">
               <span className="font-semibold tabular-nums">{money(row.amount, row, locale)}</span>
               {row.status === "unmatched" &&
-                <Button type="button" variant="outline" size="sm" onClick={() => { setNotice(""); setEntry(row); }}>{t("select")}</Button>}
+                <Button id={"bank-action-" + row.id} type="button" variant="outline" size="sm" onClick={() => { setNotice(""); setEntry(row); }}>{t("select")}</Button>}
               {row.receiptPublicId && row.status === "matched" && <CustomerDocumentLinks publicId={row.receiptPublicId} kind="receipt" />}
+              {row.status !== "unmatched" && row.version &&
+                <Button id={"bank-action-" + row.id} type="button" variant="outline" className="min-h-11" onClick={() => { setNotice(""); setCorrection(row); }}>{correct("title")}</Button>}
             </div>
           </section>)}
         </div>}
       {result && <Pagination total={result.total} page={page} onPage={setPage} />}
     </section>
     {entry && <MatchDialog key={entry.id} entry={entry} onClose={() => setEntry(null)} onRefresh={refresh}
+      onStale={() => { setNotice(t("changed")); setEntry(null); refresh(); }}
       onMatched={existing => { setNotice(t(existing ? "linked" : "posted")); setEntry(null); if (onlyUnmatched && result?.data.length === 1 && page > 1) setPage(page - 1); refresh(); }} />}
+    {correction && <CorrectionDialog key={correction.id} entry={correction} onClose={() => setCorrection(null)}
+      onSaved={() => { setNotice(correct("saved")); refresh(); }}
+      onReload={() => { setCorrection(null); setNotice(correct("checkLedger")); refresh(); }} />}
   </div>;
 }
