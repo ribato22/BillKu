@@ -99,6 +99,27 @@ describe('Midtrans invoice checkout', () => {
     await expect(publicView()).rejects.toMatchObject({ status: 404 });
   });
 
+  it('preserves large historical minor units on shared documents and disables an unsafe legacy provider link', async () => {
+    const invoices = new InvoicesService(db, new InvoiceNumberingService(db));
+    const payments = new PaymentsService(db);
+    const price = 9007199254741001n;
+    const invoice = await db.invoice.create({ data: { invoiceNumber: 'LARGE-OLD', publicId: 'old-large-public', status: 'sent',
+      businessId: 'legacy-business', customerId: 'legacy-customer', issueDate: new Date(), dueDate: new Date(),
+      currencyCode: 'IDR', currencyMinorUnit: 0, subtotal: price * 2n, total: price * 2n,
+      items: { create: { description: 'Large line', qty: 2, unitPrice: price, total: price * 2n } } } });
+    const prepaid = await db.payment.create({ data: { invoiceId: invoice.id, currencyCode: 'IDR', date: new Date(),
+      amount: price, method: 'transfer' } });
+    const old = await db.paymentLink.create({ data: { invoiceId: invoice.id, configId: 'config', amount: price,
+      expiresAt: new Date(Date.now() + 60000), paymentUrl: 'https://example.test/old-checkout' } });
+    expect(await invoices.findByPublicId(invoice.publicId)).toMatchObject({ subtotal: (price * 2n).toString(), totalPaid: price.toString(),
+      remaining: price.toString(), paymentLinkId: null, receipts: [{ amount: price.toString() }],
+      items: [{ qty: 2, unitPrice: price.toString(), total: (price * 2n).toString() }] });
+    expect(await payments.findPublicReceipt(prepaid.receiptPublicId)).toMatchObject({ amount: price.toString(), currentRemaining: price.toString() });
+    expect(await payments.findByInvoice('legacy-business', invoice.id)).toMatchObject([{ amountExact: price.toString() }]);
+    expect(await service.getPaymentLinkById(old.id)).toMatchObject({ status: 'CANCELLED', paymentUrl: null, amount: price.toString() });
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
   it('sets the provider finish callback to the new bill link on the configured frontend origin', async () => {
     jest.replaceProperty(process, 'env', { ...process.env, FRONTEND_URL: 'https://billing.example.test' });
     jest.mocked(fetch).mockResolvedValue(Response.json({

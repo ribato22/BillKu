@@ -266,6 +266,8 @@ export class PaymentGatewayService {
         !link.config.isActive ||
         link.invoice.status === 'paid' ||
         link.invoice.currencyCode !== 'IDR' ||
+        link.invoice.currencyMinorUnit !== 0 ||
+        link.amount > BigInt(Number.MAX_SAFE_INTEGER) ||
         balance.remaining !== link.amount
       )
         status = 'CANCELLED';

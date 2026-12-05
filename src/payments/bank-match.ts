@@ -1,0 +1,76 @@
+import { BankStatementEntry, Prisma } from '@prisma/client';
+import { createHash } from 'node:crypto';
+import { getInvoiceBalance, invoiceBalanceSelect } from '../invoices/invoice-balance';
+import { documentAmount, receiptNumber } from './payment-receipt';
+
+export function digest(values: unknown) {
+  return createHash('sha256').update(JSON.stringify(values)).digest('hex');
+}
+
+export function entryVersion(row: BankStatementEntry) {
+  return row.matchVersion + '.' + digest([row.id, row.invoiceId, row.paymentId, row.createdPayment]);
+}
+
+export const withReceipt = { payment: { select: { receiptPublicId: true } } } as const;
+export type EntryWithReceipt = Prisma.BankStatementEntryGetPayload<{ include: typeof withReceipt }>;
+export const invoiceSelect = {
+  ...invoiceBalanceSelect, id: true, invoiceNumber: true, status: true, currencyMinorUnit: true,
+  customer: { select: { name: true } },
+  payments: { select: {
+    id: true, amount: true, currencyCode: true, date: true, method: true, gatewayLinkId: true, receiptPublicId: true,
+    bankEntry: { select: { id: true } },
+  } },
+} as const;
+export type Invoice = Prisma.InvoiceGetPayload<{ select: typeof invoiceSelect }>;
+type Reason = 'recorded' | 'reference' | 'amount' | 'manual';
+export interface Candidate {
+  id: string; invoiceNumber: string; customerName: string; remaining: number | string;
+  currencyCode: string; currencyMinorUnit: number; kind: 'payment' | 'invoice'; reason: Reason;
+  paymentId: string | null; receiptNumber: string | null;
+}
+export const rank: Record<Reason, number> = { recorded: 0, reference: 1, amount: 2, manual: 3 };
+
+export function rowView(row: EntryWithReceipt) {
+  return {
+    id: row.id, account: row.account, date: row.date.toISOString().slice(0, 10), reference: row.reference,
+    description: row.description, amount: Number(row.amount), currencyCode: row.currencyCode, currencyMinorUnit: row.currencyMinorUnit,
+    version: entryVersion(row), createdPayment: row.createdPayment,
+    status: row.paymentId ? 'matched' : row.invoiceId ? 'reversed' : 'unmatched',
+    invoiceId: row.invoiceId, invoiceNumber: row.invoiceNumber, receiptPublicId: row.payment?.receiptPublicId ?? null,
+  };
+}
+
+// Older invoices may use a different precision. Only an exact conversion can be posted.
+export function inInvoiceUnits(row: BankStatementEntry, invoice: Pick<Invoice, 'currencyCode' | 'currencyMinorUnit'>) {
+  const digits = invoice.currencyMinorUnit;
+  if (digits < 0 || digits > 9 || row.currencyMinorUnit < 0 || row.currencyMinorUnit > 9 ||
+      row.amount <= 0n || invoice.currencyCode !== row.currencyCode) return null;
+  const shift = digits - row.currencyMinorUnit;
+  if (shift >= 0) return row.amount * 10n ** BigInt(shift);
+  const divisor = 10n ** BigInt(-shift);
+  return row.amount % divisor === 0n ? row.amount / divisor : null;
+}
+
+function hasInvoiceNumber(row: BankStatementEntry, number: string) {
+  // Keep INV-1 from falsely suggesting INV-10.
+  const escaped = number.replace(/[.*+?^$\x7b\x7d()|[\]\\]/g, '\\$&');
+  const pattern = new RegExp('(?:^|[^\\p{L}\\p{N}])' + escaped + '(?=$|[^\\p{L}\\p{N}])', 'iu');
+  return pattern.test(row.description) || pattern.test(row.reference);
+}
+
+export function choices(row: BankStatementEntry, invoice: Invoice): Candidate[] {
+  const amount = inInvoiceUnits(row, invoice);
+  if (amount === null || invoice.status === 'draft') return [];
+  const { remaining } = getInvoiceBalance(invoice);
+  const common = { id: invoice.id, invoiceNumber: invoice.invoiceNumber, customerName: invoice.customer.name,
+    remaining: documentAmount(remaining),
+    currencyCode: invoice.currencyCode, currencyMinorUnit: invoice.currencyMinorUnit };
+  const start = row.date.getTime();
+  const existing = invoice.payments.filter(p => p.currencyCode === row.currencyCode && p.amount === amount &&
+    p.method === 'transfer' && !p.gatewayLinkId && !p.bankEntry && p.date.getTime() >= start && p.date.getTime() < start + 86400000);
+  if (existing.length) return existing.map(p => ({ ...common, kind: 'payment', reason: 'recorded',
+    paymentId: p.id, receiptNumber: receiptNumber(p.receiptPublicId) }));
+  if (invoice.status === 'paid' || amount > remaining || amount > BigInt(Number.MAX_SAFE_INTEGER)) return [];
+  const reason = hasInvoiceNumber(row, invoice.invoiceNumber) ? 'reference' : remaining === amount ? 'amount' : 'manual';
+  return [{ ...common, kind: 'invoice', reason, paymentId: null, receiptNumber: null }];
+}

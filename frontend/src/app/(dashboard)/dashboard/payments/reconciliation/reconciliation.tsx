@@ -22,6 +22,8 @@ export interface BankEntry extends Currency {
   description: string;
   amount: number;
   status: "unmatched" | "matched" | "reversed";
+  version: string;
+  createdPayment: boolean;
   invoiceId: string | null;
   invoiceNumber: string | null;
   receiptPublicId: string | null;

@@ -4,10 +4,16 @@ export function minorUnits(currencyCode: string): number {
   }).resolvedOptions().maximumFractionDigits ?? 2;
 }
 
-export function formatMoney(amount: number, currencyCode = "IDR", digits = minorUnits(currencyCode)): string {
-  return new Intl.NumberFormat("id-ID", {
+export type MinorAmount = number | string;
+
+export function formatMoney(amount: MinorAmount, currencyCode = "IDR", digits = minorUnits(currencyCode)): string {
+  const formatter = new Intl.NumberFormat("id-ID", {
     style: "currency", currency: currencyCode, minimumFractionDigits: digits, maximumFractionDigits: digits,
-  }).format(amount / 10 ** digits);
+  });
+  if (typeof amount === "string" ? /^-?\d+$/.test(amount) : Number.isSafeInteger(amount)) {
+    return formatMinor(amount, digits, formatter);
+  }
+  return formatter.format(Number(amount) / 10 ** digits);
 }
 
 export function formatMinor(amount: number | string, digits: number, formatter: Intl.NumberFormat) {

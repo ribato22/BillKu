@@ -5,6 +5,11 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.8.0] - 2026-12-05
+
+- Owners can correct a bank match, review both invoice balances and record a private reason. Moving a payment archives the original receipt under its existing link and creates or reuses the receipt on the correct invoice. Releasing an incorrect link to a manual payment preserves that payment.
+- Existing bank statement records acquire a match version during the SQLite upgrade.
+
 ## [1.7.0] - 2026-12-04
 
 - Import customers and products from a CSV on the corresponding catalog page. Preview names, contact details and selling prices, review invalid or duplicate rows, then save eligible records and select them on an invoice.

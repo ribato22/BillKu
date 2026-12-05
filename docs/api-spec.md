@@ -219,10 +219,19 @@ date,reference,description,amount,currency
 | `GET /bank-reconciliation` | List the business's imported transactions and their reconciliation status. Use `?status=unmatched` for the outstanding queue. `meta.unmatched` gives the count across all accounts and pages of this business. |
 | `GET /bank-reconciliation/:id/candidates` | Review eligible invoices and existing bank-transfer payments. The owner chooses the match. |
 | `POST /bank-reconciliation/:id/confirm` | Send `{invoiceId}` to record the incoming transfer on the selected invoice, or `{invoiceId, paymentId}` to link a transfer that was already posted. |
+| `GET /bank-reconciliation/:id/candidates?correction=move` | Find a different eligible invoice or a matching payment for a correction. Use `correction=relink` to see existing payments only. |
+| `POST /bank-reconciliation/:id/correction/preview` | Send the listed entry's `expectedVersion`, the `mode`, and target identifiers when required. Returns the before/after balances, receipt effects and a `reviewVersion`. |
+| `POST /bank-reconciliation/:id/correction` | Send the same selection with the returned `reviewVersion` and a private `reason` of up to 500 characters. Returns the updated bank entry. |
 
 For a mapped file, adapt the suggested `mapping.columns` to the exact headers and choose `signed` amounts or `split` credit/debit columns. Set the date format (`iso`, `dmy`, `mdy`), number format (`plain`, `id`, `en`) and fallback currency. An incoming row without a bank reference is skipped unless the owner supplies one. Include an optional `references` object, such as `{"2":"TRANSFER-001"}`, on both preview and import. Its keys are the record numbers returned in the preview. Use the same reference on subsequent imports. The web app retains column and format choices for the business and account in the current browser.
 
 Use a unique bank transaction reference within each account. Reusing the same transaction reference and data does not create another transaction. When a transfer has already been entered on an invoice, linking the existing payment retains its original receipt, including on a fully paid invoice. Recording a new transfer applies the full incoming amount to one invoice in the same currency and supports installments. The server rechecks the invoice and payment when confirming the selection.
+
+Only the business owner can correct a match. For a wrongly posted transfer, choose `move` and supply the destination `invoiceId`. Supply `paymentId` when choosing an existing eligible transfer on the destination. Moving cancels the old payment if still active and uses one active receipt on the destination. The previous customer can open the original receipt link to see the cancellation.
+
+Amounts in the correction preview and public invoice and receipt documents use integer minor units. Values outside the safe integer range are encoded as decimal strings so historical balances can be displayed exactly.
+
+When the original manual payment is correct and only its bank link is wrong, use `unlink` without target identifiers or `relink` with both destination identifiers. Both preserve the original payment. After unlinking, use the returned entry's `version` as `expectedVersion` when confirming its next match. A changed selection or balance can return HTTP 409 and requires a fresh preview. A retry of the same completed correction while the entry is still at the resulting version is safe.
 
 ### Invoice margin at issue
 

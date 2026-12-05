@@ -2,6 +2,42 @@ import { expect, test } from "@playwright/test";
 
 test.use({ viewport: { width: 390, height: 844 } });
 
+test("a historical USD invoice and its active or cancelled receipt keep every cent", async ({ page, context, baseURL }) => {
+  await context.addCookies([{ name: "NEXT_LOCALE", value: "id", url: baseURL! }]);
+  const shared = { currencyCode: "USD", currencyMinorUnit: 2, invoiceNumber: "INV-USD-HIST" };
+  const payment = {
+    publicId: "historical-usd-receipt", receiptNumber: "R-USD-HIST", date: "2026-12-01",
+    method: "transfer", amount: "9007199254740992",
+  };
+  const total = "18014398509481989";
+  const remaining = "9007199254740997";
+  await page.route("**/api/v1/invoices/public/historical-usd", route => route.fulfill({ json: { data: {
+    ...shared, issueDate: "2026-12-01", dueDate: "2026-12-31", status: "partial",
+    subtotal: "27021597764222982", discountAmount: "9007199254740993", taxAmount: 0, total,
+    totalPaid: payment.amount, totalCredited: 0, remaining, receipts: [payment], items: [],
+    customer: { name: "Pelanggan uji" }, business: { name: "Usaha uji" }, paymentLinkId: null,
+  } } }));
+  let cancelled = false;
+  await page.route("**/api/v1/receipts/public/historical-usd-receipt", route => route.fulfill({ json: { data: {
+    ...shared, ...payment, businessName: "Usaha uji", customerName: "Pelanggan uji", invoicePublicId: "historical-usd",
+    ...(cancelled ? { status: "cancelled", cancelledAt: "2026-12-02", currentRemaining: total } :
+      { status: "active", currentRemaining: remaining, invoiceTotal: total, remainingAfter: remaining }),
+  } } }));
+  const field = (name: string) => page.getByText(name, { exact: true }).and(page.locator("dt")).locator("../dd");
+  await page.goto("/i/historical-usd");
+  await expect(field("Sisa tagihan")).toContainText("90.071.992.547.409,97");
+  await expect(field("Diskon")).toHaveText(/-.*90\.071\.992\.547\.409,93/);
+  await page.getByRole("link", { name: /buka kuitansi/i }).click();
+  await expect(field("Jumlah diterima")).toContainText("90.071.992.547.409,92");
+  await expect(field("Total faktur")).toContainText("180.143.985.094.819,89");
+  await expect(field("Sisa setelah pembayaran ini")).toContainText("90.071.992.547.409,97");
+  await expect(field("Sisa tagihan saat ini")).toContainText("90.071.992.547.409,97");
+  cancelled = true;
+  await page.reload();
+  await expect(page.getByRole("heading", { name: /kuitansi dibatalkan/i })).toBeVisible();
+  await expect(field("Sisa tagihan saat ini")).toContainText("180.143.985.094.819,89");
+});
+
 test("a mobile customer sees the balance and payment options before a long invoice and can copy a bank account", async ({ page }) => {
   const accountNumber = "0012345600";
   const items = Array.from({ length: 24 }, (_, index) => ({

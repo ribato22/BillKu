@@ -52,13 +52,15 @@ export function InvoiceShareButton({ publicId, path, autoFocus }: { publicId: st
         });
         if (!response.ok) throw new Error();
         const { data } = await response.json();
-        if (!data.invoiceNumber || !data.dueDate || !data.currencyCode || !Number.isSafeInteger(data.remaining) ||
+        const validRemaining = (typeof data.remaining === "number" && Number.isSafeInteger(data.remaining) && data.remaining >= 0) ||
+          (typeof data.remaining === "string" && /^\d+$/.test(data.remaining));
+        if (!data.invoiceNumber || !data.dueDate || !data.currencyCode || !validRemaining ||
           !Number.isInteger(data.currencyMinorUnit) || !["sent", "partial", "paid"].includes(data.status)) {
           throw new Error("Invalid invoice summary");
         }
         const dueDate = new Intl.DateTimeFormat(locale, { dateStyle: "long", timeZone: "UTC" }).format(new Date(data.dueDate));
         const title = t("shareTitle", { number: data.invoiceNumber });
-        const balance = data.status === "paid" && data.remaining > 0
+        const balance = data.status === "paid" && BigInt(data.remaining) > BigInt(0)
           ? t("review")
           : t("shareBalance", { amount: formatMoney(data.remaining, data.currencyCode, data.currencyMinorUnit) });
         message = {

@@ -42,3 +42,44 @@ test("adding bank reconciliation preserves manual transfers, their receipts and 
     db.close();
   }
 });
+
+test("upgrading existing bank matches preserves the source, payments and customer receipt links", () => {
+  const db = new DatabaseSync(":memory:");
+  try {
+    const directory = join(__dirname, "../prisma/migrations");
+    const correction = "20261205000000_bank_match_version";
+    const run = name => db.exec(readFileSync(join(directory, name, "migration.sql"), "utf8"));
+    const older = readdirSync(directory, { withFileTypes: true })
+      .filter(entry => entry.isDirectory() && entry.name < correction)
+      .map(entry => entry.name).sort();
+    for (const migration of older) {
+      run(migration);
+      if (migration === "20261202100000_bank_reconciliation") {
+        db.exec("INSERT INTO currencies VALUES ('IDR','Rupiah','Rp',0,'before')");
+        db.exec(readFileSync(join(__dirname, "legacy-billing.sql"), "utf8"));
+      }
+    }
+    db.exec("UPDATE payments SET method='transfer' WHERE id='legacy-payment'");
+    const insert = db.prepare(`
+      INSERT INTO bank_statement_entries
+        (id,business_id,account,account_key,reference,description,date,amount,currency_code,currency_minor_unit,
+         invoice_id,invoice_number,payment_id,created_payment)
+      VALUES (?, 'legacy-business','Kas','kas',?,'Transfer','2026-02-20',75000,'IDR',0,?,?,?,?)`);
+    insert.run("match","R1","legacy-invoice","TEST-001","legacy-payment",0);
+    insert.run("reversed","R2","legacy-invoice","TEST-001",null,1);
+    insert.run("open","R3",null,null,null,0);
+    const ledger = () => db.prepare(`
+      SELECT b.id, b.reference, b.amount, b.invoice_id, b.payment_id, b.created_payment,
+             p.receipt_public_id, i.total, i.public_id
+        FROM bank_statement_entries b LEFT JOIN payments p ON p.id=b.payment_id
+        LEFT JOIN invoices i ON i.id=b.invoice_id ORDER BY b.id`).all();
+    const before = ledger();
+    assert.match(before[0].receipt_public_id, /^[a-f0-9]{32}$/);
+    run(correction);
+    assert.deepEqual(ledger(), before);
+    assert.equal(db.prepare("SELECT count(*) AS n FROM bank_statement_entries WHERE match_version=0").get().n, 3);
+    assert.deepEqual(db.prepare("PRAGMA foreign_key_check").all(), []);
+  } finally {
+    db.close();
+  }
+});

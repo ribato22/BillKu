@@ -1,78 +1,17 @@
 import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
-import { BankStatementEntry, Prisma } from '@prisma/client';
-import { getInvoiceBalance, invoiceBalanceSelect } from '../invoices/invoice-balance';
+import { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { type BankMapping, minorAmount, parseBankCsv } from './bank-csv';
-import { receiptNumber } from './payment-receipt';
+import { choices, entryVersion, invoiceSelect, inInvoiceUnits, rank, rowView, withReceipt } from './bank-match';
+import { correctBankEntry, CorrectionInput, matchAuditId } from './bank-correction';
+import type { CurrentUserData } from '../auth/decorators';
 import { PaymentsService } from './payments.service';
-
-const withReceipt = { payment: { select: { receiptPublicId: true } } } as const;
-type EntryWithReceipt = Prisma.BankStatementEntryGetPayload<{ include: typeof withReceipt }>;
-const invoiceSelect = {
-  ...invoiceBalanceSelect, id: true, invoiceNumber: true, status: true, currencyMinorUnit: true,
-  customer: { select: { name: true } },
-  payments: { select: {
-    id: true, amount: true, currencyCode: true, date: true, method: true, gatewayLinkId: true, receiptPublicId: true,
-    bankEntry: { select: { id: true } },
-  } },
-} as const;
-type Invoice = Prisma.InvoiceGetPayload<{ select: typeof invoiceSelect }>;
-type Reason = 'recorded' | 'reference' | 'amount' | 'manual';
-export interface Candidate {
-  id: string; invoiceNumber: string; customerName: string; remaining: number | string;
-  currencyCode: string; currencyMinorUnit: number; kind: 'payment' | 'invoice'; reason: Reason;
-  paymentId: string | null; receiptNumber: string | null;
-}
-const rank: Record<Reason, number> = { recorded: 0, reference: 1, amount: 2, manual: 3 };
-
-function rowView(row: EntryWithReceipt) {
-  return {
-    id: row.id, account: row.account, date: row.date.toISOString().slice(0, 10), reference: row.reference,
-    description: row.description, amount: Number(row.amount), currencyCode: row.currencyCode, currencyMinorUnit: row.currencyMinorUnit,
-    status: row.paymentId ? 'matched' : row.invoiceId ? 'reversed' : 'unmatched',
-    invoiceId: row.invoiceId, invoiceNumber: row.invoiceNumber, receiptPublicId: row.payment?.receiptPublicId ?? null,
-  };
-}
 
 function pageOptions(page: number, pageSize: number) {
   if (!Number.isSafeInteger(page) || page < 1 || page > 1000000 || !Number.isInteger(pageSize) || pageSize < 1 || pageSize > 100) {
     throw new BadRequestException('Nomor halaman atau batas baris tidak sah.');
   }
   return { skip: (page - 1) * pageSize, take: pageSize };
-}
-
-// Older invoices may use a different precision. Only an exact conversion can be posted.
-function inInvoiceUnits(row: BankStatementEntry, invoice: Invoice) {
-  const digits = invoice.currencyMinorUnit;
-  if (digits < 0 || digits > 9 || invoice.currencyCode !== row.currencyCode) return null;
-  const shift = digits - row.currencyMinorUnit;
-  if (shift >= 0) return row.amount * 10n ** BigInt(shift);
-  const divisor = 10n ** BigInt(-shift);
-  return row.amount % divisor === 0n ? row.amount / divisor : null;
-}
-
-function hasInvoiceNumber(row: BankStatementEntry, number: string) {
-  // Keep INV-1 from falsely suggesting INV-10.
-  const escaped = number.replace(/[.*+?^$\x7b\x7d()|[\]\\]/g, '\\$&');
-  const pattern = new RegExp('(?:^|[^\\p{L}\\p{N}])' + escaped + '(?=$|[^\\p{L}\\p{N}])', 'iu');
-  return pattern.test(row.description) || pattern.test(row.reference);
-}
-
-function choices(row: BankStatementEntry, invoice: Invoice): Candidate[] {
-  const amount = inInvoiceUnits(row, invoice);
-  if (amount === null || invoice.status === 'draft') return [];
-  const { remaining } = getInvoiceBalance(invoice);
-  const common = { id: invoice.id, invoiceNumber: invoice.invoiceNumber, customerName: invoice.customer.name,
-    remaining: remaining > BigInt(Number.MAX_SAFE_INTEGER) ? remaining.toString() : Number(remaining),
-    currencyCode: invoice.currencyCode, currencyMinorUnit: invoice.currencyMinorUnit };
-  const start = row.date.getTime();
-  const existing = invoice.payments.filter(p => p.currencyCode === row.currencyCode && p.amount === amount &&
-    p.method === 'transfer' && !p.gatewayLinkId && !p.bankEntry && p.date.getTime() >= start && p.date.getTime() < start + 86400000);
-  if (existing.length) return existing.map(p => ({ ...common, kind: 'payment', reason: 'recorded',
-    paymentId: p.id, receiptNumber: receiptNumber(p.receiptPublicId) }));
-  if (invoice.status === 'paid' || amount > remaining || amount > BigInt(Number.MAX_SAFE_INTEGER)) return [];
-  const reason = hasInvoiceNumber(row, invoice.invoiceNumber) ? 'reference' : remaining === amount ? 'amount' : 'manual';
-  return [{ ...common, kind: 'invoice', reason, paymentId: null, receiptNumber: null }];
 }
 
 @Injectable()
@@ -146,14 +85,17 @@ export class BankReconciliationService {
     return entry;
   }
 
-  async candidates(businessId: string, id: string, q: string, page: number, pageSize: number) {
+  async candidates(businessId: string, id: string, q: string, page: number, pageSize: number, correction?: string) {
     const { skip, take } = pageOptions(page, pageSize);
     if (typeof q !== 'string' || q.length > 128) throw new BadRequestException('Kata pencarian terlalu panjang.');
     const entry = await this.entry(this.prisma, businessId, id);
-    if (entry.invoiceId) return { data: [], meta: { total: 0, page, pageSize } };
+    if (correction !== undefined && correction !== 'move' && correction !== 'relink') throw new BadRequestException('Jenis koreksi tidak sah.');
+    if ((correction ? !entry.invoiceId : !!entry.invoiceId) || (correction === 'relink' && (entry.createdPayment || !entry.paymentId))) {
+      return { data: [], meta: { total: 0, page, pageSize } };
+    }
     const term = q.trim();
     const invoices = await this.prisma.invoice.findMany({
-      where: { businessId, customer: { businessId }, currencyCode: entry.currencyCode, AND: [
+      where: { businessId, ...(entry.invoiceId && { id: { not: entry.invoiceId } }), customer: { businessId }, currencyCode: entry.currencyCode, AND: [
         { OR: [{ status: { in: ['sent', 'partial'] } }, { status: 'paid', payments: { some: {
           method: 'transfer', gatewayLinkId: null, bankEntry: null, currencyCode: entry.currencyCode,
           date: { gte: entry.date, lt: new Date(entry.date.getTime() + 86400000) },
@@ -161,12 +103,13 @@ export class BankReconciliationService {
         ...(term ? [{ OR: [{ invoiceNumber: { contains: term } }, { customer: { name: { contains: term } } }] }] : []),
       ] }, select: invoiceSelect,
     });
-    const candidates = invoices.flatMap(invoice => choices(entry, invoice)).sort((a, b) => rank[a.reason] - rank[b.reason] ||
+    const candidates = invoices.flatMap(invoice => choices(entry, invoice)).filter(c => correction !== 'relink' || c.kind === 'payment')
+      .sort((a, b) => rank[a.reason] - rank[b.reason] ||
       a.invoiceNumber.localeCompare(b.invoiceNumber) || (a.paymentId ?? '').localeCompare(b.paymentId ?? ''));
     return { data: candidates.slice(skip, skip + take), meta: { total: candidates.length, page, pageSize } };
   }
 
-  async confirm(businessId: string, userId: string, id: string, invoiceId: string, paymentId?: string) {
+  async confirm(businessId: string, userId: string, id: string, invoiceId: string, paymentId?: string, expectedVersion?: string) {
     if (!invoiceId || typeof invoiceId !== 'string' || invoiceId.length > 128 ||
         (paymentId !== undefined && (!paymentId || typeof paymentId !== 'string' || paymentId.length > 128))) {
       throw new BadRequestException('Pilih faktur atau pembayaran yang sah.');
@@ -176,6 +119,10 @@ export class BankReconciliationService {
       if (row.invoiceId) {
         if (row.paymentId && row.invoiceId === invoiceId && (paymentId ? paymentId === row.paymentId : row.createdPayment)) return rowView(row);
         throw new ConflictException('Mutasi ini sudah diproses. Muat ulang daftar mutasi.');
+      }
+      // Old clients can confirm a fresh import. A reopened entry requires the current version to stop delayed requests.
+      if ((expectedVersion !== undefined || row.matchVersion > 0) && expectedVersion !== entryVersion(row)) {
+        throw new ConflictException('Versi mutasi berubah. Muat ulang sebelum mencocokkan.');
       }
       const invoice = await tx.invoice.findFirst({
         where: { id: invoiceId, businessId, customer: { businessId } }, select: invoiceSelect,
@@ -188,10 +135,15 @@ export class BankReconciliationService {
         date: row.date.toISOString(), amount: Number(inInvoiceUnits(row, invoice)), method: 'transfer',
       }, userId)).id;
       const updated = await tx.bankStatementEntry.update({ where: { id },
-        data: { invoiceId, invoiceNumber: invoice.invoiceNumber, paymentId: matchedId, createdPayment: !paymentId }, include: withReceipt });
-      await tx.auditLog.create({ data: { businessId, userId, action: 'match', resource: 'bank-reconciliation',
+        data: { invoiceId, invoiceNumber: invoice.invoiceNumber, paymentId: matchedId, createdPayment: !paymentId,
+          matchVersion: { increment: 1 } }, include: withReceipt });
+      await tx.auditLog.create({ data: { id: matchAuditId(id, updated.matchVersion), businessId, userId, action: 'match', resource: 'bank-reconciliation',
         resourceId: id, changes: JSON.stringify({ invoiceId, paymentId: matchedId, createdPayment: !paymentId }) } });
       return rowView(updated);
     });
+  }
+
+  async correct(user: CurrentUserData, id: string, input: CorrectionInput, commit: boolean) {
+    return this.prisma.$transaction(async tx => correctBankEntry(tx, this.payments, await this.entry(tx, user.businessId, id), user, input, commit));
   }
 }

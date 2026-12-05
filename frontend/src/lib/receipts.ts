@@ -1,8 +1,10 @@
+import type { MinorAmount } from "./money";
+
 export interface ReceiptListItem {
   publicId: string;
   receiptNumber: string;
   date: string;
-  amount: number;
+  amount: MinorAmount;
   method: "transfer" | "cash" | "ewallet" | "qris" | "other";
 }
 
@@ -14,9 +16,9 @@ export interface PublicReceipt extends ReceiptListItem {
   customerName: string;
   currencyCode: string;
   currencyMinorUnit: number;
-  invoiceTotal: number;
-  remainingAfter: number | null;
-  currentRemaining: number;
+  invoiceTotal: MinorAmount;
+  remainingAfter: MinorAmount | null;
+  currentRemaining: MinorAmount;
 }
 
 export type CancelledReceipt = Pick<PublicReceipt,

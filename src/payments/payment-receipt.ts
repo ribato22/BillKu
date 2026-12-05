@@ -1,5 +1,9 @@
 import { createHash, randomBytes } from 'node:crypto';
 
+export function documentAmount(value: bigint) {
+  return value >= BigInt(Number.MIN_SAFE_INTEGER) && value <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(value) : value.toString();
+}
+
 export const paymentViewSelect = {
   id: true, invoiceId: true, amount: true, currencyCode: true, method: true,
   date: true, note: true, gatewayLinkId: true, createdAt: true, receiptPublicId: true,
