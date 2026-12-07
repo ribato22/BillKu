@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useTranslations } from "next-intl";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -25,6 +25,7 @@ import { jakartaDay } from "@/lib/jakarta-date";
 import { formatMoney, toMinorUnits, type MinorAmount } from "@/lib/money";
 import { CurrencyPicker, type ReportCurrency } from "@/components/report-currency";
 import { useAuth } from "@/components/auth-provider";
+import { generateId } from "@/lib/id";
 
 interface Expense {
   id: string;
@@ -48,12 +49,21 @@ function newExpenseForm() {
   return { categoryType: "operational", description: "", amount: "", date: jakartaDay.format(new Date()), vendorName: "", notes: "" };
 }
 
+type ExpenseAttempt = {
+  idempotencyKey: string;
+  currencyCode: string;
+  amount: number;
+  form: ReturnType<typeof newExpenseForm>;
+};
+
 export default function ExpensesPage() {
-  const { business } = useAuth();
-  return business ? <ExpenseLedger key={business.id} /> : null;
+  const { business, user } = useAuth();
+  if (!business || !user) return null;
+  const storageKey = `billku:expense-attempt:${business.id}:${user.id}`;
+  return <ExpenseLedger key={storageKey} storageKey={storageKey} />;
 }
 
-function ExpenseLedger() {
+function ExpenseLedger({ storageKey }: { storageKey: string }) {
   const t = useTranslations("expenses");
   const tc = useTranslations("common");
   const tp = useTranslations("payments");
@@ -78,6 +88,22 @@ function ExpenseLedger() {
   const [isDialogOpen, setIsDialogOpen] = useState(false);
   const [categoryFilter, setCategoryFilter] = useState<string>("all");
   const [formData, setFormData] = useState(newExpenseForm);
+  const [pending, setPending] = useState<ExpenseAttempt | null>(null);
+  const sending = useRef(false);
+
+  useEffect(() => {
+    try {
+      const saved = sessionStorage.getItem(storageKey);
+      if (!saved) return;
+      const attempt: ExpenseAttempt = JSON.parse(saved);
+      if (!attempt.idempotencyKey || !attempt.currencyCode || !Number.isSafeInteger(attempt.amount) ||
+          typeof attempt.form?.description !== "string") return;
+      setPending(attempt);
+      setCurrency(attempt.currencyCode);
+      setFormData(attempt.form);
+      setIsDialogOpen(true);
+    } catch { /* In-memory retries remain available if session storage is disabled. */ }
+  }, [storageKey]);
 
   const filters = new URLSearchParams();
   if (currency) filters.set("currencyCode", currency);
@@ -120,36 +146,61 @@ function ExpenseLedger() {
   }, [key, query, page]);
 
   function openCreateDialog() {
-    setFormData(newExpenseForm());
+    setFormData(pending?.form ?? newExpenseForm());
     setIsDialogOpen(true);
   }
 
+  function clearAttempt() {
+    setPending(null);
+    try { sessionStorage.removeItem(storageKey); } catch { /* The in-memory attempt was cleared. */ }
+  }
+
   async function handleSubmit() {
-    if (!formData.description.trim()) {
-      toast.error(t("descriptionRequired"));
-      return;
+    if (sending.current) return;
+    let attempt = pending;
+    if (!attempt) {
+      if (!summary) return;
+      if (!formData.description.trim()) {
+        toast.error(t("descriptionRequired"));
+        return;
+      }
+      const amount = toMinorUnits(formData.amount.trim().replace(",", "."), summary.currencyMinorUnit);
+      if (!Number.isSafeInteger(amount) || amount <= 0) {
+        toast.error(t("amountRequired", { currency: summary.currencyCode, digits: summary.currencyMinorUnit }));
+        return;
+      }
+      attempt = { idempotencyKey: generateId(), form: formData, amount, currencyCode: summary.currencyCode };
+      setPending(attempt);
+      try { sessionStorage.setItem(storageKey, JSON.stringify(attempt)); } catch { /* Keep this attempt in memory. */ }
     }
-    if (!summary || saving) return;
-    const amount = toMinorUnits(formData.amount.trim().replace(",", "."), summary.currencyMinorUnit);
-    if (!Number.isSafeInteger(amount) || amount <= 0) {
-      toast.error(t("amountRequired", { currency: summary.currencyCode, digits: summary.currencyMinorUnit }));
-      return;
-    }
+    sending.current = true;
     try {
       setSaving(true);
       const res = await authService.fetchWithAuth("/expenses", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ ...formData, amount, currencyCode: summary.currencyCode }),
+        body: JSON.stringify({ ...attempt.form, amount: attempt.amount, currencyCode: attempt.currencyCode, idempotencyKey: attempt.idempotencyKey }),
       });
-      if (!res.ok) throw new Error("Failed");
+      if (res.status === 400 || res.status === 409) {
+        clearAttempt();
+        if (res.status === 409) { setIsDialogOpen(false); reload(); }
+        const detail = await res.json().catch(() => null);
+        toast.error(typeof detail?.message === "string" ? detail.message : t("createError"));
+        return;
+      }
+      if (!res.ok || !(await res.json()).data?.id) throw new Error("Expense not confirmed");
+      clearAttempt();
       toast.success(t("createSuccess"));
       setIsDialogOpen(false);
+      setCurrency(attempt.currencyCode);
       setPage(1);
       reload();
     } catch {
-      toast.error(t("createError"));
-    } finally { setSaving(false); }
+      toast.error(t("pendingSave"));
+    } finally {
+      sending.current = false;
+      setSaving(false);
+    }
   }
 
   async function handleDelete(e: Expense) {
@@ -175,10 +226,10 @@ function ExpenseLedger() {
           <h1 className="text-2xl font-bold tracking-tight">{t("title")}</h1>
           <p className="text-muted-foreground">{t("subtitle")}</p>
         </div>
-        <Dialog open={isDialogOpen} onOpenChange={setIsDialogOpen}>
+        <Dialog open={isDialogOpen} onOpenChange={open => { if (!sending.current) setIsDialogOpen(open); }}>
           <DialogTrigger asChild>
-            <Button onClick={openCreateDialog} disabled={!summary}>
-              <Plus className="mr-2 h-4 w-4" /> {t("addExpense")}
+            <Button onClick={openCreateDialog} disabled={!summary && !pending}>
+              <Plus className="mr-2 h-4 w-4" /> {t(pending ? "retryExpense" : "addExpense")}
             </Button>
           </DialogTrigger>
           <DialogContent className="sm:max-w-md">
@@ -186,7 +237,8 @@ function ExpenseLedger() {
               <DialogTitle>{t("newExpense")}</DialogTitle>
               <DialogDescription>{t("newExpenseDesc")}</DialogDescription>
             </DialogHeader>
-            <div className="grid gap-4 py-4">
+            {pending && !saving && <p role="status" className="text-sm text-muted-foreground">{t("pendingSave")}</p>}
+            <fieldset className="grid gap-4 py-4" disabled={saving || !!pending}>
               <div className="space-y-2">
                 <Label>{t("categoryLabel")}</Label>
                 <Select value={formData.categoryType} onValueChange={(v) => setFormData({ ...formData, categoryType: v })}>
@@ -205,7 +257,7 @@ function ExpenseLedger() {
               </div>
               <div className="grid grid-cols-2 gap-4">
                 <div className="space-y-2">
-                  <Label htmlFor="expense-amount">{t("amountLabel", { currency: summary?.currencyCode ?? "" })}</Label>
+                  <Label htmlFor="expense-amount">{t("amountLabel", { currency: pending?.currencyCode ?? summary?.currencyCode ?? "" })}</Label>
                   <Input id="expense-amount" inputMode="decimal" value={formData.amount}
                     onChange={(e) => setFormData({ ...formData, amount: e.target.value })} />
                 </div>
@@ -225,10 +277,10 @@ function ExpenseLedger() {
                 <Input placeholder={t("notesPlaceholder")} value={formData.notes}
                   onChange={(e) => setFormData({ ...formData, notes: e.target.value })} />
               </div>
-            </div>
+            </fieldset>
             <DialogFooter>
-              <Button variant="outline" onClick={() => setIsDialogOpen(false)}>{tc("cancel")}</Button>
-              <Button onClick={handleSubmit} disabled={!summary || saving}>{tc("save")}</Button>
+              <Button variant="outline" disabled={saving} onClick={() => setIsDialogOpen(false)}>{tc(pending ? "close" : "cancel")}</Button>
+              <Button onClick={handleSubmit} disabled={(!summary && !pending) || saving}>{pending && !saving ? t("retryExpense") : tc("save")}</Button>
             </DialogFooter>
           </DialogContent>
         </Dialog>

@@ -5,10 +5,11 @@ import {
   Delete,
   Body,
   Param,
+  Query,
   UseGuards,
 } from '@nestjs/common';
 import { DeliveryNotesService } from './delivery-notes.service';
-import { ConfirmDeliveryNoteDto, CreateDeliveryNoteDto } from './dto';
+import { ConfirmDeliveryNoteDto, CorrectDeliveryItemDto, CreateDeliveryNoteDto } from './dto';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { CurrentUser, CurrentUserData } from '../auth/decorators';
 import { AuditService } from '../audit/audit.service';
@@ -22,8 +23,8 @@ export class DeliveryNotesController {
   ) {}
 
   @Get()
-  async findAll(@CurrentUser() user: CurrentUserData) {
-    const data = await this.deliveryNotesService.findAll(user.businessId);
+  async findAll(@CurrentUser() user: CurrentUserData, @Query('invoiceId') invoiceId?: string) {
+    const data = await this.deliveryNotesService.findAll(user.businessId, invoiceId);
     return { data };
   }
 
@@ -61,6 +62,12 @@ export class DeliveryNotesController {
       changes: { recipient: dto.recipient, items: dto.items.length },
     });
     return { data };
+  }
+
+  @Post(':id/items/:itemId/corrections')
+  async correctItem(@CurrentUser() user: CurrentUserData, @Param('id') id: string, @Param('itemId') itemId: string,
+    @Body() dto: CorrectDeliveryItemDto) {
+    return { data: await this.deliveryNotesService.correctItem(user.businessId, id, itemId, user.userId, dto) };
   }
 
   @Delete(':id')

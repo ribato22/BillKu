@@ -35,6 +35,7 @@ import { paymentGatewayService } from "@/lib/services/payment-gateway";
 
 import { formatMoney, minorUnits } from "@/lib/money";
 import { InvoiceCreditNotes } from "@/components/invoice-credit-notes";
+import { InvoiceDeliveryProgress } from "../../delivery-notes/invoice-delivery-progress";
 import { InvoiceMarginCard } from "@/components/invoice-margin";
 import { InvoiceEmailActions } from "@/components/invoice-email-actions";
 import { CustomerDocumentLinks } from "@/components/customer-document-links";
@@ -680,6 +681,7 @@ function InvoiceDetail({ id, owner }: { id: string; owner: boolean }) {
       </div>
 
       {owner && ["sent", "partial", "paid"].includes(invoice.status) && <InvoiceMarginCard invoiceId={id} />}
+      {owner && ["sent", "partial", "paid"].includes(invoice.status) && <InvoiceDeliveryProgress key={id} invoiceId={id} />}
 
       <InvoiceCreditNotes readOnly={!owner} invoiceId={id} customerId={invoice.customerId} currencyCode={invoice.currencyCode}
         digits={digits} available={isOpen ? remainingBalance : 0} notes={invoice.creditNotes ?? []} refresh={loadData} />

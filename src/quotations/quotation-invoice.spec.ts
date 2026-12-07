@@ -10,6 +10,7 @@ import { MarketplaceService } from '../marketplace/marketplace.service';
 import { SalesOrdersService } from '../sales-orders/sales-orders.service';
 import { QuotationsService } from './quotations.service';
 import { QuotationsController } from './quotations.controller';
+import { readPublicQuotation, decidePublicQuotation } from './quotation-approval';
 import { readInvoiceMargin } from '../invoices/invoice-margin';
 import { PaymentsService } from '../payments/payments.service';
 import { CreditNotesService } from '../credit-notes/credit-notes.service';
@@ -50,7 +51,7 @@ describe('invoice issuance', () => {
     customerId, issueDate, dueDate: issueDate, currencyCode: 'USD', items: [item],
   });
   const quote = () => quotes.create(businessId, {
-    customerId, issueDate: '2025-12-03', validUntil: '2025-12-25', currencyCode: 'USD', items: [item],
+    customerId, issueDate: '2025-12-03', validUntil: '2099-12-25', currencyCode: 'USD', items: [item],
   });
 
   it.each(['sent', 'accepted'] as const)('preserves the amount of a legacy %s quotation in exports and conversion', async status => {
@@ -65,6 +66,7 @@ describe('invoice issuance', () => {
     expect(quotes.getQuotationHtml(exported)).toContain('IDR57');
     const converted = await quotes.convertToInvoice(businessId, offer.id);
     expect(converted).toMatchObject({ subtotal: 57, total: 57, items: [{ total: 57 }] });
+    expect((await quotes.findOne(businessId, offer.id)).convertedWithApproval).toBe(status === 'accepted');
     expect((await quotes.convertToInvoice(businessId, offer.id)).id).toBe(converted.id);
   });
 
@@ -214,7 +216,7 @@ describe('invoice issuance', () => {
       items: { create: [{ description: 'Jasa', unitPrice: 500000 }] },
     } });
     const userId = (await db.business.findUniqueOrThrow({ where: { id: businessId } })).userId;
-    const terms = { customerId, issueDate: '2026-01-01', validUntil: '2026-02-10', currencyCode: 'IDR',
+    const terms = { customerId, issueDate: '2026-01-01', validUntil: '2099-02-10', currencyCode: 'IDR',
       notes: 'Revisi', items: [{ description: 'Jasa revisi', qty: 1, unitPrice: 550000 }] };
     const revision = { sourceId: legacy.id, requestId: crypto.randomUUID(), userId };
     for (const change of [{ items: terms.items }, { status: 'draft' }, { notes: 'Changed' }, { customerId }]) {
@@ -260,6 +262,81 @@ describe('invoice issuance', () => {
     const latest = await quotes.findOneForExport(businessId, offer.id);
     if (latest.status === 'accepted') expect(latest.total).toBe(3750n);
     else expect(latest).toMatchObject({ status: 'draft', total: 6750n });
+  });
+
+  it('publishes one limited snapshot per version and preserves the old price after a draft edit', async () => {
+    const draft = await quote();
+    await expect(quotes.publish('another-business', draft.id, 0)).rejects.toMatchObject({ status: 404 });
+    const [first, repeat] = await Promise.all([quotes.publish(businessId, draft.id, 0), quotes.publish(businessId, draft.id, 0)]);
+    expect(repeat).toEqual(first);
+    expect(first.publicId).toMatch(/^[\w-]{43}$/);
+    const initial = await readPublicQuotation(db, first.publicId);
+    expect(initial).toMatchObject({ state: 'open', decision: null, total: '3750', currencyCode: 'USD', currencyMinorUnit: 2 });
+    expect(Object.keys(initial).sort()).toEqual(['businessName','currencyCode','currencyMinorUnit','customerName','decidedAt','decision',
+      'issueDate','items','notes','quotationNumber','state','total','validUntil'].sort());
+    expect(Object.keys(initial.items[0]).sort()).toEqual(['description', 'qty', 'total', 'unitPrice'].sort());
+    expect((await quotes.findOne(businessId, draft.id)).status).toBe('draft');
+    await expect(quotes.remove(businessId, draft.id)).rejects.toMatchObject({ status: 409 });
+    const edited = await quotes.update(businessId, draft.id, { items: [{ ...item, unitPrice: 3000 }] });
+    await expect(quotes.publish(businessId, draft.id, 0)).rejects.toMatchObject({ status: 409 });
+    const second = await quotes.publish(businessId, draft.id, edited.contentVersion);
+    expect(second.publicId).not.toEqual(first.publicId);
+    expect(await readPublicQuotation(db, first.publicId)).toMatchObject({ state: 'archived', total: '3750' });
+    await expect(decidePublicQuotation(db, first.publicId, 'accepted')).rejects.toMatchObject({ status: 409 });
+    const [accepted, retry] = await Promise.all([decidePublicQuotation(db, second.publicId, 'accepted'), decidePublicQuotation(db, second.publicId, 'accepted')]);
+    expect(retry).toEqual(accepted);
+    expect(accepted).toMatchObject({ total: '4500', decision: 'accepted', state: 'accepted', decidedAt: expect.any(Date) });
+    expect((await quotes.findOne(businessId, draft.id)).approvalLinks[0]).toMatchObject({ decisionSource: 'customer_link', decidedAt: accepted.decidedAt });
+    await expect(decidePublicQuotation(db, second.publicId, 'rejected')).rejects.toMatchObject({ status: 409 });
+    await quotes.create(businessId, { customerId, issueDate: '2026-12-07', validUntil: '2099-10-10', items: [item] },
+      { sourceId: draft.id, requestId: crypto.randomUUID() });
+    expect(await readPublicQuotation(db, second.publicId)).toMatchObject({ state: 'archived', decision: 'accepted', decidedAt: accepted.decidedAt });
+    const staff = await quote();
+    const staffLink = await quotes.publish(businessId, staff.id, 0);
+    await quotes.update(businessId, staff.id, { status: 'accepted', expectedVersion: 0 });
+    expect((await quotes.findOne(businessId, staff.id)).approvalLinks[0]).toMatchObject({ decisionSource: 'staff', decidedAt: expect.any(Date) });
+    expect(await readPublicQuotation(db, staffLink.publicId)).toMatchObject({ state: 'accepted' });
+    await expect(readPublicQuotation(db, 'missing')).rejects.toMatchObject({ status: 404 });
+  });
+
+  it('puts the same version-specific customer link into billing email and WhatsApp', async () => {
+    const environment = jest.replaceProperty(process, 'env', { ...process.env, FRONTEND_URL: 'https://studio.example.test' });
+    try {
+      const quoteData = await quote();
+      await db.customer.update({ where: { id: customerId }, data: { email: 'buyer@example.test', phone: '0000' } });
+      const pdf = { generatePdf: jest.fn().mockResolvedValue(Buffer.from('fixture')) };
+      const email = { billingConfig: () => ({}), send: jest.fn().mockResolvedValue({ success: true }) };
+      const whatsApp = { sendDocument: jest.fn().mockResolvedValue({ success: true }) };
+      const delivery = new QuotationsService(db, pdf as any, email as any, whatsApp as any, invoices, new AuditService(db));
+      expect(await delivery.sendViaBoth(businessId, quoteData.id, 0)).toMatchObject({ email: { success: true }, whatsapp: { success: true } });
+      const link = await db.quotationApprovalLink.findUniqueOrThrow({ where: { quotationId_contentVersion: { quotationId: quoteData.id, contentVersion: 0 } } });
+      const url = 'https://studio.example.test/q/' + link.publicId;
+      expect(email.send.mock.calls[0][0].html).toContain('href="' + url + '"');
+      expect(whatsApp.sendDocument.mock.calls[0][4]).toContain(url);
+      expect(await readPublicQuotation(db, link.publicId)).toMatchObject({ total: '3750', state: 'open' });
+      await quotes.update(businessId, quoteData.id, { notes: 'Updated terms' });
+      await expect(delivery.sendViaEmail(businessId, quoteData.id, 0)).rejects.toMatchObject({ status: 409 });
+      expect(email.send).toHaveBeenCalledTimes(1);
+      expect(await readPublicQuotation(db, link.publicId)).toMatchObject({ state: 'archived' });
+    } finally { environment.restore(); }
+  });
+
+  it('accepts an explicit decline through 23:59:59 WIB and blocks both decisions at midnight', async () => {
+    const create = async () => {
+      const quoted = await quotes.create(businessId, { customerId, issueDate: '2026-12-01', validUntil: '2026-12-10', items: [item] });
+      return (await quotes.publish(businessId, quoted.id, 0)).publicId;
+    };
+    const beforeMidnight = new Date('2026-12-10T16:59:59.999Z');
+    const midnight = new Date('2026-12-10T17:00:00.000Z');
+    const open = await create();
+    expect(await readPublicQuotation(db, open, beforeMidnight)).toMatchObject({ state: 'open' });
+    expect(await decidePublicQuotation(db, open, 'rejected', beforeMidnight)).toMatchObject({ state: 'rejected', decidedAt: beforeMidnight });
+    expect(await decidePublicQuotation(db, open, 'rejected', midnight)).toMatchObject({ state: 'rejected', decidedAt: beforeMidnight });
+    const expired = await create();
+    expect(await readPublicQuotation(db, expired, midnight)).toMatchObject({ state: 'expired', decision: null });
+    for (const action of ['accepted','rejected'] as const) {
+      await expect(decidePublicQuotation(db, expired, action, midnight)).rejects.toMatchObject({ status: 409 });
+    }
   });
 
   it('shares a sequence across order and invoice entry points and snapshots the default currency', async () => {

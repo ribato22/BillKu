@@ -50,6 +50,24 @@ export class CreateQuotationRevisionDto extends CreateQuotationDto {
   requestId!: string;
 }
 
+export class PublishQuotationDto {
+  @IsInt()
+  @Min(0)
+  expectedVersion!: number;
+}
+
+export class SendQuotationDto {
+  @IsOptional()
+  @IsInt()
+  @Min(0)
+  expectedVersion?: number;
+}
+
+export class QuotationDecisionDto {
+  @IsIn(['accepted', 'rejected'])
+  decision!: 'accepted' | 'rejected';
+}
+
 export class UpdateQuotationDto {
   @IsOptional()
   @IsInt()

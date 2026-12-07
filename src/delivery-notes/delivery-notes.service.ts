@@ -2,25 +2,30 @@ import { BadRequestException, ConflictException, Injectable, NotFoundException }
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { AuditService } from '../audit/audit.service';
-import { ConfirmDeliveryNoteDto, CreateDeliveryNoteDto } from './dto';
+import { ConfirmDeliveryNoteDto, CorrectDeliveryItemDto, CreateDeliveryNoteDto } from './dto';
 import { jakartaDateKey } from '../common/jakarta-calendar';
 
 function owned(businessId: string) {
   return { businessId, invoice: { businessId, customer: { businessId } } };
 }
-const contents = { invoice: { select: { id: true, invoiceNumber: true } }, items: { orderBy: { id: 'asc' as const } } };
+// Corrections only lower a quantity, so the smallest actualQty is always the latest.
+const itemDetails = {
+  orderBy: { id: 'asc' as const },
+  include: { corrections: { orderBy: { actualQty: 'asc' as const } } },
+};
+const contents = { invoice: { select: { id: true, invoiceNumber: true } }, items: itemDetails };
 
 @Injectable()
 export class DeliveryNotesService {
   constructor(private prisma: PrismaService, private audit: AuditService) {}
 
-  async findAll(businessId: string) {
-    return this.prisma.deliveryNote.findMany({ where: owned(businessId), include: contents, orderBy: { createdAt: 'desc' } });
+  async findAll(businessId: string, invoiceId?: string) {
+    return this.prisma.deliveryNote.findMany({ where: { ...owned(businessId), invoiceId }, include: contents, orderBy: { createdAt: 'desc' } });
   }
 
   async findOne(businessId: string, id: string) {
     const note = await this.prisma.deliveryNote.findFirst({
-      where: { id, ...owned(businessId) }, include: { invoice: { include: { customer: { select: { name: true } } } }, items: true },
+      where: { id, ...owned(businessId) }, include: { invoice: { include: { customer: { select: { name: true } } } }, items: itemDetails },
     });
     if (!note) throw new NotFoundException('Surat jalan tidak ditemukan.');
     return note;
@@ -33,15 +38,15 @@ export class DeliveryNotesService {
         orderBy: { id: 'asc' }, select: { id: true, description: true, qty: true,
           product: { select: { id: true, businessId: true, name: true, unit: true, trackStock: true, currentStock: true } },
           deliveryItems: { where: { deliveryNote: { businessId, invoiceId, confirmedAt: { not: null }, ...(excludeNote && { id: { not: excludeNote } }) } },
-            select: { qty: true } },
+            select: { qty: true, corrections: { take: 1, orderBy: { actualQty: 'asc' }, select: { actualQty: true } } } },
         },
       } },
     });
     if (!invoice) throw new NotFoundException('Faktur tidak ditemukan.');
     return { status: invoice.status, customer: invoice.customer, items: invoice.items.map(item => {
       if (item.product && item.product.businessId !== businessId) throw new ConflictException('Produk pada faktur tidak tersedia.');
-      const delivered = item.deliveryItems.reduce((sum, delivery) => sum.plus(delivery.qty), new Prisma.Decimal(0));
-      return { id: item.id, description: item.description, remaining: item.qty.minus(delivered).toString(),
+      const delivered = item.deliveryItems.reduce((sum, delivery) => sum.plus(delivery.corrections[0]?.actualQty ?? delivery.qty), new Prisma.Decimal(0));
+      return { id: item.id, description: item.description, ordered: item.qty.toString(), delivered: delivered.toString(), remaining: item.qty.minus(delivered).toString(),
         product: item.product && { id: item.product.id, name: item.product.name, unit: item.product.unit,
           trackStock: item.product.trackStock, currentStock: item.product.currentStock } };
     }) };
@@ -109,6 +114,51 @@ export class DeliveryNotesService {
       }
       await this.audit.log({ businessId, userId, action: 'confirm', resource: 'delivery-note', resourceId: id,
         changes: { invoiceId: note.invoiceId, noteNumber: note.noteNumber } }, tx);
+      return tx.deliveryNote.findUniqueOrThrow({ where: { id }, include: contents });
+    });
+  }
+
+  async correctItem(businessId: string, id: string, itemId: string, actorId: string, dto: CorrectDeliveryItemDto) {
+    const reason = dto.reason.trim();
+    if (!reason || reason.length > 500 || !Number.isFinite(dto.actualQty) || !Number.isFinite(dto.expectedQty) ||
+        dto.actualQty < 0 || dto.actualQty >= dto.expectedQty) {
+      throw new BadRequestException('Isi jumlah aktual yang lebih kecil dan alasan koreksi.');
+    }
+    return this.prisma.$transaction(async tx => {
+      const where = { id, ...owned(businessId) };
+      const item = await tx.deliveryNoteItem.findFirst({
+        where: { id: itemId, deliveryNote: where },
+        include: { deliveryNote: { select: { confirmedAt: true } }, corrections: itemDetails.include.corrections },
+      });
+      if (!item) throw new NotFoundException('Baris surat jalan tidak ditemukan.');
+      if (!item.deliveryNote.confirmedAt) throw new ConflictException('Penyerahan belum dikonfirmasi.');
+      const prior = await tx.deliveryCorrection.findUnique({ where: { id: dto.requestId } });
+      if (prior) {
+        if (prior.deliveryItemId !== itemId || prior.actorId !== actorId || prior.reason !== reason ||
+            !prior.previousQty.eq(dto.expectedQty) || !prior.actualQty.eq(dto.actualQty)) {
+          throw new ConflictException('Permintaan koreksi ini sudah digunakan.');
+        }
+        return tx.deliveryNote.findUniqueOrThrow({ where: { id }, include: contents });
+      }
+      const previousQty = item.corrections[0]?.actualQty ?? item.qty;
+      if (!previousQty.eq(dto.expectedQty)) throw new ConflictException('Jumlah sudah berubah. Muat ulang surat jalan.');
+      const actualQty = new Prisma.Decimal(dto.actualQty);
+      let stockRestored = 0;
+      if (item.stockDeducted > 0) {
+        if (!actualQty.isInteger()) throw new BadRequestException('Produk dengan stok terlacak harus dikoreksi dalam satuan bulat.');
+        stockRestored = previousQty.minus(actualQty).toNumber();
+        const updated = item.stockProductId && await tx.product.updateMany({
+          where: { id: item.stockProductId, businessId, currentStock: { lte: 2_147_483_647 - stockRestored } },
+          data: { currentStock: { increment: stockRestored } },
+        });
+        if (!updated || !updated.count) throw new ConflictException('Stok produk asal tidak dapat dikembalikan. Periksa katalog.');
+      }
+      const actor = await tx.user.findUniqueOrThrow({ where: { id: actorId }, select: { email: true } });
+      await tx.deliveryCorrection.create({ data: {
+        id: dto.requestId, deliveryItemId: itemId, previousQty, actualQty, stockRestored, reason, actorId, actorEmail: actor.email,
+      } });
+      await this.audit.log({ businessId, userId: actorId, action: 'correct', resource: 'delivery-note', resourceId: id,
+        changes: { deliveryItemId: itemId, correctionId: dto.requestId, previousQty: previousQty.toString(), actualQty: actualQty.toString(), stockRestored, reason } }, tx);
       return tx.deliveryNote.findUniqueOrThrow({ where: { id }, include: contents });
     });
   }

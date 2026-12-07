@@ -31,6 +31,8 @@ import { toast } from "sonner";
 import { authService } from "@/lib/auth";
 import { useAuth } from "@/components/auth-provider";
 import { useTranslations } from "next-intl";
+import { jakartaDay } from "@/lib/jakarta-date";
+import { ShareApproval } from "./share-approval";
 
 interface QuotationItem {
   description: string;
@@ -49,6 +51,8 @@ interface Quotation {
   convertedInvoiceId?: string;
   contentVersion: number;
   acceptedAt?: string | null;
+  approvalLinks?: { contentVersion: number; decision: string | null; decidedAt: string | null; decisionSource: string | null }[];
+  convertedWithApproval?: boolean;
   revisionOfId?: string | null;
   previousRevision?: { id: string; quotationNumber: string } | null;
   nextRevision?: { id: string; quotationNumber: string } | null;
@@ -121,8 +125,8 @@ const STATUS_CONFIG: Record<string, {
 
 function isExpired(validUntil: string, status: string): boolean {
   return (
-    !["converted", "rejected"].includes(status) &&
-    new Date(validUntil) < new Date()
+    (status === "draft" || status === "sent") &&
+    jakartaDay.format(new Date(validUntil)) < jakartaDay.format(new Date())
   );
 }
 
@@ -134,6 +138,7 @@ export default function QuotationsPage() {
   const [defaultCurrency, setDefaultCurrency] = useState("IDR");
   const { isAuthenticated, isLoading: authLoading } = useAuth();
   const t = useTranslations('quotations');
+  const approval = useTranslations('quotationApproval');
   const tc = useTranslations('common');
   const [quotations, setQuotations] = useState<Quotation[]>([]);
   const [customers, setCustomers] = useState<Customer[]>([]);
@@ -376,6 +381,7 @@ export default function QuotationsPage() {
     try {
       const res = await authService.fetchWithAuth(`/quotations/${q.id}/send-email`, {
         method: "POST",
+        body: JSON.stringify({ expectedVersion: q.contentVersion }),
       });
       if (!res.ok) {
         const err = await res.json().catch(() => ({}));
@@ -400,6 +406,7 @@ export default function QuotationsPage() {
     try {
       const res = await authService.fetchWithAuth(`/quotations/${q.id}/send-whatsapp`, {
         method: "POST",
+        body: JSON.stringify({ expectedVersion: q.contentVersion }),
       });
       if (!res.ok) {
         const err = await res.json().catch(() => ({}));
@@ -431,6 +438,7 @@ export default function QuotationsPage() {
     try {
       const res = await authService.fetchWithAuth(`/quotations/${q.id}/send-both`, {
         method: "POST",
+        body: JSON.stringify({ expectedVersion: q.contentVersion }),
       });
       if (!res.ok) {
         const err = await res.json().catch(() => ({}));
@@ -503,10 +511,10 @@ export default function QuotationsPage() {
     return [...totals].sort(([a], [b]) => a.localeCompare(b)).map(([code, total]) => money(total, code)).join(" · ");
   }
   const current = quotations.filter(q => !q.nextRevision);
-  const accepted = current.filter(q => q.status === "accepted" || q.status === "converted");
+  const accepted = current.filter(q => q.status === "accepted" || (q.status === "converted" && q.convertedWithApproval));
   const totalValue = totalsByCurrency(current);
   const acceptedValue = totalsByCurrency(accepted);
-  const conversionRate = current.length > 0
+  const approvalRate = current.length > 0
     ? Math.round(
         (accepted.length / current.length) *
           100,
@@ -699,11 +707,11 @@ export default function QuotationsPage() {
 
         <Card>
           <CardHeader className="flex flex-row items-center justify-between pb-2">
-            <CardTitle className="text-sm font-medium text-muted-foreground">{t('conversionRate')}</CardTitle>
+            <CardTitle className="text-sm font-medium text-muted-foreground">{t('approvalRate')}</CardTitle>
             <TrendingUp className="h-4 w-4 text-purple-500" />
           </CardHeader>
           <CardContent>
-            <div className="text-2xl font-bold text-purple-600">{conversionRate}%</div>
+            <div className="text-2xl font-bold text-purple-600">{approvalRate}%</div>
             <p className="text-xs text-muted-foreground mt-1">{t('acceptedSlashTotal')}</p>
           </CardContent>
         </Card>
@@ -825,12 +833,12 @@ export default function QuotationsPage() {
                               </DropdownMenuItem>
                             )}
                             {/* Status transitions based on current status */}
-                            {q.status === "draft" && (
+                            {!q.nextRevision && (q.status === "draft" || q.status === "sent") && (
                               <DropdownMenuItem onClick={() => openSendDialog(q)}>
                                 <Send className="mr-2 h-4 w-4 text-blue-600" /> {t('sendToCustomer')}
                               </DropdownMenuItem>
                             )}
-                            {(q.status === "sent" || q.status === "draft") && (
+                            {!expired && (q.status === "sent" || q.status === "draft") && (
                               <>
                                 <DropdownMenuItem onClick={() => handleStatusChange(q, "accepted")}>
                                   <CheckCircle2 className="mr-2 h-4 w-4 text-green-600" /> {t('markAccepted')}
@@ -848,7 +856,7 @@ export default function QuotationsPage() {
                                 </DropdownMenuItem>
                               </>
                             )}
-                            {!q.nextRevision && !q.revisionOfId && q.status !== 'accepted' && q.status !== 'converted' && <DropdownMenuItem
+                            {!q.approvalLinks?.length && !q.nextRevision && !q.revisionOfId && q.status !== 'accepted' && q.status !== 'converted' && <DropdownMenuItem
                               className="text-destructive focus:text-destructive"
                               onClick={() => handleDelete(q)}
                             >
@@ -874,7 +882,12 @@ export default function QuotationsPage() {
           </DialogHeader>
           <div className="space-y-2">
             {getStatusBadge(viewing.status)}
-            {viewing.acceptedAt && <p className="text-sm text-muted-foreground">{t('acceptedOn', { date: new Date(viewing.acceptedAt).toLocaleDateString("id-ID", { timeZone: "Asia/Jakarta" }) })}</p>}
+            {viewing.approvalLinks?.[0]?.contentVersion === viewing.contentVersion && viewing.approvalLinks[0].decidedAt
+              ? <p className="text-sm text-muted-foreground">{approval(
+                viewing.approvalLinks[0].decisionSource === 'customer_link' ? 'customerDecidedOn' :
+                  viewing.approvalLinks[0].decisionSource === 'staff' ? 'staffDecidedOn' : 'decidedOn',
+                { date: new Date(viewing.approvalLinks[0].decidedAt).toLocaleString('id-ID', { timeZone: 'Asia/Jakarta' }) })}</p>
+              : viewing.acceptedAt && <p className="text-sm text-muted-foreground">{t('acceptedOn', { date: new Date(viewing.acceptedAt).toLocaleDateString("id-ID", { timeZone: "Asia/Jakarta" }) })}</p>}
             <p className="text-sm">{t('validUntilLabel')} · {viewing.validUntil.slice(0, 10)}</p>
             {viewing.nextRevision && <p className="text-sm">{t('replacedBy', { number: viewing.nextRevision.quotationNumber })}</p>}
           </div>
@@ -918,6 +931,7 @@ export default function QuotationsPage() {
 
               {/* Send Methods */}
               <div className="grid gap-3">
+                <ShareApproval key={sendingQuotation.id + "-" + sendingQuotation.contentVersion} id={sendingQuotation.id} version={sendingQuotation.contentVersion} />
                 <Button
                   variant="outline"
                   className="h-auto p-4 justify-start gap-4 hover:bg-blue-50 hover:border-blue-300 hover:text-blue-900 dark:hover:bg-blue-950/30 dark:hover:text-blue-100"

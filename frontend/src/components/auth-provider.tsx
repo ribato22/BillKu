@@ -33,7 +33,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const t = useTranslations("common");
 
   const isAuthenticated = !!user;
-  const isPublicRoute = PUBLIC_ROUTES.includes(pathname) || /^\/(pay|i|r|s)\/[^/]+\/?$/.test(pathname);
+  const isPublicRoute = PUBLIC_ROUTES.includes(pathname) || /^\/(pay|i|r|s|q)\/[^/]+\/?$/.test(pathname);
 
   // Check auth on mount
   useEffect(() => {

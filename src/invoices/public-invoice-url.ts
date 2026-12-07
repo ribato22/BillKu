@@ -17,3 +17,8 @@ export function checkoutReturnUrl(linkId: string, origin = process.env.FRONTEND_
   if (!/^[\w-]+$/.test(linkId)) return undefined;
   return customerUrl('/pay/' + linkId + '?return=1', origin);
 }
+
+export function publicQuotationUrl(publicId: string, origin = process.env.FRONTEND_URL) {
+  if (!/^[\w-]+$/.test(publicId)) return undefined;
+  return customerUrl('/q/' + publicId, origin);
+}
