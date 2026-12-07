@@ -19,7 +19,7 @@ test("mobile expenses keep USD cents and rupiah separate across the entry form, 
     expect(response.ok()).toBe(true);
   }
   await page.goto("/dashboard/expenses");
-  const picker = page.getByLabel("Mata uang", { exact: true });
+  const picker = page.getByRole("combobox", { name: "Mata uang", exact: true });
   await expect(picker).toHaveValue("USD");
   await page.getByRole("button", { name: "Tambah Pengeluaran", exact: true }).first().click();
   const dialog = page.getByRole("dialog");
