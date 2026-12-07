@@ -22,6 +22,7 @@ import { toast } from "sonner";
 import { InvoiceCatalogPicker, type CatalogCustomer, type CatalogProduct } from "@/components/invoice-catalog-picker";
 import { authService } from "@/lib/auth";
 import { generateId } from "@/lib/id";
+import { jakartaDay } from "@/lib/jakarta-date";
 import { formatMoney, lineTotal } from "@/lib/money";
 import { useAuth } from "@/components/auth-provider";
 import { useInvoiceDefaults } from "@/components/use-invoice-defaults";
@@ -55,12 +56,11 @@ function NewInvoiceForm({ businessId }: { businessId: string }) {
   const [saveUnconfirmed, setSaveUnconfirmed] = useState(false);
 
   const [customer, setCustomer] = useState<CatalogCustomer | null>(null);
-  const [issueDate, setIssueDate] = useState(() =>
-    new Date().toISOString().split("T")[0]
-  );
-  const [dueDate, setDueDate] = useState(() =>
-    new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString().split("T")[0]
-  );
+  const [dates, setDates] = useState(() => {
+    const now = Date.now();
+    return { issueDate: jakartaDay.format(now), dueDate: jakartaDay.format(now + 30 * 86_400_000) };
+  });
+  const { issueDate, dueDate } = dates;
   const [notes, setNotes] = useState("");
   const [overrideRate, setOverrideRate] = useState<string | null>(null);
   const taxInput = overrideRate ?? (defaults ? percentFromBps(defaults.taxEnabled ? defaults.taxRateBps : 0) : "");
@@ -220,7 +220,7 @@ function NewInvoiceForm({ businessId }: { businessId: string }) {
                     id="issueDate"
                     type="date"
                     value={issueDate}
-                    onChange={(e) => setIssueDate(e.target.value)}
+                    onChange={(e) => setDates({ ...dates, issueDate: e.target.value })}
                   />
                 </div>
                 <div className="space-y-2">
@@ -229,7 +229,7 @@ function NewInvoiceForm({ businessId }: { businessId: string }) {
                     id="dueDate"
                     type="date"
                     value={dueDate}
-                    onChange={(e) => setDueDate(e.target.value)}
+                    onChange={(e) => setDates({ ...dates, dueDate: e.target.value })}
                   />
                 </div>
               </div>

@@ -133,19 +133,14 @@ export class RecurringController {
   async generate(
     @CurrentUser() user: CurrentUserData,
     @Param('id') id: string,
+    @Body('scheduledFor') scheduledFor?: string,
   ) {
     const invoice = await this.recurringService.generateInvoice(
       id,
       user.businessId,
+      scheduledFor,
+      user.userId,
     );
-    await this.auditService.log({
-      businessId: user.businessId,
-      userId: user.userId,
-      action: 'generate',
-      resource: 'recurring-invoice',
-      resourceId: id,
-      changes: { generatedInvoiceId: invoice.id },
-    });
     return { data: invoice };
   }
 }

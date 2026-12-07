@@ -7,6 +7,7 @@ import {
 } from '@nestjs/common';
 import { Response } from 'express';
 import { ReportsService } from './reports.service';
+import { jakartaDateKey } from '../common/jakarta-calendar';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { CurrentUser, CurrentUserData } from '../auth/decorators';
 
@@ -74,7 +75,7 @@ export class ReportsController {
       res.setHeader('Content-Type', 'text/csv');
       res.setHeader(
         'Content-Disposition',
-        `attachment; filename="invoices-${new Date().toISOString().split('T')[0]}.csv"`,
+        `attachment; filename="invoices-${jakartaDateKey(new Date())}.csv"`,
       );
       return res.send(csv);
     }

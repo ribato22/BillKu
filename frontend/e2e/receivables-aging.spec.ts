@@ -40,6 +40,43 @@ async function createLedger(page: Page) {
   return { invoice, headers, today: daysAgo(0) };
 }
 
+test("dashboard and receivables actions keep rupiah and dollar invoices separate", async ({ page, context, baseURL }) => {
+  test.setTimeout(120_000);
+  await context.addCookies([{ name: "NEXT_LOCALE", value: "id", url: baseURL! }]);
+  await page.setViewportSize({ width: 390, height: 844 });
+  const ledger = await createLedger(page);
+  const rupiah = await ledger.invoice(55000, 7);
+  const dollar = await ledger.invoice(12500, 7, "USD");
+  const picker = page.getByLabel(/mata uang/i);
+  const invoiceLink = (invoice: Invoice) => page.getByRole("link", { name: new RegExp(invoice.invoiceNumber) });
+
+  await page.goto("/dashboard");
+  await expect(picker).toHaveValue("IDR");
+  await expect(invoiceLink(rupiah)).toContainText(/Rp\s*55\.000/);
+  await expect(invoiceLink(dollar)).toHaveCount(0);
+  await picker.selectOption("USD");
+  await expect(invoiceLink(dollar)).toContainText(/US\$\s*125,00/);
+  await expect(invoiceLink(rupiah)).toHaveCount(0);
+
+  await page.goto("/dashboard/receivables?currencyCode=USD");
+  await page.getByRole("link", { name: "Invoice Belum Lunas" }).click();
+  await expect(picker).toHaveValue("USD");
+  await expect(invoiceLink(dollar)).toBeVisible();
+  await expect(invoiceLink(rupiah)).toHaveCount(0);
+  await page.goBack();
+  await page.getByRole("link", { name: /catat pembayaran/i }).click();
+  await page.locator("#invoice").click();
+  await expect(page.getByRole("option", { name: new RegExp(dollar.invoiceNumber) })).toBeVisible();
+  await expect(page.getByRole("option", { name: new RegExp(rupiah.invoiceNumber) })).toHaveCount(0);
+
+  const updated = await page.request.patch("/api/v1/business", { headers: ledger.headers, data: { defaultCurrencyCode: "USD" } });
+  expect(updated.ok()).toBe(true);
+  await page.goto("/dashboard");
+  await expect(picker).toHaveValue("USD");
+  await expect(invoiceLink(dollar)).toContainText(/US\$\s*125,00/);
+  await expect(invoiceLink(rupiah)).toHaveCount(0);
+});
+
 test("on mobile an owner previews an overdue reminder, retries one installment and returns to the correct aging group", async ({ page, context, browser, baseURL }) => {
   test.setTimeout(120_000);
   await context.addCookies([{ name: "NEXT_LOCALE", value: "id", url: baseURL! }]);

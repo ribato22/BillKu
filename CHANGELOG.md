@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.10.1] - 2026-12-07
+
+- The dashboard's recent invoices follow the selected business currency. Receivables keeps that currency when opening unpaid invoices or recording a payment.
+- Scheduled and manual generation share one draft per recurring template and billing date. Monthly schedules retain their original day after shorter months. The API checks for missed periods at startup and at 06:00 Jakarta time.
+- Dashboard and financial reports group transactions by Jakarta time. Invoice, payment and expense forms use the same business date. A payment received at 00:00 WIB on the first day of the month is included in the new month.
+
 ## [1.10.0] - 2026-12-07
 
 - Owners can open the matching history on a bank statement entry, including after unlinking it, to see the recorded actor, invoices, receipt changes and reason for a correction.

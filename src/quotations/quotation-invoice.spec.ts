@@ -5,6 +5,7 @@ import { PrismaService } from '../prisma/prisma.service';
 import { InvoiceNumberingService } from '../invoice-numbering/invoice-numbering.service';
 import { InvoicesService } from '../invoices/invoices.service';
 import { RecurringService } from '../recurring/recurring.service';
+import { AuditService } from '../audit/audit.service';
 import { MarketplaceService } from '../marketplace/marketplace.service';
 import { SalesOrdersService } from '../sales-orders/sales-orders.service';
 import { QuotationsService } from './quotations.service';
@@ -105,7 +106,7 @@ describe('invoice issuance', () => {
   });
 
   it('bills fractional recurring items in cents and carries the rounded balance into a customer receipt', async () => {
-    const recurring = new RecurringService(db, invoices);
+    const recurring = new RecurringService(db, invoices, new AuditService(db));
     const template = await recurring.create(businessId, {
       customerId, frequency: 'monthly', currencyCode: 'USD', nextDueDate: '2026-12-07',
       items: [{ description: 'Fabric', qty: 1.15, unitPrice: 50 }, { description: 'Thread', qty: 1.15, unitPrice: 50 }],
@@ -217,7 +218,7 @@ describe('invoice issuance', () => {
     const html = quotes.getQuotationHtml(await quotes.findOneForExport(businessId, q.id));
     expect(html).toContain('USD37,50');
     expect(html).not.toContain('Rp');
-    const recurringService = new RecurringService(db, invoices);
+    const recurringService = new RecurringService(db, invoices, new AuditService(db));
     const recurring = await recurringService.create(businessId, {
       customerId, frequency: 'monthly', nextDueDate: now, items: [catalogLine],
     });

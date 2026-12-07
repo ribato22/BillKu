@@ -1,15 +1,8 @@
 import { invoiceMoney } from '../invoices/invoice-money';
 import { publicInvoiceUrl } from '../invoices/public-invoice-url';
+import { jakartaDay as reminderDay } from '../common/jakarta-calendar';
 
-const dayMs = 86400000;
-const jakartaOffset = 7 * 3600000; // Asia/Jakarta observes UTC+7 year-round.
-export function reminderDay(date: Date) {
-  return Math.floor((date.getTime() + jakartaOffset) / dayMs);
-}
-
-export function reminderDateRange(day: number) {
-  return { gte: new Date(day * dayMs - jakartaOffset), lt: new Date((day + 1) * dayMs - jakartaOffset) };
-}
+export { jakartaDay as reminderDay, jakartaDateRange as reminderDateRange } from '../common/jakarta-calendar';
 
 export function renderInvoiceReminder(
   template: string,

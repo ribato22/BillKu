@@ -1,6 +1,8 @@
 import { authService } from "./auth";
 import { getBusinessDb, type Payment } from "./db";
 import { formatMinor, minorUnits } from "./money";
+import { jakartaDay } from "./jakarta-date";
+export { jakartaDay } from "./jakarta-date";
 
 export type HistoryPayment = {
   id: string;
@@ -24,10 +26,6 @@ export type HistoryPayment = {
 type ServerPayment = Omit<HistoryPayment, "invoiceNumber" | "customerName"> & {
   invoice: { invoiceNumber: string; currencyMinorUnit: number; customer?: { name: string } };
 };
-
-export const jakartaDay = new Intl.DateTimeFormat("sv-SE", {
-  timeZone: "Asia/Jakarta", year: "numeric", month: "2-digit", day: "2-digit",
-});
 
 export function filteredPaymentTotal(rows: HistoryPayment[], currency: string) {
   const defaultDigits = minorUnits(currency);

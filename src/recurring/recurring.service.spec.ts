@@ -3,6 +3,7 @@ import { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { InvoicesService } from '../invoices/invoices.service';
 import { RecurringService } from './recurring.service';
+import { AuditService } from '../audit/audit.service';
 
 describe('recurring invoice ownership', () => {
   const businessId = 'example-business';
@@ -22,7 +23,8 @@ describe('recurring invoice ownership', () => {
       business: { findUniqueOrThrow: async () => ({ defaultCurrencyCode: "USD" }) },
       currency: { findUnique: async ({ where }: { where: { code: string } }) => where.code === "USD" ? { code: "USD" } : null },
     } as unknown as PrismaService,
-    { create: invoiceCreate } as unknown as InvoicesService,
+    { createWithinTransaction: invoiceCreate } as unknown as InvoicesService,
+    {} as AuditService,
   );
   const missing = new Prisma.PrismaClientKnownRequestError('Missing record', { code: 'P2025', clientVersion: 'test' });
 

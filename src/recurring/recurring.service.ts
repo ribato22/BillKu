@@ -1,7 +1,32 @@
-import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { Prisma, RecurringFrequency } from '@prisma/client';
 import { InvoicesService } from '../invoices/invoices.service';
+import { AuditService } from '../audit/audit.service';
+import { jakartaDateKey, jakartaDateRange, jakartaDay } from '../common/jakarta-calendar';
+import { setImmediate as yieldToRequests } from 'node:timers/promises';
+
+// The current Jakarta billing day becomes eligible once its 06:00 run is due.
+export function lastRecurringDay(now: Date) {
+  return jakartaDay(new Date(now.getTime() - 6 * 3600000));
+}
+
+function scheduleDate(value: string | Date): Date {
+  const date = new Date(value);
+  if (!(typeof value === 'string' || value instanceof Date) || !Number.isFinite(date.getTime())) {
+    throw new BadRequestException('Tanggal jadwal tidak valid.');
+  }
+  return date;
+}
+
+function advanceSchedule(current: Date, frequency: RecurringFrequency, anchorDay: number): Date {
+  if (frequency === 'weekly') return new Date(current.getTime() + 7 * 86400000);
+  const months = { monthly: 1, quarterly: 3, yearly: 12 }[frequency];
+  const day = new Date(jakartaDateKey(current) + 'T00:00:00Z');
+  const last = new Date(Date.UTC(day.getUTCFullYear(), day.getUTCMonth() + months + 1, 0));
+  last.setUTCDate(Math.min(anchorDay, last.getUTCDate()));
+  return new Date(current.getTime() + last.getTime() - day.getTime());
+}
 
 function ownedTemplate(businessId: string) {
   return {
@@ -20,6 +45,7 @@ export class RecurringService {
   constructor(
     private prisma: PrismaService,
     private invoicesService: InvoicesService,
+    private auditService: AuditService,
   ) {}
 
   /**
@@ -81,12 +107,14 @@ export class RecurringService {
       where: { id: businessId }, select: { defaultCurrencyCode: true },
     })).defaultCurrencyCode;
     if (!await this.prisma.currency.findUnique({ where: { code: currencyCode } })) throw new BadRequestException('Unknown template currency');
+    const nextDueDate = scheduleDate(data.nextDueDate);
     const result = await this.prisma.recurringInvoice.create({
       data: {
         business: { connect: { id: businessId } },
         customer: { connect: { id: data.customerId, businessId, deletedAt: null } },
         frequency: data.frequency,
-        nextDueDate: new Date(data.nextDueDate),
+        nextDueDate,
+        anchorDay: Number(jakartaDateKey(nextDueDate).slice(-2)),
         dueDayOffset: data.dueDayOffset ?? 30,
         currencyCode,
         taxEnabled: data.taxEnabled ?? false,
@@ -127,14 +155,25 @@ export class RecurringService {
     },
   ) {
     const updateData: any = {};
+    let scheduleVersion: Date | undefined;
     if (data.frequency !== undefined) updateData.frequency = data.frequency;
-    if (data.nextDueDate !== undefined) updateData.nextDueDate = new Date(data.nextDueDate);
+    if (data.nextDueDate !== undefined) {
+      const current = await this.prisma.recurringInvoice.findFirst({
+        where: { id, ...ownedTemplate(businessId) }, select: { nextDueDate: true, updatedAt: true },
+      });
+      if (!current) throw new NotFoundException('Recurring invoice tidak ditemukan');
+      const nextDueDate = scheduleDate(data.nextDueDate);
+      const nextDay = jakartaDateKey(nextDueDate);
+      if (nextDay !== jakartaDateKey(current.nextDueDate)) updateData.anchorDay = Number(nextDay.slice(-2));
+      updateData.nextDueDate = nextDueDate;
+      scheduleVersion = current.updatedAt;
+    }
     if (data.dueDayOffset !== undefined) updateData.dueDayOffset = data.dueDayOffset;
     if (data.isActive !== undefined) updateData.isActive = data.isActive;
     if (data.taxEnabled !== undefined) updateData.taxEnabled = data.taxEnabled;
     if (data.taxRateBps !== undefined) updateData.taxRateBps = data.taxRateBps;
 
-    const result = await this.updateOwned(id, businessId, updateData);
+    const result = await this.updateOwned(id, businessId, updateData, scheduleVersion);
     return this.serializeRecurring(result);
   }
 
@@ -148,114 +187,120 @@ export class RecurringService {
   /**
    * Generate a real invoice from a recurring template
    */
-  async generateInvoice(id: string, businessId: string) {
-    const recurring = await this.findOne(id, businessId);
-
-    // Build invoice data from template
-    const issueDate = new Date();
-    const dueDate = new Date();
-    dueDate.setDate(dueDate.getDate() + recurring.dueDayOffset);
-
-    const items = recurring.items.map((item: { productId: string | null; description: string; qty: any; unitPrice: bigint }) => ({
-      productId: item.productId ?? undefined,
-      description: item.description,
-      qty: Number(item.qty),
-      unitPrice: Number(item.unitPrice),
-    }));
-
-    // Use existing invoice creation service
-    const invoice = await this.invoicesService.create(businessId, {
-      customerId: recurring.customerId,
-      issueDate: issueDate.toISOString(),
-      dueDate: dueDate.toISOString(),
-      currencyCode: recurring.currencyCode,
-      taxEnabled: recurring.taxEnabled,
-      taxRateBps: recurring.taxRateBps,
-      items,
+  async generateInvoice(id: string, businessId: string, scheduledFor?: string | Date, userId?: string, now = new Date()) {
+    const recurring = await this.prisma.recurringInvoice.findFirst({
+      where: { id, ...ownedTemplate(businessId) }, include: { items: true },
     });
+    if (!recurring) throw new NotFoundException('Recurring invoice tidak ditemukan');
+    const nextDay = jakartaDateKey(recurring.nextDueDate);
+    let scheduledDay = scheduledFor === undefined ? nextDay : jakartaDateKey(scheduleDate(scheduledFor));
 
-    // Update lastGenerated and advance nextDueDate
-    const nextDue = this.advanceDueDate(
-      recurring.nextDueDate,
-      recurring.frequency,
-    );
+    // Older clients send an empty POST. A retry should not consume another future period.
+    if (scheduledFor === undefined && recurring.lastGenerated &&
+      (jakartaDay(recurring.lastGenerated) === jakartaDay(now) || jakartaDay(recurring.nextDueDate) > jakartaDay(now))) {
+      const latest = await this.prisma.recurringInvoiceOccurrence.findFirst({
+        where: { recurringInvoiceId: id }, orderBy: [{ createdAt: 'desc' }, { scheduledDay: 'desc' }], select: { scheduledDay: true },
+      });
+      if (latest) {
+        scheduledDay = latest.scheduledDay;
+      } else if (jakartaDay(recurring.lastGenerated) === jakartaDay(now)) {
+        // A pre-upgrade generation has no trustworthy link to its draft.
+        throw new ConflictException('Jadwal ini sudah dijalankan hari ini. Muat ulang lalu pilih periode yang dimaksud.');
+      }
+    }
 
-    await this.updateOwned(id, businessId, { lastGenerated: new Date(), nextDueDate: nextDue });
+    const period = { recurringInvoiceId: id, scheduledDay };
+    const anchorDay = recurring.anchorDay ?? Number(nextDay.slice(-2));
+    const invoiceId = await this.prisma.$transaction(async tx => {
+      // Claim the exact version before creating a draft. A racing retry reads the winner below.
+      const claimed = scheduledDay === nextDay && (await tx.recurringInvoice.updateMany({
+        where: { id, ...ownedTemplate(businessId), isActive: true, nextDueDate: recurring.nextDueDate, updatedAt: recurring.updatedAt },
+        data: { nextDueDate: advanceSchedule(recurring.nextDueDate, recurring.frequency, anchorDay), anchorDay, lastGenerated: now },
+      })).count === 1;
+      const previous = await tx.recurringInvoiceOccurrence.findUnique({
+        where: { recurringInvoiceId_scheduledDay: period }, select: { invoiceId: true },
+      });
+      if (previous) return previous.invoiceId;
+      if (!claimed) throw new ConflictException('Jadwal sudah berubah atau dinonaktifkan. Muat ulang jadwal.');
 
-    return invoice;
+      // Backlogged drafts keep their original period. Generating ahead uses today's business date.
+      const today = jakartaDateKey(now);
+      const issueDate = new Date((scheduledDay < today ? scheduledDay : today) + 'T00:00:00Z');
+      const invoice = await this.invoicesService.createWithinTransaction(tx, businessId, {
+        customerId: recurring.customerId,
+        issueDate: issueDate.toISOString(),
+        dueDate: new Date(issueDate.getTime() + recurring.dueDayOffset * 86400000).toISOString(),
+        currencyCode: recurring.currencyCode,
+        taxEnabled: recurring.taxEnabled,
+        taxRateBps: recurring.taxRateBps,
+        items: recurring.items.map(item => ({
+          productId: item.productId ?? undefined, description: item.description,
+          qty: Number(item.qty), unitPrice: Number(item.unitPrice),
+        })),
+      });
+      await tx.recurringInvoiceOccurrence.create({ data: { ...period, invoiceId: invoice.id, createdAt: now } });
+      if (userId) {
+        await this.auditService.log({
+          businessId, userId, action: 'generate', resource: 'recurring-invoice', resourceId: id,
+          changes: { generatedInvoiceId: invoice.id, scheduledDay },
+        }, tx);
+      }
+      return invoice.id;
+    });
+    if (!invoiceId) throw new ConflictException('Draf untuk periode ini sudah dihapus.');
+    return this.invoicesService.findOne(businessId, invoiceId);
   }
 
-  private async updateOwned(id: string, businessId: string, data: Prisma.RecurringInvoiceUpdateInput) {
+  private async updateOwned(id: string, businessId: string, data: Prisma.RecurringInvoiceUpdateInput, scheduleVersion?: Date) {
     try {
       return await this.prisma.recurringInvoice.update({
-        where: { id, ...ownedTemplate(businessId) }, data,
+        where: { id, ...ownedTemplate(businessId), ...(scheduleVersion && { updatedAt: scheduleVersion }) }, data,
         include: { customer: { select: { id: true, name: true } }, items: true },
       });
     } catch (error) {
+      if (scheduleVersion && missingRecord(error)) throw new ConflictException('Jadwal sudah berubah. Muat ulang jadwal.');
       if (missingRecord(error)) throw new NotFoundException('Recurring invoice tidak ditemukan');
       throw error;
     }
   }
 
   /**
-   * Process all due recurring invoices (called by cron)
+   * Recover at most six overdue periods per template per wake or daily run.
    */
-  async processAllDue() {
-    const today = new Date();
-    today.setHours(23, 59, 59, 999);
-
+  async processAllDue(now = new Date()) {
+    const tomorrow = jakartaDateRange(lastRecurringDay(now)).lt;
     const dueRecurring = await this.prisma.recurringInvoice.findMany({
       where: {
         isActive: true,
-        nextDueDate: { lte: today },
+        nextDueDate: { lt: tomorrow },
       },
-      select: { id: true, businessId: true },
+      select: { id: true, businessId: true, nextDueDate: true },
+      orderBy: { nextDueDate: 'asc' },
     });
 
     const results = [];
-    for (const recurring of dueRecurring) {
-      try {
-        const invoice = await this.generateInvoice(
-          recurring.id,
-          recurring.businessId,
-        );
-        results.push({
-          recurringId: recurring.id,
-          invoiceId: invoice.id,
-          status: 'success',
-        });
-      } catch (error: any) {
-        results.push({
-          recurringId: recurring.id,
-          status: 'error',
-          error: error.message,
-        });
+    for (const template of dueRecurring) {
+      let period = template.nextDueDate;
+      for (let attempt = 0; attempt < 6; attempt++) {
+        if (results.length && results.length % 24 === 0) await yieldToRequests();
+        try {
+          const invoice = await this.generateInvoice(template.id, template.businessId, period, undefined, now);
+          results.push({ recurringId: template.id, invoiceId: invoice.id, status: 'success' });
+          if (attempt === 5) break;
+          const next = await this.prisma.recurringInvoice.findFirst({
+            where: { id: template.id, businessId: template.businessId, isActive: true, nextDueDate: { gt: period, lt: tomorrow } },
+            select: { nextDueDate: true },
+          });
+          if (!next) break;
+          period = next.nextDueDate;
+        } catch (error) {
+          results.push({ recurringId: template.id, status: 'error', error: error instanceof Error ? error.message : String(error) });
+          break;
+        }
       }
     }
 
     return results;
-  }
-
-  /**
-   * Calculate the next due date based on frequency
-   */
-  private advanceDueDate(current: Date, frequency: RecurringFrequency): Date {
-    const next = new Date(current);
-    switch (frequency) {
-      case 'weekly':
-        next.setDate(next.getDate() + 7);
-        break;
-      case 'monthly':
-        next.setMonth(next.getMonth() + 1);
-        break;
-      case 'quarterly':
-        next.setMonth(next.getMonth() + 3);
-        break;
-      case 'yearly':
-        next.setFullYear(next.getFullYear() + 1);
-        break;
-    }
-    return next;
   }
 
   /**

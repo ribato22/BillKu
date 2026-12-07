@@ -20,6 +20,7 @@ import { ArrowLeft, Save, Loader2, Receipt } from "lucide-react";
 import { toast } from "sonner";
 import { authService } from "@/lib/auth";
 import { generateId } from "@/lib/id";
+import { jakartaDay } from "@/lib/jakarta-date";
 import { formatMoney, minorUnits, toMinorUnits } from "@/lib/money";
 import { getInvoiceList, invoiceListHref, payableStatuses, type InvoiceListItem } from "@/lib/invoice-list";
 import { agingReportHref, isAgingKey } from "@/lib/receivables-aging";
@@ -63,12 +64,13 @@ function NewPaymentPageContent() {
     }
     router.replace("/dashboard/payments/new?" + query.toString());
   }
-  return <PaymentForm key={`${scope}:${preselectedInvoiceId}`} preselectedInvoiceId={preselectedInvoiceId}
+  const currencyFilter = !preselectedInvoiceId && /^[A-Z]{3}$/.test(currency) ? currency : undefined;
+  return <PaymentForm key={`${scope}:${preselectedInvoiceId}:${currencyFilter ?? ""}`} preselectedInvoiceId={preselectedInvoiceId} currencyFilter={currencyFilter}
     returnHref={returnHref} onRecorded={openConfirmation} />;
 }
 
-function PaymentForm({ preselectedInvoiceId, returnHref, onRecorded }: {
-  preselectedInvoiceId: string; returnHref: string; onRecorded: (payment: RecordedPayment) => void;
+function PaymentForm({ preselectedInvoiceId, currencyFilter, returnHref, onRecorded }: {
+  preselectedInvoiceId: string; currencyFilter?: string; returnHref: string; onRecorded: (payment: RecordedPayment) => void;
 }) {
   const t = useTranslations("paymentNew");
   const tc = useTranslations("common");
@@ -84,10 +86,7 @@ function PaymentForm({ preselectedInvoiceId, returnHref, onRecorded }: {
   const [unconfirmedInvoiceId, setUnconfirmedInvoiceId] = useState("");
   const mounted = useRef(false);
   const pendingAttempts = useRef(new Map<string, string>());
-  const [paymentDate, setPaymentDate] = useState(() => {
-    const today = new Date();
-    return `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, "0")}-${String(today.getDate()).padStart(2, "0")}`;
-  });
+  const [paymentDate, setPaymentDate] = useState(() => jakartaDay.format(new Date()));
   const [paymentMethod, setPaymentMethod] = useState("transfer");
   const [notes, setNotes] = useState("");
 
@@ -101,7 +100,7 @@ function PaymentForm({ preselectedInvoiceId, returnHref, onRecorded }: {
     getInvoiceList(payableStatuses, controller.signal)
       .then((data) => {
         if (controller.signal.aborted) return;
-        setInvoices(data.filter((invoice) => Number(invoice.remaining) > 0));
+        setInvoices(data.filter((invoice) => Number(invoice.remaining) > 0 && (!currencyFilter || invoice.currencyCode === currencyFilter)));
         if (preselectedInvoiceId) {
           try {
             if (sessionStorage.getItem(`billku:payment-attempt:${authService.getCacheScope()}:${preselectedInvoiceId}`)) {
@@ -114,10 +113,10 @@ function PaymentForm({ preselectedInvoiceId, returnHref, onRecorded }: {
         if (!controller.signal.aborted) setListError(true);
       });
     return () => controller.abort();
-  }, [reloadList, preselectedInvoiceId]);
+  }, [reloadList, preselectedInvoiceId, currencyFilter]);
 
   const selectedInvoice = invoices?.find((invoice) => invoice.id === invoiceId);
-  const currency = selectedInvoice?.currencyCode ?? "IDR";
+  const currency = selectedInvoice?.currencyCode ?? currencyFilter ?? "IDR";
   const digits = selectedInvoice?.currencyMinorUnit ?? minorUnits(currency);
   const money = (value: number) => formatMoney(value, currency, digits);
   const selectedId = selectedInvoice?.id;
