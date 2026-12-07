@@ -3,7 +3,7 @@ import { Prisma } from '@prisma/client';
 import { createHash } from 'node:crypto';
 import { CurrentUserData } from '../auth/decorators';
 import { PrismaService } from '../prisma/prisma.service';
-import { Catalog, CatalogCurrency, CatalogRow, parseCatalogRow, readCatalogCsv, setRowStatus } from './catalog-csv';
+import { Catalog, CatalogCurrency, CatalogRow, parseCatalogRow, readCatalogCsv, recoveryCell, setRowStatus } from './catalog-csv';
 
 export type ImportInput = { csv: string; currencyCode?: string; currencyMinorUnit?: number };
 type Identity = { primary: string; record: string[]; match: string[] };
@@ -57,7 +57,7 @@ export class CatalogImportService {
   constructor(private readonly db: PrismaService) {}
 
   async run(kind: Catalog, user: CurrentUserData, input: ImportInput, confirm: boolean, legacy = false) {
-    const records = readCatalogCsv(input?.csv, kind, user.role === 'owner', legacy);
+    const { header, entries } = readCatalogCsv(input?.csv, kind, user.role === 'owner', legacy);
     const { businessId } = user;
     return this.db.$transaction(async tx => {
       let currency: CatalogCurrency | undefined;
@@ -72,7 +72,13 @@ export class CatalogImportService {
           throw new ConflictException('Mata uang usaha berubah. Buka kembali pratinjau sebelum menyimpan.');
         }
       }
-      const rows = records.map(record => parseCatalogRow(record, currency));
+      const rows = entries.map(record => {
+        const row = parseCatalogRow(record, currency);
+        if (!legacy && row.status === 'invalid') {
+          row.correction = { sourceRow: record.sourceRow, cells: record.cells.map(recoveryCell) };
+        }
+        return row;
+      });
       const candidates = rows.filter(row => row.details).map(row => {
         const keys = identity(kind, { name: row.name, ...row.details });
         return { row, keys, id: importId(kind, businessId, keys.primary) };
@@ -118,7 +124,8 @@ export class CatalogImportService {
       }
       const summary = { ready: 0, duplicate: 0, invalid: 0, imported: 0 };
       for (const row of rows) summary[row.status]++;
-      return { rows, summary, ...(currency && { currencyCode: currency.code, currencyMinorUnit: currency.minorUnit }) };
+      return { rows, summary, ...(summary.invalid && !legacy ? { correctionColumns: header } : {}),
+        ...(currency && { currencyCode: currency.code, currencyMinorUnit: currency.minorUnit }) };
     }, { maxWait: 15000, timeout: 20000 });
   }
 }

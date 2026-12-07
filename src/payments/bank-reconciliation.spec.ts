@@ -274,6 +274,46 @@ describe('bank reconciliation over HTTP', () => {
     return (await response.json()).data;
   }
 
+  it('shows only the authenticated owner the matching history of one entry, including after unlink', async () => {
+    const first = await invoice('HISTORY-FROM', 400n, 'paid');
+    const second = await invoice('HISTORY-TO', 400n, 'paid');
+    const transfer = (invoiceId: string) => db.payment.create({ data: { invoiceId, date, method: 'transfer', amount: 400n, currencyCode: 'IDR' } });
+    const a = await transfer(first.id);
+    const b = await transfer(second.id);
+    await importRows(['2026-12-02,HISTORY-ROW,Transfer,400,IDR']);
+    const row = await getRow('HISTORY-ROW');
+    const path = '/' + row.id;
+    const history = path + '/history';
+    expect((await call(history)).body).toEqual({ data: [], meta: { page: 1, pageSize: 10, total: 0 } });
+    const matched = (await call(path + '/confirm', 'POST', { invoiceId: first.id, paymentId: a.id })).body.data;
+    const relink = await review(path, { expectedVersion: matched.version, mode: 'relink', invoiceId: second.id, paymentId: b.id });
+    const linked = (await call(path + '/correction', 'POST', relink.request)).body.data;
+    const unlink = await review(path, { expectedVersion: linked.version, mode: 'unlink' });
+    const request = { ...unlink.request, reason: 'Reason for releasing this match' };
+    for (let i = 0; i < 2; i++) expect((await call(path + '/correction', 'POST', request)).body.data.status).toBe('unmatched');
+    const entryBefore = await db.bankStatementEntry.findUniqueOrThrow({ where: { id: row.id } });
+    await db.invoice.update({ where: { id: first.id }, data: { invoiceNumber: 'HISTORY-RENAMED' } });
+    await db.auditLog.updateMany({ where: { resourceId: row.id }, data: { createdAt: date } });
+    expect((await call(history, 'GET', undefined, '')).status).toBe(401);
+    for (const token of [staff, admin]) expect((await call(history, 'GET', undefined, token)).status).toBe(403);
+    expect((await call(history, 'GET', undefined, otherOwner)).status).toBe(404);
+    expect((await call('/missing/history')).status).toBe(404);
+    expect((await call(history + '?pageSize=101')).status).toBe(400);
+    const events = (await call(history)).body;
+    expect(events.meta.total).toBe(3);
+    expect(events.data).toMatchObject([
+      { action: 'unlink', sourceInvoiceNumber: 'HISTORY-TO', targetInvoiceNumber: null, reason: request.reason, sourceReceiptEffect: 'keep', targetReceiptEffect: null },
+      { action: 'relink', sourceInvoiceNumber: 'HISTORY-FROM', targetInvoiceNumber: 'HISTORY-TO', reason: relink.request.reason, sourceReceiptEffect: 'keep', targetReceiptEffect: 'keep' },
+      { action: 'match', sourceInvoiceNumber: null, targetInvoiceNumber: 'HISTORY-FROM', reason: null, sourceReceiptEffect: null, targetReceiptEffect: 'keep' },
+    ]);
+    expect(events.data[0]).toEqual({ id: expect.any(String), createdAt: date.toISOString(), actorEmail: 'Merchant@example.test', action: 'unlink',
+      sourceInvoiceNumber: 'HISTORY-TO', targetInvoiceNumber: null, reason: request.reason, sourceReceiptEffect: 'keep', targetReceiptEffect: null });
+    expect((await call(history + '?pageSize=1&page=2')).body).toEqual({ data: [events.data[1]], meta: { page: 2, pageSize: 1, total: 3 } });
+    expect(await db.bankStatementEntry.findUniqueOrThrow({ where: { id: row.id } })).toEqual(entryBefore);
+    expect((await receipt(a.receiptPublicId)).currentRemaining).toBe(0);
+    expect((await receipt(b.receiptPublicId)).currentRemaining).toBe(0);
+  });
+
   it('moves a bank-created installment atomically, preserves original bank data, and replays the committed result', async () => {
     const wrong = await invoice('MOVE-WRONG', 700n);
     const right = await invoice('MOVE-RIGHT', 600n);
@@ -317,6 +357,10 @@ describe('bank reconciliation over HTTP', () => {
     const audits = await db.auditLog.findMany({ where: { resourceId: imported.id, action: 'correct', businessId } });
     expect(audits).toHaveLength(1);
     expect(JSON.parse(audits[0].changes!)).toMatchObject({ reason: request.reason, sourceInvoiceId: wrong.id, invoiceId: right.id });
+    expect((await call(path + '/history')).body.data).toMatchObject([
+      { action: 'move', sourceInvoiceNumber: 'MOVE-WRONG', targetInvoiceNumber: 'MOVE-RIGHT', sourceReceiptEffect: 'cancel', targetReceiptEffect: 'create', reason: request.reason },
+      { action: 'match', targetInvoiceNumber: 'MOVE-WRONG', targetReceiptEffect: 'create' },
+    ]);
   });
 
   it('keeps independent receipts on unlink and relink, rejects delayed confirms, and detects an identical link restored later', async () => {
@@ -388,10 +432,13 @@ describe('bank reconciliation over HTTP', () => {
       changes: JSON.stringify({ invoiceId: old.id, paymentId: payment.id, createdPayment: true }) } });
     await app.get(PaymentsService).cancel(businessId, old.id, payment.id, { userId: actor.id, email: actor.email }, { reason: 'Separate cancellation' });
     const reversed = await getRow('MONEY-LEGACY');
+    expect((await call(path + '/history')).body.data).toMatchObject([{ action: 'match', targetInvoiceNumber: old.invoiceNumber,
+      sourceReceiptEffect: null, targetReceiptEffect: 'create', reason: null }]);
     const input = { expectedVersion: reversed.version, mode: 'move', invoiceId: target.id };
     const { view, request } = await review(path, input);
     expect(view.source).toMatchObject({ receiptEffect: 'cancelled', receiptPublicId: payment.receiptPublicId, remainingBefore: 600, remainingAfter: 600 });
     expect((await call(path + '/correction', 'POST', request)).status).toBe(201);
+    expect((await call(path + '/history')).body.data[0]).toMatchObject({ sourceReceiptEffect: 'cancelled' });
     expect(await db.cancelledPayment.count({ where: { invoiceId: old.id } })).toBe(1);
     const active = await db.payment.findFirstOrThrow({ where: { invoiceId: target.id } });
     const current = await getRow('MONEY-LEGACY');
@@ -405,6 +452,30 @@ describe('bank reconciliation over HTTP', () => {
     await db.payment.update({ where: { id: active.id }, data: { date, gatewayLinkId: link.id } });
     expect((await call(path + '/correction/preview', 'POST', { ...input, invoiceId: another.id, expectedVersion: current.version })).status).toBe(409);
     expect(await db.payment.count({ where: { id: active.id, gatewayLinkId: link.id } })).toBe(1);
+  });
+
+  it('handles missing legacy details and isolates entries, actions and invoice lookups from other businesses', async () => {
+    await importRows(['2026-12-02,HISTORY-OLD,Transfer,100,IDR', '2026-12-02,HISTORY-SIBLING,Transfer,200,IDR']);
+    const row = await getRow('HISTORY-OLD');
+    const sibling = await getRow('HISTORY-SIBLING');
+    const foreign = await invoice('FOREIGN-PRIVATE-INVOICE', 300n, 'sent', 'IDR', otherBusinessId);
+    const actor = await db.user.findFirstOrThrow({ where: { business: { id: businessId } } });
+    const log = { userId: actor.id, businessId, action: 'correct', resource: 'bank-reconciliation', resourceId: row.id };
+    const secret = 'outside the requested entry';
+    await db.auditLog.createMany({ data: [
+      { ...log, changes: JSON.stringify({ sourceInvoiceId: foreign.id, invoiceId: 'removed', mode: 'move', reason: 'Partial legacy audit' }) },
+      { ...log, changes: '{invalid' },
+      ...[{ businessId: otherBusinessId }, { resourceId: sibling.id }, { resource: 'invoice' }, { action: 'import' }]
+        .map(fields => ({ ...log, ...fields, changes: JSON.stringify({ reason: secret }) })),
+    ] });
+    const result = (await call('/' + row.id + '/history')).body;
+    expect(result.meta.total).toBe(2);
+    expect(result.data).toMatchObject([
+      { action: 'correct', reason: null, sourceInvoiceNumber: null, targetInvoiceNumber: null, sourceReceiptEffect: null, targetReceiptEffect: null },
+      { action: 'move', reason: 'Partial legacy audit', sourceInvoiceNumber: null, targetInvoiceNumber: null },
+    ]);
+    expect(JSON.stringify(result)).not.toContain(secret);
+    expect(JSON.stringify(result)).not.toContain(foreign.invoiceNumber);
   });
 
   it('commits only one competing destination and previews historical precision and large balances exactly', async () => {

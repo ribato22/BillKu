@@ -20,6 +20,7 @@ interface PreviewRow {
   status: RowStatus;
   reason: string;
   message: string;
+  correction?: { sourceRow: number; cells: string[] };
   details?: { email?: string; phone?: string; address?: string; npwp?: string; price?: number; unit?: string; unitCost?: number };
 }
 interface ImportResult {
@@ -27,9 +28,10 @@ interface ImportResult {
   summary: Record<RowStatus, number>;
   currencyCode?: string;
   currencyMinorUnit?: number;
+  correctionColumns?: string[];
 }
 type Props = { kind: Catalog; owner: boolean; currency?: InvoiceCurrency | null; onImported: () => Promise<void> };
-const maxChars = 60_000;
+const maxFileChars = 180_000; // Recovery files include annotations in addition to the 60,000 data characters.
 const statusStyle = {
   ready: "bg-blue-50 text-blue-900 dark:bg-blue-950 dark:text-blue-200",
   imported: "bg-emerald-50 text-emerald-900 dark:bg-emerald-950 dark:text-emerald-200",
@@ -46,6 +48,10 @@ function exampleCsv({ kind, currency, owner }: Props) {
     row.push(currency?.code === "IDR" ? "17000" : "17");
   }
   return headers.join(",") + "\r\n" + row.join(",") + "\r\n";
+}
+
+function csvRecord(cells: string[]) {
+  return cells.map(value => /[",;\r\n]|^\s|\s$/.test(value) ? '"' + value.replace(/"/g, '""') + '"' : value).join(",");
 }
 
 export function CatalogCsvImport(props: Props) {
@@ -72,6 +78,22 @@ function ImportDialog(props: Props & { busy: boolean; setBusy: (busy: boolean) =
   const product = kind === "products";
   const example = exampleCsv(props);
 
+  function downloadCorrections() {
+    if (!review?.data.correctionColumns) return;
+    const lines = [csvRecord([t("sourceColumn"), t("reasonColumn"), ...review.data.correctionColumns])];
+    for (const row of review.data.rows) {
+      if (row.status !== "invalid" || !row.correction) continue;
+      const reason = t.has("reason." + row.reason) ? t("reason." + row.reason) : row.message;
+      lines.push(csvRecord([String(row.correction.sourceRow), reason, ...row.correction.cells]));
+    }
+    const url = URL.createObjectURL(new Blob(["\ufeff", lines.join("\r\n")], { type: "text/csv;charset=utf-8" }));
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = "billku-" + kind + "-corrections.csv";
+    link.click();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
   async function refreshCatalog() {
     try { await onImported(); setRefreshFailed(false); }
     catch { setRefreshFailed(true); }
@@ -84,12 +106,12 @@ function ImportDialog(props: Props & { busy: boolean; setBusy: (busy: boolean) =
     setError("");
     const scope = authService.getCacheScope();
     try {
-      if (file.size > maxChars * 4) { setError(t("tooLarge")); return; }
+      if (file.size > maxFileChars * 4) { setError(t("tooLarge")); return; }
       let csv = review?.csv;
       if (action === "preview" || csv === undefined) {
         try { csv = new TextDecoder("utf-8", { fatal: true }).decode(await file.arrayBuffer()); }
         catch { setError(t("encoding")); return; }
-        if (csv.length > maxChars) { setError(t("tooLarge")); return; }
+        if (csv.length > maxFileChars) { setError(t("tooLarge")); return; }
       }
       const payload = action === "confirm" && product
         ? { csv, currencyCode: review?.data.currencyCode, currencyMinorUnit: review?.data.currencyMinorUnit } : { csv };
@@ -151,7 +173,11 @@ function ImportDialog(props: Props & { busy: boolean; setBusy: (busy: boolean) =
         <div className="space-y-1 border-t pt-4" aria-live="polite">
           <h3 className="font-semibold">{t(review.action === "preview" ? "previewTitle" : "resultTitle")}</h3>
           <p className="text-sm">{t(review.action === "preview" ? "previewCounts" : "savedCounts", summary)}</p>
-          {summary.invalid > 0 && <p className="text-sm text-muted-foreground">{t(review.action === "preview" && summary.ready > 0 ? "fixRows" : "fixRemaining")}</p>}
+          {summary.invalid > 0 && review.data.correctionColumns && <>
+            <p className="text-sm text-muted-foreground">{t("fixRows")}</p>
+            <Button type="button" variant="outline" disabled={busy} onClick={downloadCorrections}
+              className="h-auto min-h-10 max-w-full whitespace-normal text-start"><Download aria-hidden />{t("downloadCorrections")}</Button>
+          </>}
         </div>
         <ul aria-label={t("rows")} className="divide-y rounded-lg border">
           {review.data.rows.map(row => <ImportRow key={row.row} row={row} owner={owner}

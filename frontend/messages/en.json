@@ -88,6 +88,31 @@
     "reload": "Reload transaction",
     "checkLedger": "Check the latest transaction status before continuing."
   },
+  "bankHistory": {
+    "open": "View history",
+    "title": "Matching history",
+    "events": "Matching changes, newest first",
+    "source": "Source invoice",
+    "target": "Destination invoice",
+    "reason": "Reason for correction",
+    "unknownInvoice": "Invoice number unavailable",
+    "empty": "This transaction has no recorded matches yet.",
+    "loadError": "Matching history could not be loaded.",
+    "retry": "Try again",
+    "action": {
+      "match": "Transaction matched",
+      "move": "Payment moved",
+      "relink": "Payment link changed",
+      "unlink": "Payment unlinked",
+      "correct": "Match corrected"
+    },
+    "receipt": {
+      "create": "Receipt issued",
+      "keep": "Receipt retained",
+      "cancel": "Receipt cancelled",
+      "cancelled": "Receipt was already cancelled"
+    }
+  },
   "bankReconciliation": {
     "title": "Bank reconciliation",
     "subtitle": "Match incoming transfers to recorded payments or post them as invoice payments.",
@@ -582,8 +607,10 @@
     "resultTitle": "Import result",
     "previewCounts": "{ready} ready to save · {duplicate} duplicate · {invalid} to correct",
     "savedCounts": "{imported} saved · {duplicate} duplicate · {invalid} to correct",
-    "fixRows": "Correct the marked rows in your source file, then choose it again. You can save the rows that are ready.",
-    "fixRemaining": "Correct the marked rows in your source file, then choose it and preview it again.",
+    "fixRows": "Download the rows that need correction, edit the data, then choose that file for a new preview. Keep the two guidance columns at the start.",
+    "downloadCorrections": "Download rows to correct",
+    "sourceColumn": "Source row",
+    "reasonColumn": "Correction reason",
     "rows": "CSV row details",
     "row": "Row {number}",
     "save": "Save {count, plural, one {# row} other {# rows}}",
