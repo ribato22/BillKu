@@ -1,13 +1,14 @@
 import { execFileSync } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { join, resolve } from 'node:path';
+import { randomUUID } from 'node:crypto';
 import { ExpensesService } from './expenses.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { ReportsService } from '../reports/reports.service';
 import { ReceivablesService } from '../receivables/receivables.service';
 
 describe('expense currency and reporting periods', () => {
-  let directory: string, businessId: string, otherBusinessId: string;
+  let directory: string, businessId: string, otherBusinessId: string, userId: string;
   let db: PrismaService, expenses: ExpensesService, reports: ReportsService;
   beforeAll(async () => {
     directory = mkdtempSync(resolve('node_modules', 'billku-expense-'));
@@ -23,7 +24,9 @@ describe('expense currency and reporting periods', () => {
     const business = (email: string) => db.business.create({ data: {
       name: 'Biaya uji', defaultCurrency: { connect: { code: 'USD' } }, user: { create: { email, passwordHash: 'test' } },
     } });
-    businessId = (await business('one@example.test')).id;
+    const first = await business('one@example.test');
+    businessId = first.id;
+    userId = first.userId;
     otherBusinessId = (await business('two@example.test')).id;
     expenses = new ExpensesService(db);
     reports = new ReportsService(db, new ReceivablesService(db));
@@ -72,5 +75,37 @@ describe('expense currency and reporting periods', () => {
     expect(new Set([...first.data, ...second.data].map(row => row.id)).size).toBe(52);
     expect(await expenses.getSummary(businessId)).toMatchObject({ transactionCount: 52, grandTotal: 5200 });
     await expect(expenses.findAll(businessId, { page: -1 })).rejects.toThrow('Halaman');
+  });
+
+  it.each([['IDR', 150000], ['USD', 1250]] as const)('records a %s expense and its audit once across concurrent and later retries', async (currencyCode, amount) => {
+    const input = { categoryType: 'operational', description: 'Kurir', amount, currencyCode, date: '2026-06-15', idempotencyKey: randomUUID() };
+    const first = await Promise.all([expenses.create(businessId, input, userId), expenses.create(businessId, input, userId)]);
+    expect(first[0].id).toBe(first[1].id);
+    expect(await db.auditLog.count({ where: { businessId, resourceId: first[0].id, action: 'create' } })).toBe(1);
+    expect(await expenses.getSummary(businessId, undefined, undefined, currencyCode)).toMatchObject({ grandTotal: amount, transactionCount: 1 });
+    expect(await reports.getProfitLoss(businessId, { currencyCode })).toMatchObject({ totalExpenses: amount });
+    expect(await reports.getCashFlowStatement(businessId, { currencyCode })).toMatchObject({ netCashFlow: -amount });
+
+    const updated = await expenses.update(businessId, first[0].id, { description: 'Dikoreksi' });
+    expect(await expenses.create(businessId, input, userId)).toMatchObject({ id: updated.id, description: 'Dikoreksi' });
+    await expect(expenses.create(businessId, { ...input, amount: amount + 1 })).rejects.toMatchObject({ status: 409 });
+    const other = await expenses.create(otherBusinessId, input);
+    expect(other.id).not.toBe(first[0].id);
+    const separate = await expenses.create(businessId, { ...input, idempotencyKey: randomUUID() }, userId);
+    expect(separate.id).not.toBe(first[0].id);
+    expect(await db.expense.count({ where: { businessId } })).toBe(2);
+    await expenses.remove(businessId, first[0].id);
+    await expect(expenses.create(businessId, input, userId)).rejects.toThrow('sudah dihapus');
+    expect(await db.expense.count({ where: { businessId } })).toBe(1);
+  });
+
+  it('rolls back the expense and its request key together if its audit cannot be saved', async () => {
+    const idempotencyKey = randomUUID();
+    const data = { categoryType: 'other', description: 'Uji audit', date: '2026-06-15', amount: 10000, idempotencyKey };
+    await expect(expenses.create(businessId, data, 'missing-user')).rejects.toThrow();
+    expect(await db.expense.count({ where: { businessId } })).toBe(0);
+    expect(await db.expenseCreateRequest.count({ where: { businessId, idempotencyKey } })).toBe(0);
+    const saved = await expenses.create(businessId, data, userId);
+    expect(await db.auditLog.count({ where: { resourceId: saved.id } })).toBe(1);
   });
 });

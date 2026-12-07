@@ -38,13 +38,15 @@ Setelah layanan siap, buka [pendaftaran di komputer ini](http://localhost:4001/r
 
 Anda bisa menjalankan pemasang lagi dari folder yang sama. Simpan `.env` beserta kunci sesi di tempat privat. Jika membawa volume dari BillKu v1.1.1, ikuti [prosedur peningkatan versi](https://github.com/ribato22/BillKu#upgrading-a-v111-sqlite-volume) lebih dahulu.
 
-## Image Docker v1.11.0
+## Image Docker v1.12.0
 
-Untuk memakai image siap pakai di server Linux AMD64, gunakan berkas Compose dari tag `v1.11.0`. Untuk **instalasi baru**, ambil tag dengan `git clone --branch v1.11.0 https://github.com/ribato22/BillKu.git`, masuk ke folder `BillKu`, lalu salin `.env.example` menjadi `.env`. Ganti `JWT_SECRET` di dalamnya dengan nilai acak privat, misalnya 32 byte yang dibuat oleh pengelola kata sandi. Untuk server dengan HTTPS, atur juga `FRONTEND_URL` dan `COOKIE_SECURE=true`.
+Untuk memakai image siap pakai di server Linux AMD64, gunakan berkas Compose dari tag `v1.12.0`. Untuk **instalasi baru**, ambil tag dengan `git clone --branch v1.12.0 https://github.com/ribato22/BillKu.git`, masuk ke folder `BillKu`, lalu salin `.env.example` menjadi `.env`. Ganti `JWT_SECRET` di dalamnya dengan nilai acak privat, misalnya 32 byte yang dibuat oleh pengelola kata sandi. Untuk server dengan HTTPS, atur juga `FRONTEND_URL` dan `COOKIE_SECURE=true`.
 
-Jika sudah menggunakan **v1.2.0 hingga v1.10.1**, buat dan verifikasi cadangan database terlebih dahulu. Di folder instalasi yang sama, jalankan `git fetch origin tag v1.11.0` lalu `git switch --detach v1.11.0`. Pertahankan berkas `.env` dan volume. Jalankan kedua perintah Compose berikut untuk memperbarui API dan web.
+Jika sudah menggunakan **v1.2.0 hingga v1.11.0**, buat dan verifikasi cadangan database terlebih dahulu. Di folder instalasi yang sama, jalankan `git fetch origin tag v1.12.0` lalu `git switch --detach v1.12.0`. Pertahankan berkas `.env` dan volume. Jalankan kedua perintah Compose berikut untuk memperbarui API dan web.
 
-Pada v1.11.0, penawaran yang sudah disetujui terkunci. Untuk mengubahnya, buat revisi dan minta persetujuan lagi. Pengeluaran lama mempertahankan mata uang asal. Pembaruan ini menjaga jumlah stok yang tersimpan. Sebelum mengonfirmasi surat jalan lama, periksa apakah stoknya sudah dikurangi secara manual. Untuk baris yang perlu mengurangi stok, pilih baris faktur yang sesuai.
+Versi 1.12.0 menambahkan riwayat koreksi surat jalan, referensi penyimpanan pengeluaran, dan tautan persetujuan untuk versi penawaran yang dibagikan. Penawaran lama dapat dibagikan dari halaman Penawaran setelah pembaruan. Periksa alamat publik web agar tautan pelanggan mengarah ke instalasi Anda.
+
+Jika memperbarui dari v1.10.1 atau lebih lama, penawaran yang sudah disetujui terkunci. Untuk mengubahnya, buat revisi dan minta persetujuan lagi. Pengeluaran lama mempertahankan mata uang asal. Pembaruan ini menjaga jumlah stok yang tersimpan. Sebelum mengonfirmasi surat jalan lama, periksa apakah stoknya sudah dikurangi secara manual. Untuk baris yang perlu mengurangi stok, pilih baris faktur yang sesuai.
 
 Jika memperbarui dari v1.10.0 atau lebih lama, API juga menambahkan catatan periode faktur berulang untuk mencegah draf ganda. Jadwal lama memakai tanggal berikutnya yang tersimpan sebagai acuan. Jika jadwal tanggal 31 pernah bergeser sebelum pembaruan, periksa tanggal berikutnya pada jadwal tersebut.
 
@@ -57,7 +59,7 @@ docker compose -f docker-compose.yaml -f compose.release.yaml pull api frontend
 docker compose -f docker-compose.yaml -f compose.release.yaml up -d --no-build --wait
 ```
 
-Buka `/register` di alamat web instalasi. Kedua image menggunakan tag `v1.11.0`. Web menghubungi layanan `api` di jaringan Compose pada port 4000.
+Buka `/register` di alamat web instalasi. Kedua image menggunakan tag `v1.12.0`. Web menghubungi layanan `api` di jaringan Compose pada port 4000.
 
 ## Upgrade dari v1.1.1 ke v1.2.0
 

@@ -1,5 +1,6 @@
-import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
-import { ExpenseCategory } from '@prisma/client';
+import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
+import { ExpenseCategory, Prisma } from '@prisma/client';
+import { createHash } from 'node:crypto';
 import { PrismaService } from '../prisma/prisma.service';
 import { CreateExpenseDto, UpdateExpenseDto } from './dto';
 import { documentAmount } from '../payments/payment-receipt';
@@ -55,22 +56,42 @@ export class ExpensesService {
     return expense;
   }
 
-  async create(businessId: string, dto: CreateExpenseDto) {
+  async create(businessId: string, dto: CreateExpenseDto, recordedBy?: string) {
     // Existing API clients submit rupiah when no currency is specified.
     const { currencyCode } = await reportCurrency(this.prisma, businessId, dto.currencyCode ?? 'IDR');
-    return this.prisma.expense.create({
-      data: {
-        businessId,
-        categoryType: dto.categoryType as 'operational' | 'material' | 'salary' | 'utilities' | 'marketing' | 'other',
-        description: dto.description,
-        amount: BigInt(dto.amount),
-        date: new Date(dto.date),
-        vendorName: dto.vendorName,
-        receiptUrl: dto.receiptUrl,
-        notes: dto.notes,
-        currencyCode,
-      },
-    });
+    const date = new Date(dto.date);
+    const key = dto.idempotencyKey?.toLowerCase();
+    // An edit to the saved row must not change the identity of the original request.
+    const payloadHash = key && createHash('sha256').update(JSON.stringify([
+      dto.categoryType, dto.description, dto.amount, currencyCode, date.toISOString(),
+      dto.vendorName ?? null, dto.receiptUrl ?? null, dto.notes ?? null,
+    ])).digest('hex');
+    try {
+      return await this.prisma.$transaction(async tx => {
+        const expense = await tx.expense.create({ data: {
+          businessId, categoryType: dto.categoryType as ExpenseCategory, description: dto.description,
+          amount: BigInt(dto.amount), date, vendorName: dto.vendorName, receiptUrl: dto.receiptUrl,
+          notes: dto.notes, currencyCode,
+        } });
+        if (key && payloadHash) {
+          await tx.expenseCreateRequest.create({ data: { businessId, idempotencyKey: key, payloadHash, expenseId: expense.id } });
+        }
+        if (recordedBy) await tx.auditLog.create({ data: {
+          businessId, userId: recordedBy, action: 'create', resource: 'expense', resourceId: expense.id,
+          changes: JSON.stringify({ description: dto.description, amount: dto.amount, currencyCode }),
+        } });
+        return expense;
+      });
+    } catch (error) {
+      if (!key || !(error instanceof Prisma.PrismaClientKnownRequestError) || error.code !== 'P2002') throw error;
+      const request = await this.prisma.expenseCreateRequest.findUnique({
+        where: { businessId_idempotencyKey: { businessId, idempotencyKey: key } }, include: { expense: true },
+      });
+      if (!request) throw error;
+      if (request.payloadHash !== payloadHash) throw new ConflictException('Referensi ini sudah dipakai untuk pengeluaran yang berbeda.');
+      if (!request.expense) throw new ConflictException('Pengeluaran dari permintaan ini sudah dihapus.');
+      return request.expense;
+    }
   }
 
   async update(businessId: string, id: string, dto: UpdateExpenseDto) {

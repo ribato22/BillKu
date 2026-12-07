@@ -11,6 +11,9 @@ import { EmailService } from '../email/email.service';
 import { WhatsAppService } from '../whatsapp/whatsapp.service';
 import { AuditService } from '../audit/audit.service';
 import { createHash } from 'node:crypto';
+import { publishSnapshot } from './quotation-approval';
+import { jakartaDateKey } from '../common/jakarta-calendar';
+import { publicQuotationUrl } from '../invoices/public-invoice-url';
 
 function quotationLineTotal(item: Pick<QuotationItem, 'qty' | 'unitPrice' | 'total'>): bigint {
   // Earlier quotations were displayed and agreed using this rounding rule.
@@ -42,6 +45,7 @@ export type QuotationExport = Awaited<ReturnType<QuotationsService['findOneForEx
 const revisionLinks = {
   previousRevision: { select: { id: true, quotationNumber: true } },
   nextRevision: { select: { id: true, quotationNumber: true } },
+  approvalLinks: { select: { contentVersion: true, decision: true, decidedAt: true }, orderBy: { contentVersion: 'desc' }, take: 1 },
 } as const;
 
 @Injectable()
@@ -106,8 +110,8 @@ export class QuotationsService {
   /**
    * Get quotation with business info for export (PDF)
    */
-  async findOneForExport(businessId: string, id: string) {
-    const quotation = await this.prisma.quotation.findFirst({
+  async findOneForExport(businessId: string, id: string, db: Prisma.TransactionClient = this.prisma) {
+    const quotation = await db.quotation.findFirst({
       where: { id, businessId, customer: { businessId } },
       include: {
         business: true,
@@ -117,11 +121,26 @@ export class QuotationsService {
     });
 
     if (!quotation) throw new NotFoundException('Quotation not found');
-    const currency = await this.prisma.currency.findUnique({ where: { code: quotation.currencyCode } });
+    const currency = await db.currency.findUnique({ where: { code: quotation.currencyCode } });
     if (!currency) throw new BadRequestException('Unknown quotation currency');
     const items = quotation.items.map(item => ({ ...item, total: quotationLineTotal(item) }));
     const total = items.reduce((sum, item) => sum + item.total, 0n);
     return { ...quotation, currency, items, total };
+  }
+
+  async publish(businessId: string, id: string, expectedVersion: number) {
+    return this.prisma.$transaction(async tx => {
+      const quote = await this.findOneForExport(businessId, id, tx);
+      if (quote.contentVersion !== expectedVersion) throw new ConflictException('Isi penawaran berubah. Tinjau nominal terbaru.');
+      return publishSnapshot(tx, quote);
+    });
+  }
+
+  private async linkForDelivery(quote: QuotationExport) {
+    // A self-host without a public origin can still deliver the original PDF.
+    if (!publicQuotationUrl(quote.id)) return undefined;
+    const link = await this.publish(quote.businessId, quote.id, quote.contentVersion);
+    return publicQuotationUrl(link.publicId);
   }
 
   /**
@@ -218,6 +237,12 @@ export class QuotationsService {
         if (!editing && status === 'accepted') return existing;
         throw new ConflictException('Penawaran sudah disetujui. Buat revisi untuk mengubahnya.');
       }
+      if ((status === 'accepted' || status === 'rejected') && jakartaDateKey(new Date()) > jakartaDateKey(existing.validUntil)) {
+        throw new ConflictException('Masa berlaku penawaran sudah berakhir.');
+      }
+      if (existing.status === 'rejected' && status && status !== 'rejected' && !editing) {
+        throw new ConflictException('Simpan perubahan pada penawaran sebelum meminta keputusan baru.');
+      }
       if (status === 'accepted' && (editing || (expectedVersion === undefined && (existing.revisionOfId || existing.contentVersion > 0)))) {
         throw new ConflictException('Simpan perubahan lalu konfirmasi versi penawaran yang sudah ditinjau.');
       }
@@ -253,6 +278,12 @@ export class QuotationsService {
         businessId, userId, action: 'update', resource: 'quotation', resourceId: id,
         changes: { status, contentVersion: updated.contentVersion, acceptedAt: updated.acceptedAt?.toISOString() },
       }, tx);
+      if (status === 'accepted' || status === 'rejected') {
+        await tx.quotationApprovalLink.updateMany({
+          where: { quotationId: id, contentVersion: updated.contentVersion, decision: null },
+          data: { decision: status, decidedAt: updated.updatedAt },
+        });
+      }
       return updated;
     });
 
@@ -261,24 +292,31 @@ export class QuotationsService {
 
   async remove(businessId: string, id: string) {
     const removed = await this.prisma.quotation.deleteMany({
-      where: { id, businessId, status: { notIn: ['accepted', 'converted'] }, convertedInvoiceId: null, revisionOfId: null, nextRevision: null },
+      where: { id, businessId, status: { notIn: ['accepted', 'converted'] }, convertedInvoiceId: null, revisionOfId: null, nextRevision: null, approvalLinks: { none: {} } },
     });
     if (removed.count) return;
     if (!await this.prisma.quotation.findFirst({ where: { id, businessId }, select: { id: true } })) throw new NotFoundException('Quotation not found');
-    throw new ConflictException('Riwayat penawaran yang disetujui, direvisi, atau dikonversi harus disimpan.');
+    throw new ConflictException('Riwayat penawaran yang dibagikan, disetujui, direvisi, atau dikonversi harus disimpan.');
   }
 
   /**
    * Send quotation via email with PDF attachment
    */
-  async sendViaEmail(businessId: string, id: string) {
+  private async reviewedForDelivery(businessId: string, id: string, expectedVersion?: number) {
     const quotation = await this.findOneForExport(businessId, id);
+    if (expectedVersion !== undefined && quotation.contentVersion !== expectedVersion) throw new ConflictException('Isi penawaran berubah. Tinjau nominal terbaru.');
+    return quotation;
+  }
+
+  async sendViaEmail(businessId: string, id: string, expectedVersion?: number) {
+    const quotation = await this.reviewedForDelivery(businessId, id, expectedVersion);
     if (!quotation.customer.email) {
       throw new NotFoundException('Pelanggan belum memiliki email');
     }
 
     const smtp = this.emailService.billingConfig(quotation.business);
     if (!smtp) return { success: false, error: "SMTP belum dikonfigurasi." };
+    const publicUrl = await this.linkForDelivery(quotation);
     // Generate PDF
     const pdfHtml = this.generateQuotationHtml(quotation);
     const pdfBuffer = await this.pdfService.generatePdf(pdfHtml);
@@ -287,7 +325,7 @@ export class QuotationsService {
     const result = await this.emailService.send({
       to: quotation.customer.email,
       subject: `Penawaran ${quotation.quotationNumber} — ${quotation.business.name}`,
-      html: this.generateEmailHtml(quotation),
+      html: this.generateEmailHtml(quotation, publicUrl),
       attachments: [
         {
           filename: `${quotation.quotationNumber}.pdf`,
@@ -311,14 +349,15 @@ export class QuotationsService {
   /**
    * Send quotation via WhatsApp
    */
-  async sendViaWhatsApp(businessId: string, id: string) {
-    const quotation = await this.findOneForExport(businessId, id);
+  async sendViaWhatsApp(businessId: string, id: string, expectedVersion?: number) {
+    const quotation = await this.reviewedForDelivery(businessId, id, expectedVersion);
     if (!quotation.customer.phone) {
       throw new NotFoundException('Pelanggan belum memiliki nomor telepon');
     }
 
     // Build WhatsApp caption message
     const money = documentMoney(quotation.currency);
+    const publicUrl = await this.linkForDelivery(quotation);
     const caption =
       `*Penawaran ${quotation.quotationNumber}*\n\n` +
       `Yth. ${quotation.customer.name},\n\n` +
@@ -332,7 +371,7 @@ export class QuotationsService {
       `\n\n*Total: ${money.format(quotation.total)}*\n` +
       `Berlaku s/d: ${quotation.validUntil.toLocaleDateString('id-ID')}\n` +
       (quotation.notes ? `\nCatatan: ${quotation.notes}\n` : '') +
-      `\nMohon konfirmasi persetujuan Anda. Terima kasih! 🙏`;
+      (publicUrl ? `\nTinjau penawaran dan berikan keputusan: ${publicUrl}` : '\nMohon konfirmasi persetujuan Anda. Terima kasih!');
 
     let result: { success: boolean; error?: string };
 
@@ -378,12 +417,13 @@ export class QuotationsService {
   /**
    * Send quotation via both Email and WhatsApp
    */
-  async sendViaBoth(businessId: string, id: string) {
+  async sendViaBoth(businessId: string, id: string, expectedVersion?: number) {
+    const version = expectedVersion ?? (await this.findOneForExport(businessId, id)).contentVersion;
     const results = { email: { success: false, error: '' }, whatsapp: { success: false, error: '' } };
 
     // Send email
     try {
-      const emailResult = await this.sendViaEmail(businessId, id);
+      const emailResult = await this.sendViaEmail(businessId, id, version);
       results.email = { success: emailResult.success, error: emailResult.error || '' };
     } catch (error) {
       results.email = { success: false, error: error instanceof Error ? error.message : 'Email gagal' };
@@ -391,7 +431,7 @@ export class QuotationsService {
 
     // Send WhatsApp
     try {
-      const waResult = await this.sendViaWhatsApp(businessId, id);
+      const waResult = await this.sendViaWhatsApp(businessId, id, version);
       results.whatsapp = { success: waResult.success, error: waResult.error || '' };
     } catch (error) {
       results.whatsapp = { success: false, error: error instanceof Error ? error.message : 'WhatsApp gagal' };
@@ -433,7 +473,7 @@ export class QuotationsService {
       }, (_item, index) => quotationLineTotal(quote.items[index]));
       const claimed = await tx.quotation.updateMany({
         where: { id, businessId, convertedInvoiceId: null, status: quote.status, contentVersion: quote.contentVersion, nextRevision: null },
-        data: { status: 'converted', convertedInvoiceId: invoice.id },
+        data: { status: 'converted', convertedInvoiceId: invoice.id, convertedWithApproval: quote.status === 'accepted' },
       });
       if (!claimed.count) throw new ConflictException('Quotation changed during conversion');
       return invoice.id;
@@ -588,7 +628,7 @@ export class QuotationsService {
   /**
    * Generate HTML email body
    */
-  private generateEmailHtml(quotation: QuotationExport): string {
+  private generateEmailHtml(quotation: QuotationExport, publicUrl?: string): string {
     const money = documentMoney(quotation.currency);
     return `
       <div style="font-family:'Segoe UI',sans-serif;max-width:600px;margin:0 auto">
@@ -610,7 +650,7 @@ export class QuotationsService {
           </tr>
         </table>
         <p>Detail penawaran dapat dilihat pada file PDF terlampir.</p>
-        <p>Mohon konfirmasi persetujuan Anda.</p>
+        <p>${publicUrl ? `<a href="${escapeHtml(publicUrl)}">Tinjau penawaran dan berikan keputusan</a>` : 'Mohon konfirmasi persetujuan Anda.'}</p>
         <p style="margin-top:30px">Terima kasih,<br><strong>${escapeHtml(quotation.business.name)}</strong></p>
       </div>
     `;

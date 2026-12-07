@@ -99,4 +99,55 @@ describe('confirmed delivery stock', () => {
     expect((await deliveries.findOne(businessId, note.id)).confirmedAt).toBeNull();
     await deliveries.remove(businessId, note.id);
   });
+
+  it('corrects an issued shipment once, reopens the remaining units and preserves the public receipt', async () => {
+    const payments = new PaymentsService(db);
+    await payments.create(businessId, invoiceId, { amount: 50000, date: '2027-01-02', method: 'cash' });
+    const paymentBefore = await db.payment.findFirstOrThrow({ where: { invoiceId } });
+    const invoiceBefore = await db.invoice.findUniqueOrThrow({ where: { id: invoiceId } });
+    const original = await confirm((await first()).id);
+    const row = original.items[0];
+    const input = { requestId: crypto.randomUUID(), expectedQty: 2, actualQty: 1, reason: 'Bon penerima mencatat satu unit' };
+    const correct = (dto: typeof input) => deliveries.correctItem(businessId, original.id, row.id, userId, dto);
+    const [corrected, repeat] = await Promise.all([correct(input), correct(input)]);
+    expect(repeat.items[0].corrections).toEqual(corrected.items[0].corrections);
+    const correction = corrected.items[0].corrections[0];
+    expect(correction).toMatchObject({ actorId: userId, stockRestored: 1, reason: input.reason });
+    expect(corrected.items[0].qty.toString()).toBe('2');
+    expect(await stock()).toBe(4);
+    expect(await db.auditLog.count({ where: { resourceId: original.id, action: 'correct' } })).toBe(1);
+    await expect(correct({ ...input, actualQty: 0 })).rejects.toThrow('sudah digunakan');
+    await expect(correct({ ...input, requestId: crypto.randomUUID() })).rejects.toThrow('sudah berubah');
+    await expect(deliveries.correctItem('other-business', original.id, row.id, userId, input)).rejects.toThrow('tidak ditemukan');
+    expect((await deliveries.invoiceLines(businessId, invoiceId)).items.find(i => i.id === itemId)).toMatchObject({ delivered: '1', remaining: '2' });
+    const [{ status: a }, { status: b }] = await Promise.allSettled([0, 1].map(() => correct({
+      ...input, requestId: crypto.randomUUID(), expectedQty: 1, actualQty: 0, reason: 'Seluruh kiriman ditunda',
+    })));
+    expect([a, b].sort()).toEqual(['fulfilled', 'rejected']);
+    expect(await stock()).toBe(5);
+    await confirm((await create([{ invoiceItemId: itemId, qty: 3, description: 'Susulan' }])).id);
+    expect(await stock()).toBe(2);
+    expect((await deliveries.invoiceLines(businessId, invoiceId)).items.find(i => i.id === itemId)?.remaining).toBe('0');
+    expect(await db.payment.findFirstOrThrow({ where: { invoiceId } })).toEqual(paymentBefore);
+    expect(await db.invoice.findUniqueOrThrow({ where: { id: invoiceId } })).toEqual(invoiceBefore);
+  });
+
+  it('corrects fractional non-stock and text rows while protecting the original stock movement', async () => {
+    const note = await create([{ invoiceItemId: itemId, qty: 1, description: 'Kain' },
+      { invoiceItemId: serviceId, qty: 0.5, description: 'Jasa' }, { qty: 1, description: 'Keterangan' }]);
+    const textId = note.items.find(i => !i.invoiceItemId)!.id;
+    const input = { requestId: crypto.randomUUID(), expectedQty: 1, actualQty: 0, reason: 'Salah catat' };
+    await expect(deliveries.correctItem(businessId, note.id, textId, userId, input)).rejects.toThrow('belum dikonfirmasi');
+    await deliveries.confirm(businessId, note.id, userId, { matches: [{ deliveryItemId: textId, invoiceItemId: null }] });
+    await deliveries.correctItem(businessId, note.id, textId, userId, input);
+    const service = note.items.find(i => i.invoiceItemId === serviceId)!;
+    await deliveries.correctItem(businessId, note.id, service.id, userId, { ...input, requestId: crypto.randomUUID(), expectedQty: 0.5, actualQty: 0.25 });
+    expect((await deliveries.invoiceLines(businessId, invoiceId)).items.find(i => i.id === serviceId)?.remaining).toBe('0.25');
+    expect(await stock()).toBe(4);
+    const goods = note.items.find(i => i.invoiceItemId === itemId)!;
+    await expect(deliveries.correctItem(businessId, note.id, goods.id, userId, { ...input, actualQty: 0.5, requestId: crypto.randomUUID() })).rejects.toThrow('satuan bulat');
+    await db.product.delete({ where: { id: productId } });
+    await expect(deliveries.correctItem(businessId, note.id, goods.id, userId, { ...input, requestId: crypto.randomUUID() })).rejects.toThrow('produk asal');
+    expect(await db.deliveryCorrection.count({ where: { deliveryItemId: goods.id } })).toBe(0);
+  });
 });

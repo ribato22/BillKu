@@ -1,6 +1,8 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { Suspense, useEffect, useRef, useState } from "react";
+import { useSearchParams } from "next/navigation";
+import Link from "next/link";
 import { useTranslations } from "next-intl";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -42,6 +44,11 @@ interface Product {
 }
 
 export default function DeliveryNotesPage() {
+  return <Suspense><DeliveryNotes /></Suspense>;
+}
+
+function DeliveryNotes() {
+  const scopedInvoice = useSearchParams().get("invoiceId") || "";
   const t = useTranslations("deliveryNotes");
   const tc = useTranslations("common");
   const [notes, setNotes] = useState<DeliveryNote[]>([]);
@@ -63,20 +70,26 @@ export default function DeliveryNotesPage() {
     items: [{ description: "", qty: 1, unit: "pcs" }] as DeliveryNoteItem[],
   });
 
-  useEffect(() => { loadData(); }, []);
+  useEffect(() => {
+    const controller = new AbortController();
+    setReview(null);
+    void loadData(controller.signal);
+    return () => controller.abort();
+  }, [scopedInvoice]);
 
-  async function loadData() {
+  async function loadData(signal?: AbortSignal) {
     try {
       setLoading(true);
-      const nRes = await authService.fetchWithAuth("/delivery-notes", { cache: "no-store" });
+      const nRes = await authService.fetchWithAuth("/delivery-notes" + (scopedInvoice ? "?invoiceId=" + encodeURIComponent(scopedInvoice) : ""), { cache: "no-store", signal });
       if (!nRes.ok) throw Error();
       const nData = await nRes.json();
-      setNotes(nData.data || []);
+      if (!signal?.aborted) setNotes(nData.data || []);
     } catch (error) {
-      console.error(error);
+      if (signal?.aborted) return;
+      console.error(error); setNotes([]);
       toast.error(t("loadError"));
     } finally {
-      setLoading(false);
+      if (!signal?.aborted) setLoading(false);
     }
   }
 
@@ -136,6 +149,7 @@ export default function DeliveryNotesPage() {
     });
     setAutoFilled(false);
     setIsDialogOpen(true);
+    if (scopedInvoice) void handleInvoiceSelect(scopedInvoice);
     Promise.all([getInvoiceList(), authService.fetchWithAuth("/products")]).then(async ([rows, response]) => {
       if (!response.ok) throw Error();
       setInvoices(rows);
@@ -218,6 +232,7 @@ export default function DeliveryNotesPage() {
 
   return (
     <div className="space-y-6">
+      {scopedInvoice && <p className="text-sm">{t("forSelectedInvoice")} · <Link href="/dashboard/delivery-notes" className="underline">{t("allDeliveries")}</Link></p>}
       <div className="flex items-center justify-between">
         <div>
           <h1 className="text-2xl font-bold tracking-tight">{t("title")}</h1>
@@ -381,7 +396,9 @@ export default function DeliveryNotesPage() {
           )}
         </CardContent>
       </Card>
-      {review && <ConfirmDelivery key={review.id} note={review} close={() => setReview(null)} completed={() => {
+      {review && <ConfirmDelivery key={review.id} note={review} close={() => setReview(null)} updateNote={updated => {
+        setReview(updated); setNotes(prev => prev.map(row => row.id === updated.id ? updated : row));
+      }} completed={() => {
         setReview(null); toast.success(t("confirmed")); void loadData();
       }} />}
     </div>

@@ -19,7 +19,7 @@ const nextConfig: NextConfig = {
       { key: 'Referrer-Policy', value: 'no-referrer' },
       { key: 'X-Robots-Tag', value: 'noindex, nofollow' },
     ];
-    return ['/i/:publicId', '/r/:publicId', '/s/:publicId', '/pay/:linkId', '/accept-invite'].map(source => ({ source, headers }));
+    return ['/i/:publicId', '/r/:publicId', '/s/:publicId', '/q/:publicId', '/pay/:linkId', '/accept-invite'].map(source => ({ source, headers }));
   },
   // Proxy API requests to backend (same-origin for cookies)
   async rewrites() {

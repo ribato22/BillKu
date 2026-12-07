@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.12.0] - 2026-12-07
+
+- Owners can correct the quantity on a confirmed delivery line and retain the original handover. The correction restores tracked stock and updates the quantity left to deliver.
+- The expense form can retry a save after a lost connection. Retrying the same entry records one expense, including when the original save reached the server before the connection dropped.
+- Customers can review a shared quotation and accept or decline its specific version from their phone. The decision records the time, respects the validity date in Jakarta, and keeps superseded versions available to read.
+
 ## [1.11.0] - 2026-12-07
 
 - Approval locks the quotation's terms and amounts. Owners can create a linked revision, record its approval and convert it to an invoice while keeping the original agreement.

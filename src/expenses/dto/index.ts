@@ -1,4 +1,4 @@
-import { IsString, IsOptional, IsDateString, IsInt, IsEnum, Max, Min } from 'class-validator';
+import { IsString, IsOptional, IsDateString, IsInt, IsEnum, IsUUID, Max, Min } from 'class-validator';
 
 enum ExpenseCategory {
   operational = 'operational',
@@ -10,6 +10,10 @@ enum ExpenseCategory {
 }
 
 export class CreateExpenseDto {
+  @IsOptional()
+  @IsUUID('4')
+  idempotencyKey?: string;
+
   @IsEnum(ExpenseCategory)
   categoryType!: string;
 

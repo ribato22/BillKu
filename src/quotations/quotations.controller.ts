@@ -9,13 +9,16 @@ import {
   Param,
   Query,
   UseGuards,
+  Header,
   Res,
 } from '@nestjs/common';
 import { Response } from 'express';
 import { QuotationsService, type QuotationExport } from './quotations.service';
-import { CreateQuotationDto, CreateQuotationRevisionDto, UpdateQuotationDto } from './dto';
+import { CreateQuotationDto, CreateQuotationRevisionDto, UpdateQuotationDto, PublishQuotationDto, QuotationDecisionDto, SendQuotationDto } from './dto';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
-import { CurrentUser, CurrentUserData } from '../auth/decorators';
+import { CurrentUser, CurrentUserData, Public } from '../auth/decorators';
+import { PrismaService } from '../prisma/prisma.service';
+import { readPublicQuotation, decidePublicQuotation } from './quotation-approval';
 import { AuditService } from '../audit/audit.service';
 import { InvoiceTemplatesService } from '../invoice-templates/invoice-templates.service';
 import { PdfService } from '../pdf/pdf.service';
@@ -68,6 +71,11 @@ export class QuotationsController {
   async revise(@CurrentUser() user: CurrentUserData, @Param('id') id: string, @Body() dto: CreateQuotationRevisionDto) {
     const data = await this.quotationsService.create(user.businessId, dto, { sourceId: id, requestId: dto.requestId, userId: user.userId });
     return { data };
+  }
+
+  @Post(':id/approval-link')
+  async publish(@CurrentUser() user: CurrentUserData, @Param('id') id: string, @Body() dto: PublishQuotationDto) {
+    return { data: await this.quotationsService.publish(user.businessId, id, dto.expectedVersion) };
   }
 
   @Patch(':id')
@@ -124,8 +132,9 @@ export class QuotationsController {
   async sendViaEmail(
     @CurrentUser() user: CurrentUserData,
     @Param('id') id: string,
+    @Body() dto: SendQuotationDto,
   ) {
-    const result = await this.quotationsService.sendViaEmail(user.businessId, id);
+    const result = await this.quotationsService.sendViaEmail(user.businessId, id, dto.expectedVersion);
     return { data: result };
   }
 
@@ -133,8 +142,9 @@ export class QuotationsController {
   async sendViaWhatsApp(
     @CurrentUser() user: CurrentUserData,
     @Param('id') id: string,
+    @Body() dto: SendQuotationDto,
   ) {
-    const result = await this.quotationsService.sendViaWhatsApp(user.businessId, id);
+    const result = await this.quotationsService.sendViaWhatsApp(user.businessId, id, dto.expectedVersion);
     return { data: result };
   }
 
@@ -142,8 +152,9 @@ export class QuotationsController {
   async sendViaBoth(
     @CurrentUser() user: CurrentUserData,
     @Param('id') id: string,
+    @Body() dto: SendQuotationDto,
   ) {
-    const result = await this.quotationsService.sendViaBoth(user.businessId, id);
+    const result = await this.quotationsService.sendViaBoth(user.businessId, id, dto.expectedVersion);
     return { data: result };
   }
 
@@ -237,5 +248,24 @@ export class QuotationsController {
       bankAccountName: quotation.business?.bankAccountName || '',
       __items_json: JSON.stringify(items),
     };
+  }
+}
+
+@Controller('quotation-approvals')
+export class QuotationApprovalsController {
+  constructor(private readonly db: PrismaService) {}
+
+  @Public()
+  @Get(':publicId')
+  @Header('Cache-Control', 'private, no-store')
+  async find(@Param('publicId') publicId: string) {
+    return { data: await readPublicQuotation(this.db, publicId) };
+  }
+
+  @Public()
+  @Post(':publicId/decision')
+  @Header('Cache-Control', 'private, no-store')
+  async decide(@Param('publicId') publicId: string, @Body() dto: QuotationDecisionDto) {
+    return { data: await decidePublicQuotation(this.db, publicId, dto.decision) };
   }
 }

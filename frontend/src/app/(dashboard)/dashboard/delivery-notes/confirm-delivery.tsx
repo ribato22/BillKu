@@ -5,18 +5,19 @@ import { useTranslations } from "next-intl";
 import { authService } from "@/lib/auth";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { CorrectDeliveryLine, type CorrectableLine } from "./correct-delivery-line";
 
 export interface InvoiceLines {
   status: string;
   customer: { name: string; address?: string };
-  items: { id: string; description: string; remaining: string;
+  items: { id: string; description: string; ordered: string; delivered: string; remaining: string;
     product: { id: string; name: string; unit: string; currentStock: number; trackStock: boolean } | null }[];
 }
 
 export interface DeliveryNote {
   id: string; noteNumber: string; deliveryDate: string; recipient: string; confirmedAt: string | null;
   invoice: { id: string; invoiceNumber: string };
-  items: { id: string; description: string; qty: number | string; unit: string; invoiceItemId: string | null; stockDeducted: number }[];
+  items: CorrectableLine[];
 }
 
 export async function getDeliveryLines(id: string, signal?: AbortSignal): Promise<InvoiceLines> {
@@ -25,7 +26,7 @@ export async function getDeliveryLines(id: string, signal?: AbortSignal): Promis
   return (await response.json()).data;
 }
 
-export function ConfirmDelivery({ note, close, completed }: { note: DeliveryNote; close: () => void; completed: () => void }) {
+export function ConfirmDelivery({ note, close, completed, updateNote }: { note: DeliveryNote; close: () => void; completed: () => void; updateNote: (note: DeliveryNote) => void }) {
   const t = useTranslations("deliveryNotes"), common = useTranslations("common");
   const [invoice, setInvoice] = useState<InvoiceLines>();
   const [choices, setChoices] = useState<Record<string, string>>({});
@@ -76,7 +77,7 @@ export function ConfirmDelivery({ note, close, completed }: { note: DeliveryNote
               {invoice.items.map((row, i) => <option key={row.id} value={row.id}>{i + 1}. {row.description} · {t("remainingQty", { qty: row.remaining })}</option>)}
               <option value="none">{t("textOnly")}</option>
             </select></label>}
-          {note.confirmedAt ? <p className="text-sm text-muted-foreground">{item.stockDeducted ? t("deducted", { qty: item.stockDeducted }) : t("noStock")}</p>
+          {note.confirmedAt ? <CorrectDeliveryLine item={item} noteId={note.id} updateNote={updateNote} saving={saving} setSaving={setSaving} />
             : line && <p className="text-sm text-muted-foreground">{t("remainingQty", { qty: line.remaining })} · {line.product?.trackStock
               ? t("stockImpact", { stock: line.product.currentStock, qty: item.qty, unit: line.product.unit }) : t("noStock")}</p>}
         </li>;

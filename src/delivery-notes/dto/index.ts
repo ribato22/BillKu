@@ -1,4 +1,4 @@
-import { IsString, IsOptional, IsDateString, IsArray, ValidateNested, IsNumber, IsPositive, ArrayNotEmpty } from 'class-validator';
+import { IsString, IsOptional, IsDateString, IsArray, ValidateNested, IsNumber, IsPositive, ArrayNotEmpty, IsUUID, Min, Max, MaxLength } from 'class-validator';
 import { Type } from 'class-transformer';
 
 export class DeliveryNoteItemDto {
@@ -63,4 +63,23 @@ export class ConfirmDeliveryNoteDto {
   @ValidateNested({ each: true })
   @Type(() => DeliveryLineMatch)
   matches?: DeliveryLineMatch[];
+}
+
+export class CorrectDeliveryItemDto {
+  @IsUUID()
+  requestId!: string;
+
+  @IsNumber()
+  @IsPositive()
+  @Max(Number.MAX_SAFE_INTEGER)
+  expectedQty!: number;
+
+  @IsNumber()
+  @Min(0)
+  @Max(Number.MAX_SAFE_INTEGER)
+  actualQty!: number;
+
+  @IsString()
+  @MaxLength(500)
+  reason!: string;
 }

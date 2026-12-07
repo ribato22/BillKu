@@ -176,6 +176,7 @@ model Business {
   quotations           Quotation[]
   deliveryNotes        DeliveryNote[]
   expenses             Expense[]
+  expenseRequests      ExpenseCreateRequest[]
   invoiceTemplates     InvoiceTemplate[]
   customFields         CustomField[]
   salesOrders          SalesOrder[]
@@ -782,6 +783,7 @@ model Quotation {
   currencyCode       String          @default("IDR") @map("currency_code")
   convertedInvoiceId String?         @map("converted_invoice_id")
   revisionOfId       String?         @unique @map("revision_of_id")
+  convertedWithApproval Boolean      @default(false) @map("converted_with_approval")
   contentVersion     Int             @default(0) @map("content_version")
   acceptedAt         DateTime?       @map("accepted_at")
   createdAt          DateTime        @default(now()) @map("created_at")
@@ -790,12 +792,27 @@ model Quotation {
   business Business  @relation(fields: [businessId], references: [id], onDelete: Cascade)
   customer Customer  @relation(fields: [customerId], references: [id])
   items    QuotationItem[]
+  approvalLinks QuotationApprovalLink[]
   previousRevision Quotation? @relation("QuotationRevisions", fields: [revisionOfId], references: [id], onDelete: Cascade, onUpdate: NoAction)
   nextRevision     Quotation? @relation("QuotationRevisions")
 
   @@unique([businessId, quotationNumber])
   @@index([businessId, status])
   @@map("quotations")
+}
+
+model QuotationApprovalLink {
+  publicId       String    @id @map("public_id")
+  quotationId    String    @map("quotation_id")
+  contentVersion Int       @map("content_version")
+  snapshot       String
+  decision       String?
+  decidedAt      DateTime? @map("decided_at")
+  createdAt      DateTime  @default(now()) @map("created_at")
+  quotation      Quotation @relation(fields: [quotationId], references: [id], onDelete: Cascade)
+
+  @@unique([quotationId, contentVersion])
+  @@map("quotation_approval_links")
 }
 
 model QuotationItem {
@@ -847,9 +864,27 @@ model DeliveryNoteItem {
 
   deliveryNote DeliveryNote @relation(fields: [deliveryNoteId], references: [id], onDelete: Cascade)
   invoiceItem  InvoiceItem? @relation(fields: [invoiceItemId], references: [id], onDelete: SetNull)
+  corrections DeliveryCorrection[]
 
   @@index([invoiceItemId])
   @@map("delivery_note_items")
+}
+
+model DeliveryCorrection {
+  id             String   @id
+  deliveryItemId String   @map("delivery_item_id")
+  previousQty    Decimal  @map("previous_qty")
+  actualQty      Decimal  @map("actual_qty")
+  stockRestored  Int      @map("stock_restored")
+  reason         String
+  actorId        String   @map("actor_id")
+  actorEmail     String   @map("actor_email")
+  createdAt      DateTime @default(now()) @map("created_at")
+
+  deliveryItem DeliveryNoteItem @relation(fields: [deliveryItemId], references: [id], onDelete: Cascade)
+
+  @@unique([deliveryItemId, previousQty])
+  @@map("delivery_corrections")
 }
 
 // ===== EXPENSES =====
@@ -869,10 +904,23 @@ model Expense {
   updatedAt    DateTime        @updatedAt @map("updated_at")
 
   business Business @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  createRequest ExpenseCreateRequest?
 
   @@index([businessId, date])
   @@index([businessId, categoryType])
   @@map("expenses")
+}
+
+model ExpenseCreateRequest {
+  businessId     String  @map("business_id")
+  idempotencyKey String  @map("idempotency_key")
+  payloadHash    String  @map("payload_hash")
+  expenseId      String? @unique @map("expense_id")
+  business       Business @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  expense        Expense? @relation(fields: [expenseId], references: [id], onDelete: SetNull)
+
+  @@id([businessId, idempotencyKey])
+  @@map("expense_create_requests")
 }
 
 // ===== INVOICE TEMPLATES =====

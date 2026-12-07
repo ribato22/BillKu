@@ -70,15 +70,7 @@ export class ExpensesController {
     @CurrentUser() user: CurrentUserData,
     @Body() dto: CreateExpenseDto,
   ) {
-    const data = await this.expensesService.create(user.businessId, dto);
-    await this.auditService.log({
-      businessId: user.businessId,
-      userId: user.userId,
-      action: 'create',
-      resource: 'expense',
-      resourceId: data.id,
-      changes: { description: dto.description, amount: dto.amount },
-    });
+    const data = await this.expensesService.create(user.businessId, dto, user.userId);
     return { data };
   }
 

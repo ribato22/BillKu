@@ -1,6 +1,59 @@
 import { randomUUID } from "node:crypto";
 import { test, expect } from "@playwright/test";
 
+test("correcting a mobile handover restores stock and invoice delivery capacity while keeping the installment receipt", async ({ page, context, baseURL }) => {
+  await context.addCookies([{ name: "NEXT_LOCALE", value: "id", url: baseURL! }]);
+  await page.setViewportSize({ width: 390, height: 844 });
+  const account = await page.request.post("/api/v1/auth/register", { data: {
+    email: randomUUID() + "@example.test", password: "Correct-shipment-test", businessName: "Koreksi kiriman",
+  } });
+  expect(account.ok()).toBe(true);
+  const headers = { Authorization: "Bearer " + (await account.json()).data.accessToken };
+  const post = async (path: string, data: object) => {
+    const response = await page.request.post("/api/v1/" + path, { headers, data });
+    expect(response.ok(), path).toBe(true);
+    return (await response.json()).data;
+  };
+  const get = async (path: string) => {
+    const response = await page.request.get("/api/v1/" + path, { headers });
+    expect(response.ok(), path).toBe(true);
+    return (await response.json()).data;
+  };
+  const product = await post("products", { name: "Buku", price: 1000, unit: "pcs", currentStock: 5, trackStock: true });
+  const customer = await post("customers", { name: "Toko Utama" });
+  const invoice = await post("invoices", { customerId: customer.id, issueDate: "2027-02-01", dueDate: "2027-02-10",
+    items: [{ productId: product.id, description: product.name, qty: 5, unitPrice: 1000 }] });
+  const id = invoice.id;
+  expect((await page.request.patch("/api/v1/invoices/" + id + "/status", { headers, data: { status: "sent" } })).ok()).toBe(true);
+  await post("invoices/" + id + "/payments", { amount: 1000, date: "2027-02-02", method: "cash" });
+  const before = await get("invoices/" + id);
+  const note = await post("delivery-notes", { invoiceId: id, recipient: "Toko Utama", deliveryDate: "2027-02-02",
+    items: [{ invoiceItemId: before.items[0].id, description: product.name, qty: 3, unit: "pcs" }] });
+  await post("delivery-notes/" + note.id + "/confirm", {});
+  expect((await get("products/" + product.id)).currentStock).toBe(2);
+  await page.goto("/dashboard/invoices/" + id);
+  await page.getByText("Penyerahan barang", { exact: true }).click();
+  await expect(page.getByText("3 dari 5 diserahkan · 2 tersisa")).toBeVisible();
+  await page.getByRole("link", { name: "Buka surat jalan faktur ini" }).click();
+  await page.getByRole("button", { name: "Lihat penyerahan" }).click();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByRole("button", { name: "Koreksi jumlah" }).click();
+  await dialog.getByRole("spinbutton", { name: /yang benar-benar diserahkan/ }).fill("2");
+  await dialog.getByRole("textbox", { name: "Alasan koreksi" }).fill("Penerima menghitung dua buku");
+  await expect(dialog.getByText("Stok kembali: 1")).toBeVisible();
+  await dialog.getByRole("button", { name: "Simpan koreksi" }).click();
+  await expect(dialog.getByText("Jumlah setelah koreksi: 2 pcs")).toBeVisible();
+  await dialog.getByText("Riwayat koreksi (1)").click();
+  await expect(dialog.getByText("Penerima menghitung dua buku")).toBeVisible();
+  await page.goto("/dashboard/invoices/" + id);
+  await page.getByText("Penyerahan barang", { exact: true }).click();
+  await expect(page.getByText("2 dari 5 diserahkan · 3 tersisa")).toBeVisible();
+  expect((await get("products/" + product.id)).currentStock).toBe(3);
+  const after = await get("invoices/" + id);
+  expect(after.payments).toEqual(before.payments);
+  expect(after.remaining).toBe(before.remaining);
+});
+
 test("mobile handover deducts stock once and a stale catalog edit keeps the remaining stock", async ({ page, context, baseURL }) => {
   test.setTimeout(120_000);
   await context.addCookies([{ name: "NEXT_LOCALE", value: "id", url: baseURL! }]);
