@@ -43,6 +43,7 @@ describe('receivables across reports', () => {
     await db.creditNote.deleteMany();
     await db.invoice.deleteMany();
     await db.product.deleteMany();
+    await db.expense.deleteMany();
   });
 
   afterAll(async () => {
@@ -227,6 +228,11 @@ describe('receivables across reports', () => {
     expect(summary).toMatchObject({ currencyCode: 'IDR', currencyMinorUnit: 0, totalOutstanding: 400_000,
       reconciliation: [{ id: legacy.id, remaining: 150_000 }] });
     expect((await reports.getDashboard(businessId)).revenue).toMatchObject({ total: 400_000, outstanding: 400_000 });
+    const recent = await reports.getRecentInvoices(businessId);
+    expect(recent.map(row => row.id).sort()).toEqual([invoice.id, legacy.id].sort());
+    expect(await reports.getRecentInvoices(businessId, 1, 'USD')).toMatchObject([
+      { id: usd.id, total: 9_900, currencyCode: 'USD', currencyMinorUnit: 2 },
+    ]);
     expect((await reports.getCashFlowStatement(businessId)).netCashFlow).toBe(400_000);
     expect((await reports.getBalanceSheet(businessId)).assets).toMatchObject({ cash: 400_000, receivables: 400_000 });
     expect(await receivables.getSummary(businessId, 'USD')).toMatchObject({
@@ -249,7 +255,7 @@ describe('receivables across reports', () => {
     const invoice = await createInvoice('CROSS-PERIOD', 'paid', 1_000_000, 0);
     const january = { from: '2025-01-01', to: '2025-01-31' };
     const february = { from: '2025-02-01', to: '2025-02-28' };
-    const first = new Date('2025-01-31T22:42:15Z'), second = new Date('2025-02-08T09:00:00Z');
+    const first = new Date('2025-01-31T16:59:59.999Z'), second = new Date('2025-01-31T17:00:00Z');
     await db.invoice.update({ where: { id: invoice.id }, data: {
       issueDate: new Date('2025-01-01'), taxAmount: 100_003,
       payments: { create: [
@@ -271,6 +277,57 @@ describe('receivables across reports', () => {
     expect((await reports.getGeneralLedger(businessId, january)).entries).toEqual([
       expect.objectContaining({ type: 'PAYMENT', credit: 400_000 }), expect.objectContaining({ type: 'INVOICE', debit: 1_000_000 }),
     ]);
+  });
+
+  it('uses midnight WIB for dashboard, charts, calendar filters and cash movements across New Year', async () => {
+    const lastDecember = new Date('2025-12-31T16:59:59.999Z');
+    const firstJanuary = new Date('2025-12-31T17:00:00Z');
+    const recordedAt = new Date('2025-12-31T22:42:15Z');
+    const invoice = await createInvoice('WIB-DEC', 'partial', 1_000_000, 0);
+    await db.invoice.update({ where: { id: invoice.id }, data: {
+      issueDate: lastDecember,
+      payments: { create: [
+        { currencyCode: 'IDR', date: lastDecember, amount: 150_000, method: 'transfer' },
+        { currencyCode: 'IDR', date: firstJanuary, amount: 400_000, method: 'qris' },
+        { currencyCode: 'IDR', date: new Date('2026-01-01'), amount: 100_000, method: 'transfer' },
+      ] },
+    } });
+    const januaryInvoice = await createInvoice('WIB-JAN', 'sent', 100_000, 0);
+    await db.invoice.update({ where: { id: januaryInvoice.id }, data: { issueDate: new Date('2026-01-01') } });
+    await db.expense.createMany({ data: [
+      { businessId, date: lastDecember, amount: 50_000, categoryType: 'other', description: '31 Desember' },
+      { businessId, date: recordedAt, amount: 60_000, categoryType: 'other', description: '1 Januari' },
+    ] });
+    await db.creditNote.create({ data: {
+      businessId, customerId, invoiceId: invoice.id, creditNoteNumber: 'WIB-CN', status: 'cancelled',
+      issueDate: lastDecember, appliedAmount: 5_000, total: 5_000, appliedAt: lastDecember, cancelledAt: firstJanuary,
+    } });
+    const now = jest.spyOn(Date, 'now').mockReturnValue(recordedAt.getTime());
+    try {
+      expect((await reports.getDashboard(businessId)).revenue).toMatchObject({ total: 650_000, thisMonth: 500_000 });
+      expect((await reports.getChartData(businessId, 2)).monthlyRevenue).toEqual([
+        { month: 'Des 2025', revenue: 150_000, invoiceCount: 1, paidCount: 0 },
+        { month: 'Jan 2026', revenue: 500_000, invoiceCount: 1, paidCount: 0 },
+      ]);
+    } finally { now.mockRestore(); }
+
+    const januaryDay = { from: '2026-01-01', to: '2026-01-01' };
+    expect((await reports.getProfitLoss(businessId, januaryDay))).toMatchObject({ revenue: 500_000, totalExpenses: 60_000 });
+    const ledger = await reports.getGeneralLedger(businessId, januaryDay);
+    expect(ledger.entries.map(row => row.type).sort()).toEqual(['CREDIT_REVERSAL', 'EXPENSE', 'INVOICE', 'PAYMENT', 'PAYMENT']);
+    expect(await reports.getCashFlowStatement(businessId)).toMatchObject({
+      netCashFlow: 540_000, monthlyBreakdown: [
+        { month: '2025-12', inflow: 150_000, outflow: 50_000 },
+        { month: '2026-01', inflow: 500_000, outflow: 60_000 },
+      ],
+    });
+    expect((await reports.exportInvoicesCSV(businessId, { startDate: januaryDay.from, endDate: januaryDay.to })).csv)
+      .toContain('"WIB-JAN","Pelanggan","2026-01-01"');
+    const receipts = (startDate?: string, endDate?: string) => reports.getRevenueReport(businessId, { startDate, endDate });
+    expect((await receipts(firstJanuary.toISOString(), firstJanuary.toISOString())).summary.total).toBe(400_000);
+    expect((await receipts(undefined, '2025-12-31')).summary.total).toBe(150_000);
+    expect((await receipts('2026-01-01')).summary.total).toBe(500_000);
+    await expect(receipts('2026-01-02', '2026-01-01')).rejects.toThrow('Rentang');
   });
 
   it('includes applied and reversed credits on their recorded dates without moving cash', async () => {

@@ -333,6 +333,7 @@ model Invoice {
   paymentLinks      PaymentLink[]
   deliveryNotes     DeliveryNote[]
   creditNotes       CreditNote[]
+  recurringOccurrence RecurringInvoiceOccurrence?
 
   @@unique([businessId, invoiceNumber])
   @@index([businessId, status])
@@ -702,6 +703,7 @@ model RecurringInvoice {
   taxEnabled    Boolean            @default(false) @map("tax_enabled")
   taxRateBps    Int                @default(0) @map("tax_rate_bps")
   nextDueDate   DateTime           @map("next_due_date")
+  anchorDay     Int?               @map("anchor_day")
   dueDayOffset  Int                @default(30) @map("due_day_offset")
   isActive      Boolean            @default(true) @map("is_active")
   lastGenerated DateTime?          @map("last_generated")
@@ -711,9 +713,23 @@ model RecurringInvoice {
   business      Business           @relation(fields: [businessId], references: [id], onDelete: Cascade)
   customer      Customer           @relation(fields: [customerId], references: [id])
   items         RecurringInvoiceItem[]
+  occurrences   RecurringInvoiceOccurrence[]
 
   @@index([businessId, isActive])
   @@map("recurring_invoices")
+}
+
+model RecurringInvoiceOccurrence {
+  recurringInvoiceId String   @map("recurring_invoice_id")
+  scheduledDay       String   @map("scheduled_day")
+  invoiceId          String?  @unique @map("invoice_id")
+  createdAt          DateTime @default(now()) @map("created_at")
+
+  recurringInvoice RecurringInvoice @relation(fields: [recurringInvoiceId], references: [id], onDelete: Cascade)
+  invoice          Invoice?         @relation(fields: [invoiceId], references: [id], onDelete: SetNull)
+
+  @@id([recurringInvoiceId, scheduledDay])
+  @@map("recurring_invoice_occurrences")
 }
 
 model RecurringInvoiceItem {

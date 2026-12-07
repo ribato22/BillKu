@@ -67,6 +67,7 @@ function formatDate(date: string): string {
     day: "numeric",
     month: "short",
     year: "numeric",
+    timeZone: "Asia/Jakarta",
   });
 }
 
@@ -91,6 +92,7 @@ export default function RecurringInvoicesPage() {
     { description: string; qty: number; unitPrice: string; productId?: string }[]
   >([{ description: "", qty: 1, unitPrice: "0" }]);
   const [submitting, setSubmitting] = useState(false);
+  const [generating, setGenerating] = useState(false);
 
   const fetchData = async () => {
     setLoading(true);
@@ -175,21 +177,30 @@ export default function RecurringInvoicesPage() {
     }
   };
 
-  const handleGenerate = async (id: string) => {
+  const handleGenerate = async (rec: RecurringInvoice) => {
+    setGenerating(true);
+    setError(null);
+    setSuccess(null);
     try {
       const res = await authService.fetchWithAuth(
-        `/recurring-invoices/${id}/generate`,
-        { method: "POST" },
+        `/recurring-invoices/${rec.id}/generate`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ scheduledFor: rec.nextDueDate }),
+        },
       );
       if (res.ok) {
         setSuccess(t('generateSuccess'));
-        fetchData();
+        await fetchData();
       } else {
         const err = await res.json();
         setError(err.message || t('generateError'));
       }
     } catch {
       setError(t('generateError'));
+    } finally {
+      setGenerating(false);
     }
   };
 
@@ -503,7 +514,8 @@ export default function RecurringInvoicesPage() {
                     <div className="flex items-center gap-2">
                       {rec.isActive && (
                         <button
-                          onClick={() => handleGenerate(rec.id)}
+                          disabled={generating}
+                          onClick={() => handleGenerate(rec)}
                           className="flex items-center gap-1 px-3 py-1.5 rounded-lg bg-green-50 dark:bg-green-900/20 text-green-700 dark:text-green-400 hover:bg-green-100 transition text-xs font-medium"
                         >
                           <Play className="h-3.5 w-3.5" /> Generate

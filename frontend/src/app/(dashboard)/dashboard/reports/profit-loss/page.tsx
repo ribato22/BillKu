@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { useTranslations } from "next-intl";
+import { useLocale, useTranslations } from "next-intl";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -12,6 +12,7 @@ import { toast } from "sonner";
 import { CurrencyPicker, type ReportCurrency } from "@/components/report-currency";
 import { formatMoney } from "@/lib/money";
 import { authService } from "@/lib/auth";
+import { defaultReportPeriod } from "@/lib/jakarta-date";
 
 interface ProfitLossData extends ReportCurrency {
   revenue: number;
@@ -31,14 +32,11 @@ export default function ProfitLossPage() {
 function Report({ currency, setCurrency }: { currency: string; setCurrency: (code: string) => void }) {
   const tl = useTranslations("billingLedger");
   const t = useTranslations("reports.profitLoss");
+  const locale = useLocale();
   const [data, setData] = useState<ProfitLossData | null>(null);
   const [loading, setLoading] = useState(true);
-  const [dateFrom, setDateFrom] = useState(() => {
-    const d = new Date();
-    d.setMonth(d.getMonth() - 1);
-    return d.toISOString().split("T")[0];
-  });
-  const [dateTo, setDateTo] = useState(() => new Date().toISOString().split("T")[0]);
+  const [range, setRange] = useState(() => defaultReportPeriod(new Date()));
+  const { from: dateFrom, to: dateTo } = range;
 
   const CATEGORY_LABELS: Record<string, string> = {
     operational: t("operationalExpenses"),
@@ -98,12 +96,12 @@ function Report({ currency, setCurrency }: { currency: string; setCurrency: (cod
         <CardContent className="pt-6">
           <div className="flex flex-wrap items-end gap-4">
             <div className="space-y-2">
-              <Label>{t("startDate")}</Label>
-              <Input type="date" value={dateFrom} onChange={(e) => setDateFrom(e.target.value)} />
+              <Label htmlFor="report-from">{t("startDate")}</Label>
+              <Input id="report-from" type="date" value={dateFrom} onChange={(e) => setRange({ ...range, from: e.target.value })} />
             </div>
             <div className="space-y-2">
-              <Label>{t("endDate")}</Label>
-              <Input type="date" value={dateTo} onChange={(e) => setDateTo(e.target.value)} />
+              <Label htmlFor="report-to">{t("endDate")}</Label>
+              <Input id="report-to" type="date" value={dateTo} onChange={(e) => setRange({ ...range, to: e.target.value })} />
             </div>
             <Button onClick={loadReport}>{t("generateReport")}</Button>
           </div>
@@ -149,8 +147,8 @@ function Report({ currency, setCurrency }: { currency: string; setCurrency: (cod
             <CardHeader>
               <CardTitle>{t("description")}</CardTitle>
               <CardDescription>
-                {t("period")}: {dateFrom ? new Date(dateFrom).toLocaleDateString("id-ID") : "-"} —{" "}
-                {dateTo ? new Date(dateTo).toLocaleDateString("id-ID") : "-"}
+                {t("period")}: {data.period.from ? new Date(data.period.from).toLocaleDateString(locale, { timeZone: "Asia/Jakarta" }) : "—"} –{" "}
+                {data.period.to ? new Date(data.period.to).toLocaleDateString(locale, { timeZone: "Asia/Jakarta" }) : "—"} (WIB)
               </CardDescription>
             </CardHeader>
             <CardContent>

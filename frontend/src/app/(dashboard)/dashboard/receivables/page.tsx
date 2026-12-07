@@ -30,6 +30,7 @@ import { formatMinor } from "@/lib/money";
 import { authService } from "@/lib/auth";
 import { useAuth } from "@/components/auth-provider";
 import { CustomerStatementLink } from "@/components/customer-statement-link";
+import { invoiceListHref } from "@/lib/invoice-list";
 import { agingReportHref, isAgingKey, type AgingKey } from "@/lib/receivables-aging";
 import { AgingGroups, type AgingGroup } from "./aging-groups";
 
@@ -332,16 +333,16 @@ function ReceivablesReport({ currency, selected, onCurrencyChange, onSelect }: {
         </CardHeader>
         <CardContent>
           <div className="flex flex-wrap gap-3">
-            <Link href="/dashboard/invoices?status=open">
-              <Button variant="outline">
+            <Button asChild variant="outline">
+              <Link href={invoiceListHref("open", summary.currencyCode)}>
                 <FileText className="mr-2 h-4 w-4" />
                 {t("unpaidInvoicesButton")}
                 <ArrowRight className="ml-2 h-4 w-4" />
-              </Button>
-            </Link>
-            <Link href="/dashboard/payments/new">
-              <Button>{t("recordPayment")}</Button>
-            </Link>
+              </Link>
+            </Button>
+            <Button asChild>
+              <Link href={"/dashboard/payments/new?" + new URLSearchParams({ currencyCode: summary.currencyCode })}>{t("recordPayment")}</Link>
+            </Button>
           </div>
         </CardContent>
       </Card>

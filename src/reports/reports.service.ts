@@ -3,21 +3,32 @@ import { PrismaService } from '../prisma/prisma.service';
 import { ReceivablesService } from '../receivables/receivables.service';
 import { getInvoiceBalance, invoiceBalanceRelations } from '../invoices/invoice-balance';
 import { reportCurrency } from './report-currency';
+import { jakartaDateKey, jakartaDateRange, jakartaDay } from '../common/jakarta-calendar';
 
 interface Period { from?: string; to?: string; currencyCode?: string }
 
-// Calendar dates are inclusive, including payments posted later on the final day.
+// A date without a time denotes a full business day in WIB. Explicit timestamps keep their precision.
 function dateRange(from?: string, to?: string) {
   const date = (value: string) => {
     const parsed = new Date(value);
-    if (!Number.isFinite(parsed.getTime())) throw new BadRequestException('Tanggal laporan tidak valid.');
+    if (!Number.isFinite(parsed.getTime()) ||
+        (/^\d{4}-\d{2}-\d{2}$/.test(value) && parsed.toISOString().slice(0, 10) !== value)) {
+      throw new BadRequestException('Tanggal laporan tidak valid.');
+    }
     return parsed;
   };
-  const gte = from ? date(from) : undefined;
+  const start = from ? date(from) : undefined;
+  const gte = start && from?.length === 10 ? jakartaDateRange(jakartaDay(start)).gte : start;
   const end = to ? date(to) : undefined;
-  const lt = end && to?.length === 10 ? new Date(end.getTime() + 86_400_000) : undefined;
+  const lt = end && to?.length === 10 ? jakartaDateRange(jakartaDay(end)).lt : undefined;
   if (gte && (lt ? gte >= lt : end && gte > end)) throw new BadRequestException('Rentang tanggal tidak valid.');
   return { gte, ...(lt ? { lt } : { lte: end }) };
+}
+
+function monthStartInJakarta(now: Date, offset: number) {
+  const localDate = new Date(jakartaDateKey(now));
+  const first = new Date(Date.UTC(localDate.getUTCFullYear(), localDate.getUTCMonth() + offset, 1));
+  return jakartaDateRange(jakartaDay(first)).gte;
 }
 
 // Allocate integer minor units cumulatively so reporting across two periods
@@ -41,9 +52,9 @@ export class ReportsService {
   async getDashboard(businessId: string, requested?: string) {
     const summary = await this.receivables.getSummary(businessId, requested);
     const { currencyCode, currencyMinorUnit, availableCurrencies } = summary;
-    const now = new Date();
-    const from = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1));
-    const next = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1));
+    const now = new Date(Date.now());
+    const from = monthStartInJakarta(now, 0);
+    const next = monthStartInJakarta(now, 1);
     const scope = { currencyCode, invoice: { businessId, currencyCode } };
     const [counts, all, month, customerCount] = await Promise.all([
       this.prisma.invoice.groupBy({ by: ['status'], where: { businessId, currencyCode }, _count: true }),
@@ -167,8 +178,8 @@ export class ReportsService {
       return [
       inv.invoiceNumber,
       inv.customer.name,
-      inv.issueDate.toISOString().split('T')[0],
-      inv.dueDate.toISOString().split('T')[0],
+      jakartaDateKey(inv.issueDate),
+      jakartaDateKey(inv.dueDate),
       inv.status,
       Number(inv.subtotal),
       Number(inv.taxAmount),
@@ -191,25 +202,25 @@ export class ReportsService {
     if (!Number.isInteger(months) || months < 1 || months > 120) throw new BadRequestException('Rentang bulan tidak valid.');
     const summary = await this.receivables.getSummary(businessId, requested);
     const { currencyCode, currencyMinorUnit, availableCurrencies } = summary;
-    const today = new Date();
+    const today = new Date(Date.now());
     const monthlyRevenue = Array.from({ length: months }, (_, i) => {
-      const start = new Date(Date.UTC(today.getUTCFullYear(), today.getUTCMonth() - months + i + 1, 1));
-      return { start, month: start.toLocaleDateString('id-ID', { month: 'short', year: 'numeric', timeZone: 'UTC' }),
+      const start = monthStartInJakarta(today, i + 1 - months);
+      return { start, month: start.toLocaleDateString('id-ID', { month: 'short', year: 'numeric', timeZone: 'Asia/Jakarta' }),
         revenue: 0, invoiceCount: 0, paidCount: 0 };
     });
-    const date = { gte: monthlyRevenue[0].start, lt: new Date(Date.UTC(today.getUTCFullYear(), today.getUTCMonth() + 1, 1)) };
+    const date = { gte: monthlyRevenue[0].start, lt: monthStartInJakarta(today, 1) };
     const [invoices, payments, statuses] = await Promise.all([
       this.prisma.invoice.findMany({ where: { businessId, currencyCode, issueDate: date }, select: { issueDate: true, status: true } }),
       this.prisma.payment.findMany({ where: { invoice: { businessId, currencyCode }, currencyCode, date }, select: { amount: true, date: true } }),
       this.prisma.invoice.groupBy({ by: ['status'], where: { businessId, currencyCode }, _count: true }),
     ]);
-    const byMonth = new Map(monthlyRevenue.map(bucket => [bucket.start.toISOString().slice(0, 7), bucket]));
+    const byMonth = new Map(monthlyRevenue.map(bucket => [jakartaDateKey(bucket.start).slice(0, 7), bucket]));
     for (const invoice of invoices) {
-      const bucket = byMonth.get(invoice.issueDate.toISOString().slice(0, 7))!;
+      const bucket = byMonth.get(jakartaDateKey(invoice.issueDate).slice(0, 7))!;
       bucket.invoiceCount++;
       if (invoice.status === 'paid') bucket.paidCount++;
     }
-    for (const payment of payments) byMonth.get(payment.date.toISOString().slice(0, 7))!.revenue += Number(payment.amount);
+    for (const payment of payments) byMonth.get(jakartaDateKey(payment.date).slice(0, 7))!.revenue += Number(payment.amount);
     const statusDistribution = { draft: 0, sent: 0, partial: 0, paid: 0 };
     for (const row of statuses) statusDistribution[row.status] = row._count;
     return {
@@ -222,7 +233,8 @@ export class ReportsService {
   /**
    * Get recent invoices for dashboard
    */
-  async getRecentInvoices(businessId: string, limit = 5, currencyCode?: string) {
+  async getRecentInvoices(businessId: string, limit = 5, requested?: string) {
+    const { currencyCode } = await reportCurrency(this.prisma, businessId, requested);
     const invoices = await this.prisma.invoice.findMany({
       where: { businessId, currencyCode },
       include: { customer: { select: { id: true, name: true } } },
@@ -375,13 +387,13 @@ export class ReportsService {
     // Monthly breakdown
     const monthlyMap = new Map<string, { inflow: number; outflow: number }>();
     payments.forEach((p) => {
-      const key = `${p.date.getUTCFullYear()}-${String(p.date.getUTCMonth() + 1).padStart(2, '0')}`;
+      const key = jakartaDateKey(p.date).slice(0, 7);
       const entry = monthlyMap.get(key) || { inflow: 0, outflow: 0 };
       entry.inflow += Number(p.amount);
       monthlyMap.set(key, entry);
     });
     expenses.forEach((e) => {
-      const key = `${e.date.getUTCFullYear()}-${String(e.date.getUTCMonth() + 1).padStart(2, '0')}`;
+      const key = jakartaDateKey(e.date).slice(0, 7);
       const entry = monthlyMap.get(key) || { inflow: 0, outflow: 0 };
       entry.outflow += Number(e.amount);
       monthlyMap.set(key, entry);

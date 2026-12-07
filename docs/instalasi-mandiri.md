@@ -38,11 +38,15 @@ Setelah layanan siap, buka [pendaftaran di komputer ini](http://localhost:4001/r
 
 Anda bisa menjalankan pemasang lagi dari folder yang sama. Simpan `.env` beserta kunci sesi di tempat privat. Jika membawa volume dari BillKu v1.1.1, ikuti [prosedur peningkatan versi](https://github.com/ribato22/BillKu#upgrading-a-v111-sqlite-volume) lebih dahulu.
 
-## Image Docker v1.10.0
+## Image Docker v1.10.1
 
-Untuk memakai image siap pakai di server Linux AMD64, gunakan berkas Compose dari tag `v1.10.0`. Untuk **instalasi baru**, ambil tag dengan `git clone --branch v1.10.0 https://github.com/ribato22/BillKu.git`, masuk ke folder `BillKu`, lalu salin `.env.example` menjadi `.env`. Ganti `JWT_SECRET` di dalamnya dengan nilai acak privat, misalnya 32 byte yang dibuat oleh pengelola kata sandi. Untuk server dengan HTTPS, atur juga `FRONTEND_URL` dan `COOKIE_SECURE=true`.
+Untuk memakai image siap pakai di server Linux AMD64, gunakan berkas Compose dari tag `v1.10.1`. Untuk **instalasi baru**, ambil tag dengan `git clone --branch v1.10.1 https://github.com/ribato22/BillKu.git`, masuk ke folder `BillKu`, lalu salin `.env.example` menjadi `.env`. Ganti `JWT_SECRET` di dalamnya dengan nilai acak privat, misalnya 32 byte yang dibuat oleh pengelola kata sandi. Untuk server dengan HTTPS, atur juga `FRONTEND_URL` dan `COOKIE_SECURE=true`.
 
-Jika sudah menggunakan **v1.2.0 hingga v1.9.1**, buat dan verifikasi cadangan database terlebih dahulu. Di folder instalasi yang sama, jalankan `git fetch origin tag v1.10.0` lalu `git switch --detach v1.10.0`. Pertahankan berkas `.env` dan volume. Jalankan kedua perintah Compose berikut untuk memperbarui API dan web.
+Jika sudah menggunakan **v1.2.0 hingga v1.10.0**, buat dan verifikasi cadangan database terlebih dahulu. Di folder instalasi yang sama, jalankan `git fetch origin tag v1.10.1` lalu `git switch --detach v1.10.1`. Pertahankan berkas `.env` dan volume. Jalankan kedua perintah Compose berikut untuk memperbarui API dan web.
+
+Pada v1.10.1, API menambahkan catatan periode faktur berulang untuk mencegah draf ganda. Jadwal lama memakai tanggal berikutnya yang tersimpan sebagai acuan. Jika jadwal tanggal 31 pernah bergeser sebelum pembaruan, periksa tanggal berikutnya pada jadwal tersebut.
+
+Jika server sedang tidur pada pukul 06.00 WIB, API memeriksa jadwal yang terlewat saat aktif kembali. Setiap pemeriksaan memproses hingga enam periode yang sudah jatuh tempo per jadwal. Sisa periode diproses pada pemeriksaan berikutnya.
 
 Jika memperbarui dari v1.9.0 atau lebih lama, migrasi menambahkan total baris pada penawaran. Penawaran lama tetap memakai nilai yang disepakati. Pada penawaran dan faktur baru, 1,15 unit seharga Rp50 menghasilkan Rp58 per baris. Jika memperbarui dari v1.8.0 atau lebih lama, API juga menambahkan pengaturan PPN ke setiap usaha. Pemilik dapat mengaktifkan PPN dan memilih tarif di Pengaturan → Pajak. Faktur yang sudah dibuat menyimpan tarif dan total semula. Jika memperbarui dari v1.7.0 atau lebih lama, API juga menerapkan migrasi versi pencocokan mutasi bank. Saat memperbarui dari v1.4.0 atau lebih lama, API juga menerapkan migrasi v1.5.0 agar harga pokok tercatat saat faktur berikutnya diterbitkan. Biaya faktur yang terbit sebelum migrasi tetap ditandai belum diketahui. Jika berangkat dari v1.2.0, buka Neraca setelah masuk untuk melengkapi harga perolehan stok.
 
@@ -51,7 +55,7 @@ docker compose -f docker-compose.yaml -f compose.release.yaml pull api frontend
 docker compose -f docker-compose.yaml -f compose.release.yaml up -d --no-build --wait
 ```
 
-Buka `/register` di alamat web instalasi. Kedua image menggunakan tag `v1.10.0`. Web menghubungi layanan `api` di jaringan Compose pada port 4000.
+Buka `/register` di alamat web instalasi. Kedua image menggunakan tag `v1.10.1`. Web menghubungi layanan `api` di jaringan Compose pada port 4000.
 
 ## Upgrade dari v1.1.1 ke v1.2.0
 

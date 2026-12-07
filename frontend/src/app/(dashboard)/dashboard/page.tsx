@@ -67,6 +67,8 @@ interface RecentInvoice {
   invoiceNumber: string;
   customer: string;
   total: number;
+  currencyCode: string;
+  currencyMinorUnit: number;
   status: string;
   dueDate: string;
 }
@@ -242,7 +244,7 @@ function Report({ currency, setCurrency }: { currency: string; setCurrency: (cod
                     <Link href={`/dashboard/invoices/${encodeURIComponent(invoice.id)}`} className="group flex items-center justify-between gap-3 rounded-sm py-3 hover:bg-muted/40 focus-visible:outline-2 focus-visible:outline-ring">
                       <span className="min-w-0"><span className="block break-all text-sm font-semibold group-hover:text-primary">{invoice.invoiceNumber}</span>
                         <span className="block break-words text-sm text-muted-foreground">{invoice.customer}</span></span>
-                      <span className="shrink-0 text-right"><span className="block text-sm font-medium tabular-nums">{formatFullCurrency(invoice.total)}</span>
+                      <span className="shrink-0 text-right"><span className="block text-sm font-medium tabular-nums">{formatMoney(invoice.total, invoice.currencyCode, invoice.currencyMinorUnit)}</span>
                         <span className={`inline-block rounded-md px-1.5 py-0.5 text-xs font-medium ${overdue ? "bg-red-100 text-red-800 dark:bg-red-950 dark:text-red-300" : getStatusColor(invoice.status)}`}>
                           {overdue ? t("overdue") : STATUS_LABELS[invoice.status] || invoice.status}</span></span>
                     </Link>
