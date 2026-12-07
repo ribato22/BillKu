@@ -1,4 +1,5 @@
 import { getBusinessDb, generateId, type Invoice } from "./index";
+import { localInvoiceTax, taxInMinorUnits } from "../invoice-tax";
 
 export const invoiceService = {
   // Get all invoices
@@ -57,7 +58,7 @@ export const invoiceService = {
       | "createdAt"
       | "updatedAt"
       | "syncStatus"
-    > & { taxRate?: number }
+    >
   ): Promise<Invoice> {
     const db = getBusinessDb();
     return db.transaction("rw", db.invoices, db.syncQueue, async () => {
@@ -66,12 +67,13 @@ export const invoiceService = {
 
       // Calculate totals
       const subtotal = data.items.reduce((sum, item) => sum + item.total, 0);
-      const taxRate = data.taxRate ?? 0; // Default no tax, can be 11 for PPN
-      const tax = Math.round(subtotal * (taxRate / 100));
+      const rate = localInvoiceTax(data);
+      const tax = rate.taxEnabled ? taxInMinorUnits(subtotal, rate.taxRateBps) : 0;
       const total = subtotal + tax;
 
       const invoice: Invoice = {
         ...data,
+        ...rate,
         id: generateId(),
         invoiceNumber,
         subtotal,
@@ -103,7 +105,7 @@ export const invoiceService = {
     id: string,
     data: Partial<
       Omit<Invoice, "id" | "invoiceNumber" | "createdAt" | "syncStatus">
-    > & { taxRate?: number }
+    >
   ): Promise<Invoice | undefined> {
     const db = getBusinessDb();
     return db.transaction("rw", db.invoices, db.syncQueue, async () => {
@@ -116,15 +118,19 @@ export const invoiceService = {
       let tax = existing.tax;
       let total = existing.total;
 
-      if (data.items) {
-        subtotal = data.items.reduce((sum, item) => sum + item.total, 0);
-        const taxRate = data.taxRate ?? (existing.tax / existing.subtotal) * 100;
-        tax = Math.round(subtotal * (taxRate / 100));
+      const changedRate = data.taxRate !== undefined || data.taxRateBps !== undefined || data.taxEnabled !== undefined;
+      let rate;
+      if (data.items || changedRate) {
+        if (data.items) subtotal = data.items.reduce((sum, item) => sum + item.total, 0);
+        rate = data.taxRate !== undefined && data.taxRateBps === undefined
+          ? localInvoiceTax(data) : localInvoiceTax({ ...existing, ...data });
+        tax = rate.taxEnabled ? taxInMinorUnits(subtotal, rate.taxRateBps) : 0;
         total = subtotal + tax;
       }
 
       const updateData = {
         ...data,
+        ...rate,
         subtotal,
         tax,
         total,

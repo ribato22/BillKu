@@ -141,6 +141,8 @@ model Business {
   postalCode           String?  @map("postal_code")
   country              String?  @default("Indonesia") @map("country")
   taxId                String?  @map("tax_id")
+  defaultTaxEnabled    Boolean  @default(false) @map("default_tax_enabled")
+  defaultTaxRateBps    Int      @default(1100) @map("default_tax_rate_bps")
   website              String?  @map("website")
   logoUrl              String?  @map("logo_url")
   bankName             String?  @map("bank_name")

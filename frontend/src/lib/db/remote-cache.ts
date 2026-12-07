@@ -17,7 +17,7 @@ interface ServerCustomer extends BusinessRow { name: string; email?: string; pho
 interface ServerInvoice extends BusinessRow {
   invoiceNumber: string; publicId?: string; customerId: string; issueDate: string; dueDate: string;
   totalCredited: number; currencyCode: string; currencyMinorUnit?: number;
-  status: Invoice["status"]; subtotal: number; taxAmount: number; total: number;
+  status: Invoice["status"]; subtotal: number; taxAmount: number; total: number; taxEnabled?: boolean; taxRateBps?: number;
 }
 interface ServerPayment extends ServerRow {
   gatewayLinkId?: string | null; currencyCode: string;
@@ -167,7 +167,8 @@ export function refreshReminderLedger() {
         invoiceNumber: row.invoiceNumber, publicId: row.publicId, customerId: context.localId("customer", row.customerId),
         issueDate: new Date(row.issueDate), dueDate: new Date(row.dueDate), status: row.status,
         totalCredited: row.totalCredited, currencyCode: row.currencyCode, currencyMinorUnit: row.currencyMinorUnit,
-        subtotal: row.subtotal, tax: row.taxAmount, total: row.total, items: local?.items ?? [],
+        subtotal: row.subtotal, tax: row.taxAmount, taxEnabled: row.taxEnabled, taxRateBps: row.taxRateBps,
+        total: row.total, items: local?.items ?? [],
         createdAt: new Date(row.createdAt), updatedAt: new Date(row.updatedAt), syncStatus: "synced",
       }));
       await mergeRows<ServerPayment, Payment>(db, context, "payment", payments, row => ({

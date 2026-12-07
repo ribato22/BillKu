@@ -203,10 +203,12 @@ export class InvoicesService {
       throw new BadRequestException('Customer not found');
     }
 
-    // Get or default currency
-    const currencyCode = data.currencyCode ?? (await tx.business.findUniqueOrThrow({
-      where: { id: businessId }, select: { defaultCurrencyCode: true },
-    })).defaultCurrencyCode;
+    const business = await tx.business.findUniqueOrThrow({
+      where: { id: businessId }, select: { defaultCurrencyCode: true, defaultTaxEnabled: true, defaultTaxRateBps: true },
+    });
+    const currencyCode = data.currencyCode ?? business.defaultCurrencyCode;
+    const taxEnabled = data.taxEnabled ?? business.defaultTaxEnabled;
+    const taxRateBps = data.taxRateBps ?? business.defaultTaxRateBps;
     const currency = await tx.currency.findUnique({
       where: { code: currencyCode },
     });
@@ -217,8 +219,8 @@ export class InvoicesService {
     // Calculate totals
     const { subtotal, discountAmount, taxAmount, total } = this.calculateTotals(
       data.items,
-      data.taxEnabled || false,
-      data.taxRateBps ?? 1100,
+      taxEnabled,
+      taxRateBps,
       data.discountType as DiscountType | undefined,
       data.discountValue || 0,
     );
@@ -235,8 +237,7 @@ export class InvoicesService {
         status: 'draft',
         currencyCode,
         currencyMinorUnit: currency.minorUnit,
-        taxEnabled: data.taxEnabled || false,
-        taxRateBps: data.taxRateBps ?? 1100,
+        taxEnabled, taxRateBps,
         subtotal: BigInt(subtotal),
         discountType: data.discountType as DiscountType || null,
         discountValue: data.discountValue || 0,
@@ -423,26 +424,30 @@ export class InvoicesService {
     taxEnabled: boolean,
     taxRateBps: number,
     discountType?: DiscountType | null,
-    discountValue?: number,
+    discountValue = 0,
   ) {
     const subtotal = items.reduce(
       (sum, item) => sum + Math.round(item.qty * item.unitPrice),
       0,
     );
 
+    if (!Number.isSafeInteger(subtotal) || subtotal < 0 || !Number.isSafeInteger(discountValue) ||
+        discountValue < 0 || !Number.isSafeInteger(taxRateBps) || taxRateBps < 0) {
+      throw new BadRequestException("Invalid invoice subtotal, discount or tax rate");
+    }
     let discountAmount = 0;
     if (discountType === 'percent' && discountValue) {
-      discountAmount = Math.round((subtotal * discountValue) / 100);
+      discountAmount = Number((BigInt(subtotal) * BigInt(discountValue) + 50n) / 100n);
     } else if (discountType === 'amount' && discountValue) {
       discountAmount = discountValue;
     }
 
-    if (!Number.isSafeInteger(subtotal) || !Number.isSafeInteger(discountAmount) || discountAmount < 0 || discountAmount > subtotal) {
+    if (!Number.isSafeInteger(discountAmount) || discountAmount > subtotal) {
       throw new BadRequestException("Invalid invoice subtotal or discount");
     }
     const afterDiscount = subtotal - discountAmount;
     const taxAmount = taxEnabled
-      ? Math.round((afterDiscount * taxRateBps) / 10000)
+      ? Number((BigInt(afterDiscount) * BigInt(taxRateBps) + 5000n) / 10000n)
       : 0;
     const total = afterDiscount + taxAmount;
 

@@ -163,7 +163,7 @@ describe('invoice issuance', () => {
     }]);
     const manualInvoice = await invoices.create(businessId, { customerId, issueDate: now, dueDate: now, items: [item] });
     expect(manualInvoice).toMatchObject({ invoiceNumber: 'BOOK-01', currencyCode: 'USD', currencyMinorUnit: 2 });
-    await db.business.update({ where: { id: businessId }, data: { defaultCurrencyCode: 'IDR' } });
+    await db.business.update({ where: { id: businessId }, data: { defaultCurrencyCode: 'IDR', defaultTaxEnabled: true, defaultTaxRateBps: 925 } });
     const order = await sales.convertToInvoice(businessId, so.id);
     expect(order.invoiceNumber).toBe('BOOK-02');
     const mp = await marketplace.convertOrderToInvoice(businessId, sync.orders[0].id);
@@ -174,6 +174,9 @@ describe('invoice issuance', () => {
     ]);
     const generated = await recurringService.generateInvoice(recurring.id, businessId);
     const converted = await quotes.convertToInvoice(businessId, q.id);
+    const carried = await db.invoice.findMany({ where: { id: { in: [generated.id, converted.id] } } });
+    expect(carried).toHaveLength(2);
+    for (const invoice of carried) expect(invoice).toMatchObject({ taxEnabled: false, taxAmount: 0n, total: 3750n });
     await db.product.update({ where: { id: product.id }, data: { unitCost: 100 } });
     for (const [id, totalCost] of [[order.invoiceId, 200], [converted.id, 150], [generated.id, 150], [mp.invoiceId, null]] as const) {
       await invoices.updateStatus(businessId, id, 'sent');

@@ -2,6 +2,16 @@ import { Injectable, NotFoundException, BadRequestException } from '@nestjs/comm
 import { PrismaService } from '../prisma/prisma.service';
 import { UpdateBusinessDto } from './dto';
 
+function taxIdForCountry(value: string | null | undefined, current: string | null, country: string | null) {
+  if (value === undefined || value === current) return value;
+  const text = value?.trim();
+  if (!text) return null;
+  if (!['indonesia', 'id', 'idn'].includes(country?.trim().toLowerCase() ?? '')) return text;
+  const digits = text.replace(/[. -]/g, '');
+  if (!/^\d{15,16}$/.test(digits)) throw new BadRequestException('NPWP harus terdiri dari 15 atau 16 digit.');
+  return digits;
+}
+
 @Injectable()
 export class BusinessService {
   constructor(private prisma: PrismaService) {}
@@ -40,6 +50,8 @@ export class BusinessService {
       postalCode: business.postalCode,
       country: business.country,
       taxId: business.taxId,
+      defaultTaxEnabled: business.defaultTaxEnabled,
+      defaultTaxRateBps: business.defaultTaxRateBps,
       website: business.website,
       logoUrl: business.logoUrl,
       bankName: business.bankName,
@@ -69,50 +81,52 @@ export class BusinessService {
    * Update business
    */
   async update(businessId: string, data: UpdateBusinessDto) {
-    // Verify business exists
-    const existing = await this.prisma.business.findUnique({
-      where: { id: businessId },
-    });
-
-    if (!existing) {
-      throw new NotFoundException('Business not found');
-    }
-
-    // If updating currency, verify it exists
-    if (data.defaultCurrencyCode) {
-      const currency = await this.prisma.currency.findUnique({
-        where: { code: data.defaultCurrencyCode },
+    const updated = await this.prisma.$transaction(async tx => {
+      const existing = await tx.business.findUnique({
+        where: { id: businessId }, select: { country: true, taxId: true },
       });
 
-      if (!currency) {
-        throw new BadRequestException(
-          `Currency ${data.defaultCurrencyCode} not found`,
-        );
+      if (!existing) {
+        throw new NotFoundException('Business not found');
       }
-    }
 
-    const updated = await this.prisma.business.update({
-      where: { id: businessId },
-      data: {
-        name: data.name,
-        email: data.email,
-        phone: data.phone,
-        address: data.address,
-        city: data.city,
-        state: data.state,
-        postalCode: data.postalCode,
-        country: data.country,
-        taxId: data.taxId,
-        website: data.website,
-        logoUrl: data.logoUrl,
-        bankName: data.bankName,
-        bankAccountNumber: data.bankAccountNumber,
-        bankAccountName: data.bankAccountName,
-        defaultCurrencyCode: data.defaultCurrencyCode,
-      },
-      include: {
-        defaultCurrency: true,
-      },
+      if (data.defaultCurrencyCode) {
+        const currency = await tx.currency.findUnique({
+          where: { code: data.defaultCurrencyCode },
+        });
+
+        if (!currency) {
+          throw new BadRequestException(
+            `Currency ${data.defaultCurrencyCode} not found`,
+          );
+        }
+      }
+
+      return tx.business.update({
+        where: { id: businessId },
+        data: {
+          name: data.name,
+          email: data.email,
+          phone: data.phone,
+          address: data.address,
+          city: data.city,
+          state: data.state,
+          postalCode: data.postalCode,
+          country: data.country,
+          taxId: taxIdForCountry(data.taxId, existing.taxId, data.country === undefined ? existing.country : data.country),
+          defaultTaxEnabled: data.defaultTaxEnabled,
+          defaultTaxRateBps: data.defaultTaxRateBps,
+          website: data.website,
+          logoUrl: data.logoUrl,
+          bankName: data.bankName,
+          bankAccountNumber: data.bankAccountNumber,
+          bankAccountName: data.bankAccountName,
+          defaultCurrencyCode: data.defaultCurrencyCode,
+        },
+        include: {
+          defaultCurrency: true,
+        },
+      });
     });
 
     return {
@@ -126,6 +140,8 @@ export class BusinessService {
       postalCode: updated.postalCode,
       country: updated.country,
       taxId: updated.taxId,
+      defaultTaxEnabled: updated.defaultTaxEnabled,
+      defaultTaxRateBps: updated.defaultTaxRateBps,
       website: updated.website,
       logoUrl: updated.logoUrl,
       bankName: updated.bankName,
@@ -137,6 +153,7 @@ export class BusinessService {
             code: updated.defaultCurrency.code,
             name: updated.defaultCurrency.name,
             symbol: updated.defaultCurrency.symbol,
+            minorUnit: updated.defaultCurrency.minorUnit,
           }
         : null,
       updatedAt: updated.updatedAt,

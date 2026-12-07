@@ -8,13 +8,6 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import {
   Table,
@@ -31,6 +24,8 @@ import { useBusinessCurrency, type InvoiceCurrency } from "@/components/use-busi
 import { InvoiceCatalogPicker, type CatalogCustomer, type CatalogProduct } from "@/components/invoice-catalog-picker";
 import { authService } from "@/lib/auth";
 import { generateId } from "@/lib/id";
+import { InvoiceTaxField } from "@/components/invoice-tax-field";
+import { percentFromBps, percentToBps, taxInMinorUnits } from "@/lib/invoice-tax";
 
 interface LineItem {
   tempId: string;
@@ -50,6 +45,7 @@ export default function EditInvoicePage({
   const { id } = use(params);
   const t = useTranslations("invoiceEdit");
   const common = useTranslations("common");
+  const tax = useTranslations("settings.tax");
   const detailHref = `/dashboard/invoices/${encodeURIComponent(id)}`;
   const router = useRouter();
   const catalog = useBusinessCurrency();
@@ -57,7 +53,7 @@ export default function EditInvoicePage({
   const [discount, setDiscount] = useState<{ type?: string; value: number }>({ value: 0 });
   const tDetail = useTranslations("invoiceDetail");
   const separatePrices = !!currency && !!catalog && (currency.code !== catalog.code || currency.minorUnit !== catalog.minorUnit);
-  const formatPrice = (amount: number) => currency ? formatMoney(amount, currency.code, currency.minorUnit) : "—";
+  const formatPrice = (amount: number) => currency && Number.isSafeInteger(amount) ? formatMoney(amount, currency.code, currency.minorUnit) : "—";
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [invoiceNumber, setInvoiceNumber] = useState("");
@@ -66,7 +62,9 @@ export default function EditInvoicePage({
   const [issueDate, setIssueDate] = useState("");
   const [dueDate, setDueDate] = useState("");
   const [notes, setNotes] = useState("");
-  const [taxRate, setTaxRate] = useState(0);
+  const [invoiceRateBps, setInvoiceRateBps] = useState(0);
+  const [overrideRate, setOverrideRate] = useState<string | null>(null);
+  const rateBps = overrideRate === null ? invoiceRateBps : percentToBps(overrideRate);
   const [items, setItems] = useState<LineItem[]>([]);
 
   useEffect(() => {
@@ -106,10 +104,8 @@ export default function EditInvoicePage({
         setDueDate(parseDate(invoiceData.dueDate));
         setNotes(invoiceData.notes || "");
 
-        // Tax rate from basis points
-        if (invoiceData.taxEnabled && invoiceData.taxRateBps) {
-          setTaxRate(invoiceData.taxRateBps / 100); // Convert bps to percent
-        }
+        setInvoiceRateBps(invoiceData.taxEnabled ? invoiceData.taxRateBps : 0);
+        setOverrideRate(null);
 
         // Convert items
         const serverItems = invoiceData.items || [];
@@ -187,12 +183,12 @@ export default function EditInvoicePage({
   }
 
   function calculateDiscount(): number {
-    if (discount.type === "percent") return Math.round(calculateSubtotal() * discount.value / 100);
+    if (discount.type === "percent") return taxInMinorUnits(calculateSubtotal(), discount.value * 100);
     return discount.type === "amount" ? discount.value : 0;
   }
 
   function calculateTax(): number {
-    return Math.round((calculateSubtotal() - calculateDiscount()) * (taxRate / 100));
+    return rateBps === null ? NaN : taxInMinorUnits(calculateSubtotal() - calculateDiscount(), rateBps);
   }
 
   function calculateTotal(): number {
@@ -200,7 +196,7 @@ export default function EditInvoicePage({
   }
 
   async function handleSubmit() {
-    if (saving || !currency || !catalog) return;
+    if (saving || !currency || !catalog || rateBps === null || !Number.isSafeInteger(calculateTotal())) return;
     if (separatePrices && items.some(item => !Number.isFinite(toMinorUnits(item.priceInput, currency.minorUnit)))) {
       toast.error(t("completeAllItems"));
       return;
@@ -226,8 +222,7 @@ export default function EditInvoicePage({
         issueDate,
         dueDate,
         notes,
-        taxEnabled: taxRate > 0,
-        taxRateBps: taxRate * 100, // Convert percentage to basis points
+        ...(overrideRate !== null && { taxEnabled: rateBps > 0, taxRateBps: rateBps }),
         items: items.map((item) => ({
           productId: item.productId || undefined,
           description: item.description,
@@ -439,24 +434,10 @@ export default function EditInvoicePage({
                   <span>−{formatPrice(calculateDiscount())}</span>
                 </div>
               )}
-              <div className="flex items-center justify-between">
-                <span className="text-muted-foreground">{t("tax")}</span>
-                <div className="flex items-center gap-2">
-                  <Select
-                    value={String(taxRate)}
-                    onValueChange={(val) => setTaxRate(parseInt(val))}
-                  >
-                    <SelectTrigger className="w-24">
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent>
-                      <SelectItem value="0">0%</SelectItem>
-                      <SelectItem value="11">11%</SelectItem>
-                    </SelectContent>
-                  </Select>
-                  <span>{formatPrice(calculateTax())}</span>
-                </div>
-              </div>
+              <InvoiceTaxField value={overrideRate ?? percentFromBps(invoiceRateBps)} onChange={setOverrideRate}
+                invalid={rateBps === null} amount={formatPrice(calculateTax())} />
+              {rateBps !== null && !Number.isSafeInteger(calculateTotal()) &&
+                <p role="alert" className="text-sm text-destructive">{tax("amountTooLarge")}</p>}
 
               <div className="border-t pt-4 flex justify-between font-bold text-lg">
                 <span>Total</span>
@@ -469,7 +450,7 @@ export default function EditInvoicePage({
                 className="min-h-11 w-full"
                 size="lg"
                 onClick={handleSubmit}
-                disabled={saving || !currency || !catalog}
+                disabled={saving || !currency || !catalog || rateBps === null || !Number.isSafeInteger(calculateTotal())}
                 aria-busy={saving}
               >
                 <Save className="mr-2 h-4 w-4" />

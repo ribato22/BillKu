@@ -1,4 +1,5 @@
-import { IsString, IsOptional, IsEmail, MaxLength, Matches } from 'class-validator';
+import { Transform } from 'class-transformer';
+import { IsBoolean, IsInt, IsString, IsOptional, IsEmail, MaxLength, Matches, Max, Min, ValidateIf } from 'class-validator';
 
 export class UpdateBusinessDto {
   @IsOptional()
@@ -41,9 +42,23 @@ export class UpdateBusinessDto {
   country?: string;
 
   @IsOptional()
+  @Transform(({ obj, key }) => obj[key])
   @IsString()
   @MaxLength(50)
-  taxId?: string;
+  taxId?: string | null;
+
+  // Keep JSON booleans and integers intact through the application's implicit DTO conversion.
+  @ValidateIf((_obj, value) => value !== undefined)
+  @Transform(({ obj, key }) => obj[key])
+  @IsBoolean()
+  defaultTaxEnabled?: boolean;
+
+  @ValidateIf((_obj, value) => value !== undefined)
+  @Transform(({ obj, key }) => obj[key])
+  @IsInt()
+  @Min(0)
+  @Max(10000)
+  defaultTaxRateBps?: number;
 
   @IsOptional()
   @IsString()
