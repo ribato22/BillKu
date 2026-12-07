@@ -5,6 +5,10 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.12.1] - 2026-12-07
+
+- The API defaults to one SQLite connection per process so concurrent saves can finish on a single-core server. This fixes a timeout observed when retrying an expense and preserves explicit connection limits on self-hosted installations.
+
 ## [1.12.0] - 2026-12-07
 
 - Owners can correct the quantity on a confirmed delivery line and retain the original handover. The correction restores tracked stock and updates the quantity left to deliver.
