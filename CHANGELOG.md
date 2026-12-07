@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Owners can open the matching history on a bank statement entry, including after unlinking it, to see the recorded actor, invoices, receipt changes and reason for a correction.
 - Customer and product CSV imports let users download the rows that need correction, edit them and upload them again. The download includes the original record number and the reason each row failed validation.
+- Stock costs saved during an ongoing sync are sent when the connection returns. The balance sheet refreshes its inventory value after the pending changes reach the server.
 
 ## [1.9.1] - 2026-12-07
 
