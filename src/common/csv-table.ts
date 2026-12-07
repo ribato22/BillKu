@@ -17,8 +17,8 @@ function headerDelimiter(input: string): Delimiter {
   return semicolons > commas ? ';' : ',';
 }
 
-export function readCsvTable(csv: string, delimiter?: Delimiter): string[][] {
-  if (typeof csv !== 'string' || csv.length > 60000 || /[\u0000\uFFFD]/.test(csv)) {
+export function readCsvTable(csv: string, delimiter?: Delimiter, options: { maxChars?: number; rowNumbers?: number[]; preserveCellText?: boolean } = {}): string[][] {
+  if (typeof csv !== 'string' || csv.length > (options.maxChars ?? 60000) || /[\u0000\uFFFD]/.test(csv)) {
     throw new BadRequestException('Gunakan CSV UTF-8 hingga 60.000 karakter.');
   }
   const input = csv.replace(/^\uFEFF/, '');
@@ -28,15 +28,20 @@ export function readCsvTable(csv: string, delimiter?: Delimiter): string[][] {
   let value = '';
   let quoted = false;
   let closed = false;
+  let rowNumber = 1;
 
   function finishField() {
-    row.push(value.trim());
+    row.push(options.preserveCellText ? value : value.trim());
     value = '';
     closed = false;
   }
   function finishRow() {
     finishField();
-    if (row.length > 1 || row[0]) records.push(row);
+    if (row.length > 1 || row[0].trim()) {
+      records.push(row);
+      options.rowNumbers?.push(rowNumber);
+    }
+    rowNumber++;
     row = [];
     if (records.length > 201) throw new BadRequestException('Maksimal 200 baris data per impor.');
   }

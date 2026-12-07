@@ -88,6 +88,31 @@
     "reload": "Muat ulang mutasi",
     "checkLedger": "Periksa status terbaru mutasi sebelum melanjutkan."
   },
+  "bankHistory": {
+    "open": "Lihat riwayat",
+    "title": "Riwayat pencocokan",
+    "events": "Perubahan pencocokan, terbaru dahulu",
+    "source": "Faktur asal",
+    "target": "Faktur tujuan",
+    "reason": "Alasan koreksi",
+    "unknownInvoice": "Nomor faktur tidak tersedia",
+    "empty": "Belum ada pencocokan yang tercatat untuk mutasi ini.",
+    "loadError": "Riwayat pencocokan belum dapat dimuat.",
+    "retry": "Coba lagi",
+    "action": {
+      "match": "Mutasi dicocokkan",
+      "move": "Pembayaran dipindahkan",
+      "relink": "Tautan pembayaran diganti",
+      "unlink": "Tautan pembayaran dilepas",
+      "correct": "Pencocokan dikoreksi"
+    },
+    "receipt": {
+      "create": "Kuitansi diterbitkan",
+      "keep": "Kuitansi dipertahankan",
+      "cancel": "Kuitansi dibatalkan",
+      "cancelled": "Kuitansi sudah dibatalkan sebelumnya"
+    }
+  },
   "bankReconciliation": {
     "title": "Rekonsiliasi bank",
     "subtitle": "Cocokkan transfer masuk dengan pembayaran yang sudah tercatat atau catat sebagai pembayaran faktur.",
@@ -582,8 +607,10 @@
     "resultTitle": "Hasil impor",
     "previewCounts": "{ready} siap disimpan · {duplicate} duplikat · {invalid} perlu diperbaiki",
     "savedCounts": "{imported} tersimpan · {duplicate} duplikat · {invalid} perlu diperbaiki",
-    "fixRows": "Perbaiki baris yang ditandai di berkas asal, lalu pilih berkas tersebut untuk mengimpornya kembali. Anda bisa menyimpan baris yang sudah siap.",
-    "fixRemaining": "Perbaiki baris yang ditandai di berkas asal, lalu pilih berkas tersebut dan buka pratinjau kembali.",
+    "fixRows": "Unduh baris yang perlu diperbaiki, perbaiki datanya, lalu pilih berkas itu untuk pratinjau ulang. Biarkan dua kolom petunjuk di bagian awal.",
+    "downloadCorrections": "Unduh baris yang perlu diperbaiki",
+    "sourceColumn": "Baris asal",
+    "reasonColumn": "Alasan perbaikan",
     "rows": "Rincian baris CSV",
     "row": "Baris {number}",
     "save": "Simpan {count} baris",

@@ -2,6 +2,7 @@
 
 import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from "react";
 import { liveQuery } from "dexie";
+import { authService } from "@/lib/auth";
 import { getBusinessDb } from "@/lib/db";
 import { syncService } from "@/lib/db/sync";
 
@@ -20,31 +21,51 @@ export function SyncProvider({ children }: { children: React.ReactNode }) {
   const [isSyncing, setIsSyncing] = useState(false);
   const [isOnline, setIsOnline] = useState(true);
   const [lastSyncResult, setLastSyncResult] = useState<SyncContextType["lastSyncResult"]>(null);
-  const running = useRef(false);
-
-  const sync = useCallback(async () => {
-    if (!navigator.onLine || running.current) return;
-    running.current = true;
-    setIsSyncing(true);
-    try {
-      setLastSyncResult(await syncService.processQueue());
-    } catch (error) {
-      console.error("Sync failed:", error);
-    } finally {
-      running.current = false;
-      setIsSyncing(false);
-    }
-  }, []);
+  const requestSync = useRef<() => Promise<void>>(async () => {});
+  const sync = useCallback(() => requestSync.current(), []);
 
   useEffect(() => {
     const db = getBusinessDb();
+    let active = true;
+    let running = false;
+    let requested = false;
+    const canSync = () => active && navigator.onLine && authService.getCacheScope() === db.cacheScope;
+    async function drain() {
+      if (!canSync()) return;
+      requested = true;
+      if (running) return;
+      running = true;
+      setIsSyncing(true);
+      try {
+        // A reconnect or an edit can arrive after processQueue has read its batch.
+        do {
+          requested = false;
+          const result = await syncService.processQueue();
+          if (active) setLastSyncResult(result);
+        } while (requested && canSync());
+      } catch (error) {
+        console.error("Sync failed:", error);
+      } finally {
+        running = false;
+        if (active) setIsSyncing(false);
+      }
+    }
+    requestSync.current = drain;
     let pending = 0;
-    const flush = () => { if (pending) void sync(); };
-    const subscription = liveQuery(() => db.syncQueue.count()).subscribe(count => {
-      const added = count > pending;
+    let lastId = 0;
+    const flush = () => { if (pending) void drain(); };
+    const subscription = liveQuery(() => db.transaction("r", db.syncQueue, async () => {
+      const [newest] = await db.syncQueue.orderBy("id").reverse().limit(1).primaryKeys();
+      return { count: await db.syncQueue.count(), newest: newest ?? 0 };
+    })).subscribe(({ count, newest }) => {
       pending = count;
       setPendingCount(count);
-      if (added) flush();
+      // An acknowledgment can remove one row at the same time another is added.
+      // A failed request updates its existing row and waits for the next retry.
+      if (newest > lastId) {
+        lastId = newest;
+        flush();
+      }
     });
     const updateNetwork = () => {
       setIsOnline(navigator.onLine);
@@ -55,12 +76,13 @@ export function SyncProvider({ children }: { children: React.ReactNode }) {
     window.addEventListener("offline", updateNetwork);
     const interval = window.setInterval(flush, 30_000);
     return () => {
+      active = false;
       window.clearInterval(interval);
       subscription.unsubscribe();
       window.removeEventListener("online", updateNetwork);
       window.removeEventListener("offline", updateNetwork);
     };
-  }, [sync]);
+  }, []);
 
   return (
     <SyncContext.Provider value={{ pendingCount, isSyncing, isOnline, lastSyncResult, sync }}>

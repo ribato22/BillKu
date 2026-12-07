@@ -128,6 +128,45 @@ describe('catalog CSV import over HTTP', () => {
     expect(decimals).toMatchObject({ currencyCode: 'IDR', currencyMinorUnit: 0, summary: { invalid: 1, ready: 1 } });
   });
 
+  it('round-trips only invalid source cells including quotes, blank records and uneven widths', async () => {
+    const csv = 'nama;email;hp;alamat;npwp\r\nToko Baru;round-trip@example.test;;;\r\n\r\n' +
+      'Toko Baru;round-trip@example.test;;;\r\n=Cabang; salah ; +628123 ;" Gang ""A""; 5\nBlok B ";0123\r\n' +
+      "'Mawar;mawar@example.test;;Kota;001;catatan tambahan";
+    const original = await success('/customers/import/confirm', admin, { csv });
+    expect(original.summary).toMatchObject({ imported: 1, duplicate: 1, invalid: 2 });
+    expect(original.correctionColumns).toEqual(['nama', 'email', 'hp', 'alamat', 'npwp']);
+    expect(original.rows.filter((row: CatalogRow) => row.correction).map((row: CatalogRow) => row.correction)).toEqual([
+      { sourceRow: 5, cells: ["'=Cabang", ' salah ', "' +628123 ", ' Gang "A"; 5\nBlok B ', "'0123"] },
+      { sourceRow: 6, cells: ["''Mawar", 'mawar@example.test', '', 'Kota', "'001", 'catatan tambahan'] },
+    ]);
+    const retry = 'Baris asal,Alasan perbaikan,nama,email,hp,alamat,npwp\r\n' +
+      '5,Periksa email,\'=Cabang,cabang@example.test,\'+628123,"Gang ""A""; 5\nBlok B",\'0123\r\n' +
+      "6,Periksa jumlah kolom,''Mawar,mawar@example.test,,Kota,'001";
+    expect((await success('/customers/import/confirm', admin, { csv: retry })).summary).toMatchObject({ imported: 2, invalid: 0 });
+    expect((await success('/customers/import/confirm', admin, { csv: retry })).summary.duplicate).toBe(2);
+    expect(await db.customer.findFirstOrThrow({ where: { businessId: shop, email: 'cabang@example.test' } }))
+      .toMatchObject({ name: '=Cabang', phone: '+628123', address: 'Gang "A"; 5\nBlok B', npwp: '0123' });
+    expect(await db.customer.findFirstOrThrow({ where: { businessId: shop, email: 'mawar@example.test' } })).toMatchObject({ name: "'Mawar" });
+  });
+
+  it('allows recovery metadata near the source size limit while enforcing normal size, width, and cost access', async () => {
+    const text = 'a'.repeat(59970);
+    const accepted = await success('/products/import/preview', owner, { csv: 'name,price\n' + text + ',0' });
+    expect(accepted.rows[0].reason).toBe('invalidName');
+    const prefix = 'Source row,Correction reason,name,price\n91,Enter a shorter name,';
+    const retried = await success('/products/import/preview', owner, { csv: prefix + text + ',0' });
+    expect(retried.rows[0].correction).toEqual({ sourceRow: 91, cells: [text, '0'] });
+    expect((await post('/products/import/preview', owner, { csv: 'name,price\n' + text + 'a'.repeat(30) + ',0' })).status).toBe(400);
+    expect((await post('/products/import/preview', owner, { csv: prefix + text + 'a'.repeat(30) + ',0' })).status).toBe(400);
+    const cost = 'Source row,Correction reason,price,unitCost,name\n5,Fix unit cost,3.50,2.25,Pita retry';
+    expect((await post('/products/import/preview', admin, { csv: cost })).status).toBe(403);
+    expect((await success('/products/import/confirm', owner, { csv: cost, ...usd })).summary.imported).toBe(1);
+    expect((await success('/products/import/preview', owner, { csv: 'Source row,Correction reason,name,price\n5,note,Teh' })).rows[0].reason)
+      .toBe('columnCount');
+    const tooMany = 'Source row,Correction reason,name,price\n' + '5,fix,Teh,9\n'.repeat(201);
+    expect((await post('/products/import/preview', owner, { csv: tooMany })).status).toBe(400);
+  });
+
   it('permits ordinary catalog imports by admins, rejects staff and never exposes catalog costs in a duplicate preview', async () => {
     const csv = 'nama,harga\nLamp,22';
     for (const action of ['preview', 'confirm']) {

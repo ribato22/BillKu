@@ -10,6 +10,7 @@ import { CustomerDocumentLinks } from "@/components/customer-document-links";
 import ImportForm from "./import-form";
 import MatchDialog from "./match-dialog";
 import CorrectionDialog from "./correction-dialog";
+import MatchHistory from "./match-history";
 import { base, money, pageSize, Pagination, useLedgerPage, type BankEntry } from "./reconciliation";
 
 export default function ReconciliationPage() {
@@ -62,6 +63,7 @@ export default function ReconciliationPage() {
               <p className="break-words text-sm text-muted-foreground">{row.account} · <time dateTime={row.date}>{dates.format(new Date(row.date))}</time></p>
               {row.description && <p className="break-words text-sm">{row.description}</p>}
               {row.invoiceId && <Link className="break-words text-sm font-medium text-primary underline" href={"/dashboard/invoices/" + encodeURIComponent(row.invoiceId)}>{row.invoiceNumber ?? t("viewInvoice")}</Link>}
+              <div><MatchHistory entry={row} /></div>
             </div>
             <div className="flex flex-wrap items-center justify-between gap-2 sm:flex-col sm:items-end">
               <span className="font-semibold tabular-nums">{money(row.amount, row, locale)}</span>

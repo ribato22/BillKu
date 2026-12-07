@@ -28,6 +28,7 @@ export type Reason = keyof typeof messages;
 export type RowStatus = 'ready' | 'duplicate' | 'invalid' | 'imported';
 export type CatalogRow = {
   row: number; name: string; status: RowStatus; reason: Reason; message: string; details?: ImportDetails;
+  correction?: { sourceRow: number; cells: string[] };
 };
 
 const customerFields: Record<string, string> = {
@@ -40,11 +41,20 @@ const productFields: Record<string, string> = {
 };
 
 export function readCatalogCsv(csv: string, kind: Catalog, owner: boolean, legacy = false) {
-  const [header, ...records] = readCsvTable(csv);
-  if (!header || !records.length) throw new BadRequestException('Sertakan header dan minimal satu baris data.');
+  const rowNumbers: number[] = [];
+  // Recovery files add spreadsheet escaping and up to 200 explanations to the original 60k of data.
+  const [columns, ...records] = readCsvTable(csv, undefined, { maxChars: 180000, rowNumbers, preserveCellText: true });
+  if (!columns || !records.length) throw new BadRequestException('Sertakan header dan minimal satu baris data.');
+  const recovery = !legacy && (
+    (columns[0].trim().toLowerCase() === 'baris asal' && columns[1]?.trim().toLowerCase() === 'alasan perbaikan') ||
+    (columns[0].trim().toLowerCase() === 'source row' && columns[1]?.trim().toLowerCase() === 'correction reason')
+  );
+  const sizeError = () => new BadRequestException('Maksimal 60.000 karakter data katalog per berkas.');
+  if (!recovery && csv.length > 60000) throw sizeError();
+  const header = recovery ? columns.slice(2) : columns;
   const aliases = kind === 'customer' ? customerFields : productFields;
   const fields = header.map(label => {
-    const key = label.toLowerCase();
+    const key = label.trim().toLowerCase();
     if (Object.hasOwn(aliases, key)) return aliases[key];
     if (legacy) return '';
     throw new BadRequestException('Kolom CSV tidak dikenal: ' + label);
@@ -54,12 +64,30 @@ export function readCatalogCsv(csv: string, kind: Catalog, owner: boolean, legac
   if (!fields.includes('name')) throw new BadRequestException('CSV memerlukan kolom name atau nama.');
   if (kind === 'product' && !fields.includes('price')) throw new BadRequestException('CSV produk memerlukan kolom price atau harga.');
   if (!owner && fields.includes('unitCost')) throw new ForbiddenException('Hanya pemilik yang dapat mengimpor harga perolehan.');
-  return records.map((cells, index) => ({
-    row: index + 2, widthMatches: legacy || cells.length === fields.length,
-    values: Object.fromEntries(fields.flatMap((field, i) => field ? [[field, cells[i] || '']] : [])) as Record<string, string>,
-  }));
+  let dataLength = header.join(',').length;
+  const entries = records.map((record, index) => {
+    const row = legacy ? index + 2 : rowNumbers[index + 1];
+    const cells = recovery ? record.slice(2).map(decodeRecoveryCell) : record;
+    dataLength += 1 + cells.join(',').length;
+    if (recovery && dataLength > 60000) throw sizeError();
+    const source = recovery && /^\d{1,5}$/.test(record[0]) ? Number(record[0]) : row;
+    return {
+      row, sourceRow: source >= 2 ? source : row, cells, widthMatches: legacy || cells.length === fields.length,
+      values: Object.fromEntries(fields.flatMap((field, i) => field ? [[field, cells[i]?.trim() || '']] : [])) as Record<string, string>,
+    };
+  });
+  return { header, entries };
 }
-type InputRecord = ReturnType<typeof readCatalogCsv>[number];
+type InputRecord = ReturnType<typeof readCatalogCsv>['entries'][number];
+
+// Preserve literal text, formula-like prefixes, leading zeroes and long identifiers in spreadsheets.
+const spreadsheetText = /^(?:[\t\r\n]|\s*['=+@\-＝＋＠－]|\s*(?:0\d|\d{15,}))/u;
+export function recoveryCell(value: string) {
+  return spreadsheetText.test(value) ? "'" + value : value;
+}
+function decodeRecoveryCell(value: string) {
+  return value.startsWith("'") && spreadsheetText.test(value.slice(1)) ? value.slice(1) : value;
+}
 
 // Convert major units directly from decimal digits so no floating-point rounding precedes validation.
 function minorAmount(input: string, precision: number): number | undefined {

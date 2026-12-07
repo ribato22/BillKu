@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { readFile } from "node:fs/promises";
 import { expect, test, type Page } from "@playwright/test";
 
 test.use({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
@@ -23,6 +24,47 @@ async function confirmImport(page: Page, section: string) {
   const response = await reply;
   expect(response.status()).toBe(200);
   return (await response.json()).data.summary;
+}
+
+for (const kind of ["customers", "products"] as const) {
+  test(`downloads only the invalid ${kind} rows and imports the corrected mobile download once`, async ({ page, context, baseURL }) => {
+    const customers = kind === "customers";
+    await context.addCookies([{ name: "NEXT_LOCALE", value: customers ? "id" : "en", url: baseURL! }]);
+    const signup = await page.request.post("/api/v1/auth/register", { data: {
+      businessName: "Toko CSV", email: randomUUID() + "@example.test", password: "BillKu-browser-test",
+    } });
+    expect(signup.ok()).toBe(true);
+    const headers = { Authorization: "Bearer " + (await signup.json()).data.accessToken };
+    const csv = customers
+      ? 'nama;email;hp;alamat;npwp\r\nSatu;satu@example.test;;;\r\nGanda;satu@example.test;;;\r\n  =Cabang; SALAH ;+628123;"Gang ""A"", 2\nBlok B";0123'
+      : 'unitCost;nama;harga;satuan\r\n0;Satu;500;pak\r\n0;Satu;500;pak\r\n50;"Kopi, ""Bali""";SALAH;dus';
+    expect((await preview(page, kind, csv)).summary).toMatchObject({ ready: 1, duplicate: 1, invalid: 1 });
+    const saveFile = page.getByRole("button", { name: /unduh baris yang perlu diperbaiki|download rows to correct/i });
+    await expect(saveFile).toBeVisible();
+    await confirmImport(page, kind);
+    const [download] = await Promise.all([page.waitForEvent("download"), saveFile.tap()]);
+    expect(download.suggestedFilename()).toBe("billku-" + kind + "-corrections.csv");
+    const result = await readFile((await download.path())!, "utf8");
+    expect(result.startsWith(customers ? "\ufeffBaris asal,Alasan perbaikan,nama,email,hp,alamat,npwp\r\n4," :
+      "\ufeffSource row,Correction reason,unitCost,nama,harga,satuan\r\n4,")).toBe(true);
+    expect(result).toContain(customers ? "Periksa format alamat email." : "Check the selling price.");
+    expect(result).not.toMatch(/Satu|Ganda|satu@example/);
+    expect(result).toContain(customers ? "'  =Cabang,\" SALAH \"," : '50,"Kopi, ""Bali""",SALAH,dus');
+    const dialog = page.getByRole("dialog");
+    const fixed = result.replace("SALAH", customers ? "cabang@example.test" : "2500");
+    await dialog.locator('input[type="file"]').setInputFiles({ name: "koreksi.csv", mimeType: "text/csv", buffer: Buffer.from(fixed) });
+    await expect(saveFile).toHaveCount(0);
+    await dialog.getByRole("button", { name: /^(pratinjau|preview)$/i }).click();
+    await expect(dialog.getByRole("listitem")).toHaveCount(1);
+    expect(await confirmImport(page, kind)).toMatchObject({ imported: 1, duplicate: 0 });
+    expect((await preview(page, kind, fixed)).summary).toMatchObject({ ready: 0, duplicate: 1, invalid: 0 });
+    await expect(saveFile).toHaveCount(0);
+    const records = (await (await page.request.get("/api/v1/" + kind, { headers })).json()).data;
+    expect(records).toHaveLength(2);
+    expect(records).toContainEqual(expect.objectContaining(customers
+      ? { name: "=Cabang", email: "cabang@example.test", phone: "+628123", address: 'Gang "A", 2\nBlok B', npwp: "0123" }
+      : { name: 'Kopi, "Bali"', price: 2500, unitCost: 50, unit: "dus" }));
+  });
 }
 
 test("a shop imports a spreadsheet on a phone, previews errors and invoices the customer at the imported price", async ({ page }) => {

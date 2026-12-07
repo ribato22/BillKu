@@ -6,6 +6,7 @@ import { choices, entryVersion, invoiceSelect, inInvoiceUnits, rank, rowView, wi
 import { correctBankEntry, CorrectionInput, matchAuditId } from './bank-correction';
 import type { CurrentUserData } from '../auth/decorators';
 import { PaymentsService } from './payments.service';
+import { bankHistory } from './bank-history';
 
 function pageOptions(page: number, pageSize: number) {
   if (!Number.isSafeInteger(page) || page < 1 || page > 1000000 || !Number.isInteger(pageSize) || pageSize < 1 || pageSize > 100) {
@@ -85,6 +86,12 @@ export class BankReconciliationService {
     return entry;
   }
 
+  async history(businessId: string, id: string, page: number, pageSize: number) {
+    const { skip, take } = pageOptions(page, pageSize);
+    const { data, total } = await this.prisma.$transaction(tx => bankHistory(tx, businessId, id, skip, take));
+    return { data, meta: { total, page, pageSize } };
+  }
+
   async candidates(businessId: string, id: string, q: string, page: number, pageSize: number, correction?: string) {
     const { skip, take } = pageOptions(page, pageSize);
     if (typeof q !== 'string' || q.length > 128) throw new BadRequestException('Kata pencarian terlalu panjang.');
@@ -138,7 +145,7 @@ export class BankReconciliationService {
         data: { invoiceId, invoiceNumber: invoice.invoiceNumber, paymentId: matchedId, createdPayment: !paymentId,
           matchVersion: { increment: 1 } }, include: withReceipt });
       await tx.auditLog.create({ data: { id: matchAuditId(id, updated.matchVersion), businessId, userId, action: 'match', resource: 'bank-reconciliation',
-        resourceId: id, changes: JSON.stringify({ invoiceId, paymentId: matchedId, createdPayment: !paymentId }) } });
+        resourceId: id, changes: JSON.stringify({ invoiceId, invoiceNumber: invoice.invoiceNumber, paymentId: matchedId, createdPayment: !paymentId }) } });
       return rowView(updated);
     });
   }

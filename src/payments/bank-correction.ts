@@ -127,7 +127,8 @@ export async function correctBankEntry(tx: Tx, payments: PaymentsService, row: E
       paymentId, createdPayment: reviewed.target?.receiptEffect === 'create' }, include: withReceipt });
   await tx.auditLog.create({ data: { id: auditId, businessId, userId, resource: 'bank-reconciliation', action: 'correct', resourceId: row.id,
     changes: JSON.stringify({ mode: input.mode, reason, sourceInvoiceId: row.invoiceId, sourcePaymentId: row.paymentId,
-      invoiceId: updated.invoiceId, paymentId, createdPayment: updated.createdPayment, revision: updated.matchVersion,
+      sourceInvoiceNumber: reviewed.source.invoiceNumber, invoiceId: updated.invoiceId, invoiceNumber: updated.invoiceNumber,
+      paymentId, createdPayment: updated.createdPayment, revision: updated.matchVersion,
       sourceReceiptEffect: reviewed.source.receiptEffect, targetReceiptEffect: reviewed.target?.receiptEffect ?? null,
       signature, resultVersion: entryVersion(updated) }) } });
   return rowView(updated);

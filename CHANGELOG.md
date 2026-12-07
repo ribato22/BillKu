@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.10.0] - 2026-12-07
+
+- Owners can open the matching history on a bank statement entry, including after unlinking it, to see the recorded actor, invoices, receipt changes and reason for a correction.
+- Customer and product CSV imports let users download the rows that need correction, edit them and upload them again. The download includes the original record number and the reason each row failed validation.
+- Stock costs saved during an ongoing sync are sent when the connection returns. The balance sheet refreshes its inventory value after the pending changes reach the server.
+
 ## [1.9.1] - 2026-12-07
 
 - Invoices and quotations now round each fractional quantity times its unit price to the nearest minor unit, with halves rounded up. For example, two lines of 1.15 units at Rp50 each total Rp116. Existing customer invoices, receipts and accepted quotation prices retain their recorded amounts.

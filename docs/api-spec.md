@@ -142,6 +142,8 @@ Owners and admins can preview a UTF-8 spreadsheet export before adding it to the
 
 For customers, start with `name,email,phone,address`. For products, use `name,price,unit`. Put selling prices in the business currency's **major units** without thousands separators, for example `12500` for IDR 12,500 or `12.50` for USD 12.50. The result in `data.summary` counts ready, duplicate, invalid and imported rows. Existing records are preserved. The original `POST /customers/import` route remains available for existing clients.
 
+When individual records fail validation, preview and confirmation return their original column names in `data.correctionColumns`. Each invalid row includes `correction.sourceRow` and `correction.cells` for a spreadsheet download. BillKu exports those rows with two leading columns, **Source row** and **Correction reason** (or **Baris asal** and **Alasan perbaikan**). Keep these columns when editing and upload the file through the same catalog import. The server revalidates the edited data and checks for duplicates on confirmation.
+
 ## Invoices
 
 `GET /invoices`
@@ -223,10 +225,13 @@ date,reference,description,amount,currency
 | `POST /bank-reconciliation/import` | Send the same `{account, csv, mapping}` to save the incoming entries. Existing clients can send `{account, csv}` for the five-column format above. Importing leaves invoice balances and receipts unchanged. |
 | `GET /bank-reconciliation` | List the business's imported transactions and their reconciliation status. Use `?status=unmatched` for the outstanding queue. `meta.unmatched` gives the count across all accounts and pages of this business. |
 | `GET /bank-reconciliation/:id/candidates` | Review eligible invoices and existing bank-transfer payments. The owner chooses the match. |
+| `GET /bank-reconciliation/:id/history` | Owners can read the entry's matching and correction events, newest first, including after unlinking. Pass `page` and `pageSize` for pagination. Returns `data` and `meta` containing the page, page size and total event count. |
 | `POST /bank-reconciliation/:id/confirm` | Send `{invoiceId}` to record the incoming transfer on the selected invoice, or `{invoiceId, paymentId}` to link a transfer that was already posted. |
 | `GET /bank-reconciliation/:id/candidates?correction=move` | Find a different eligible invoice or a matching payment for a correction. Use `correction=relink` to see existing payments only. |
 | `POST /bank-reconciliation/:id/correction/preview` | Send the listed entry's `expectedVersion`, the `mode`, and target identifiers when required. Returns the before/after balances, receipt effects and a `reviewVersion`. |
 | `POST /bank-reconciliation/:id/correction` | Send the same selection with the returned `reviewVersion` and a private `reason` of up to 500 characters. Returns the updated bank entry. |
+
+Each history event includes the recorded action and time, actor email, available source and destination invoice numbers, receipt effects and the private correction reason. Fields that are unavailable for older records are null. An entry with no recorded matches has an empty history.
 
 For a mapped file, adapt the suggested `mapping.columns` to the exact headers and choose `signed` amounts or `split` credit/debit columns. Set the date format (`iso`, `dmy`, `mdy`), number format (`plain`, `id`, `en`) and fallback currency. An incoming row without a bank reference is skipped unless the owner supplies one. Include an optional `references` object, such as `{"2":"TRANSFER-001"}`, on both preview and import. Its keys are the record numbers returned in the preview. Use the same reference on subsequent imports. The web app retains column and format choices for the business and account in the current browser.
 

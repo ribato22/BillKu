@@ -3,6 +3,64 @@ import { expect, test } from "@playwright/test";
 
 test.use({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
 
+test("a reconnect while the first cost acknowledgement is in flight updates the open balance sheet", async ({ page, context }) => {
+  const registered = await page.request.post("/api/v1/auth/register", { data: {
+    businessName: "Stok lintas koneksi", email: randomUUID() + "@example.test", password: "BillKu-browser-test",
+  } });
+  expect(registered.ok()).toBe(true);
+  const headers = { Authorization: "Bearer " + (await registered.json()).data.accessToken };
+  async function product(name: string, currentStock: number) {
+    const response = await page.request.post("/api/v1/products", { headers, data: { name, price: 15000, currentStock, trackStock: true } });
+    expect(response.ok()).toBe(true);
+    return (await response.json()).data.id;
+  }
+  const first = await product("Kopi", 1);
+  const second = await product("Teh", 2);
+  await page.goto("/dashboard/reports/balance-sheet");
+  const costs = page.getByRole("link", { name: /lengkapi harga perolehan|update costs/i });
+  await costs.click();
+  const saveCost = async (name: string, value: string) => {
+    const row = page.getByRole("listitem").filter({ hasText: name });
+    await row.getByRole("textbox").fill(value);
+    await row.getByRole("button", { name: /^(simpan|save)$/i }).click();
+    await expect(row).toHaveCount(0);
+  };
+  let acknowledge!: () => void;
+  const held = new Promise<void>(resolve => { acknowledge = resolve; });
+  let savedOnServer!: () => void;
+  const saved = new Promise<void>(resolve => { savedOnServer = resolve; });
+  let secondRequests = 0;
+  page.on("request", req => {
+    if (req.method() === "PATCH" && new URL(req.url()).pathname === "/api/v1/products/" + second) secondRequests++;
+  });
+  await page.route("**/api/v1/products/" + first, async route => {
+    const response = await route.fetch();
+    expect(response.ok()).toBe(true);
+    savedOnServer();
+    await held;
+    await route.fulfill({ response });
+  });
+  try {
+    await saveCost("Kopi", "10000");
+    await saved;
+    await context.setOffline(true);
+    await saveCost("Teh", "4000");
+    await expect(page.getByText(/menunggu sinkronisasi|waiting to sync/i)).toBeVisible();
+    await context.setOffline(false);
+    await page.getByRole("link", { name: /kembali ke neraca|back to balance sheet/i }).click();
+    await expect(costs).toBeVisible();
+    expect(secondRequests).toBe(0);
+  } finally {
+    acknowledge();
+  }
+  const inventory = page.locator('[data-slot="card"]').filter({ hasText: /jumlah stok dikalikan|quantity on hand multiplied/i });
+  await expect(inventory).toContainText(/18[.,]000/, { timeout: 8000 });
+  await expect(costs).toHaveCount(0);
+  const report = await page.request.get("/api/v1/reports/balance-sheet", { headers });
+  expect((await report.json()).data).toMatchObject({ assets: { inventory: 18000 }, inventoryValuation: { missingCostCount: 0 } });
+  expect(secondRequests).toBe(1);
+});
+
 test("catalog costs sync after an offline edit and distinguish unknown, zero and foreign costs in the balance sheet", async ({ page, context, request }) => {
   test.setTimeout(120_000);
   const registered = await page.request.post("/api/v1/auth/register", { data: {

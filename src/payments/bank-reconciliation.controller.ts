@@ -1,4 +1,4 @@
-import { Body, Controller, Get, Param, Post, Query, UseGuards } from '@nestjs/common';
+import { Body, Controller, Get, Header, Param, Post, Query, UseGuards } from '@nestjs/common';
 import { IsIn, IsNotEmpty, IsObject, IsOptional, IsString, MaxLength } from 'class-validator';
 import { CurrentUser, CurrentUserData } from '../auth/decorators';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
@@ -71,6 +71,13 @@ export class BankReconciliationController {
   candidates(@CurrentUser() user: CurrentUserData, @Param('id') id: string, @Query('q') q = '',
     @Query('page') page = '1', @Query('pageSize') size = '20', @Query('correction') correction?: string) {
     return this.bank.candidates(user.businessId, id, q, Number(page), Number(size), correction);
+  }
+
+  @Get(':id/history')
+  @Header('Cache-Control', 'private, no-store')
+  history(@CurrentUser() user: CurrentUserData, @Param('id') id: string,
+    @Query('page') page = '1', @Query('pageSize') size = '10') {
+    return this.bank.history(user.businessId, id, Number(page), Number(size));
   }
 
   @Post(':id/confirm')
