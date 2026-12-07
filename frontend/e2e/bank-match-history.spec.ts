@@ -78,11 +78,14 @@ test("on mobile an unmatched transfer still shows the original match, the move a
 test("an owner can retry a failed history request and see an empty history in English", async ({ page, context, baseURL }) => {
   await context.addCookies([{ name: "NEXT_LOCALE", value: "en", url: baseURL! }]);
   const { resource } = await setup(page);
-  await page.route("**/api/v1" + resource + "/history?*", route => route.fulfill({ status: 503 }), { times: 1 });
+  const history = "**/api/v1" + resource + "/history?*";
+  await page.route(history, route => route.fulfill({ status: 503 }));
   await page.goto(ledger);
   await page.getByRole("region", { name: reference, exact: true }).getByRole("button", { name: "View history" }).click();
   const dialog = page.getByRole("dialog", { name: "Matching history" });
   await expect(dialog.getByRole("alert")).toContainText("Matching history could not be loaded");
-  await dialog.getByRole("button", { name: "Try again" }).click();
+  await page.unroute(history);
+  const loaded = page.waitForResponse(response => new URL(response.url()).pathname === "/api/v1" + resource + "/history" && response.ok());
+  await Promise.all([loaded, dialog.getByRole("button", { name: "Try again" }).click()]);
   await expect(dialog.getByRole("status")).toHaveText("This transaction has no recorded matches yet.");
 });
