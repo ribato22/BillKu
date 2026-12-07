@@ -137,6 +137,25 @@ describe('business VAT preferences over HTTP', () => {
     expect((await draft(a, 10000, { taxEnabled: true, taxRateBps: 1125 })).data.total).toBe(11125);
   });
 
+  it('rounds fractional invoice lines before discount and VAT and keeps the recorded amounts on a metadata edit', async () => {
+    const a = await shop();
+    const line = { description: 'Fabric', qty: 1.15, unitPrice: 50 };
+    const result = await draft(a, 0, { items: [line, line], discountType: 'amount', discountValue: 6, taxEnabled: true, taxRateBps: 1000 });
+    expect(result.status).toBe(201);
+    expect(result.data).toMatchObject({ items: [{ total: 58 }, { total: 58 }], subtotal: 116, discountAmount: 6, taxAmount: 11, total: 121 });
+
+    // A draft written with the older binary multiplication had both lines recorded as 57.
+    const id = result.data.id;
+    await db.invoiceItem.updateMany({ where: { invoiceId: id }, data: { total: 57n } });
+    await db.invoice.update({ where: { id }, data: { subtotal: 114n, total: 119n } });
+    expect((await request('/invoices/' + id, a.owner, 'PATCH', { notes: 'Delivery', taxEnabled: false })).data)
+      .toMatchObject({ subtotal: 114, total: 108, items: [{ total: 57 }, { total: 57 }] });
+    const changed = await request('/invoices/' + id, a.owner, 'PATCH', { items: [{ ...line, qty: 1.1499 }, line] });
+    expect(changed.data).toMatchObject({ subtotal: 115, total: 109, items: [{ total: 57 }, { total: 58 }] });
+    await request('/invoices/' + id + '/status', a.owner, 'PATCH', { status: 'sent' });
+    expect((await request('/invoices/' + id, a.owner, 'PATCH', { items: [line] })).status).toBe(400);
+  });
+
   it('rounds after discount in invoice minor units, including ties and products above floating-point precision', async () => {
     const a = await shop();
     await patch(a.owner, { defaultTaxEnabled: true, defaultTaxRateBps: 1125 });

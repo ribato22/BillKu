@@ -5,12 +5,23 @@ import {
 } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { InvoiceNumberingService } from '../invoice-numbering/invoice-numbering.service';
-import { CreateInvoiceDto, UpdateInvoiceDto } from './dto';
+import { CreateInvoiceDto, InvoiceItemDto, UpdateInvoiceDto } from './dto';
 import { nanoid } from 'nanoid';
 import { InvoiceStatus, DiscountType, Prisma } from '@prisma/client';
 import { getInvoiceBalance, invoiceBalanceRelations } from './invoice-balance';
 import { documentAmount, paymentViewSelect, receiptNumber } from '../payments/payment-receipt';
 import { captureIssuedCosts } from './invoice-margin';
+import { lineAmount } from './line-amount';
+
+function invoiceItems(items: InvoiceItemDto[], amountFor = (item: InvoiceItemDto, _index: number) => lineAmount(item.qty, item.unitPrice)) {
+  return items.map((item, index) => ({
+    productId: item.productId || null,
+    description: item.description,
+    qty: item.qty,
+    unitPrice: BigInt(item.unitPrice),
+    total: amountFor(item, index),
+  }));
+}
 
 @Injectable()
 export class InvoicesService {
@@ -191,7 +202,8 @@ export class InvoicesService {
     return this.prisma.$transaction(tx => this.createWithinTransaction(tx, businessId, data));
   }
 
-  async createWithinTransaction(tx: Prisma.TransactionClient, businessId: string, data: CreateInvoiceDto) {
+  async createWithinTransaction(tx: Prisma.TransactionClient, businessId: string, data: CreateInvoiceDto,
+    quotedAmountFor?: (item: InvoiceItemDto, index: number) => bigint) {
     // Number reservation and invoice creation must commit together.
     const invoiceNumber = await this.invoiceNumbering.allocate(tx, businessId, new Date(data.issueDate));
     await this.checkProducts(tx, businessId, data.items);
@@ -217,8 +229,9 @@ export class InvoicesService {
     }
 
     // Calculate totals
+    const items = invoiceItems(data.items, quotedAmountFor);
     const { subtotal, discountAmount, taxAmount, total } = this.calculateTotals(
-      data.items,
+      items,
       taxEnabled,
       taxRateBps,
       data.discountType as DiscountType | undefined,
@@ -244,15 +257,7 @@ export class InvoicesService {
         discountAmount: BigInt(discountAmount),
         taxAmount: BigInt(taxAmount),
         total: BigInt(total),
-        items: {
-          create: data.items.map((item) => ({
-            productId: item.productId || null,
-            description: item.description,
-            qty: item.qty,
-            unitPrice: BigInt(item.unitPrice),
-            total: BigInt(Math.round(item.qty * item.unitPrice)),
-          })),
-        },
+        items: { create: items },
       },
       include: {
         customer: true,
@@ -270,7 +275,7 @@ export class InvoicesService {
   async update(businessId: string, id: string, data: UpdateInvoiceDto) {
     const invoice = await this.prisma.$transaction(async tx => {
       const existing = await tx.invoice.findFirst({
-        where: { id, businessId }, include: { items: { select: { qty: true, unitPrice: true } } },
+        where: { id, businessId }, include: { items: { select: { total: true } } },
       });
 
       if (!existing) {
@@ -292,11 +297,12 @@ export class InvoicesService {
       }
 
       await this.checkProducts(tx, businessId, data.items ?? []);
+      const replacement = data.items && invoiceItems(data.items);
       // Monetary changes use the same version of the stored items as the draft update.
       let totals = {};
       if (data.items || data.taxEnabled !== undefined || data.taxRateBps !== undefined || data.discountType !== undefined || data.discountValue !== undefined) {
         const calculated = this.calculateTotals(
-          data.items ?? existing.items.map(item => ({ qty: Number(item.qty), unitPrice: Number(item.unitPrice) })),
+          replacement ?? existing.items,
           data.taxEnabled ?? existing.taxEnabled,
           data.taxRateBps ?? existing.taxRateBps,
           (data.discountType as DiscountType) ?? existing.discountType,
@@ -327,19 +333,7 @@ export class InvoicesService {
           discountType: data.discountType as DiscountType,
           discountValue: data.discountValue,
           ...totals,
-          ...(data.items
-            ? {
-                items: {
-                  create: data.items.map((item) => ({
-                    productId: item.productId || null,
-                    description: item.description,
-                    qty: item.qty,
-                    unitPrice: BigInt(item.unitPrice),
-                    total: BigInt(Math.round(item.qty * item.unitPrice)),
-                  })),
-                },
-              }
-            : {}),
+          ...(replacement && { items: { create: replacement } }),
         },
         include: {
           customer: true,
@@ -420,16 +414,13 @@ export class InvoicesService {
   }
 
   private calculateTotals(
-    items: { qty: number; unitPrice: number }[],
+    items: { total: bigint }[],
     taxEnabled: boolean,
     taxRateBps: number,
     discountType?: DiscountType | null,
     discountValue = 0,
   ) {
-    const subtotal = items.reduce(
-      (sum, item) => sum + Math.round(item.qty * item.unitPrice),
-      0,
-    );
+    const subtotal = Number(items.reduce((sum, item) => sum + item.total, 0n));
 
     if (!Number.isSafeInteger(subtotal) || subtotal < 0 || !Number.isSafeInteger(discountValue) ||
         discountValue < 0 || !Number.isSafeInteger(taxRateBps) || taxRateBps < 0) {

@@ -1,6 +1,11 @@
 import { Injectable } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 
+// Round cumulative shares so the indivisible last units reconcile to the invoice.
+function cumulativeShare(amount: bigint, amountSoFar: bigint, basis: bigint) {
+  return basis === 0n ? 0n : (amount * amountSoFar + basis / 2n) / basis;
+}
+
 @Injectable()
 export class TaxService {
   constructor(private prisma: PrismaService) {}
@@ -80,10 +85,6 @@ export class TaxService {
     if (options.to) dateFilter.lte = new Date(options.to);
     const hasDateFilter = Object.keys(dateFilter).length > 0;
 
-    const business = await this.prisma.business.findFirst({
-      where: { id: businessId },
-    });
-
     const invoices = await this.prisma.invoice.findMany({
       where: {
         businessId,
@@ -93,7 +94,7 @@ export class TaxService {
       },
       include: {
         customer: true,
-        items: true,
+        items: { orderBy: { id: 'asc' } },
       },
       orderBy: { issueDate: 'asc' },
     });
@@ -101,15 +102,15 @@ export class TaxService {
     // Generate CSV lines
     const lines: string[] = [];
 
-    invoices.forEach((inv, idx) => {
+    invoices.forEach((inv) => {
       const masaPajak = String(inv.issueDate.getMonth() + 1).padStart(2, '0');
       const tahunPajak = String(inv.issueDate.getFullYear());
       const tanggalFaktur = `${String(inv.issueDate.getDate()).padStart(2, '0')}/${masaPajak}/${tahunPajak}`;
       const npwpPembeli = inv.customer.npwp || '000000000000000';
       const namaPembeli = inv.customer.name.replace(/,/g, ' ');
       const alamatPembeli = (inv.customer.address || '-').replace(/,/g, ' ');
-      const dpp = Number(inv.subtotal);
-      const ppn = Number(inv.taxAmount);
+      const dpp = inv.subtotal - inv.discountAmount;
+      const ppn = inv.taxAmount;
 
       // FK line (Faktur header)
       lines.push([
@@ -134,19 +135,26 @@ export class TaxService {
         inv.invoiceNumber, // REFERENSI
       ].join(','));
 
-      // OF lines (Detail items per faktur)
+      let grossSoFar = 0n;
+      let discountSoFar = 0n;
+      let taxSoFar = 0n;
       inv.items.forEach((item) => {
-        const itemDPP = Number(item.unitPrice) * Number(item.qty);
-        const itemPPN = Math.round(itemDPP * 0.11); // PPN 11%
+        grossSoFar += item.total;
+        const allocatedDiscount = cumulativeShare(inv.discountAmount, grossSoFar, inv.subtotal);
+        const allocatedTax = cumulativeShare(ppn, grossSoFar - allocatedDiscount, dpp);
+        const itemDiscount = allocatedDiscount - discountSoFar;
+        const itemPPN = allocatedTax - taxSoFar;
+        discountSoFar = allocatedDiscount;
+        taxSoFar = allocatedTax;
         lines.push([
           'OF',                    // Record type
           '',                      // KODE_OBJEK
           item.description.replace(/,/g, ' '), // NAMA
-          itemDPP,                 // HARGA_SATUAN
-          Number(item.qty),        // JUMLAH_BARANG
-          itemDPP,                 // HARGA_TOTAL
-          '0',                     // DISKON
-          itemDPP,                 // DPP
+          item.unitPrice,          // HARGA_SATUAN
+          item.qty.toString(),     // JUMLAH_BARANG
+          item.total,              // HARGA_TOTAL
+          itemDiscount,            // DISKON
+          item.total - itemDiscount, // DPP
           itemPPN,                 // PPN
           '0',                     // TARIF_PPNBM
           '0',                     // PPNBM
@@ -159,8 +167,8 @@ export class TaxService {
     return {
       csv,
       invoiceCount: invoices.length,
-      totalDPP: invoices.reduce((sum, inv) => sum + Number(inv.subtotal), 0),
-      totalPPN: invoices.reduce((sum, inv) => sum + Number(inv.taxAmount), 0),
+      totalDPP: Number(invoices.reduce((sum, inv) => sum + inv.subtotal - inv.discountAmount, 0n)),
+      totalPPN: Number(invoices.reduce((sum, inv) => sum + inv.taxAmount, 0n)),
       period: { from: options.from || null, to: options.to || null },
     };
   }

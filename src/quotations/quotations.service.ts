@@ -2,12 +2,33 @@ import { BadRequestException, ConflictException, Injectable, Logger, NotFoundExc
 import { PrismaService } from '../prisma/prisma.service';
 import { CreateQuotationDto, UpdateQuotationDto } from './dto';
 import { documentMoney } from '../invoices/invoice-money';
+import { lineAmount } from '../invoices/line-amount';
 import { InvoicesService } from '../invoices/invoices.service';
-import { Prisma } from '@prisma/client';
+import { Prisma, QuotationItem } from '@prisma/client';
 import { escapeHtml } from '../pdf/escape-html';
 import { PdfService } from '../pdf/pdf.service';
 import { EmailService } from '../email/email.service';
 import { WhatsAppService } from '../whatsapp/whatsapp.service';
+
+function quotationLineTotal(item: Pick<QuotationItem, 'qty' | 'unitPrice' | 'total'>): bigint {
+  // Earlier quotations were displayed and agreed using this rounding rule.
+  return item.total ?? BigInt(Math.round(Number(item.qty) * Number(item.unitPrice)));
+}
+
+function newQuotationItems(items: CreateQuotationDto['items']) {
+  let subtotal = 0n;
+  return items.map(item => {
+    const total = lineAmount(item.qty, item.unitPrice);
+    subtotal += total;
+    if (subtotal > BigInt(Number.MAX_SAFE_INTEGER)) throw new BadRequestException('Quotation amount is too large');
+    return {
+      productId: item.productId || null, description: item.description,
+      qty: item.qty, unitPrice: BigInt(item.unitPrice), total,
+    };
+  });
+}
+
+export type QuotationExport = Awaited<ReturnType<QuotationsService['findOneForExport']>>;
 
 @Injectable()
 export class QuotationsService {
@@ -81,13 +102,15 @@ export class QuotationsService {
     if (!quotation) throw new NotFoundException('Quotation not found');
     const currency = await this.prisma.currency.findUnique({ where: { code: quotation.currencyCode } });
     if (!currency) throw new BadRequestException('Unknown quotation currency');
-    return { ...quotation, currency };
+    const items = quotation.items.map(item => ({ ...item, total: quotationLineTotal(item) }));
+    const total = items.reduce((sum, item) => sum + item.total, 0n);
+    return { ...quotation, currency, items, total };
   }
 
   /**
    * Public accessor for generating quotation HTML (used by controller fallback)
    */
-  getQuotationHtml(quotation: any): string {
+  getQuotationHtml(quotation: QuotationExport): string {
     return this.generateQuotationHtml(quotation);
   }
 
@@ -121,12 +144,7 @@ export class QuotationsService {
           notes: dto.notes,
           currencyCode,
           items: {
-            create: dto.items.map((item) => ({
-              productId: item.productId || null,
-              description: item.description,
-              qty: item.qty,
-              unitPrice: BigInt(item.unitPrice),
-            })),
+            create: newQuotationItems(dto.items),
           },
         },
         include: { items: true, customer: true },
@@ -146,13 +164,7 @@ export class QuotationsService {
       if (dto.items) {
         await tx.quotationItem.deleteMany({ where: { quotationId: id } });
         await tx.quotationItem.createMany({
-          data: dto.items.map((item) => ({
-            quotationId: id,
-            productId: item.productId || null,
-            description: item.description,
-            qty: item.qty,
-            unitPrice: BigInt(item.unitPrice),
-          })),
+          data: newQuotationItems(dto.items).map(item => ({ ...item, quotationId: id })),
         });
       }
 
@@ -194,17 +206,11 @@ export class QuotationsService {
     const pdfHtml = this.generateQuotationHtml(quotation);
     const pdfBuffer = await this.pdfService.generatePdf(pdfHtml);
 
-    // Calculate total
-    const total = quotation.items.reduce(
-      (sum, item) => sum + Math.round(Number(item.unitPrice) * Number(item.qty)),
-      0,
-    );
-
     // Send email with PDF attachment
     const result = await this.emailService.send({
       to: quotation.customer.email,
       subject: `Penawaran ${quotation.quotationNumber} — ${quotation.business.name}`,
-      html: this.generateEmailHtml(quotation, total),
+      html: this.generateEmailHtml(quotation),
       attachments: [
         {
           filename: `${quotation.quotationNumber}.pdf`,
@@ -235,11 +241,6 @@ export class QuotationsService {
     }
 
     // Build WhatsApp caption message
-    const total = quotation.items.reduce(
-      (sum, item) => sum + Math.round(Number(item.unitPrice) * Number(item.qty)),
-      0,
-    );
-
     const money = documentMoney(quotation.currency);
     const caption =
       `*Penawaran ${quotation.quotationNumber}*\n\n` +
@@ -248,10 +249,10 @@ export class QuotationsService {
       quotation.items
         .map(
           (item, i) =>
-            `${i + 1}. ${item.description}\n   ${Number(item.qty)} x ${money.format(Number(item.unitPrice))} = *${money.format(Number(item.qty) * Number(item.unitPrice))}*`,
+            `${i + 1}. ${item.description}\n   ${item.qty} x ${money.format(item.unitPrice)} = *${money.format(item.total)}*`,
         )
         .join('\n\n') +
-      `\n\n*Total: ${money.format(total)}*\n` +
+      `\n\n*Total: ${money.format(quotation.total)}*\n` +
       `Berlaku s/d: ${quotation.validUntil.toLocaleDateString('id-ID')}\n` +
       (quotation.notes ? `\nCatatan: ${quotation.notes}\n` : '') +
       `\nMohon konfirmasi persetujuan Anda. Terima kasih! 🙏`;
@@ -348,7 +349,7 @@ export class QuotationsService {
         items: quote.items.map(item => ({
           productId: item.productId ?? undefined, description: item.description, qty: Number(item.qty), unitPrice: Number(item.unitPrice),
         })),
-      });
+      }, (_item, index) => quotationLineTotal(quote.items[index]));
       const claimed = await tx.quotation.updateMany({
         where: { id, businessId, convertedInvoiceId: null },
         data: { status: 'converted', convertedInvoiceId: invoice.id },
@@ -368,6 +369,7 @@ export class QuotationsService {
       items: quotation.items?.map((item: any) => ({
         ...item,
         unitPrice: Number(item.unitPrice),
+        total: Number(quotationLineTotal(item)),
         product: item.product
           ? {
               ...item.product,
@@ -381,22 +383,18 @@ export class QuotationsService {
   /**
    * Generate HTML for quotation PDF
    */
-  private generateQuotationHtml(quotation: any): string {
+  private generateQuotationHtml(quotation: QuotationExport): string {
     const money = documentMoney(quotation.currency);
-    const total = quotation.items.reduce(
-      (sum: number, item: any) => sum + Math.round(Number(item.unitPrice) * item.qty),
-      0,
-    );
 
     const itemRows = quotation.items
       .map(
-        (item: any, i: number) => `
+        (item, i) => `
           <tr style="background:${i % 2 === 0 ? '#ffffff' : '#f8fafc'}">
             <td style="padding:12px 16px;text-align:center;border-bottom:1px solid #e2e8f0;color:#475569;font-size:13px">${i + 1}</td>
             <td style="padding:12px 16px;border-bottom:1px solid #e2e8f0;color:#1e293b;font-size:13px;font-weight:500">${escapeHtml(item.description)}</td>
             <td style="padding:12px 16px;text-align:center;border-bottom:1px solid #e2e8f0;color:#475569;font-size:13px">${item.qty}</td>
-            <td style="padding:12px 16px;text-align:right;border-bottom:1px solid #e2e8f0;color:#475569;font-size:13px">${money.format(Number(item.unitPrice))}</td>
-            <td style="padding:12px 16px;text-align:right;border-bottom:1px solid #e2e8f0;color:#1e293b;font-size:13px;font-weight:600">${money.format(item.qty * Number(item.unitPrice))}</td>
+            <td style="padding:12px 16px;text-align:right;border-bottom:1px solid #e2e8f0;color:#475569;font-size:13px">${money.format(item.unitPrice)}</td>
+            <td style="padding:12px 16px;text-align:right;border-bottom:1px solid #e2e8f0;color:#1e293b;font-size:13px;font-weight:600">${money.format(item.total)}</td>
           </tr>`,
       )
       .join('');
@@ -465,7 +463,7 @@ export class QuotationsService {
               <table style="width:100%;border-collapse:collapse">
                 <tr>
                   <td style="padding:16px 20px;text-align:right;font-size:14px;font-weight:600;color:#475569;background:#f1f5f9;border-radius:8px 0 0 8px">Total</td>
-                  <td style="padding:16px 20px;text-align:right;font-size:18px;font-weight:800;color:#1e40af;background:#f1f5f9;border-radius:0 8px 8px 0;white-space:nowrap">${money.format(total)}</td>
+                  <td style="padding:16px 20px;text-align:right;font-size:18px;font-weight:800;color:#1e40af;background:#f1f5f9;border-radius:0 8px 8px 0;white-space:nowrap">${money.format(quotation.total)}</td>
                 </tr>
               </table>
             </td>
@@ -509,7 +507,7 @@ export class QuotationsService {
   /**
    * Generate HTML email body
    */
-  private generateEmailHtml(quotation: any, total: number): string {
+  private generateEmailHtml(quotation: QuotationExport): string {
     const money = documentMoney(quotation.currency);
     return `
       <div style="font-family:'Segoe UI',sans-serif;max-width:600px;margin:0 auto">
@@ -523,7 +521,7 @@ export class QuotationsService {
           </tr>
           <tr>
             <td style="padding:10px;border:1px solid #ddd"><strong>Total</strong></td>
-            <td style="padding:10px;border:1px solid #ddd;color:#2563eb;font-weight:bold">${money.format(total)}</td>
+            <td style="padding:10px;border:1px solid #ddd;color:#2563eb;font-weight:bold">${money.format(quotation.total)}</td>
           </tr>
           <tr style="background:#f1f5f9">
             <td style="padding:10px;border:1px solid #ddd"><strong>Berlaku s/d</strong></td>

@@ -58,8 +58,6 @@ export class InvoicesController {
       },
       include: {
         customer: true,
-        items: true,
-        business: true,
       },
       orderBy: { issueDate: 'asc' },
     });
@@ -74,11 +72,8 @@ export class InvoicesController {
     ];
 
     const rows = invoices.map((inv) => {
-      const dpp = inv.items.reduce(
-        (sum, item) => sum + Number(item.unitPrice) * Number(item.qty),
-        0,
-      );
-      const ppn = Number(inv.taxAmount || 0);
+      const dpp = inv.subtotal - inv.discountAmount;
+      const ppn = inv.taxAmount;
       const issueDate = inv.issueDate;
       const month = String(issueDate.getMonth() + 1).padStart(2, '0');
       const year = String(issueDate.getFullYear());

@@ -19,7 +19,7 @@ import {
 } from "@/components/ui/table";
 import { ArrowLeft, Plus, Trash2, Save, Loader2 } from "lucide-react";
 import { toast } from "sonner";
-import { formatMoney, toMinorUnits } from "@/lib/money";
+import { formatMoney, lineTotal, toMinorUnits } from "@/lib/money";
 import { useBusinessCurrency, type InvoiceCurrency } from "@/components/use-business-currency";
 import { InvoiceCatalogPicker, type CatalogCustomer, type CatalogProduct } from "@/components/invoice-catalog-picker";
 import { authService } from "@/lib/auth";
@@ -31,7 +31,7 @@ interface LineItem {
   tempId: string;
   productId: string;
   description: string;
-  qty: number;
+  qty: string;
   priceInput: string;
   unitPrice: number;
   total: number;
@@ -66,6 +66,14 @@ export default function EditInvoicePage({
   const [overrideRate, setOverrideRate] = useState<string | null>(null);
   const rateBps = overrideRate === null ? invoiceRateBps : percentToBps(overrideRate);
   const [items, setItems] = useState<LineItem[]>([]);
+  const [originalItems, setOriginalItems] = useState<LineItem[]>([]);
+  const replacingItems = items.length !== originalItems.length || items.some((item, index) => {
+    const original = originalItems[index];
+    return item.productId !== original.productId || item.description !== original.description ||
+      Number(item.qty) !== Number(original.qty) || item.unitPrice !== original.unitPrice;
+  });
+  // A metadata edit keeps the stored amounts. Replacing the list reprices every line on the server.
+  const amountFor = (item: LineItem) => replacingItems ? lineTotal(Number(item.qty), item.unitPrice) : item.total;
 
   useEffect(() => {
     const controller = new AbortController();
@@ -110,15 +118,17 @@ export default function EditInvoicePage({
         // Convert items
         const serverItems = invoiceData.items || [];
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        setItems(serverItems.map((item: any) => ({
+        const loadedItems = serverItems.map((item: any) => ({
           tempId: generateId(),
           productId: item.productId || "",
           description: item.description || item.product?.name || "",
-          qty: item.qty,
+          qty: String(item.qty),
           unitPrice: item.unitPrice,
           priceInput: String(item.unitPrice / 10 ** invoiceData.currencyMinorUnit),
           total: item.total,
-        })));
+        }));
+        setItems(loadedItems);
+        setOriginalItems(loadedItems);
       } catch (error) {
         if (controller.signal.aborted) return;
         console.error("Failed to load invoice:", error);
@@ -138,7 +148,7 @@ export default function EditInvoicePage({
         tempId: generateId(),
         productId: "",
         description: "",
-        qty: 1,
+        qty: "1",
         unitPrice: 0,
         priceInput: "",
         total: 0,
@@ -152,11 +162,10 @@ export default function EditInvoicePage({
     const priceInput = separatePrices ? "" : String(unitPrice / 10 ** currency.minorUnit);
     setItems(current => current.map(item => item.tempId === tempId ? {
       ...item, productId: product.id, description: product.name, unitPrice, priceInput,
-      total: Math.round(item.qty * unitPrice),
     } : item));
   }
 
-  function updateItem(tempId: string, field: "qty" | "priceInput", value: number | string) {
+  function updateItem(tempId: string, field: "qty" | "priceInput", value: string) {
     setItems(current =>
       current.map((item) => {
         if (item.tempId !== tempId) return item;
@@ -167,8 +176,6 @@ export default function EditInvoicePage({
           const minor = toMinorUnits(String(value), currency.minorUnit);
           updated.unitPrice = Number.isFinite(minor) ? minor : 0;
         }
-        updated.total = Math.round(updated.unitPrice * updated.qty);
-
         return updated;
       })
     );
@@ -179,7 +186,7 @@ export default function EditInvoicePage({
   }
 
   function calculateSubtotal(): number {
-    return items.reduce((sum, item) => sum + item.total, 0);
+    return items.reduce((sum, item) => sum + amountFor(item), 0);
   }
 
   function calculateDiscount(): number {
@@ -209,6 +216,10 @@ export default function EditInvoicePage({
       toast.error(t("addMinOneItem"));
       return;
     }
+    if (items.some(item => Number(item.qty) < 0.01)) {
+      toast.error(common("invalidQuantity"));
+      return;
+    }
     if (items.some((item) => !item.productId && !item.description)) {
       toast.error(t("completeAllItems"));
       return;
@@ -223,12 +234,12 @@ export default function EditInvoicePage({
         dueDate,
         notes,
         ...(overrideRate !== null && { taxEnabled: rateBps > 0, taxRateBps: rateBps }),
-        items: items.map((item) => ({
+        ...(replacingItems && { items: items.map((item) => ({
           productId: item.productId || undefined,
           description: item.description,
-          qty: item.qty,
+          qty: Number(item.qty),
           unitPrice: item.unitPrice,
-        })),
+        })) }),
       };
 
       const res = await authService.fetchWithAuth(`/invoices/${id}`, {
@@ -353,13 +364,16 @@ export default function EditInvoicePage({
                         <TableCell>
                           <Input
                             type="number"
-                            min={1}
+                            min={0.01}
+                            step="any"
+                            inputMode="decimal"
+                            aria-label={t("qtyColumn")}
                             value={item.qty}
                             onChange={(e) =>
                               updateItem(
                                 item.tempId,
                                 "qty",
-                                parseInt(e.target.value) || 1
+                                e.target.value
                               )
                             }
                             className="w-20 text-center"
@@ -379,7 +393,7 @@ export default function EditInvoicePage({
                           ) : formatPrice(item.unitPrice)}
                         </TableCell>
                         <TableCell className="text-right font-medium">
-                          {formatPrice(item.total)}
+                          {formatPrice(amountFor(item))}
                         </TableCell>
                         <TableCell>
                           <Button

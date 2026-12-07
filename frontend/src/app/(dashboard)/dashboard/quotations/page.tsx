@@ -1,7 +1,7 @@
 "use client";
 
 import { useRouter } from "next/navigation";
-import { formatMoney, minorUnits, toMinorUnits } from "@/lib/money";
+import { formatMoney, lineTotal, minorUnits, toMinorUnits } from "@/lib/money";
 import { useEffect, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -36,10 +36,11 @@ interface QuotationItem {
   description: string;
   qty: number;
   unitPrice: number;
+  total: number;
   productId?: string;
 }
 
-type DraftItem = Omit<QuotationItem, "unitPrice"> & { priceText: string };
+type DraftItem = Omit<QuotationItem, "unitPrice" | "total"> & { priceText: string };
 interface Currency { code: string; minorUnit: number }
 
 interface Quotation {
@@ -150,8 +151,8 @@ export default function QuotationsPage() {
   const digitsFor = (code: string) => currencies.find(c => c.code === code)?.minorUnit ?? minorUnits(code);
   const formDigits = digitsFor(formData.currencyCode);
   const formPrices = formData.items.map(item => toMinorUnits(item.priceText.replace(",", "."), formDigits));
-  const formTotal = formData.items.reduce((sum, item, idx) =>
-    sum + Math.round(item.qty * (Number.isFinite(formPrices[idx]) ? formPrices[idx] : 0)), 0);
+  const formAmounts = formData.items.map((item, idx) => lineTotal(item.qty, formPrices[idx]));
+  const formTotal = formAmounts.reduce((sum, amount) => sum + amount, 0);
   const money = (value: number, code: string) => formatMoney(value, code, digitsFor(code));
 
   useEffect(() => {
@@ -255,7 +256,7 @@ export default function QuotationsPage() {
       return;
     }
 
-    if (formPrices.some(price => !Number.isSafeInteger(price)) || formData.items.some(i => i.qty < 0.01 || !Number.isFinite(i.qty))) {
+    if (!Number.isSafeInteger(formTotal) || formData.items.some(i => i.qty < 0.01)) {
       toast.error(t('invalidAmount'));
       return;
     }
@@ -430,7 +431,7 @@ export default function QuotationsPage() {
   }
 
   function calcTotal(items: QuotationItem[]) {
-    return items.reduce((sum, i) => sum + Math.round(i.qty * i.unitPrice), 0);
+    return items.reduce((sum, item) => sum + item.total, 0);
   }
 
   function getStatusBadge(status: string) {
@@ -576,7 +577,7 @@ export default function QuotationsPage() {
                           onChange={(e) => updateItem(idx, "description", e.target.value)} />
                       </div>
                       <div className="col-span-2">
-                        <Input type="number" placeholder={t('qtyPlaceholder')} value={item.qty}
+                        <Input type="number" min={0.01} step="any" inputMode="decimal" placeholder={t('qtyPlaceholder')} value={item.qty}
                           onChange={(e) => updateItem(idx, "qty", Number(e.target.value))} />
                       </div>
                       <div className="col-span-4">
@@ -591,9 +592,9 @@ export default function QuotationsPage() {
                         </Button>
                       </div>
                     </div>
-                    {item.qty > 0 && formPrices[idx] > 0 && (
+                    {item.qty > 0 && formPrices[idx] > 0 && Number.isSafeInteger(formAmounts[idx]) && (
                       <div className="text-xs text-muted-foreground text-right">
-                        {t('subtotal')}: {money(Math.round(item.qty * formPrices[idx]), formData.currencyCode)}
+                        {t('subtotal')}: {money(formAmounts[idx], formData.currencyCode)}
                       </div>
                     )}
                   </div>
@@ -601,7 +602,7 @@ export default function QuotationsPage() {
                 <div className="flex items-center justify-between pt-2 border-t">
                   <span className="font-semibold">{t('totalQuotation')}</span>
                   <span className="text-xl font-bold">
-                    {money(formTotal, formData.currencyCode)}
+                    {Number.isSafeInteger(formTotal) ? money(formTotal, formData.currencyCode) : "—"}
                   </span>
                 </div>
               </div>

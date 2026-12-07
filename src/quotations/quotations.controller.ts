@@ -12,7 +12,7 @@ import {
   Res,
 } from '@nestjs/common';
 import { Response } from 'express';
-import { QuotationsService } from './quotations.service';
+import { QuotationsService, type QuotationExport } from './quotations.service';
 import { CreateQuotationDto, UpdateQuotationDto } from './dto';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { CurrentUser, CurrentUserData } from '../auth/decorators';
@@ -193,7 +193,7 @@ export class QuotationsController {
   /**
    * Build template variables from quotation data for mustache substitution
    */
-  private buildQuotationVariables(quotation: any): Record<string, string> {
+  private buildQuotationVariables(quotation: QuotationExport): Record<string, string> {
     const money = documentMoney(quotation.currency);
 
     const formatDate = (date: Date) =>
@@ -203,16 +203,12 @@ export class QuotationsController {
         year: 'numeric',
       });
 
-    const items = (quotation.items || []).map((item: any) => ({
+    const items = quotation.items.map(item => ({
       description: item.description || item.product?.name || '',
-      qty: String(Number(item.qty)),
-      unitPrice: money.format(Number(item.unitPrice)),
-      total: money.format(Number(item.unitPrice) * Number(item.qty)),
+      qty: item.qty.toString(),
+      unitPrice: money.format(item.unitPrice),
+      total: money.format(item.total),
     }));
-
-    const grandTotal = (quotation.items || []).reduce(
-      (sum: number, item: any) => sum + Math.round(Number(item.unitPrice) * Number(item.qty)), 0,
-    );
 
     return {
       businessName: quotation.business?.name || '',
@@ -226,10 +222,10 @@ export class QuotationsController {
       customerAddress: quotation.customer?.address || '',
       customerEmail: quotation.customer?.email || '',
       currencySymbol: money.symbol,
-      subtotal: money.amount(grandTotal),
+      subtotal: money.amount(quotation.total),
       taxAmount: '0',
       discount: '0',
-      grandTotal: money.amount(grandTotal),
+      grandTotal: money.amount(quotation.total),
       bankName: quotation.business?.bankName || '',
       bankAccountNumber: quotation.business?.bankAccountNumber || '',
       bankAccountName: quotation.business?.bankAccountName || '',

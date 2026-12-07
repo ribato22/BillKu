@@ -292,6 +292,7 @@
     "cashBasis": "Pendapatan dihitung dari pembayaran yang diterima pada periode ini, setelah bagian pajak."
   },
   "common": {
+    "invalidQuantity": "Masukkan jumlah minimal 0,01 untuk setiap item.",
     "appName": "BillKu",
     "tagline": "Platform Billing & Manajemen Bisnis",
     "loading": "Memuat...",

@@ -23,7 +23,7 @@ export function documentMoney(currency: { symbol: string; symbolPosition: string
   const invoice = { currency, currencyMinorUnit: currency.minorUnit };
   return {
     symbol: currency.symbol,
-    amount: (minor: number) => invoiceAmount(BigInt(Math.round(minor)), currency.minorUnit),
-    format: (minor: number) => invoiceMoney(invoice, BigInt(Math.round(minor))),
+    amount: (minor: bigint | number) => invoiceAmount(BigInt(minor), currency.minorUnit),
+    format: (minor: bigint | number) => invoiceMoney(invoice, BigInt(minor)),
   };
 }
