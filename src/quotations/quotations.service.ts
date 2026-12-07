@@ -9,6 +9,8 @@ import { escapeHtml } from '../pdf/escape-html';
 import { PdfService } from '../pdf/pdf.service';
 import { EmailService } from '../email/email.service';
 import { WhatsAppService } from '../whatsapp/whatsapp.service';
+import { AuditService } from '../audit/audit.service';
+import { createHash } from 'node:crypto';
 
 function quotationLineTotal(item: Pick<QuotationItem, 'qty' | 'unitPrice' | 'total'>): bigint {
   // Earlier quotations were displayed and agreed using this rounding rule.
@@ -28,7 +30,19 @@ function newQuotationItems(items: CreateQuotationDto['items']) {
   });
 }
 
+// Bind a replay to the exact submitted terms, even if the resulting draft is edited later.
+function revisionIdFor(sourceId: string, requestId: string, dto: CreateQuotationDto) {
+  const items = dto.items.map(item => [item.productId ?? null, item.description, item.qty, item.unitPrice]);
+  const terms = [sourceId, requestId, dto.customerId, new Date(dto.issueDate).toISOString(), new Date(dto.validUntil).toISOString(),
+    dto.currencyCode ?? null, dto.notes ?? '', items];
+  return createHash('sha256').update(JSON.stringify(terms)).digest('hex');
+}
+
 export type QuotationExport = Awaited<ReturnType<QuotationsService['findOneForExport']>>;
+const revisionLinks = {
+  previousRevision: { select: { id: true, quotationNumber: true } },
+  nextRevision: { select: { id: true, quotationNumber: true } },
+} as const;
 
 @Injectable()
 export class QuotationsService {
@@ -40,6 +54,7 @@ export class QuotationsService {
     private emailService: EmailService,
     private whatsAppService: WhatsAppService,
     private invoices: InvoicesService,
+    private audit: AuditService,
   ) {}
 
   /**
@@ -64,6 +79,7 @@ export class QuotationsService {
     const quotations = await this.prisma.quotation.findMany({
       where,
       include: {
+        ...revisionLinks,
         customer: { select: { id: true, name: true, email: true, phone: true } },
         items: true,
       },
@@ -77,8 +93,9 @@ export class QuotationsService {
     const quotation = await this.prisma.quotation.findFirst({
       where: { id, businessId },
       include: {
+        ...revisionLinks,
         customer: true,
-        items: { include: { product: true } },
+        items: { include: { product: { omit: { unitCost: true, unitCostCurrencyCode: true } } } },
       },
     });
 
@@ -124,18 +141,35 @@ export class QuotationsService {
     }
   }
 
-  async create(businessId: string, dto: CreateQuotationDto) {
+  async create(businessId: string, dto: CreateQuotationDto, revision?: { sourceId: string; requestId: string; userId?: string }) {
+    const revisionId = revision && revisionIdFor(revision.sourceId, revision.requestId, dto);
     const result = await this.prisma.$transaction(async tx => {
+      let sourceCurrency: string | undefined;
+      if (revision) {
+        const source = await tx.quotation.findFirst({
+          where: { id: revision.sourceId, businessId }, include: { nextRevision: { select: { id: true } } },
+        });
+        if (!source) throw new NotFoundException('Quotation not found');
+        if (source.nextRevision) {
+          if (source.nextRevision.id !== revisionId) throw new ConflictException('Revisi sudah tersedia. Muat ulang daftar penawaran.');
+          return tx.quotation.findFirstOrThrow({
+            where: { id: source.nextRevision.id, businessId, revisionOfId: source.id }, include: { ...revisionLinks, items: true, customer: true },
+          });
+        }
+        if (source.status !== 'accepted' || source.convertedInvoiceId) throw new ConflictException('Hanya penawaran yang sudah disetujui dan belum dikonversi yang dapat direvisi.');
+        sourceCurrency = source.currencyCode;
+      }
       await this.checkReferences(tx, businessId, dto.customerId, dto.items);
       const issueDate = new Date(dto.issueDate);
       const quotationNumber = await this.generateNumber(tx, businessId, issueDate);
-      const currencyCode = dto.currencyCode ?? (await tx.business.findUniqueOrThrow({
+      const currencyCode = dto.currencyCode ?? sourceCurrency ?? (await tx.business.findUniqueOrThrow({
         where: { id: businessId }, select: { defaultCurrencyCode: true },
       })).defaultCurrencyCode;
       if (!await tx.currency.findUnique({ where: { code: currencyCode } })) throw new BadRequestException('Unknown quotation currency');
 
-      return tx.quotation.create({
+      const created = await tx.quotation.create({
         data: {
+          ...(revision && { id: revisionId, revisionOfId: revision.sourceId }),
           businessId,
           customerId: dto.customerId,
           quotationNumber,
@@ -147,18 +181,51 @@ export class QuotationsService {
             create: newQuotationItems(dto.items),
           },
         },
-        include: { items: true, customer: true },
+        include: { ...revisionLinks, items: true, customer: true },
       });
+      if (revision?.userId) await this.audit.log({
+        businessId, userId: revision.userId, action: 'revise', resource: 'quotation', resourceId: created.id,
+        changes: { previousQuotationId: revision.sourceId },
+      }, tx);
+      return created;
+    }).catch(async error => {
+      if (!revision || !(error instanceof Prisma.PrismaClientKnownRequestError) || error.code !== 'P2002') throw error;
+      const prior = await this.prisma.quotation.findFirst({
+        where: { id: revisionId, businessId, revisionOfId: revision.sourceId }, include: { ...revisionLinks, items: true, customer: true },
+      });
+      if (prior) return prior;
+      throw new ConflictException('Revisi berubah. Muat ulang daftar penawaran.');
     });
 
     return this.serializeQuotation(result);
   }
 
-  async update(businessId: string, id: string, dto: UpdateQuotationDto) {
-    const existing = await this.findOne(businessId, id);
-    if (existing.convertedInvoiceId || existing.status === 'converted') throw new ConflictException('Cannot edit a converted quotation');
-
+  async update(businessId: string, id: string, dto: UpdateQuotationDto, userId?: string) {
     const result = await this.prisma.$transaction(async (tx) => {
+      const existing = await tx.quotation.findFirst({
+        where: { id, businessId }, include: { ...revisionLinks, items: true, customer: true },
+      });
+      if (!existing) throw new NotFoundException('Quotation not found');
+      const { expectedVersion, status, ...terms } = dto;
+      const editing = Object.values(terms).some(value => value !== undefined);
+      if (existing.nextRevision || existing.convertedInvoiceId || existing.status === 'converted') {
+        throw new ConflictException('Penawaran ini sudah direvisi atau dikonversi.');
+      }
+      if (expectedVersion !== undefined && expectedVersion !== existing.contentVersion) {
+        throw new ConflictException('Isi penawaran sudah berubah. Tinjau nominal terbaru sebelum melanjutkan.');
+      }
+      if (existing.status === 'accepted') {
+        if (!editing && status === 'accepted') return existing;
+        throw new ConflictException('Penawaran sudah disetujui. Buat revisi untuk mengubahnya.');
+      }
+      if (status === 'accepted' && (editing || (expectedVersion === undefined && (existing.revisionOfId || existing.contentVersion > 0)))) {
+        throw new ConflictException('Simpan perubahan lalu konfirmasi versi penawaran yang sudah ditinjau.');
+      }
+      if (existing.revisionOfId && editing && expectedVersion === undefined) {
+        throw new ConflictException('Muat ulang revisi sebelum mengubahnya.');
+      }
+      if (dto.currencyCode && !await tx.currency.findUnique({ where: { code: dto.currencyCode } })) throw new BadRequestException('Unknown quotation currency');
+      if (dto.currencyCode && dto.currencyCode !== existing.currencyCode && !dto.items) throw new BadRequestException('Isi harga tiap item dalam mata uang yang baru.');
       await this.checkReferences(tx, businessId, dto.customerId, dto.items);
       // If items provided, replace them
       if (dto.items) {
@@ -168,27 +235,37 @@ export class QuotationsService {
         });
       }
 
-      return tx.quotation.update({
-        where: { id, businessId, convertedInvoiceId: null, status: { not: 'converted' } },
+      const updated = await tx.quotation.update({
+        where: { id, businessId, convertedInvoiceId: null, status: existing.status, contentVersion: existing.contentVersion, nextRevision: null },
         data: {
           ...(dto.customerId && { customerId: dto.customerId }),
           ...(dto.issueDate && { issueDate: new Date(dto.issueDate) }),
           ...(dto.validUntil && { validUntil: new Date(dto.validUntil) }),
           ...(dto.notes !== undefined && { notes: dto.notes }),
+          ...(dto.currencyCode && { currencyCode: dto.currencyCode }),
+          ...(editing && { contentVersion: { increment: 1 }, status: 'draft' as const }),
           ...(dto.status && { status: dto.status as 'draft' | 'sent' | 'accepted' | 'rejected' }),
+          ...(status === 'accepted' && { acceptedAt: new Date() }),
         },
-        include: { items: true, customer: true },
+        include: { ...revisionLinks, items: true, customer: true },
       });
+      if (status === 'accepted' && userId) await this.audit.log({
+        businessId, userId, action: 'update', resource: 'quotation', resourceId: id,
+        changes: { status, contentVersion: updated.contentVersion, acceptedAt: updated.acceptedAt?.toISOString() },
+      }, tx);
+      return updated;
     });
 
     return this.serializeQuotation(result);
   }
 
   async remove(businessId: string, id: string) {
-    const existing = await this.findOne(businessId, id);
-    if (!existing) throw new NotFoundException('Quotation not found');
-
-    return this.prisma.quotation.delete({ where: { id } });
+    const removed = await this.prisma.quotation.deleteMany({
+      where: { id, businessId, status: { notIn: ['accepted', 'converted'] }, convertedInvoiceId: null, revisionOfId: null, nextRevision: null },
+    });
+    if (removed.count) return;
+    if (!await this.prisma.quotation.findFirst({ where: { id, businessId }, select: { id: true } })) throw new NotFoundException('Quotation not found');
+    throw new ConflictException('Riwayat penawaran yang disetujui, direvisi, atau dikonversi harus disimpan.');
   }
 
   /**
@@ -223,7 +300,7 @@ export class QuotationsService {
     // Update status to sent
     if (result.success) {
       await this.prisma.quotation.updateMany({
-        where: { id, businessId, convertedInvoiceId: null, status: { in: ['draft', 'sent'] } },
+        where: { id, businessId, convertedInvoiceId: null, contentVersion: quotation.contentVersion, nextRevision: null, status: { in: ['draft', 'sent'] } },
         data: { status: 'sent' },
       });
     }
@@ -282,16 +359,18 @@ export class QuotationsService {
     }
 
     // Only update status to sent if the message was actually delivered
+    let statusUpdated = false;
     if (result.success) {
-      await this.prisma.quotation.updateMany({
-        where: { id, businessId, convertedInvoiceId: null, status: { in: ['draft', 'sent'] } },
+      const saved = await this.prisma.quotation.updateMany({
+        where: { id, businessId, convertedInvoiceId: null, contentVersion: quotation.contentVersion, nextRevision: null, status: { in: ['draft', 'sent'] } },
         data: { status: 'sent' },
       });
+      statusUpdated = saved.count === 1;
     }
 
     return {
       ...result,
-      statusUpdated: true,
+      statusUpdated,
     };
   }
 
@@ -328,7 +407,7 @@ export class QuotationsService {
   async convertToInvoice(businessId: string, id: string) {
     const invoiceId = await this.prisma.$transaction(async tx => {
       const quote = await tx.quotation.findFirst({
-        where: { id, businessId }, include: { items: true },
+        where: { id, businessId }, include: { items: true, nextRevision: { select: { id: true } } },
       });
       if (!quote) throw new NotFoundException('Quotation not found');
       if (quote.convertedInvoiceId) {
@@ -340,6 +419,8 @@ export class QuotationsService {
       }
       if (quote.status === 'converted') throw new ConflictException('Converted quotation has no linked invoice');
       if (quote.status === 'rejected') throw new BadRequestException('Cannot convert a rejected quotation');
+      if (quote.nextRevision) throw new ConflictException('Gunakan revisi terbaru dari penawaran ini.');
+      if (quote.revisionOfId && quote.status !== 'accepted') throw new ConflictException('Revisi perlu disetujui sebelum dikonversi ke faktur.');
       const now = new Date();
       const invoice = await this.invoices.createWithinTransaction(tx, businessId, {
         customerId: quote.customerId, notes: quote.notes ?? undefined, currencyCode: quote.currencyCode, issueDate: now.toISOString(),
@@ -351,7 +432,7 @@ export class QuotationsService {
         })),
       }, (_item, index) => quotationLineTotal(quote.items[index]));
       const claimed = await tx.quotation.updateMany({
-        where: { id, businessId, convertedInvoiceId: null },
+        where: { id, businessId, convertedInvoiceId: null, status: quote.status, contentVersion: quote.contentVersion, nextRevision: null },
         data: { status: 'converted', convertedInvoiceId: invoice.id },
       });
       if (!claimed.count) throw new ConflictException('Quotation changed during conversion');

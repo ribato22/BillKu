@@ -155,7 +155,7 @@ function ProductCatalog() {
       toast.error(t("priceRequired"));
       return;
     }
-    const { unitCost: costInput, ...fields } = formData;
+    const { unitCost: costInput, currentStock, ...fields } = formData;
     const unitCost = costInput === "" ? null : toMinorUnits(costInput.replace(",", "."), currency.minorUnit);
     if (unitCost !== null && !Number.isSafeInteger(unitCost)) {
       toast.error(t("invalidUnitCost", { currency: currency.code }));
@@ -165,6 +165,7 @@ function ProductCatalog() {
     try {
       const productData = {
         ...fields,
+        ...(!editingProduct || currentStock !== (editingProduct.currentStock ?? 0) ? { currentStock } : {}),
         price,
         ...(role === "owner" && costEdited ? { unitCost, unitCostCurrencyCode: currency.code } : {}),
         lowStockAlert: formData.lowStockAlert ? Number(formData.lowStockAlert) : null,

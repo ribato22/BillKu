@@ -1,4 +1,4 @@
-import { IsString, IsOptional, IsDateString, IsNumber, IsEnum } from 'class-validator';
+import { IsString, IsOptional, IsDateString, IsInt, IsEnum, Max, Min } from 'class-validator';
 
 enum ExpenseCategory {
   operational = 'operational',
@@ -16,7 +16,9 @@ export class CreateExpenseDto {
   @IsString()
   description!: string;
 
-  @IsNumber()
+  @IsInt()
+  @Min(1)
+  @Max(Number.MAX_SAFE_INTEGER)
   amount!: number;
 
   @IsDateString()
@@ -49,7 +51,9 @@ export class UpdateExpenseDto {
   description?: string;
 
   @IsOptional()
-  @IsNumber()
+  @IsInt()
+  @Min(1)
+  @Max(Number.MAX_SAFE_INTEGER)
   amount?: number;
 
   @IsOptional()

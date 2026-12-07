@@ -117,7 +117,7 @@ describe('tenant billing mail through SMTP', () => {
     expect((await settings.testEmail(owner, { to: 'reject@example.test' })).success).toBe(false);
     expect((await settings.testEmail(owner, { to: 'owner@example.test' })).success).toBe(true);
 
-    const quotes = new QuotationsService(db, { generatePdf } as unknown as PdfService, mail, null!, new InvoicesService(db, null!));
+    const quotes = new QuotationsService(db, { generatePdf } as unknown as PdfService, mail, null!, new InvoicesService(db, null!), null!);
     const quote = await db.quotation.create({ data: {
       businessId: owner.businessId, customerId: 'legacy-customer', quotationNumber: 'QUOTE-1',
       issueDate: new Date(), validUntil: new Date(), items: { create: { description: 'Servis <rutin>', unitPrice: 150000 } },

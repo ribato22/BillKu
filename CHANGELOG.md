@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.11.0] - 2026-12-07
+
+- Approval locks the quotation's terms and amounts. Owners can create a linked revision, record its approval and convert it to an invoice while keeping the original agreement.
+- Expenses can be entered and reviewed in the selected currency. The expense list, category totals and financial reports use that currency's minor units and the same Jakarta date range.
+- Confirming a delivery note deducts tracked stock once and supports partial deliveries. Existing notes keep their original quantities and stock levels on upgrade. When confirming an older note, the operator can match its lines to the invoice.
+
 ## [1.10.1] - 2026-12-07
 
 - The dashboard's recent invoices follow the selected business currency. Receivables keeps that currency when opening unpaid invoices or recording a payment.

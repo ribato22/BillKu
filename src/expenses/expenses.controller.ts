@@ -31,6 +31,7 @@ export class ExpensesController {
     @Query('to') to?: string,
     @Query('page') page?: number,
     @Query('limit') limit?: number,
+    @Query('currencyCode') currencyCode?: string,
   ) {
     const result = await this.expensesService.findAll(user.businessId, {
       categoryType,
@@ -38,6 +39,7 @@ export class ExpensesController {
       to,
       page,
       limit,
+      currencyCode,
     });
     return { data: result.data, pagination: result.pagination };
   }
@@ -47,8 +49,10 @@ export class ExpensesController {
     @CurrentUser() user: CurrentUserData,
     @Query('from') from?: string,
     @Query('to') to?: string,
+    @Query('currencyCode') currencyCode?: string,
+    @Query('categoryType') categoryType?: string,
   ) {
-    const data = await this.expensesService.getSummary(user.businessId, from, to);
+    const data = await this.expensesService.getSummary(user.businessId, from, to, currencyCode, categoryType);
     return { data };
   }
 

@@ -2,7 +2,7 @@
 
 import { useRouter } from "next/navigation";
 import { formatMoney, lineTotal, minorUnits, toMinorUnits } from "@/lib/money";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import {
@@ -47,6 +47,11 @@ interface Quotation {
   id: string;
   quotationNumber: string;
   convertedInvoiceId?: string;
+  contentVersion: number;
+  acceptedAt?: string | null;
+  revisionOfId?: string | null;
+  previousRevision?: { id: string; quotationNumber: string } | null;
+  nextRevision?: { id: string; quotationNumber: string } | null;
   status: string;
   issueDate: string;
   validUntil: string;
@@ -135,6 +140,9 @@ export default function QuotationsPage() {
   const [products, setProducts] = useState<Product[]>([]);
   const [loading, setLoading] = useState(true);
   const [isDialogOpen, setIsDialogOpen] = useState(false);
+  const [editing, setEditing] = useState<Quotation | null>(null);
+  const [viewing, setViewing] = useState<Quotation | null>(null);
+  const revisionRequest = useRef<{ payload: string; id: string } | null>(null);
   const [statusFilter, setStatusFilter] = useState<string>("all");
   const [search, setSearch] = useState("");
   const [sendDialogOpen, setSendDialogOpen] = useState(false);
@@ -196,6 +204,7 @@ export default function QuotationsPage() {
   }
 
   function openCreateDialog() {
+    setEditing(null);
     setFormData({
       currencyCode: defaultCurrency,
       customerId: "",
@@ -203,6 +212,22 @@ export default function QuotationsPage() {
       validUntil: new Date(Date.now() + 30 * 86400000).toISOString().split("T")[0],
       notes: "",
       items: [{ description: "", qty: 1, priceText: "" }],
+    });
+    setIsDialogOpen(true);
+  }
+
+  function openEditor(q: Quotation) {
+    setEditing(q);
+    revisionRequest.current = null;
+    const digits = digitsFor(q.currencyCode);
+    setFormData({
+      currencyCode: q.currencyCode, customerId: q.customer.id,
+      issueDate: q.issueDate.slice(0, 10), validUntil: q.validUntil.slice(0, 10), notes: q.notes ?? "",
+      items: q.items.map(item => {
+        const price = String(item.unitPrice).padStart(digits + 1, "0");
+        return { productId: item.productId ?? undefined, description: item.description, qty: Number(item.qty),
+          priceText: digits ? price.slice(0, -digits) + "." + price.slice(-digits) : price };
+      }),
     });
     setIsDialogOpen(true);
   }
@@ -270,13 +295,25 @@ export default function QuotationsPage() {
           ...(productId && productId !== "__custom" ? { productId } : {}),
         })),
       };
-      const res = await authService.fetchWithAuth("/quotations", {
-        method: "POST",
+      const revising = editing?.status === "accepted";
+      const url = editing ? `/quotations/${editing.id}${revising ? "/revisions" : ""}` : "/quotations";
+      let body = JSON.stringify(payload);
+      if (revising) {
+        if (revisionRequest.current?.payload !== body) revisionRequest.current = { payload: body, id: crypto.randomUUID() };
+        body = JSON.stringify({ ...payload, requestId: revisionRequest.current.id });
+      } else if (editing) {
+        body = JSON.stringify({ ...payload, expectedVersion: editing.contentVersion });
+      }
+      const res = await authService.fetchWithAuth(url, {
+        method: editing && !revising ? "PATCH" : "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
+        body,
       });
+      if (res.status === 409) {
+        toast.error(t('stale')); setIsDialogOpen(false); await loadData(); return;
+      }
       if (!res.ok) throw new Error("Failed");
-      toast.success(t('createSuccess'));
+      toast.success(t(revising ? 'revisionSaved' : editing ? 'editSaved' : 'createSuccess'));
       setIsDialogOpen(false);
       loadData();
     } catch (error) {
@@ -306,14 +343,18 @@ export default function QuotationsPage() {
       rejected: t('actionReject'),
     };
     const label = labels[newStatus] || newStatus;
-    if (!confirm(t('statusChangeConfirm', { action: label, number: q.quotationNumber }))) return;
+    const confirmation = newStatus === 'accepted'
+      ? t('confirmApproval', { number: q.quotationNumber, amount: money(calcTotal(q.items), q.currencyCode) })
+      : t('statusChangeConfirm', { action: label, number: q.quotationNumber });
+    if (!confirm(confirmation)) return;
 
     try {
       const res = await authService.fetchWithAuth(`/quotations/${q.id}`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ status: newStatus }),
+        body: JSON.stringify({ status: newStatus, expectedVersion: q.contentVersion }),
       });
+      if (res.status === 409) { toast.error(t('stale')); await loadData(); return; }
       if (!res.ok) throw new Error("Failed");
       toast.success(t('statusChangeSuccess', { action: label.toLowerCase() }));
       loadData();
@@ -461,12 +502,13 @@ export default function QuotationsPage() {
     if (!totals.size) totals.set(defaultCurrency, 0);
     return [...totals].sort(([a], [b]) => a.localeCompare(b)).map(([code, total]) => money(total, code)).join(" · ");
   }
-  const totalValue = totalsByCurrency(quotations);
-  const acceptedValue = totalsByCurrency(quotations.filter(q => q.status === "accepted" || q.status === "converted"));
-  const conversionRate = quotations.length > 0
+  const current = quotations.filter(q => !q.nextRevision);
+  const accepted = current.filter(q => q.status === "accepted" || q.status === "converted");
+  const totalValue = totalsByCurrency(current);
+  const acceptedValue = totalsByCurrency(accepted);
+  const conversionRate = current.length > 0
     ? Math.round(
-        (quotations.filter((q) => q.status === "accepted" || q.status === "converted").length /
-          quotations.length) *
+        (accepted.length / current.length) *
           100,
       )
     : 0;
@@ -498,8 +540,8 @@ export default function QuotationsPage() {
           </DialogTrigger>
           <DialogContent className="sm:max-w-2xl max-h-[90vh] overflow-y-auto">
             <DialogHeader>
-              <DialogTitle>{t('newQuotation')}</DialogTitle>
-              <DialogDescription>{t('newQuotationDesc')}</DialogDescription>
+              <DialogTitle>{t(editing?.status === 'accepted' ? 'createRevision' : editing ? 'editDraft' : 'newQuotation')}</DialogTitle>
+              <DialogDescription>{editing?.status === 'accepted' ? t('revisionDescription', { number: editing.quotationNumber }) : editing ? editing.quotationNumber : t('newQuotationDesc')}</DialogDescription>
             </DialogHeader>
             <div className="grid gap-4 py-4">
               <div className="space-y-2">
@@ -609,7 +651,7 @@ export default function QuotationsPage() {
             </div>
             <DialogFooter>
               <Button variant="outline" onClick={() => setIsDialogOpen(false)}>{tc('cancel')}</Button>
-              <Button disabled={saving} onClick={handleSubmit}>{t('createQuotation')}</Button>
+              <Button disabled={saving} onClick={handleSubmit}>{t(editing?.status === 'accepted' ? 'saveRevision' : editing ? 'saveChanges' : 'createQuotation')}</Button>
             </DialogFooter>
           </DialogContent>
         </Dialog>
@@ -623,7 +665,7 @@ export default function QuotationsPage() {
             <FileCheck className="h-4 w-4 text-blue-500" />
           </CardHeader>
           <CardContent>
-            <div className="text-2xl font-bold">{quotations.length}</div>
+            <div className="text-2xl font-bold">{current.length}</div>
             <p className="text-xs text-muted-foreground mt-1">
               {quotations.filter((q) => q.status === "draft").length} draft,{" "}
               {quotations.filter((q) => q.status === "sent").length} terkirim
@@ -650,7 +692,7 @@ export default function QuotationsPage() {
           <CardContent>
             <div className="text-2xl font-bold text-green-600">{acceptedValue}</div>
             <p className="text-xs text-muted-foreground mt-1">
-              {quotations.filter((q) => q.status === "accepted" || q.status === "converted").length} penawaran
+              {accepted.length} penawaran
             </p>
           </CardContent>
         </Card>
@@ -733,6 +775,8 @@ export default function QuotationsPage() {
                     <TableRow key={q.id} className={expired ? "bg-red-50/30 dark:bg-red-950/10" : ""}>
                       <TableCell>
                         <span className="font-medium font-mono">{q.quotationNumber}</span>
+                        {q.previousRevision && <span className="block text-xs text-muted-foreground">{t('revisionOf', { number: q.previousRevision.quotationNumber })}</span>}
+                        {q.nextRevision && <span className="block text-xs text-muted-foreground">{t('replacedBy', { number: q.nextRevision.quotationNumber })}</span>}
                       </TableCell>
                       <TableCell>
                         <div>
@@ -766,11 +810,15 @@ export default function QuotationsPage() {
                       <TableCell>
                         <DropdownMenu>
                           <DropdownMenuTrigger asChild>
-                            <Button variant="ghost" size="icon" className="h-8 w-8">
+                            <Button variant="ghost" size="icon" className="h-8 w-8" aria-label={t('actionsFor', { number: q.quotationNumber })}>
                               <MoreHorizontal className="h-4 w-4" />
                             </Button>
                           </DropdownMenuTrigger>
                           <DropdownMenuContent align="end" className="w-48">
+                            <DropdownMenuItem onClick={() => setViewing(q)}>{t('viewTerms')}</DropdownMenuItem>
+                            {!q.nextRevision && (q.status === "accepted" || q.status === "draft" || q.status === "sent" || q.status === "rejected") && (
+                              <DropdownMenuItem onClick={() => openEditor(q)}>{t(q.status === "accepted" ? 'createRevision' : 'editDraft')}</DropdownMenuItem>
+                            )}
                             {q.convertedInvoiceId && (
                               <DropdownMenuItem onClick={() => router.push(`/dashboard/invoices/${q.convertedInvoiceId}`)}>
                                 <FileText className="mr-2 h-4 w-4" /> {t('openInvoice')}
@@ -792,7 +840,7 @@ export default function QuotationsPage() {
                                 </DropdownMenuItem>
                               </>
                             )}
-                            {(q.status === "accepted" || q.status === "sent" || q.status === "draft") && (
+                            {!q.nextRevision && (q.status === "accepted" || (!q.revisionOfId && (q.status === "sent" || q.status === "draft"))) && (
                               <>
                                 <DropdownMenuSeparator />
                                 <DropdownMenuItem disabled={Boolean(converting)} onClick={() => handleConvert(q)}>
@@ -800,13 +848,12 @@ export default function QuotationsPage() {
                                 </DropdownMenuItem>
                               </>
                             )}
-                            <DropdownMenuSeparator />
-                            <DropdownMenuItem
+                            {!q.nextRevision && !q.revisionOfId && q.status !== 'accepted' && q.status !== 'converted' && <DropdownMenuItem
                               className="text-destructive focus:text-destructive"
                               onClick={() => handleDelete(q)}
                             >
                               <Trash2 className="mr-2 h-4 w-4" /> {tc('delete')}
-                            </DropdownMenuItem>
+                            </DropdownMenuItem>}
                           </DropdownMenuContent>
                         </DropdownMenu>
                       </TableCell>
@@ -818,6 +865,29 @@ export default function QuotationsPage() {
           )}
         </CardContent>
       </Card>
+
+      {viewing && <Dialog open onOpenChange={open => { if (!open) setViewing(null); }}>
+        <DialogContent className="max-h-[88vh] overflow-y-auto sm:max-w-md">
+          <DialogHeader>
+            <DialogTitle>{viewing.quotationNumber}</DialogTitle>
+            <DialogDescription>{viewing.customer.name} · {viewing.currencyCode}</DialogDescription>
+          </DialogHeader>
+          <div className="space-y-2">
+            {getStatusBadge(viewing.status)}
+            {viewing.acceptedAt && <p className="text-sm text-muted-foreground">{t('acceptedOn', { date: new Date(viewing.acceptedAt).toLocaleDateString("id-ID", { timeZone: "Asia/Jakarta" }) })}</p>}
+            <p className="text-sm">{t('validUntilLabel')} · {viewing.validUntil.slice(0, 10)}</p>
+            {viewing.nextRevision && <p className="text-sm">{t('replacedBy', { number: viewing.nextRevision.quotationNumber })}</p>}
+          </div>
+          <ul className="divide-y rounded-md border px-3">
+            {viewing.items.map((item, index) => <li key={index} className="flex items-baseline justify-between gap-3 py-3 text-sm">
+              <div className="min-w-0"><div className="break-words">{item.description}</div><div className="text-muted-foreground">{Number(item.qty)} × {money(item.unitPrice, viewing.currencyCode)}</div></div>
+              <span className="shrink-0 font-mono">{money(item.total, viewing.currencyCode)}</span>
+            </li>)}
+          </ul>
+          <div className="flex justify-between font-semibold"><span>{tc('total')}</span><span>{money(calcTotal(viewing.items), viewing.currencyCode)}</span></div>
+          {viewing.notes && <p className="whitespace-pre-wrap text-sm">{viewing.notes}</p>}
+        </DialogContent>
+      </Dialog>}
 
       {/* Send Dialog */}
       <Dialog open={sendDialogOpen} onOpenChange={setSendDialogOpen}>

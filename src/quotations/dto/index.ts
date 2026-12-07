@@ -1,4 +1,4 @@
-import { IsString, IsOptional, IsDateString, IsArray, ValidateNested, IsNumber, IsInt, Min, IsIn, ArrayMinSize, Max, Matches } from 'class-validator';
+import { IsString, IsOptional, IsDateString, IsArray, ValidateNested, IsNumber, IsInt, Min, IsIn, ArrayMinSize, Max, Matches, IsUUID } from 'class-validator';
 import { Type } from 'class-transformer';
 
 export class QuotationItemDto {
@@ -45,7 +45,22 @@ export class CreateQuotationDto {
   items!: QuotationItemDto[];
 }
 
+export class CreateQuotationRevisionDto extends CreateQuotationDto {
+  @IsUUID('4')
+  requestId!: string;
+}
+
 export class UpdateQuotationDto {
+  @IsOptional()
+  @IsInt()
+  @Min(0)
+  expectedVersion?: number;
+
+  @IsOptional()
+  @IsString()
+  @Matches(/^[A-Z]{3}$/)
+  currencyCode?: string;
+
   @IsOptional()
   @IsString()
   customerId?: string;

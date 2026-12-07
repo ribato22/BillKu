@@ -149,34 +149,16 @@ export class ProductsService {
    * Adjust stock for a product
    */
   async adjustStock(businessId: string, id: string, adjustment: number, reason?: string) {
-    const product = await this.prisma.product.findFirst({
-      where: { id, businessId },
+    return this.prisma.$transaction(async tx => {
+      const product = await tx.product.findFirst({ where: { id, businessId } });
+      if (!product) throw new NotFoundException('Product not found');
+      if (!product.trackStock) throw new BadRequestException('Stock tracking is not enabled for this product');
+      if (product.currentStock + adjustment < 0) {
+        throw new BadRequestException(`Insufficient stock. Current: ${product.currentStock}, adjustment: ${adjustment}`);
+      }
+      const updated = await tx.product.update({ where: { id, businessId }, data: { currentStock: { increment: adjustment } } });
+      return { ...serializeProduct(updated), previousStock: product.currentStock, adjustment, reason: reason || null };
     });
-
-    if (!product) {
-      throw new NotFoundException('Product not found');
-    }
-
-    if (!product.trackStock) {
-      throw new BadRequestException('Stock tracking is not enabled for this product');
-    }
-
-    const newStock = product.currentStock + adjustment;
-    if (newStock < 0) {
-      throw new BadRequestException(`Insufficient stock. Current: ${product.currentStock}, adjustment: ${adjustment}`);
-    }
-
-    const updated = await this.prisma.product.update({
-      where: { id },
-      data: { currentStock: newStock },
-    });
-
-    return {
-      ...serializeProduct(updated),
-      previousStock: product.currentStock,
-      adjustment,
-      reason: reason || null,
-    };
   }
 
   /**

@@ -31,7 +31,7 @@ describe('invoice issuance', () => {
     }
     numbering = new InvoiceNumberingService(db);
     invoices = new InvoicesService(db, numbering);
-    quotes = new QuotationsService(db, null!, null!, null!, invoices);
+    quotes = new QuotationsService(db, null!, null!, null!, invoices, new AuditService(db));
   }, 30000);
   beforeEach(async () => {
     const business = await db.business.create({ data: {
@@ -87,7 +87,7 @@ describe('invoice issuance', () => {
     };
     const email = { billingConfig: jest.fn().mockReturnValue({}), send: jest.fn().mockResolvedValue({ success: true }) };
     const whatsapp = { sendDocument: jest.fn().mockResolvedValue({ success: true }) };
-    const delivery = new QuotationsService(db, pdf as any, email as any, whatsapp as any, invoices);
+    const delivery = new QuotationsService(db, pdf as any, email as any, whatsapp as any, invoices, new AuditService(db));
     const templates = { getDefault: jest.fn().mockResolvedValue({ htmlBody: '{{grandTotal}}' }) };
     const controller = new QuotationsController(delivery, null!, templates as any, pdf as any);
     await controller.downloadPdf({ businessId } as any, offer.id, undefined, { set: jest.fn(), send: jest.fn() } as any);
@@ -205,6 +205,61 @@ describe('invoice issuance', () => {
     expect((await manual(date)).invoiceNumber).toBe('B-' + date.slice(0, 4) + '-002');
     expect(await db.invoice.count({ where: { businessId } })).toBe(2);
     await expect(quotes.update(businessId, offer.id, { status: 'draft' })).rejects.toThrow();
+  });
+
+  it('keeps accepted legacy terms and bills only the newly approved revision', async () => {
+    const legacy = await db.quotation.create({ data: {
+      businessId, customerId, quotationNumber: 'LEGACY-REVIEW', status: 'accepted', currencyCode: 'IDR',
+      issueDate: new Date('2026-01-01'), validUntil: new Date('2026-02-01'), notes: 'Original',
+      items: { create: [{ description: 'Jasa', unitPrice: 500000 }] },
+    } });
+    const userId = (await db.business.findUniqueOrThrow({ where: { id: businessId } })).userId;
+    const terms = { customerId, issueDate: '2026-01-01', validUntil: '2026-02-10', currencyCode: 'IDR',
+      notes: 'Revisi', items: [{ description: 'Jasa revisi', qty: 1, unitPrice: 550000 }] };
+    const revision = { sourceId: legacy.id, requestId: crypto.randomUUID(), userId };
+    for (const change of [{ items: terms.items }, { status: 'draft' }, { notes: 'Changed' }, { customerId }]) {
+      await expect(quotes.update(businessId, legacy.id, change)).rejects.toMatchObject({ status: 409 });
+    }
+    await expect(quotes.remove(businessId, legacy.id)).rejects.toMatchObject({ status: 409 });
+    await expect(quotes.create('other-business', terms, revision)).rejects.toMatchObject({ status: 404 });
+    const [draft, retried] = await Promise.all([quotes.create(businessId, terms, revision), quotes.create(businessId, terms, revision)]);
+    expect(draft).toMatchObject({ id: retried.id, status: 'draft', revisionOfId: legacy.id, acceptedAt: null });
+    await expect(quotes.create(businessId, terms, { ...revision, requestId: crypto.randomUUID() })).rejects.toMatchObject({ status: 409 });
+    await expect(quotes.create(businessId, { ...terms, items: [{ ...terms.items[0], unitPrice: 600000 }] }, revision)).rejects.toMatchObject({ status: 409 });
+    expect(await db.auditLog.count({ where: { resourceId: draft.id, action: 'revise' } })).toBe(1);
+    const original = await quotes.findOneForExport(businessId, legacy.id);
+    expect(original).toMatchObject({ status: 'accepted', acceptedAt: null, total: 500000n, notes: 'Original' });
+    for (const id of [draft.id, legacy.id]) {
+      await expect(quotes.convertToInvoice(businessId, id)).rejects.toMatchObject({ status: 409 });
+      await expect(quotes.remove(businessId, id)).rejects.toMatchObject({ status: 409 });
+    }
+    await expect(quotes.update(businessId, legacy.id, { status: 'accepted' })).rejects.toMatchObject({ status: 409 });
+    await expect(quotes.update(businessId, draft.id, { status: 'accepted' })).rejects.toMatchObject({ status: 409 });
+    await expect(quotes.update(businessId, draft.id, { expectedVersion: 0, items: terms.items, status: 'accepted' })).rejects.toMatchObject({ status: 409 });
+    const edit = await quotes.update(businessId, draft.id, { expectedVersion: 0, notes: 'Jaminan 14 hari' });
+    expect((await quotes.create(businessId, terms, revision)).notes).toBe('Jaminan 14 hari');
+    await expect(quotes.update(businessId, draft.id, { expectedVersion: 0, status: 'accepted' })).rejects.toMatchObject({ status: 409 });
+    const approve = () => quotes.update(businessId, draft.id, { status: 'accepted', expectedVersion: edit.contentVersion }, userId);
+    const [approved, repeat] = await Promise.all([approve(), approve()]);
+    expect(approved.acceptedAt).toBeInstanceOf(Date);
+    expect(repeat.acceptedAt).toEqual(approved.acceptedAt);
+    expect(await db.auditLog.count({ where: { resourceId: draft.id, action: 'update' } })).toBe(1);
+    const [invoice, again] = await Promise.all([quotes.convertToInvoice(businessId, draft.id), quotes.convertToInvoice(businessId, draft.id)]);
+    expect(invoice).toMatchObject({ id: again.id, customerId, notes: 'Jaminan 14 hari', currencyCode: 'IDR', total: 550000 });
+    expect(await db.invoice.count({ where: { businessId } })).toBe(1);
+    await expect(quotes.remove(businessId, draft.id)).rejects.toMatchObject({ status: 409 });
+  });
+
+  it('never approves edited terms from a stale staff screen during simultaneous requests', async () => {
+    const offer = await quote();
+    const results = await Promise.allSettled([
+      quotes.update(businessId, offer.id, { expectedVersion: 0, status: 'accepted' }),
+      quotes.update(businessId, offer.id, { expectedVersion: 0, items: [{ ...item, unitPrice: 4500 }] }),
+    ]);
+    expect(results.filter(result => result.status === 'fulfilled')).toHaveLength(1);
+    const latest = await quotes.findOneForExport(businessId, offer.id);
+    if (latest.status === 'accepted') expect(latest.total).toBe(3750n);
+    else expect(latest).toMatchObject({ status: 'draft', total: 6750n });
   });
 
   it('shares a sequence across order and invoice entry points and snapshots the default currency', async () => {
