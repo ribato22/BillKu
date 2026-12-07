@@ -149,8 +149,8 @@ For customers, start with `name,email,phone,address`. For products, use `name,pr
 - Response: list invoices + totals
 
 `POST /invoices`
-- Request: `customer_id`, `issue_date`, `due_date`, `currency_code` (optional), `items`, `discount_type`, `discount_value`, `tax_enabled`, `tax_rate_bps`, `invoice_number_override` (optional)
-- Item: `description`, `qty`, `unit_price`, `product_id` (optional)
+- Send `customerId`, `issueDate`, `dueDate` and `items`. Optional fields include `currencyCode`, `discountType`, `discountValue`, `taxEnabled`, `taxRateBps` and `notes`.
+- Each item contains `description`, a numeric `qty`, an integer `unitPrice` in minor units and an optional `productId`. A line with `"qty": 1.15, "unitPrice": 50` has a total of 58 minor units. Two such lines have a subtotal of 116. BillKu applies the invoice discount and VAT after summing the rounded lines.
 - Response: invoice + items
 
 `GET /invoices/:id`
@@ -158,6 +158,7 @@ For customers, start with `name,email,phone,address`. For products, use `name,pr
 
 `PATCH /invoices/:id`
 - Edits a draft invoice. Pass the invoice fields that need updating.
+- Sending `items` replaces the full list and recalculates each line. Omit `items` when updating notes, dates or tax settings to retain the draft's recorded line amounts.
 - Response: invoice + items
 
 `PATCH /invoices/:id/status`

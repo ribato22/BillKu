@@ -292,6 +292,7 @@
     "cashBasis": "Revenue reflects payments received in this period after their share of tax."
   },
   "common": {
+    "invalidQuantity": "Enter a quantity of at least 0.01 for each item.",
     "appName": "BillKu",
     "tagline": "Billing & Business Management Platform",
     "loading": "Loading...",

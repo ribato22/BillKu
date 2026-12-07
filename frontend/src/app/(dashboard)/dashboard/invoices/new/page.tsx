@@ -22,7 +22,7 @@ import { toast } from "sonner";
 import { InvoiceCatalogPicker, type CatalogCustomer, type CatalogProduct } from "@/components/invoice-catalog-picker";
 import { authService } from "@/lib/auth";
 import { generateId } from "@/lib/id";
-import { formatMoney } from "@/lib/money";
+import { formatMoney, lineTotal } from "@/lib/money";
 import { useAuth } from "@/components/auth-provider";
 import { useInvoiceDefaults } from "@/components/use-invoice-defaults";
 import { InvoiceTaxField } from "@/components/invoice-tax-field";
@@ -32,7 +32,7 @@ interface LineItem {
   tempId: string;
   productId: string;
   description: string;
-  qty: number;
+  qty: string;
   unitPrice: number;
   total: number;
 }
@@ -75,7 +75,7 @@ function NewInvoiceForm({ businessId }: { businessId: string }) {
         tempId: generateId(),
         productId: "",
         description: "",
-        qty: 1,
+        qty: "1",
         unitPrice: 0,
         total: 0,
       },
@@ -84,12 +84,12 @@ function NewInvoiceForm({ businessId }: { businessId: string }) {
 
   function selectProduct(tempId: string, product: CatalogProduct) {
     setItems(current => current.map(item => item.tempId === tempId ? {
-      ...item, productId: product.id, description: product.name, unitPrice: product.price, total: item.qty * product.price,
+      ...item, productId: product.id, description: product.name, unitPrice: product.price, total: lineTotal(Number(item.qty), product.price),
     } : item));
   }
 
-  function updateQuantity(tempId: string, qty: number) {
-    setItems(current => current.map(item => item.tempId === tempId ? { ...item, qty, total: item.unitPrice * qty } : item));
+  function updateQuantity(tempId: string, qty: string) {
+    setItems(current => current.map(item => item.tempId === tempId ? { ...item, qty, total: lineTotal(Number(qty), item.unitPrice) } : item));
   }
 
   function removeItem(tempId: string) {
@@ -123,6 +123,10 @@ function NewInvoiceForm({ businessId }: { businessId: string }) {
       toast.error(t("selectProductForAll"));
       return;
     }
+    if (items.some(item => Number(item.qty) < 0.01)) {
+      toast.error(common("invalidQuantity"));
+      return;
+    }
 
     try {
       setLoading(true);
@@ -140,7 +144,7 @@ function NewInvoiceForm({ businessId }: { businessId: string }) {
         items: items.map((item) => ({
           productId: item.productId,
           description: item.description,
-          qty: item.qty,
+          qty: Number(item.qty),
           unitPrice: item.unitPrice,
         })),
       };
@@ -268,10 +272,13 @@ function NewInvoiceForm({ businessId }: { businessId: string }) {
                         <TableCell>
                           <Input
                             type="number"
-                            min={1}
+                            min={0.01}
+                            step="any"
+                            inputMode="decimal"
+                            aria-label={t("qtyColumn")}
                             value={item.qty}
                             onChange={(e) =>
-                              updateQuantity(item.tempId, parseInt(e.target.value) || 1)
+                              updateQuantity(item.tempId, e.target.value)
                             }
                             className="w-20 text-center"
                           />

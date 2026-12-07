@@ -1,7 +1,7 @@
 import { InvoiceStatus, Prisma } from '@prisma/client';
 import { NotFoundException } from '@nestjs/common';
+import { lineAmount } from './line-amount';
 
-// The product of a stored quantity and a safe-integer unit cost may need 33 significant digits before rounding.
 const CostDecimal = Prisma.Decimal.clone({ precision: 40 });
 
 // Must run inside the same transaction that first changes the draft to an issued status.
@@ -49,9 +49,7 @@ export async function readInvoiceMargin(db: Prisma.TransactionClient, id: string
         issuedCost.currencyCode !== invoice.currencyCode) {
       missingCostCount++;
     } else {
-      // Each extended cost uses the same half-up minor-unit rounding as a selling line.
-      const rounded = new CostDecimal(qty).mul(issuedCost.unitCost.toString()).toFixed(0, Prisma.Decimal.ROUND_HALF_UP);
-      totalCost += BigInt(rounded);
+      totalCost += lineAmount(qty, issuedCost.unitCost);
     }
   }
   if (missingCostCount) return { ...base, missingCostCount, status: 'incomplete' };

@@ -8,6 +8,7 @@ import { RecurringService } from '../recurring/recurring.service';
 import { MarketplaceService } from '../marketplace/marketplace.service';
 import { SalesOrdersService } from '../sales-orders/sales-orders.service';
 import { QuotationsService } from './quotations.service';
+import { QuotationsController } from './quotations.controller';
 import { readInvoiceMargin } from '../invoices/invoice-margin';
 import { PaymentsService } from '../payments/payments.service';
 import { CreditNotesService } from '../credit-notes/credit-notes.service';
@@ -49,6 +50,73 @@ describe('invoice issuance', () => {
   });
   const quote = () => quotes.create(businessId, {
     customerId, issueDate: '2025-12-03', validUntil: '2025-12-25', currencyCode: 'USD', items: [item],
+  });
+
+  it.each(['sent', 'accepted'] as const)('preserves the amount of a legacy %s quotation in exports and conversion', async status => {
+    const date = new Date('2026-01-01');
+    const offer = await db.quotation.create({ data: {
+      businessId, customerId, quotationNumber: 'QUO-LEGACY', status, issueDate: date, validUntil: date, currencyCode: 'IDR',
+      items: { create: [{ description: 'Fabric', qty: 1.15, unitPrice: 50 }] },
+    } });
+    expect((await quotes.findOne(businessId, offer.id)).items[0].total).toBe(57);
+    const exported = await quotes.findOneForExport(businessId, offer.id);
+    expect(exported.total).toBe(57n);
+    expect(quotes.getQuotationHtml(exported)).toContain('IDR57');
+    const converted = await quotes.convertToInvoice(businessId, offer.id);
+    expect(converted).toMatchObject({ subtotal: 57, total: 57, items: [{ total: 57 }] });
+    expect((await quotes.convertToInvoice(businessId, offer.id)).id).toBe(converted.id);
+  });
+
+  it('rounds each new or replaced quotation line before totaling, exporting and converting it', async () => {
+    const data = { customerId, issueDate: '2026-12-07', validUntil: '2026-12-14', currencyCode: 'IDR' };
+    const line = { description: 'Fabric', qty: 1.15, unitPrice: 50 };
+    const offer = await quotes.create(businessId, { ...data, items: [line] });
+    expect(offer.items[0].total).toBe(58);
+    const updated = await quotes.update(businessId, offer.id, { items: [line, line] });
+    expect(updated.items).toMatchObject([{ total: 58 }, { total: 58 }]);
+    const exported = await quotes.findOneForExport(businessId, offer.id);
+    expect(exported.total).toBe(116n);
+    const html = quotes.getQuotationHtml(exported);
+    expect(html.match(/IDR58</g)).toHaveLength(2);
+    expect(html).toContain('IDR116<');
+    await db.customer.update({ where: { id: customerId }, data: { email: 'buyer@example.test', phone: '0000' } });
+    const pdf = {
+      generatePdf: jest.fn().mockResolvedValue(Buffer.from('pdf')),
+      generateInvoicePdf: jest.fn().mockResolvedValue(Buffer.from('pdf')),
+    };
+    const email = { billingConfig: jest.fn().mockReturnValue({}), send: jest.fn().mockResolvedValue({ success: true }) };
+    const whatsapp = { sendDocument: jest.fn().mockResolvedValue({ success: true }) };
+    const delivery = new QuotationsService(db, pdf as any, email as any, whatsapp as any, invoices);
+    const templates = { getDefault: jest.fn().mockResolvedValue({ htmlBody: '{{grandTotal}}' }) };
+    const controller = new QuotationsController(delivery, null!, templates as any, pdf as any);
+    await controller.downloadPdf({ businessId } as any, offer.id, undefined, { set: jest.fn(), send: jest.fn() } as any);
+    const variables = pdf.generateInvoicePdf.mock.calls[0][1];
+    expect(variables).toMatchObject({ subtotal: '116', grandTotal: '116' });
+    expect(JSON.parse(variables.__items_json)).toMatchObject([{ total: 'IDR58' }, { total: 'IDR58' }]);
+    expect(await delivery.sendViaBoth(businessId, offer.id)).toMatchObject({ email: { success: true }, whatsapp: { success: true } });
+    expect(email.send.mock.calls[0][0].html).toContain('IDR116<');
+    const caption: string = whatsapp.sendDocument.mock.calls[0][4];
+    expect(caption.match(/= \*IDR58\*/g)).toHaveLength(2);
+    expect(caption).toContain('Total: IDR116');
+    await expect(quotes.update(businessId, offer.id, { items: [line, { ...line, qty: 1, unitPrice: Number.MAX_SAFE_INTEGER }] }))
+      .rejects.toMatchObject({ status: 400 });
+    const converted = await quotes.convertToInvoice(businessId, offer.id);
+    expect(converted).toMatchObject({ subtotal: 116, total: 116, items: [{ total: 58 }, { total: 58 }] });
+  });
+
+  it('bills fractional recurring items in cents and carries the rounded balance into a customer receipt', async () => {
+    const recurring = new RecurringService(db, invoices);
+    const template = await recurring.create(businessId, {
+      customerId, frequency: 'monthly', currencyCode: 'USD', nextDueDate: '2026-12-07',
+      items: [{ description: 'Fabric', qty: 1.15, unitPrice: 50 }, { description: 'Thread', qty: 1.15, unitPrice: 50 }],
+    });
+    const invoice = await recurring.generateInvoice(template.id, businessId);
+    expect(invoice).toMatchObject({ currencyMinorUnit: 2, subtotal: 116, total: 116 });
+    const payments = new PaymentsService(db);
+    await payments.create(businessId, invoice.id, { date: '2026-12-07', amount: 50, method: 'cash' });
+    const guest = await invoices.findByPublicId(invoice.publicId);
+    expect(guest).toMatchObject({ currencyCode: 'USD', status: 'partial', total: 116, remaining: 66, items: [{ total: 58 }, { total: 58 }] });
+    expect(await payments.findPublicReceipt(guest.receipts[0].publicId)).toMatchObject({ invoiceTotal: 116, amount: 50, remainingAfter: 66, currentRemaining: 66 });
   });
 
   it('freezes product costs when issued, rounds each line, and uses discounted sales before tax and payments', async () => {

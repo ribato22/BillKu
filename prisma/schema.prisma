@@ -783,6 +783,7 @@ model QuotationItem {
   description String
   qty         Decimal   @default(1.0)
   unitPrice   BigInt    @default(0) @map("unit_price")
+  total       BigInt?
 
   quotation Quotation @relation(fields: [quotationId], references: [id], onDelete: Cascade)
   product   Product?  @relation(fields: [productId], references: [id])

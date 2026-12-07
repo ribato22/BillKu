@@ -12,7 +12,8 @@ import {
   X,
 } from "lucide-react";
 import { useBusinessCurrency } from "@/components/use-business-currency";
-import { formatMoney, toMinorUnits } from "@/lib/money";
+import { formatMoney, lineTotal, toMinorUnits } from "@/lib/money";
+import { taxInMinorUnits } from "@/lib/invoice-tax";
 import { authService } from "@/lib/auth";
 import { productService } from "@/lib/db/products";
 import { getServerCustomers } from "@/lib/db/remote-cache";
@@ -23,7 +24,7 @@ interface RecurringItem {
   productId: string | null;
   description: string;
   qty: number;
-  unitPrice: string;
+  unitPrice: number;
   product?: { id: string; name: string } | null;
 }
 
@@ -118,7 +119,7 @@ export default function RecurringInvoicesPage() {
   }, []);
 
   const handleCreate = async () => {
-    if (!currency || formItems.some(item => !Number.isSafeInteger(toMinorUnits(item.unitPrice, currency.minorUnit))) || !formCustomerId || !formNextDueDate || formItems.length === 0) {
+    if (!currency || formItems.some(item => item.qty < 0.01 || !Number.isSafeInteger(lineTotal(item.qty, toMinorUnits(item.unitPrice, currency.minorUnit)))) || !formCustomerId || !formNextDueDate || formItems.length === 0) {
       setError(t('validationError'));
       return;
     }
@@ -393,6 +394,9 @@ export default function RecurringInvoicesPage() {
                     <input
                       type="number"
                       placeholder="Qty"
+                      min={0.01}
+                      step="any"
+                      inputMode="decimal"
                       value={item.qty}
                       onChange={(e) =>
                         updateItem(idx, "qty", Number(e.target.value))
@@ -456,10 +460,11 @@ export default function RecurringInvoicesPage() {
       ) : (
         <div className="grid gap-4">
           {recurring.map((rec) => {
-            const totalPerInvoice = rec.items.reduce(
-              (sum, item) => sum + Number(item.qty) * Number(item.unitPrice),
+            const subtotal = rec.items.reduce(
+              (sum, item) => sum + lineTotal(item.qty, item.unitPrice),
               0,
             );
+            const totalPerInvoice = subtotal + (rec.taxEnabled ? taxInMinorUnits(subtotal, rec.taxRateBps) : 0);
             return (
               <Card
                 key={rec.id}
@@ -487,7 +492,7 @@ export default function RecurringInvoicesPage() {
                       </div>
                       <p className="text-sm text-muted-foreground">
                         {rec.items.length} item •{" "}
-                        {formatMoney(totalPerInvoice, rec.currencyCode)} per invoice
+                        {Number.isSafeInteger(totalPerInvoice) ? formatMoney(totalPerInvoice, rec.currencyCode) : "—"} per invoice
                       </p>
                       <p className="text-xs text-muted-foreground">
                         {t('nextSchedule', { date: formatDate(rec.nextDueDate) })}

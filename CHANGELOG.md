@@ -5,6 +5,11 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.9.1] - 2026-12-07
+
+- Invoices and quotations now round each fractional quantity times its unit price to the nearest minor unit, with halves rounded up. For example, two lines of 1.15 units at Rp50 each total Rp116. Existing customer invoices, receipts and accepted quotation prices retain their recorded amounts.
+- The invoice editor accepts fractional quantities. Quotation exports, recurring invoice previews and e-Faktur line details reflect the same line totals used for billing.
+
 ## [1.9.0] - 2026-12-07
 
 - Owners can save their business tax ID, enable VAT and set the default rate in Settings → Tax. New invoices use those settings and can override the rate individually. Existing invoices retain their original tax and total.

@@ -6,6 +6,19 @@ export function minorUnits(currencyCode: string): number {
 
 export type MinorAmount = number | string;
 
+// The API accepts decimal quantities and rounds each line to a whole minor unit.
+export function lineTotal(quantity: number, unitPrice: number): number {
+  if (!Number.isFinite(quantity) || quantity < 0 || !Number.isSafeInteger(unitPrice) || unitPrice < 0) return NaN;
+  const [mantissa, exponent = "0"] = String(quantity).split("e");
+  const [whole, fraction = ""] = mantissa.split(".");
+  const scale = fraction.length - Number(exponent);
+  const product = BigInt(whole + fraction) * BigInt(unitPrice);
+  const factor = BigInt(10) ** BigInt(Math.abs(scale));
+  const rounded = scale > 0 ? (product + factor / BigInt(2)) / factor : product * factor;
+  const amount = Number(rounded);
+  return Number.isSafeInteger(amount) ? amount : NaN;
+}
+
 export function formatMoney(amount: MinorAmount, currencyCode = "IDR", digits = minorUnits(currencyCode)): string {
   const formatter = new Intl.NumberFormat("id-ID", {
     style: "currency", currency: currencyCode, minimumFractionDigits: digits, maximumFractionDigits: digits,
