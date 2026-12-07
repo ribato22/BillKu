@@ -53,6 +53,10 @@
 - Request: `name`, `address`, `logo_url`, `bank_name`, `bank_account_number`, `bank_account_name`, `default_currency_code`
 - Response: updated business
 
+Owners can also read and update `taxId`, `defaultTaxEnabled` and `defaultTaxRateBps` on this profile. Rates use whole basis points from 0 to 10000 (for example, 825 represents 8.25%). Omitted fields keep their current values. Setting `taxId` to `null` clears the business tax ID.
+
+When creating an invoice, `POST /invoices` uses the business defaults for omitted `taxEnabled` and `taxRateBps` fields. Explicit values take precedence. Each invoice stores the applied settings, so changing the business defaults only affects subsequent invoices.
+
 ## Settings
 
 `GET /settings/currencies`

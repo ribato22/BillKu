@@ -14,7 +14,15 @@ import {
   MaxLength,
   Matches,
 } from 'class-validator';
-import { Type } from 'class-transformer';
+import { Transform, TransformFnParams, Type } from 'class-transformer';
+
+function invoiceTaxFlag({ obj, key }: TransformFnParams) {
+  // Previously implicit conversion treated the literal "false" from older clients as true.
+  const value: unknown = obj[key];
+  if (value === 'false') return false;
+  if (value === 'true') return true;
+  return value;
+}
 
 export class InvoiceItemDto {
   @IsOptional()
@@ -56,6 +64,7 @@ export class CreateInvoiceDto {
   currencyCode?: string;
 
   @IsOptional()
+  @Transform(invoiceTaxFlag)
   @IsBoolean()
   taxEnabled?: boolean;
 
@@ -100,6 +109,7 @@ export class UpdateInvoiceDto {
   dueDate?: string;
 
   @IsOptional()
+  @Transform(invoiceTaxFlag)
   @IsBoolean()
   taxEnabled?: boolean;
 

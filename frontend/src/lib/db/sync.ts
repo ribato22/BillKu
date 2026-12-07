@@ -1,4 +1,5 @@
 import { authService } from "../auth";
+import { localInvoiceTax } from "../invoice-tax";
 import { getBusinessDb, withBusinessLock, type SyncQueue } from "./index";
 
 type BusinessDatabase = ReturnType<typeof getBusinessDb>;
@@ -159,6 +160,13 @@ export const syncService = {
     }
     
     if (item.entityType === 'invoice' && sanitizedData) {
+      const snapshot = item.data as Record<string, unknown>;
+      if (operation === 'create' || snapshot.taxRate !== undefined) {
+        Object.assign(sanitizedData, localInvoiceTax(snapshot));
+      }
+      if (operation === 'create' && typeof snapshot.currencyCode === 'string' && snapshot.currencyCode) {
+        sanitizedData.currencyCode = snapshot.currencyCode;
+      }
       sanitizedData = await this.resolveInvoiceIds(db, sanitizedData);
     }
     

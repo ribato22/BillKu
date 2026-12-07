@@ -48,6 +48,9 @@ export interface Invoice {
   status: "draft" | "sent" | "partial" | "paid" | "overdue" | "cancelled";
   subtotal: number;
   tax: number;
+  taxEnabled?: boolean;
+  taxRateBps?: number;
+  taxRate?: number; // Percentage used by older local drafts.
   total: number;
   notes?: string;
   items: InvoiceItem[];

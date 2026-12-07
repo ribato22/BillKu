@@ -1,5 +1,5 @@
 services:
   api:
-    image: ribato/billku:v1.8.0
+    image: ribato/billku:v1.9.0
   frontend:
-    image: ribato/billku-frontend:v1.8.0
+    image: ribato/billku-frontend:v1.9.0

@@ -8,13 +8,6 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import {
   Table,
@@ -30,7 +23,10 @@ import { InvoiceCatalogPicker, type CatalogCustomer, type CatalogProduct } from 
 import { authService } from "@/lib/auth";
 import { generateId } from "@/lib/id";
 import { formatMoney } from "@/lib/money";
-import { useBusinessCurrency } from "@/components/use-business-currency";
+import { useAuth } from "@/components/auth-provider";
+import { useInvoiceDefaults } from "@/components/use-invoice-defaults";
+import { InvoiceTaxField } from "@/components/invoice-tax-field";
+import { percentFromBps, percentToBps, taxInMinorUnits } from "@/lib/invoice-tax";
 
 interface LineItem {
   tempId: string;
@@ -42,11 +38,19 @@ interface LineItem {
 }
 
 export default function NewInvoicePage() {
+  const { business } = useAuth();
+  return business ? <NewInvoiceForm key={business.id} businessId={business.id} /> : null;
+}
+
+function NewInvoiceForm({ businessId }: { businessId: string }) {
   const t = useTranslations("invoiceNew");
   const common = useTranslations("common");
+  const tax = useTranslations("settings.tax");
   const router = useRouter();
-  const currency = useBusinessCurrency();
-  const formatCurrency = (amount: number) => currency ? formatMoney(amount, currency.code, currency.minorUnit) : "—";
+  const { result, retry } = useInvoiceDefaults(businessId);
+  const defaults = result?.data;
+  const currency = defaults?.currency ?? null;
+  const formatCurrency = (amount: number) => currency && Number.isSafeInteger(amount) ? formatMoney(amount, currency.code, currency.minorUnit) : "—";
   const [loading, setLoading] = useState(false);
   const [saveUnconfirmed, setSaveUnconfirmed] = useState(false);
 
@@ -58,7 +62,10 @@ export default function NewInvoicePage() {
     new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString().split("T")[0]
   );
   const [notes, setNotes] = useState("");
-  const [taxRate, setTaxRate] = useState(0);
+  const [overrideRate, setOverrideRate] = useState<string | null>(null);
+  const taxInput = overrideRate ?? (defaults ? percentFromBps(defaults.taxEnabled ? defaults.taxRateBps : 0) : "");
+  const rateBps = overrideRate === null ? defaults?.taxRateBps ?? null : percentToBps(overrideRate);
+  const enabled = overrideRate === null ? !!defaults?.taxEnabled : rateBps !== null && rateBps > 0;
   const [items, setItems] = useState<LineItem[]>([]);
 
   function addItem() {
@@ -94,7 +101,7 @@ export default function NewInvoicePage() {
   }
 
   function calculateTax(): number {
-    return Math.round(calculateSubtotal() * (taxRate / 100));
+    return rateBps !== null ? taxInMinorUnits(calculateSubtotal(), enabled ? rateBps : 0) : NaN;
   }
 
   function calculateTotal(): number {
@@ -103,7 +110,7 @@ export default function NewInvoicePage() {
 
   async function handleSubmit() {
     // Validation
-    if (loading || !currency) return;
+    if (loading || !currency || result?.offline || rateBps === null || !Number.isSafeInteger(calculateTotal())) return;
     if (!customer) {
       toast.error(t("selectCustomer"));
       return;
@@ -128,8 +135,8 @@ export default function NewInvoicePage() {
         issueDate,
         dueDate,
         notes,
-        taxEnabled: taxRate > 0,
-        taxRateBps: taxRate * 100, // Convert percentage to basis points
+        taxEnabled: enabled,
+        taxRateBps: rateBps,
         items: items.map((item) => ({
           productId: item.productId,
           description: item.description,
@@ -322,24 +329,15 @@ export default function NewInvoicePage() {
                 <span>{formatCurrency(calculateSubtotal())}</span>
               </div>
 
-              <div className="flex items-center justify-between">
-                <span className="text-muted-foreground">{t("tax")}</span>
-                <div className="flex items-center gap-2">
-                  <Select
-                    value={String(taxRate)}
-                    onValueChange={(val) => setTaxRate(parseInt(val))}
-                  >
-                    <SelectTrigger className="w-24">
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent>
-                      <SelectItem value="0">0%</SelectItem>
-                      <SelectItem value="11">11%</SelectItem>
-                    </SelectContent>
-                  </Select>
-                  <span>{formatCurrency(calculateTax())}</span>
-                </div>
-              </div>
+              <InvoiceTaxField value={taxInput} onChange={setOverrideRate} invalid={overrideRate !== null && rateBps === null}
+                amount={formatCurrency(calculateTax())} />
+              {!result ? <p role="status" className="text-sm text-muted-foreground">{tax("loading")}</p> :
+                !defaults ? <div className="space-y-1">
+                  <p role="alert" className="text-sm">{tax("loadError")}</p>
+                  <Button type="button" variant="outline" onClick={retry}>{common("tryAgain")}</Button>
+                </div> : result.offline && <p role="status" className="text-sm text-muted-foreground">{tax("offlineInvoice")}</p>}
+              {defaults && rateBps !== null && !Number.isSafeInteger(calculateTotal()) &&
+                <p role="alert" className="text-sm text-destructive">{tax("amountTooLarge")}</p>}
 
               <div className="border-t pt-4 flex justify-between font-bold text-lg">
                 <span>Total</span>
@@ -360,7 +358,7 @@ export default function NewInvoicePage() {
                 className="min-h-11 w-full"
                 size="lg"
                 onClick={handleSubmit}
-                disabled={loading || !currency}
+                disabled={loading || !currency || result?.offline || rateBps === null || !Number.isSafeInteger(calculateTotal())}
                 aria-busy={loading}
               >
                 <Save className="mr-2 h-4 w-4" />

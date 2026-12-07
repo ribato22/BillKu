@@ -342,6 +342,8 @@ export class QuotationsService {
       const now = new Date();
       const invoice = await this.invoices.createWithinTransaction(tx, businessId, {
         customerId: quote.customerId, notes: quote.notes ?? undefined, currencyCode: quote.currencyCode, issueDate: now.toISOString(),
+        // Quote line prices are the agreed total; conversion must not introduce an additional charge.
+        taxEnabled: false,
         dueDate: new Date(now.getTime() + 30 * 86400000).toISOString(),
         items: quote.items.map(item => ({
           productId: item.productId ?? undefined, description: item.description, qty: Number(item.qty), unitPrice: Number(item.unitPrice),
