@@ -48,6 +48,9 @@ test("a customer reviews the exact published quotation and decides on a phone wi
     await expect(mobile.getByText(/Keputusan dicatat/)).toBeVisible();
     await page.goto("/dashboard/quotations");
     await expect(page.getByRole("row").filter({ hasText: initial.quotationNumber })).toContainText("Diterima");
+    await page.getByRole("button", { name: "Tindakan untuk " + initial.quotationNumber }).click();
+    await page.getByRole("menuitem", { name: "Lihat isi penawaran" }).click();
+    await expect(page.getByRole("dialog")).toContainText("Keputusan melalui tautan pelanggan dicatat");
     const invoice = await post("quotations/" + initial.id + "/convert", {});
     expect(invoice.total).toBe(550000);
   } finally { await buyer.close(); }

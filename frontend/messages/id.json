@@ -854,6 +854,8 @@
     "converted": "Penawaran sudah menjadi faktur.",
     "expired": "Masa berlaku penawaran sudah berakhir.",
     "decidedOn": "Keputusan dicatat {date} WIB.",
+    "customerDecidedOn": "Keputusan melalui tautan pelanggan dicatat {date} WIB.",
+    "staffDecidedOn": "Keputusan dicatat oleh staf pada {date} WIB.",
     "changed": "Status penawaran telah berubah.",
     "missing": "Tautan penawaran tidak tersedia.",
     "failed": "Penawaran belum dapat dimuat. Periksa koneksi dan coba lagi.",

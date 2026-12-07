@@ -807,6 +807,7 @@ model QuotationApprovalLink {
   contentVersion Int       @map("content_version")
   snapshot       String
   decision       String?
+  decisionSource String?   @map("decision_source")
   decidedAt      DateTime? @map("decided_at")
   createdAt      DateTime  @default(now()) @map("created_at")
   quotation      Quotation @relation(fields: [quotationId], references: [id], onDelete: Cascade)

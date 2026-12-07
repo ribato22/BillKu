@@ -854,6 +854,8 @@
     "converted": "This quotation has been converted to an invoice.",
     "expired": "This quotation has expired.",
     "decidedOn": "Decision recorded on {date} WIB.",
+    "customerDecidedOn": "Decision submitted through the customer link on {date} WIB.",
+    "staffDecidedOn": "Decision recorded by staff on {date} WIB.",
     "changed": "The quotation status has changed.",
     "missing": "This quotation link is unavailable.",
     "failed": "Could not load the quotation. Check your connection and try again.",

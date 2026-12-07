@@ -286,10 +286,16 @@ describe('invoice issuance', () => {
     const [accepted, retry] = await Promise.all([decidePublicQuotation(db, second.publicId, 'accepted'), decidePublicQuotation(db, second.publicId, 'accepted')]);
     expect(retry).toEqual(accepted);
     expect(accepted).toMatchObject({ total: '4500', decision: 'accepted', state: 'accepted', decidedAt: expect.any(Date) });
+    expect((await quotes.findOne(businessId, draft.id)).approvalLinks[0]).toMatchObject({ decisionSource: 'customer_link', decidedAt: accepted.decidedAt });
     await expect(decidePublicQuotation(db, second.publicId, 'rejected')).rejects.toMatchObject({ status: 409 });
     await quotes.create(businessId, { customerId, issueDate: '2026-12-07', validUntil: '2099-10-10', items: [item] },
       { sourceId: draft.id, requestId: crypto.randomUUID() });
     expect(await readPublicQuotation(db, second.publicId)).toMatchObject({ state: 'archived', decision: 'accepted', decidedAt: accepted.decidedAt });
+    const staff = await quote();
+    const staffLink = await quotes.publish(businessId, staff.id, 0);
+    await quotes.update(businessId, staff.id, { status: 'accepted', expectedVersion: 0 });
+    expect((await quotes.findOne(businessId, staff.id)).approvalLinks[0]).toMatchObject({ decisionSource: 'staff', decidedAt: expect.any(Date) });
+    expect(await readPublicQuotation(db, staffLink.publicId)).toMatchObject({ state: 'accepted' });
     await expect(readPublicQuotation(db, 'missing')).rejects.toMatchObject({ status: 404 });
   });
 

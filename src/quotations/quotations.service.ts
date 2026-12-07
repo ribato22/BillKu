@@ -45,7 +45,7 @@ export type QuotationExport = Awaited<ReturnType<QuotationsService['findOneForEx
 const revisionLinks = {
   previousRevision: { select: { id: true, quotationNumber: true } },
   nextRevision: { select: { id: true, quotationNumber: true } },
-  approvalLinks: { select: { contentVersion: true, decision: true, decidedAt: true }, orderBy: { contentVersion: 'desc' }, take: 1 },
+  approvalLinks: { select: { contentVersion: true, decision: true, decidedAt: true, decisionSource: true }, orderBy: { contentVersion: 'desc' }, take: 1 },
 } as const;
 
 @Injectable()
@@ -282,7 +282,7 @@ export class QuotationsService {
       if (deciding) {
         await tx.quotationApprovalLink.updateMany({
           where: { quotationId: id, contentVersion: updated.contentVersion, decision: null },
-          data: { decision: status, decidedAt: updated.updatedAt },
+          data: { decision: status, decidedAt: updated.updatedAt, decisionSource: 'staff' },
         });
       }
       return updated;

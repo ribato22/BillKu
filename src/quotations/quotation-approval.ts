@@ -66,7 +66,7 @@ export async function decidePublicQuotation(db: PrismaService, publicId: string,
       data: { status: decision, acceptedAt: decision === 'accepted' ? now : null },
     });
     if (updated.count !== 1) throw new ConflictException('Versi penawaran telah berubah.');
-    await tx.quotationApprovalLink.update({ where: { publicId }, data: { decision, decidedAt: now } });
+    await tx.quotationApprovalLink.update({ where: { publicId }, data: { decision, decidedAt: now, decisionSource: 'customer_link' } });
     return publicView(await loadLink(tx, publicId), now);
   });
 }

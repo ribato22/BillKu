@@ -51,7 +51,7 @@ interface Quotation {
   convertedInvoiceId?: string;
   contentVersion: number;
   acceptedAt?: string | null;
-  approvalLinks?: { contentVersion: number; decision: string | null; decidedAt: string | null }[];
+  approvalLinks?: { contentVersion: number; decision: string | null; decidedAt: string | null; decisionSource: string | null }[];
   convertedWithApproval?: boolean;
   revisionOfId?: string | null;
   previousRevision?: { id: string; quotationNumber: string } | null;
@@ -882,9 +882,12 @@ export default function QuotationsPage() {
           </DialogHeader>
           <div className="space-y-2">
             {getStatusBadge(viewing.status)}
-            {viewing.acceptedAt && <p className="text-sm text-muted-foreground">{t('acceptedOn', { date: new Date(viewing.acceptedAt).toLocaleDateString("id-ID", { timeZone: "Asia/Jakarta" }) })}</p>}
-            {viewing.approvalLinks?.[0]?.contentVersion === viewing.contentVersion && viewing.approvalLinks[0].decision === 'rejected' && viewing.approvalLinks[0].decidedAt &&
-              <p className="text-sm text-muted-foreground">{approval('decidedOn', { date: new Date(viewing.approvalLinks[0].decidedAt).toLocaleString('id-ID', { timeZone: 'Asia/Jakarta' }) })}</p>}
+            {viewing.approvalLinks?.[0]?.contentVersion === viewing.contentVersion && viewing.approvalLinks[0].decidedAt
+              ? <p className="text-sm text-muted-foreground">{approval(
+                viewing.approvalLinks[0].decisionSource === 'customer_link' ? 'customerDecidedOn' :
+                  viewing.approvalLinks[0].decisionSource === 'staff' ? 'staffDecidedOn' : 'decidedOn',
+                { date: new Date(viewing.approvalLinks[0].decidedAt).toLocaleString('id-ID', { timeZone: 'Asia/Jakarta' }) })}</p>
+              : viewing.acceptedAt && <p className="text-sm text-muted-foreground">{t('acceptedOn', { date: new Date(viewing.acceptedAt).toLocaleDateString("id-ID", { timeZone: "Asia/Jakarta" }) })}</p>}
             <p className="text-sm">{t('validUntilLabel')} · {viewing.validUntil.slice(0, 10)}</p>
             {viewing.nextRevision && <p className="text-sm">{t('replacedBy', { number: viewing.nextRevision.quotationNumber })}</p>}
           </div>
