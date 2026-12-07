@@ -20,6 +20,7 @@ import { ArrowLeft, Save, Loader2, Receipt } from "lucide-react";
 import { toast } from "sonner";
 import { authService } from "@/lib/auth";
 import { generateId } from "@/lib/id";
+import { jakartaDay } from "@/lib/jakarta-date";
 import { formatMoney, minorUnits, toMinorUnits } from "@/lib/money";
 import { getInvoiceList, invoiceListHref, payableStatuses, type InvoiceListItem } from "@/lib/invoice-list";
 import { agingReportHref, isAgingKey } from "@/lib/receivables-aging";
@@ -85,10 +86,7 @@ function PaymentForm({ preselectedInvoiceId, currencyFilter, returnHref, onRecor
   const [unconfirmedInvoiceId, setUnconfirmedInvoiceId] = useState("");
   const mounted = useRef(false);
   const pendingAttempts = useRef(new Map<string, string>());
-  const [paymentDate, setPaymentDate] = useState(() => {
-    const today = new Date();
-    return `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, "0")}-${String(today.getDate()).padStart(2, "0")}`;
-  });
+  const [paymentDate, setPaymentDate] = useState(() => jakartaDay.format(new Date()));
   const [paymentMethod, setPaymentMethod] = useState("transfer");
   const [notes, setNotes] = useState("");
 

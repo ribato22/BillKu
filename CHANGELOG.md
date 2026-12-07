@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - The dashboard's recent invoices follow the selected business currency. Receivables keeps that currency when opening unpaid invoices or recording a payment.
 - Scheduled and manual generation share one draft per recurring template and billing date. Monthly schedules retain their original day after shorter months. The API checks for missed periods at startup and at 06:00 Jakarta time.
-- Dashboard and financial reports group transactions by Jakarta time. A payment received at 00:00 WIB on the first day of the month is included in the new month.
+- Dashboard and financial reports group transactions by Jakarta time. Invoice, payment and expense forms use the same business date. A payment received at 00:00 WIB on the first day of the month is included in the new month.
 
 ## [1.10.0] - 2026-12-07
 

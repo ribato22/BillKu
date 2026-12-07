@@ -21,6 +21,7 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import { authService } from "@/lib/auth";
+import { jakartaDay } from "@/lib/jakarta-date";
 
 interface Expense {
   id: string;
@@ -36,6 +37,10 @@ interface Expense {
 interface ExpenseSummary {
   categories: { category: string; total: number; count: number }[];
   grandTotal: number;
+}
+
+function newExpenseForm() {
+  return { categoryType: "operational", description: "", amount: 0, date: jakartaDay.format(new Date()), vendorName: "", notes: "" };
 }
 
 export default function ExpensesPage() {
@@ -56,14 +61,7 @@ export default function ExpensesPage() {
   const [loading, setLoading] = useState(true);
   const [isDialogOpen, setIsDialogOpen] = useState(false);
   const [categoryFilter, setCategoryFilter] = useState<string>("all");
-  const [formData, setFormData] = useState({
-    categoryType: "operational",
-    description: "",
-    amount: 0,
-    date: new Date().toISOString().split("T")[0],
-    vendorName: "",
-    notes: "",
-  });
+  const [formData, setFormData] = useState(newExpenseForm);
 
   useEffect(() => { loadData(); }, []);
 
@@ -87,14 +85,7 @@ export default function ExpensesPage() {
   }
 
   function openCreateDialog() {
-    setFormData({
-      categoryType: "operational",
-      description: "",
-      amount: 0,
-      date: new Date().toISOString().split("T")[0],
-      vendorName: "",
-      notes: "",
-    });
+    setFormData(newExpenseForm());
     setIsDialogOpen(true);
   }
 
@@ -172,19 +163,19 @@ export default function ExpensesPage() {
                 </Select>
               </div>
               <div className="space-y-2">
-                <Label>{t("descriptionLabel")}</Label>
-                <Input placeholder={t("descriptionPlaceholder")} value={formData.description}
+                <Label htmlFor="expense-description">{t("descriptionLabel")}</Label>
+                <Input id="expense-description" placeholder={t("descriptionPlaceholder")} value={formData.description}
                   onChange={(e) => setFormData({ ...formData, description: e.target.value })} />
               </div>
               <div className="grid grid-cols-2 gap-4">
                 <div className="space-y-2">
-                  <Label>{t("amountLabel")}</Label>
-                  <Input type="number" placeholder="150000" value={formData.amount || ""}
+                  <Label htmlFor="expense-amount">{t("amountLabel")}</Label>
+                  <Input id="expense-amount" type="number" placeholder="150000" value={formData.amount || ""}
                     onChange={(e) => setFormData({ ...formData, amount: Number(e.target.value) })} />
                 </div>
                 <div className="space-y-2">
-                  <Label>{t("dateLabel")}</Label>
-                  <Input type="date" value={formData.date}
+                  <Label htmlFor="expense-date">{t("dateLabel")}</Label>
+                  <Input id="expense-date" type="date" value={formData.date}
                     onChange={(e) => setFormData({ ...formData, date: e.target.value })} />
                 </div>
               </div>
@@ -299,7 +290,7 @@ export default function ExpensesPage() {
               <TableBody>
                 {filtered.map((e) => (
                   <TableRow key={e.id}>
-                    <TableCell>{new Date(e.date).toLocaleDateString("id-ID")}</TableCell>
+                    <TableCell>{new Date(e.date).toLocaleDateString("id-ID", { timeZone: "Asia/Jakarta" })}</TableCell>
                     <TableCell>{getCategoryLabel(e.categoryType)}</TableCell>
                     <TableCell className="font-medium">{e.description}</TableCell>
                     <TableCell>{e.vendorName || "-"}</TableCell>
