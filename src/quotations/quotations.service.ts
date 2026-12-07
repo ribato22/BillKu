@@ -237,13 +237,14 @@ export class QuotationsService {
         if (!editing && status === 'accepted') return existing;
         throw new ConflictException('Penawaran sudah disetujui. Buat revisi untuk mengubahnya.');
       }
-      if ((status === 'accepted' || status === 'rejected') && jakartaDateKey(new Date()) > jakartaDateKey(existing.validUntil)) {
+      const deciding = status === 'accepted' || status === 'rejected';
+      if (deciding && jakartaDateKey(new Date()) > jakartaDateKey(existing.validUntil)) {
         throw new ConflictException('Masa berlaku penawaran sudah berakhir.');
       }
       if (existing.status === 'rejected' && status && status !== 'rejected' && !editing) {
         throw new ConflictException('Simpan perubahan pada penawaran sebelum meminta keputusan baru.');
       }
-      if (status === 'accepted' && (editing || (expectedVersion === undefined && (existing.revisionOfId || existing.contentVersion > 0)))) {
+      if (deciding && (editing || (expectedVersion === undefined && (existing.revisionOfId || existing.contentVersion > 0)))) {
         throw new ConflictException('Simpan perubahan lalu konfirmasi versi penawaran yang sudah ditinjau.');
       }
       if (existing.revisionOfId && editing && expectedVersion === undefined) {
@@ -278,7 +279,7 @@ export class QuotationsService {
         businessId, userId, action: 'update', resource: 'quotation', resourceId: id,
         changes: { status, contentVersion: updated.contentVersion, acceptedAt: updated.acceptedAt?.toISOString() },
       }, tx);
-      if (status === 'accepted' || status === 'rejected') {
+      if (deciding) {
         await tx.quotationApprovalLink.updateMany({
           where: { quotationId: id, contentVersion: updated.contentVersion, decision: null },
           data: { decision: status, decidedAt: updated.updatedAt },

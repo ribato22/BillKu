@@ -293,6 +293,28 @@ describe('invoice issuance', () => {
     await expect(readPublicQuotation(db, 'missing')).rejects.toMatchObject({ status: 404 });
   });
 
+  it('puts the same version-specific customer link into billing email and WhatsApp', async () => {
+    const environment = jest.replaceProperty(process, 'env', { ...process.env, FRONTEND_URL: 'https://studio.example.test' });
+    try {
+      const quoteData = await quote();
+      await db.customer.update({ where: { id: customerId }, data: { email: 'buyer@example.test', phone: '0000' } });
+      const pdf = { generatePdf: jest.fn().mockResolvedValue(Buffer.from('fixture')) };
+      const email = { billingConfig: () => ({}), send: jest.fn().mockResolvedValue({ success: true }) };
+      const whatsApp = { sendDocument: jest.fn().mockResolvedValue({ success: true }) };
+      const delivery = new QuotationsService(db, pdf as any, email as any, whatsApp as any, invoices, new AuditService(db));
+      expect(await delivery.sendViaBoth(businessId, quoteData.id, 0)).toMatchObject({ email: { success: true }, whatsapp: { success: true } });
+      const link = await db.quotationApprovalLink.findUniqueOrThrow({ where: { quotationId_contentVersion: { quotationId: quoteData.id, contentVersion: 0 } } });
+      const url = 'https://studio.example.test/q/' + link.publicId;
+      expect(email.send.mock.calls[0][0].html).toContain('href="' + url + '"');
+      expect(whatsApp.sendDocument.mock.calls[0][4]).toContain(url);
+      expect(await readPublicQuotation(db, link.publicId)).toMatchObject({ total: '3750', state: 'open' });
+      await quotes.update(businessId, quoteData.id, { notes: 'Updated terms' });
+      await expect(delivery.sendViaEmail(businessId, quoteData.id, 0)).rejects.toMatchObject({ status: 409 });
+      expect(email.send).toHaveBeenCalledTimes(1);
+      expect(await readPublicQuotation(db, link.publicId)).toMatchObject({ state: 'archived' });
+    } finally { environment.restore(); }
+  });
+
   it('accepts an explicit decline through 23:59:59 WIB and blocks both decisions at midnight', async () => {
     const create = async () => {
       const quoted = await quotes.create(businessId, { customerId, issueDate: '2026-12-01', validUntil: '2026-12-10', items: [item] });

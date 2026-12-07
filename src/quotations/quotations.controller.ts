@@ -18,6 +18,7 @@ import { CreateQuotationDto, CreateQuotationRevisionDto, UpdateQuotationDto, Pub
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { CurrentUser, CurrentUserData, Public } from '../auth/decorators';
 import { PrismaService } from '../prisma/prisma.service';
+import { publicQuotationUrl } from '../invoices/public-invoice-url';
 import { readPublicQuotation, decidePublicQuotation } from './quotation-approval';
 import { AuditService } from '../audit/audit.service';
 import { InvoiceTemplatesService } from '../invoice-templates/invoice-templates.service';
@@ -75,7 +76,8 @@ export class QuotationsController {
 
   @Post(':id/approval-link')
   async publish(@CurrentUser() user: CurrentUserData, @Param('id') id: string, @Body() dto: PublishQuotationDto) {
-    return { data: await this.quotationsService.publish(user.businessId, id, dto.expectedVersion) };
+    const link = await this.quotationsService.publish(user.businessId, id, dto.expectedVersion);
+    return { data: { ...link, url: publicQuotationUrl(link.publicId) } };
   }
 
   @Patch(':id')

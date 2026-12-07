@@ -514,7 +514,7 @@ export default function QuotationsPage() {
   const accepted = current.filter(q => q.status === "accepted" || (q.status === "converted" && q.convertedWithApproval));
   const totalValue = totalsByCurrency(current);
   const acceptedValue = totalsByCurrency(accepted);
-  const conversionRate = current.length > 0
+  const approvalRate = current.length > 0
     ? Math.round(
         (accepted.length / current.length) *
           100,
@@ -707,11 +707,11 @@ export default function QuotationsPage() {
 
         <Card>
           <CardHeader className="flex flex-row items-center justify-between pb-2">
-            <CardTitle className="text-sm font-medium text-muted-foreground">{t('conversionRate')}</CardTitle>
+            <CardTitle className="text-sm font-medium text-muted-foreground">{t('approvalRate')}</CardTitle>
             <TrendingUp className="h-4 w-4 text-purple-500" />
           </CardHeader>
           <CardContent>
-            <div className="text-2xl font-bold text-purple-600">{conversionRate}%</div>
+            <div className="text-2xl font-bold text-purple-600">{approvalRate}%</div>
             <p className="text-xs text-muted-foreground mt-1">{t('acceptedSlashTotal')}</p>
           </CardContent>
         </Card>

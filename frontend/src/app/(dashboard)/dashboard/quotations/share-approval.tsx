@@ -21,7 +21,7 @@ export function ShareApproval({ id, version }: { id: string; version: number }) 
         });
         if (!response.ok) throw new Error();
         const { data } = await response.json();
-        link = new URL("/q/" + encodeURIComponent(data.publicId), window.location.origin).href;
+        link = data.url ?? new URL("/q/" + encodeURIComponent(data.publicId), window.location.origin).href;
         setUrl(link);
       }
       try { await navigator.clipboard.writeText(link); setMessage(t("copied")); }

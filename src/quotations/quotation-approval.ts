@@ -18,11 +18,13 @@ function snapshotOf(quote: QuotationExport) {
 }
 
 export async function publishSnapshot(db: Prisma.TransactionClient, quote: QuotationExport) {
+  const decision = quote.status === 'accepted' || quote.convertedWithApproval ? 'accepted'
+    : quote.status === 'rejected' ? 'rejected' : null;
   return db.quotationApprovalLink.upsert({
     where: { quotationId_contentVersion: { quotationId: quote.id, contentVersion: quote.contentVersion } },
     update: {}, create: {
       publicId: randomBytes(32).toString('base64url'), quotationId: quote.id, contentVersion: quote.contentVersion,
-      snapshot: JSON.stringify(snapshotOf(quote)),
+      snapshot: JSON.stringify(snapshotOf(quote)), decision, decidedAt: decision === 'accepted' ? quote.acceptedAt : null,
     }, select: { publicId: true },
   });
 }

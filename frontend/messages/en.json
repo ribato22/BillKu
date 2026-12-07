@@ -889,7 +889,7 @@
     "totalQuotations": "Total Quotations",
     "totalValue": "Total Value",
     "acceptedValue": "Accepted Value",
-    "conversionRate": "Conversion Rate",
+    "approvalRate": "Approval Rate",
     "allActive": "All active quotations",
     "acceptedSlashTotal": "Accepted / Total",
     "selectCustomer": "Customer *",
