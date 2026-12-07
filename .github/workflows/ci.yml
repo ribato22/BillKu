@@ -28,7 +28,7 @@ jobs:
         run: npx prisma generate
 
       - name: Test numbering and SQLite data upgrades
-        run: node --test tests/invoice-numbering.test.js tests/billing-stage2-migration.test.js tests/staff-migration.test.js tests/payment-receipts-migration.test.js tests/customer-statements-migration.test.js tests/bank-reconciliation-migration.test.js tests/product-cost-migration.test.js tests/business-tax-migration.test.js tests/quotation-line-migration.test.js tests/recurring-occurrences-migration.test.js
+        run: node --test tests/invoice-numbering.test.js tests/billing-stage2-migration.test.js tests/staff-migration.test.js tests/payment-receipts-migration.test.js tests/customer-statements-migration.test.js tests/bank-reconciliation-migration.test.js tests/product-cost-migration.test.js tests/business-tax-migration.test.js tests/quotation-line-migration.test.js tests/recurring-occurrences-migration.test.js tests/quotation-delivery-upgrade.test.js
 
       - name: Run backend tests
         run: npm test -- --runInBand

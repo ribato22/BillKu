@@ -8,7 +8,7 @@ import {
   UseGuards,
 } from '@nestjs/common';
 import { DeliveryNotesService } from './delivery-notes.service';
-import { CreateDeliveryNoteDto } from './dto';
+import { ConfirmDeliveryNoteDto, CreateDeliveryNoteDto } from './dto';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { CurrentUser, CurrentUserData } from '../auth/decorators';
 import { AuditService } from '../audit/audit.service';
@@ -34,6 +34,16 @@ export class DeliveryNotesController {
   ) {
     const data = await this.deliveryNotesService.findOne(user.businessId, id);
     return { data };
+  }
+
+  @Get('invoice/:invoiceId/lines')
+  async invoiceLines(@CurrentUser() user: CurrentUserData, @Param('invoiceId') invoiceId: string) {
+    return { data: await this.deliveryNotesService.invoiceLines(user.businessId, invoiceId) };
+  }
+
+  @Post(':id/confirm')
+  async confirm(@CurrentUser() user: CurrentUserData, @Param('id') id: string, @Body() dto: ConfirmDeliveryNoteDto) {
+    return { data: await this.deliveryNotesService.confirm(user.businessId, id, user.userId, dto) };
   }
 
   @Post()

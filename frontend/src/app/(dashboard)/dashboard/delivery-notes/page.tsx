@@ -1,12 +1,9 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useTranslations } from "next-intl";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import {
-  Table, TableBody, TableCell, TableHead, TableHeader, TableRow,
-} from "@/components/ui/table";
 import {
   Dialog, DialogContent, DialogDescription, DialogFooter,
   DialogHeader, DialogTitle, DialogTrigger,
@@ -21,24 +18,16 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import { authService } from "@/lib/auth";
+import { getInvoiceList } from "@/lib/invoice-list";
+import { jakartaDay } from "@/lib/jakarta-date";
+import { ConfirmDelivery, getDeliveryLines, type DeliveryNote } from "./confirm-delivery";
 
 interface DeliveryNoteItem {
   description: string;
   qty: number;
   unit: string;
   productId?: string;
-}
-
-interface DeliveryNote {
-  id: string;
-  noteNumber: string;
-  deliveryDate: string;
-  recipient: string;
-  address?: string;
-  notes?: string;
-  invoice?: { id: string; invoiceNumber: string };
-  items: DeliveryNoteItem[];
-  createdAt: string;
+  invoiceItemId?: string;
 }
 
 interface Invoice {
@@ -59,12 +48,15 @@ export default function DeliveryNotesPage() {
   const [invoices, setInvoices] = useState<Invoice[]>([]);
   const [products, setProducts] = useState<Product[]>([]);
   const [loading, setLoading] = useState(true);
+  const [review, setReview] = useState<DeliveryNote | null>(null);
+  const [saving, setSaving] = useState(false);
+  const pendingInvoice = useRef<AbortController | null>(null);
   const [fetchingInvoice, setFetchingInvoice] = useState(false);
   const [autoFilled, setAutoFilled] = useState(false);
   const [isDialogOpen, setIsDialogOpen] = useState(false);
   const [formData, setFormData] = useState({
     invoiceId: "",
-    deliveryDate: new Date().toISOString().split("T")[0],
+    deliveryDate: jakartaDay.format(new Date()),
     recipient: "",
     address: "",
     notes: "",
@@ -76,17 +68,10 @@ export default function DeliveryNotesPage() {
   async function loadData() {
     try {
       setLoading(true);
-      const [nRes, iRes, pRes] = await Promise.all([
-        authService.fetchWithAuth("/delivery-notes"),
-        authService.fetchWithAuth("/invoices"),
-        authService.fetchWithAuth("/products"),
-      ]);
+      const nRes = await authService.fetchWithAuth("/delivery-notes", { cache: "no-store" });
+      if (!nRes.ok) throw Error();
       const nData = await nRes.json();
-      const iData = await iRes.json();
-      const pData = await pRes.json();
       setNotes(nData.data || []);
-      setInvoices(iData.data?.invoices || iData.data || []);
-      setProducts(pData.data || []);
     } catch (error) {
       console.error(error);
       toast.error(t("loadError"));
@@ -96,25 +81,24 @@ export default function DeliveryNotesPage() {
   }
 
   async function handleInvoiceSelect(invoiceId: string) {
-    setFormData((prev) => ({ ...prev, invoiceId }));
+    pendingInvoice.current?.abort();
+    const controller = new AbortController();
+    pendingInvoice.current = controller;
+    setFormData((prev) => ({ ...prev, invoiceId, items: [], recipient: "", address: "" }));
     setAutoFilled(false);
 
     if (!invoiceId) return;
 
     try {
       setFetchingInvoice(true);
-      const res = await authService.fetchWithAuth(`/invoices/${invoiceId}`);
-      if (!res.ok) return;
-      const data = await res.json();
-      const inv = data.data || data;
-
-      // Auto-fill items from invoice
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const invoiceItems: DeliveryNoteItem[] = (inv.items || []).map((item: any) => ({
-        description: item.description || item.product?.name || "",
-        qty: item.qty || item.quantity || 1,
+      const inv = await getDeliveryLines(invoiceId, controller.signal);
+      if (controller.signal.aborted) return;
+      const invoiceItems: DeliveryNoteItem[] = inv.items.filter(item => Number(item.remaining) > 0).map(item => ({
+        description: item.description,
+        qty: Number(item.remaining),
         unit: item.product?.unit || "pcs",
-        productId: item.productId || undefined,
+        productId: item.product?.id,
+        invoiceItemId: item.id,
       }));
 
       // Auto-fill recipient and address from customer
@@ -126,23 +110,25 @@ export default function DeliveryNotesPage() {
         invoiceId,
         recipient: prev.recipient || recipient,
         address: prev.address || address,
-        items: invoiceItems.length > 0 ? invoiceItems : prev.items,
+        items: invoiceItems,
       }));
       if (invoiceItems.length > 0) {
         setAutoFilled(true);
         toast.success(t("autoFillSuccess", { count: invoiceItems.length }));
       }
-    } catch (error) {
-      console.error("Failed to fetch invoice details:", error);
+    } catch {
+      if (!controller.signal.aborted) toast.error(t("loadError"));
     } finally {
-      setFetchingInvoice(false);
+      if (!controller.signal.aborted) setFetchingInvoice(false);
     }
   }
 
   function openCreateDialog() {
+    pendingInvoice.current?.abort();
+    setFetchingInvoice(false);
     setFormData({
       invoiceId: "",
-      deliveryDate: new Date().toISOString().split("T")[0],
+      deliveryDate: jakartaDay.format(new Date()),
       recipient: "",
       address: "",
       notes: "",
@@ -150,6 +136,11 @@ export default function DeliveryNotesPage() {
     });
     setAutoFilled(false);
     setIsDialogOpen(true);
+    Promise.all([getInvoiceList(), authService.fetchWithAuth("/products")]).then(async ([rows, response]) => {
+      if (!response.ok) throw Error();
+      setInvoices(rows);
+      setProducts((await response.json()).data ?? []);
+    }).catch(() => toast.error(t("loadError")));
   }
 
   function addItem() {
@@ -168,7 +159,7 @@ export default function DeliveryNotesPage() {
 
   function updateItem(idx: number, field: keyof DeliveryNoteItem, value: string | number) {
     const items = [...formData.items];
-    items[idx] = { ...items[idx], [field]: value };
+    items[idx] = { ...items[idx], [field]: value, ...(field !== "qty" && { invoiceItemId: undefined }) };
     setFormData({ ...formData, items });
   }
 
@@ -179,6 +170,7 @@ export default function DeliveryNotesPage() {
     items[idx] = {
       ...items[idx],
       productId: product.id,
+      invoiceItemId: undefined,
       description: product.name,
       unit: product.unit || "pcs",
     };
@@ -186,6 +178,7 @@ export default function DeliveryNotesPage() {
   }
 
   async function handleSubmit() {
+    if (saving || fetchingInvoice) return;
     if (!formData.invoiceId) {
       toast.error(t("invoiceRequired"));
       return;
@@ -196,6 +189,7 @@ export default function DeliveryNotesPage() {
     }
 
     try {
+      setSaving(true);
       const res = await authService.fetchWithAuth("/delivery-notes", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -204,10 +198,10 @@ export default function DeliveryNotesPage() {
       if (!res.ok) throw new Error("Failed");
       toast.success(t("createSuccess"));
       setIsDialogOpen(false);
-      loadData();
+      await loadData();
     } catch {
       toast.error(t("createError"));
-    }
+    } finally { setSaving(false); }
   }
 
   async function handleDelete(n: DeliveryNote) {
@@ -244,7 +238,7 @@ export default function DeliveryNotesPage() {
               <div className="space-y-2">
                 <Label>{t("invoiceLabel")}</Label>
                 <Select value={formData.invoiceId} onValueChange={handleInvoiceSelect}>
-                  <SelectTrigger>
+                    <SelectTrigger aria-label={t("invoiceLabel")}>
                     {fetchingInvoice ? (
                       <span className="flex items-center gap-2 text-muted-foreground">
                         <Loader2 className="h-3 w-3 animate-spin" /> {t("loadingItems")}
@@ -338,7 +332,7 @@ export default function DeliveryNotesPage() {
             </div>
             <DialogFooter>
               <Button variant="outline" onClick={() => setIsDialogOpen(false)}>{tc("cancel")}</Button>
-              <Button onClick={handleSubmit}>{t("createDeliveryNote")}</Button>
+              <Button disabled={saving || fetchingInvoice || !formData.items.length} onClick={handleSubmit}>{t("createDeliveryNote")}</Button>
             </DialogFooter>
           </DialogContent>
         </Dialog>
@@ -370,38 +364,26 @@ export default function DeliveryNotesPage() {
               </Button>
             </div>
           ) : (
-            <Table>
-              <TableHeader>
-                <TableRow>
-                  <TableHead>{t("noteNumber")}</TableHead>
-                  <TableHead>{t("invoiceColumn")}</TableHead>
-                  <TableHead>{t("deliveryDateColumn")}</TableHead>
-                  <TableHead>{t("recipientColumn")}</TableHead>
-                  <TableHead>{t("itemsColumn")}</TableHead>
-                  <TableHead className="w-[80px]">{tc("actions")}</TableHead>
-                </TableRow>
-              </TableHeader>
-              <TableBody>
-                {notes.map((n) => (
-                  <TableRow key={n.id}>
-                    <TableCell className="font-medium">{n.noteNumber}</TableCell>
-                    <TableCell>{n.invoice?.invoiceNumber || "-"}</TableCell>
-                    <TableCell>{new Date(n.deliveryDate).toLocaleDateString("id-ID")}</TableCell>
-                    <TableCell>{n.recipient}</TableCell>
-                    <TableCell>{t("itemCount", { count: n.items?.length || 0 })}</TableCell>
-                    <TableCell>
-                      <Button variant="ghost" size="icon" className="text-destructive"
-                        onClick={() => handleDelete(n)}>
-                        <Trash2 className="h-4 w-4" />
-                      </Button>
-                    </TableCell>
-                  </TableRow>
-                ))}
-              </TableBody>
-            </Table>
+            <ul className="divide-y">{notes.map(note => <li key={note.id} className="flex flex-wrap items-center justify-between gap-3 p-4">
+              <div className="min-w-0 space-y-1">
+                <p className="break-words font-medium">{note.noteNumber} · {note.recipient}</p>
+                <p className="break-words text-sm text-muted-foreground">{note.invoice.invoiceNumber} · {new Date(note.deliveryDate).toLocaleDateString(undefined, { timeZone: "UTC" })} · {t("itemCount", { count: note.items.length })}</p>
+                <p className="text-sm">{note.confirmedAt ? t("confirmed") : t("pending")}</p>
+              </div>
+              <div className="flex flex-wrap gap-1">
+                <Button className="min-h-11" variant={note.confirmedAt ? "outline" : "default"} onClick={() => setReview(note)}>
+                  {note.confirmedAt ? t("viewDelivery") : t("confirmDelivery")}
+                </Button>
+                {!note.confirmedAt && <Button variant="ghost" size="icon" className="min-h-11 min-w-11 text-destructive"
+                  aria-label={tc("delete") + " " + note.noteNumber} onClick={() => handleDelete(note)}><Trash2 className="size-4" /></Button>}
+              </div>
+            </li>)}</ul>
           )}
         </CardContent>
       </Card>
+      {review && <ConfirmDelivery key={review.id} note={review} close={() => setReview(null)} completed={() => {
+        setReview(null); toast.success(t("confirmed")); void loadData();
+      }} />}
     </div>
   );
 }

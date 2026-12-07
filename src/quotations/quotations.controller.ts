@@ -13,7 +13,7 @@ import {
 } from '@nestjs/common';
 import { Response } from 'express';
 import { QuotationsService, type QuotationExport } from './quotations.service';
-import { CreateQuotationDto, UpdateQuotationDto } from './dto';
+import { CreateQuotationDto, CreateQuotationRevisionDto, UpdateQuotationDto } from './dto';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { CurrentUser, CurrentUserData } from '../auth/decorators';
 import { AuditService } from '../audit/audit.service';
@@ -64,14 +64,20 @@ export class QuotationsController {
     return { data };
   }
 
+  @Post(':id/revisions')
+  async revise(@CurrentUser() user: CurrentUserData, @Param('id') id: string, @Body() dto: CreateQuotationRevisionDto) {
+    const data = await this.quotationsService.create(user.businessId, dto, { sourceId: id, requestId: dto.requestId, userId: user.userId });
+    return { data };
+  }
+
   @Patch(':id')
   async update(
     @CurrentUser() user: CurrentUserData,
     @Param('id') id: string,
     @Body() dto: UpdateQuotationDto,
   ) {
-    const data = await this.quotationsService.update(user.businessId, id, dto);
-    await this.auditService.log({
+    const data = await this.quotationsService.update(user.businessId, id, dto, user.userId);
+    if (dto.status !== 'accepted') await this.auditService.log({
       businessId: user.businessId,
       userId: user.userId,
       action: 'update',

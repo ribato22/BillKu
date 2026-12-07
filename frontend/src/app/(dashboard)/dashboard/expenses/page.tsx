@@ -22,30 +22,41 @@ import {
 import { toast } from "sonner";
 import { authService } from "@/lib/auth";
 import { jakartaDay } from "@/lib/jakarta-date";
+import { formatMoney, toMinorUnits, type MinorAmount } from "@/lib/money";
+import { CurrencyPicker, type ReportCurrency } from "@/components/report-currency";
+import { useAuth } from "@/components/auth-provider";
 
 interface Expense {
   id: string;
   categoryType: string;
   description: string;
-  amount: string;
+  amount: MinorAmount;
+  currencyCode: string;
   date: string;
   vendorName?: string;
   notes?: string;
   createdAt: string;
 }
 
-interface ExpenseSummary {
-  categories: { category: string; total: number; count: number }[];
-  grandTotal: number;
+interface ExpenseSummary extends ReportCurrency {
+  categories: { category: string; total: MinorAmount; count: number }[];
+  grandTotal: MinorAmount;
+  transactionCount: number;
 }
 
 function newExpenseForm() {
-  return { categoryType: "operational", description: "", amount: 0, date: jakartaDay.format(new Date()), vendorName: "", notes: "" };
+  return { categoryType: "operational", description: "", amount: "", date: jakartaDay.format(new Date()), vendorName: "", notes: "" };
 }
 
 export default function ExpensesPage() {
+  const { business } = useAuth();
+  return business ? <ExpenseLedger key={business.id} /> : null;
+}
+
+function ExpenseLedger() {
   const t = useTranslations("expenses");
   const tc = useTranslations("common");
+  const tp = useTranslations("payments");
 
   const CATEGORIES = [
     { value: "operational", label: t("categoryOperational") },
@@ -56,33 +67,57 @@ export default function ExpensesPage() {
     { value: "other", label: t("categoryOther") },
   ];
 
-  const [expenses, setExpenses] = useState<Expense[]>([]);
-  const [summary, setSummary] = useState<ExpenseSummary | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [result, setResult] = useState<{ key: string; expenses: Expense[]; summary: ExpenseSummary; totalPages: number } | null>(null);
+  const [failure, setFailure] = useState("");
+  const [currency, setCurrency] = useState("");
+  const [from, setFrom] = useState("");
+  const [to, setTo] = useState("");
+  const [page, setPage] = useState(1);
+  const [revision, setRevision] = useState(0);
+  const [saving, setSaving] = useState(false);
   const [isDialogOpen, setIsDialogOpen] = useState(false);
   const [categoryFilter, setCategoryFilter] = useState<string>("all");
   const [formData, setFormData] = useState(newExpenseForm);
 
-  useEffect(() => { loadData(); }, []);
+  const filters = new URLSearchParams();
+  if (currency) filters.set("currencyCode", currency);
+  if (from) filters.set("from", from);
+  if (to) filters.set("to", to);
+  if (categoryFilter !== "all") filters.set("categoryType", categoryFilter);
+  const query = filters.toString();
+  const key = [query, page, revision].join("|");
+  const current = result?.key === key ? result : null;
+  const summary = current?.summary;
+  const expenses = current?.expenses ?? [];
+  const loading = !current && failure !== key;
+  const reload = () => setRevision(value => value + 1);
+  const money = (amount: MinorAmount) => summary ? formatMoney(amount, summary.currencyCode, summary.currencyMinorUnit) : "—";
 
-  async function loadData() {
-    try {
-      setLoading(true);
-      const [eRes, sRes] = await Promise.all([
-        authService.fetchWithAuth("/expenses"),
-        authService.fetchWithAuth("/expenses/summary"),
-      ]);
-      const eData = await eRes.json();
-      const sData = await sRes.json();
-      setExpenses(eData.data || []);
-      setSummary(sData.data || null);
-    } catch (error) {
-      console.error(error);
-      toast.error(t("loadError"));
-    } finally {
-      setLoading(false);
+  useEffect(() => {
+    const controller = new AbortController();
+    const { signal } = controller;
+    async function load() {
+      try {
+        const response = await authService.fetchWithAuth("/expenses/summary?" + query, { signal });
+        if (!response.ok) throw new Error("Expense summary unavailable");
+        const { data: summary }: { data: ExpenseSummary } = await response.json();
+        const listQuery = new URLSearchParams(query);
+        listQuery.set("currencyCode", summary.currencyCode);
+        listQuery.set("page", String(page));
+        const rows = await authService.fetchWithAuth("/expenses?" + listQuery.toString(), { signal });
+        if (!rows.ok) throw new Error("Expense list unavailable");
+        const list = await rows.json();
+        if (signal.aborted) return;
+        const last = Math.max(1, list.pagination.totalPages);
+        if (page > last) { setPage(last); return; }
+        setResult({ key, summary, expenses: list.data, totalPages: last });
+      } catch {
+        if (!signal.aborted) setFailure(key);
+      }
     }
-  }
+    void load();
+    return () => controller.abort();
+  }, [key, query, page]);
 
   function openCreateDialog() {
     setFormData(newExpenseForm());
@@ -94,31 +129,36 @@ export default function ExpensesPage() {
       toast.error(t("descriptionRequired"));
       return;
     }
-    if (formData.amount <= 0) {
-      toast.error(t("amountRequired"));
+    if (!summary || saving) return;
+    const amount = toMinorUnits(formData.amount.trim().replace(",", "."), summary.currencyMinorUnit);
+    if (!Number.isSafeInteger(amount) || amount <= 0) {
+      toast.error(t("amountRequired", { currency: summary.currencyCode, digits: summary.currencyMinorUnit }));
       return;
     }
     try {
+      setSaving(true);
       const res = await authService.fetchWithAuth("/expenses", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(formData),
+        body: JSON.stringify({ ...formData, amount, currencyCode: summary.currencyCode }),
       });
       if (!res.ok) throw new Error("Failed");
       toast.success(t("createSuccess"));
       setIsDialogOpen(false);
-      loadData();
+      setPage(1);
+      reload();
     } catch {
       toast.error(t("createError"));
-    }
+    } finally { setSaving(false); }
   }
 
   async function handleDelete(e: Expense) {
     if (!confirm(t("deleteConfirm", { description: e.description }))) return;
     try {
-      await authService.fetchWithAuth(`/expenses/${e.id}`, { method: "DELETE" });
+      const response = await authService.fetchWithAuth(`/expenses/${e.id}`, { method: "DELETE" });
+      if (!response.ok) throw new Error("Expense deletion failed");
       toast.success(t("deleteSuccess"));
-      loadData();
+      reload();
     } catch {
       toast.error(t("deleteError"));
     }
@@ -128,20 +168,16 @@ export default function ExpensesPage() {
     return CATEGORIES.find((c) => c.value === val)?.label || val;
   }
 
-  const filtered = categoryFilter === "all"
-    ? expenses
-    : expenses.filter((e) => e.categoryType === categoryFilter);
-
   return (
     <div className="space-y-6">
-      <div className="flex items-center justify-between">
+      <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="text-2xl font-bold tracking-tight">{t("title")}</h1>
           <p className="text-muted-foreground">{t("subtitle")}</p>
         </div>
         <Dialog open={isDialogOpen} onOpenChange={setIsDialogOpen}>
           <DialogTrigger asChild>
-            <Button onClick={openCreateDialog}>
+            <Button onClick={openCreateDialog} disabled={!summary}>
               <Plus className="mr-2 h-4 w-4" /> {t("addExpense")}
             </Button>
           </DialogTrigger>
@@ -169,9 +205,9 @@ export default function ExpensesPage() {
               </div>
               <div className="grid grid-cols-2 gap-4">
                 <div className="space-y-2">
-                  <Label htmlFor="expense-amount">{t("amountLabel")}</Label>
-                  <Input id="expense-amount" type="number" placeholder="150000" value={formData.amount || ""}
-                    onChange={(e) => setFormData({ ...formData, amount: Number(e.target.value) })} />
+                  <Label htmlFor="expense-amount">{t("amountLabel", { currency: summary?.currencyCode ?? "" })}</Label>
+                  <Input id="expense-amount" inputMode="decimal" value={formData.amount}
+                    onChange={(e) => setFormData({ ...formData, amount: e.target.value })} />
                 </div>
                 <div className="space-y-2">
                   <Label htmlFor="expense-date">{t("dateLabel")}</Label>
@@ -192,10 +228,28 @@ export default function ExpensesPage() {
             </div>
             <DialogFooter>
               <Button variant="outline" onClick={() => setIsDialogOpen(false)}>{tc("cancel")}</Button>
-              <Button onClick={handleSubmit}>{tc("save")}</Button>
+              <Button onClick={handleSubmit} disabled={!summary || saving}>{tc("save")}</Button>
             </DialogFooter>
           </DialogContent>
         </Dialog>
+      </div>
+
+      <div className="flex flex-wrap items-end gap-4">
+        {result && <CurrencyPicker value={currency || result.summary.currencyCode} options={result.summary.availableCurrencies}
+          onChange={code => { setCurrency(code); setPage(1); }} />}
+        <label className="min-w-0 text-sm">{tp("fromDate")}
+          <Input type="date" value={from} max={to || undefined} onChange={e => { setFrom(e.target.value); setPage(1); }} />
+        </label>
+        <label className="min-w-0 text-sm">{tp("toDate")}
+          <Input type="date" value={to} min={from || undefined} onChange={e => { setTo(e.target.value); setPage(1); }} />
+        </label>
+        <Select value={categoryFilter} onValueChange={value => { setCategoryFilter(value); setPage(1); }}>
+          <SelectTrigger aria-label={t("categoryColumn")} className="w-[180px]"><SelectValue /></SelectTrigger>
+          <SelectContent>
+            <SelectItem value="all">{t("allCategories")}</SelectItem>
+            {CATEGORIES.map(c => <SelectItem key={c.value} value={c.value}>{c.label}</SelectItem>)}
+          </SelectContent>
+        </Select>
       </div>
 
       <div className="grid gap-4 sm:grid-cols-3">
@@ -206,7 +260,7 @@ export default function ExpensesPage() {
           </CardHeader>
           <CardContent>
             <div className="text-2xl font-bold text-red-600">
-              Rp {(summary?.grandTotal || 0).toLocaleString("id-ID")}
+              {summary ? money(summary.grandTotal) : "—"}
             </div>
           </CardContent>
         </Card>
@@ -216,7 +270,7 @@ export default function ExpensesPage() {
             <Receipt className="h-4 w-4 text-muted-foreground" />
           </CardHeader>
           <CardContent>
-            <div className="text-2xl font-bold">{expenses.length}</div>
+            <div className="text-2xl font-bold">{summary?.transactionCount ?? "—"}</div>
           </CardContent>
         </Card>
         <Card>
@@ -225,7 +279,7 @@ export default function ExpensesPage() {
             <PieChart className="h-4 w-4 text-muted-foreground" />
           </CardHeader>
           <CardContent>
-            <div className="text-2xl font-bold">{summary?.categories?.length || 0}</div>
+            <div className="text-2xl font-bold">{summary?.categories.length ?? "—"}</div>
           </CardContent>
         </Card>
       </div>
@@ -240,7 +294,7 @@ export default function ExpensesPage() {
               {summary.categories.map((cat) => (
                 <div key={cat.category} className="flex items-center justify-between">
                   <span className="text-sm">{getCategoryLabel(cat.category)} ({cat.count})</span>
-                  <span className="font-medium">Rp {cat.total.toLocaleString("id-ID")}</span>
+                  <span className="font-medium">{money(cat.total)}</span>
                 </div>
               ))}
             </div>
@@ -248,25 +302,17 @@ export default function ExpensesPage() {
         </Card>
       )}
 
-      <div className="flex items-center gap-4">
-        <Select value={categoryFilter} onValueChange={setCategoryFilter}>
-          <SelectTrigger className="w-[180px]"><SelectValue /></SelectTrigger>
-          <SelectContent>
-            <SelectItem value="all">{t("allCategories")}</SelectItem>
-            {CATEGORIES.map((c) => (
-              <SelectItem key={c.value} value={c.value}>{c.label}</SelectItem>
-            ))}
-          </SelectContent>
-        </Select>
-      </div>
-
       <Card>
         <CardContent className="p-0">
           {loading ? (
             <div className="flex items-center justify-center py-12">
               <Loader2 className="h-6 w-6 animate-spin text-muted-foreground" />
             </div>
-          ) : filtered.length === 0 ? (
+          ) : !current ? (
+            <div role="alert" className="space-y-3 p-6 text-center">
+              <p>{t("loadError")}</p><Button variant="outline" onClick={reload}>{tc("tryAgain")}</Button>
+            </div>
+          ) : expenses.length === 0 ? (
             <div className="flex flex-col items-center justify-center py-12 text-center">
               <Receipt className="h-12 w-12 text-muted-foreground/50" />
               <h3 className="mt-4 text-lg font-semibold">{t("noExpenses")}</h3>
@@ -288,14 +334,14 @@ export default function ExpensesPage() {
                 </TableRow>
               </TableHeader>
               <TableBody>
-                {filtered.map((e) => (
+                {expenses.map((e) => (
                   <TableRow key={e.id}>
                     <TableCell>{new Date(e.date).toLocaleDateString("id-ID", { timeZone: "Asia/Jakarta" })}</TableCell>
                     <TableCell>{getCategoryLabel(e.categoryType)}</TableCell>
                     <TableCell className="font-medium">{e.description}</TableCell>
                     <TableCell>{e.vendorName || "-"}</TableCell>
                     <TableCell className="text-right font-medium text-red-600">
-                      Rp {Number(e.amount).toLocaleString("id-ID")}
+                      {money(e.amount)}
                     </TableCell>
                     <TableCell>
                       <Button variant="ghost" size="icon" className="text-destructive"
@@ -307,6 +353,13 @@ export default function ExpensesPage() {
                 ))}
               </TableBody>
             </Table>
+          )}
+          {current && current.totalPages > 1 && (
+            <div className="flex flex-wrap items-center justify-end gap-3 p-3">
+              <Button variant="outline" disabled={page === 1} onClick={() => setPage(page - 1)}>{tc("previous")}</Button>
+              <span className="text-sm tabular-nums">{page} / {current.totalPages}</span>
+              <Button variant="outline" disabled={page >= current.totalPages} onClick={() => setPage(page + 1)}>{tc("next")}</Button>
+            </div>
           )}
         </CardContent>
       </Card>
