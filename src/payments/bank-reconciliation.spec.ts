@@ -12,7 +12,9 @@ import { PrismaService } from '../prisma/prisma.service';
 import { PaymentsModule } from './payments.module';
 import { PaymentsService } from './payments.service';
 import { InvoicesModule } from '../invoices/invoices.module';
+import { ExpensesModule } from '../expenses/expenses.module';
 import { PdfModule } from '../pdf/pdf.module';
+import { PurchaseOrdersService } from '../purchase-orders/purchase-orders.service';
 
 describe('bank reconciliation over HTTP', () => {
   let app: INestApplication;
@@ -54,7 +56,7 @@ describe('bank reconciliation over HTTP', () => {
       return jwt.sign({ sub: record.userId, businessId, membershipId: record.id, type: 'access', sessionVersion: 0 });
     }
     staff = await member('staff'); admin = await member('admin');
-    const module = await Test.createTestingModule({ imports: [PrismaModule, PaymentsModule, PdfModule, InvoicesModule],
+    const module = await Test.createTestingModule({ imports: [PrismaModule, PaymentsModule, PdfModule, InvoicesModule, ExpensesModule],
       providers: [JwtStrategy] }).overrideProvider(PrismaService).useValue(db).compile();
     app = module.createNestApplication();
     await app.listen(0, '127.0.0.1');
@@ -529,5 +531,349 @@ describe('bank reconciliation over HTTP', () => {
     const adjusted = (await call(path + '/correction', 'POST', request)).body.data;
     expect(await receipt(adjusted.receiptPublicId)).toMatchObject({ amount: 400 });
     expect((await fetch(origin + '/receipts/public/' + payment.receiptPublicId)).status).toBe(404);
+  });
+
+  describe('matching both directions to existing records', () => {
+    const day = '2026-02-01';
+    const first = new Date('2026-01-31T17:00:00Z');
+    const last = new Date('2026-02-01T16:59:59.999Z');
+    const mapping = {
+      columns: { date: 'date', reference: 'reference', description: 'description', amount: 'amount', currency: 'currency' },
+      mode: 'signed', dateFormat: 'iso', numberFormat: 'plain', defaultCurrency: 'IDR', includeOutgoing: true,
+    };
+    async function statement(reference: string, amount: string, currency = 'IDR') {
+      const csv = [header, [day, reference, 'Transfer', amount, currency].join(',')].join('\n');
+      const imported = await call('/import', 'POST', { account, csv, mapping });
+      expect(imported.body.data).toMatchObject({ imported: 1, excluded: 0 });
+      const entry = await getRow(reference);
+      return { entry, path: '/' + entry.id };
+    }
+    function expense(description: string, date: Date, amount: bigint, shop = businessId, currencyCode = 'IDR') {
+      return db.expense.create({ data: { businessId: shop, categoryType: 'operational', description, date, amount, currencyCode } });
+    }
+
+    it('requires explicit debit opt-in, preserves direction across retries and never pays an invoice with a debit', async () => {
+      const csv = 'Tanggal;Referensi;Kredit;Debet\n01/02/2026;OUT-SPLIT;;70.000\n01/02/2026;IN-SPLIT;70.000;';
+      const defaults = (await call('/columns', 'POST', { csv })).body.data.mapping;
+      const file = { account, csv, mapping: { ...defaults, dateFormat: 'dmy', numberFormat: 'id' } };
+      for (const includeOutgoing of [undefined, false]) {
+        const preview = await call('/preview', 'POST', { ...file, mapping: { ...file.mapping, includeOutgoing } });
+        expect(preview.body.data).toMatchObject({ ready: 1, excluded: 1, rows: [{ status: 'outgoing' }, { status: 'new' }] });
+      }
+      const enabled = { ...file, mapping: { ...file.mapping, includeOutgoing: true } };
+      expect((await call('/preview', 'POST', enabled)).body.data).toMatchObject({ ready: 2, excluded: 0, rows: [
+        { direction: 'outgoing', amount: 70000, status: 'new' }, { direction: 'incoming', amount: 70000, status: 'new' },
+      ] });
+      expect((await call('/import', 'POST', enabled)).body.data).toEqual({ imported: 2, duplicates: 0, excluded: 0 });
+      expect((await call('/import', 'POST', enabled)).body.data).toEqual({ imported: 0, duplicates: 2, excluded: 0 });
+      const conflict = csv.replace('OUT-SPLIT;;70.000', 'OTHER-ROW;;70.000').replace('IN-SPLIT;70.000;', 'IN-SPLIT;;70.000');
+      expect((await call('/import', 'POST', { ...enabled, csv: conflict })).status).toBe(409);
+      expect(await getRow('OTHER-ROW')).toBeUndefined();
+      const entry = await getRow('OUT-SPLIT');
+      expect(entry).toMatchObject({ direction: 'outgoing', amount: 70000, status: 'unmatched' });
+      expect(await getRow('IN-SPLIT')).toMatchObject({ direction: 'incoming', amount: 70000 });
+      const inv = await invoice('BLOCK-OUTGOING', 70000n);
+      const path = '/' + entry.id;
+      expect((await call(path + '/candidates')).body.data).toEqual([]);
+      expect((await call(path + '/confirm', 'POST', { invoiceId: inv.id, expectedVersion: entry.version })).status).toBe(409);
+      expect(await db.payment.count({ where: { invoiceId: inv.id } })).toBe(0);
+    });
+
+    it('imports a debit-only file after adding its missing reference and rejects an ambiguous direction', async () => {
+      const csv = 'date,reference,debit\n2026-02-01,,255.05';
+      const fields = { ...mapping, columns: { date: 'date', reference: 'reference', debit: 'debit' }, mode: 'split',
+        defaultCurrency: 'USD' };
+      const input = { account, csv, mapping: fields };
+      expect((await call('/preview', 'POST', input)).body.data).toMatchObject({ ready: 0, excluded: 1, rows: [
+        { status: 'noReference', referenceEditable: true, direction: 'outgoing' },
+      ] });
+      expect((await call('/import', 'POST', { ...input, references: { 2: 'MANUAL-DEBIT' } })).body.data.imported).toBe(1);
+      expect(await getRow('MANUAL-DEBIT')).toMatchObject({ amount: 25505, currencyCode: 'USD', direction: 'outgoing' });
+      expect((await call('/import', 'POST', { ...input, mapping: { ...fields, includeOutgoing: 'false' } })).status).toBe(400);
+      const signed = { account, csv: header + ',direction\n2026-02-01,MARKED,Transfer,10,IDR,DB',
+        mapping: { ...mapping, columns: { ...mapping.columns, direction: 'direction' } } };
+      expect((await call('/preview', 'POST', signed)).body.data.rows[0]).toMatchObject({ status: 'new', direction: 'outgoing' });
+      const invalid = signed.csv.replace(',10,IDR,DB', ',-10,IDR,CR');
+      expect((await call('/import', 'POST', { ...signed, csv: invalid })).status).toBe(400);
+    });
+
+    it('matches by exact amount, currency, owner and WIB day and rechecks candidates at confirmation', async () => {
+      const { path, entry } = await statement('BANK-EXPENSE', '-15000');
+      const start = await expense('Kurir Seruni', first, 15000n);
+      const end = await expense('Kurir Anggrek', last, 15000n);
+      const wrong = [
+        await expense('Sebelum', new Date(first.getTime() - 1), 15000n),
+        await expense('Sesudah', new Date(last.getTime() + 1), 15000n),
+        await expense('Beda jumlah', first, 15001n),
+        await expense('Beda mata uang', first, 15000n, businessId, 'USD'),
+        await expense('Usaha lain', first, 15000n, otherBusinessId),
+      ];
+      const request = { expectedVersion: entry.version, kind: 'expense', id: start.id };
+      for (const bearer of [staff, admin, otherOwner]) {
+        const status = bearer === otherOwner ? 404 : 403;
+        expect((await call(path + '/records', 'GET', undefined, bearer)).status).toBe(status);
+        expect((await call(path + '/record', 'POST', request, bearer)).status).toBe(status);
+      }
+      const found = (await call(path + '/records?q=Seruni&page=1&pageSize=20')).body;
+      expect(found).toMatchObject({ data: [{ kind: 'expense', id: start.id, date: day, currencyCode: 'IDR',
+        currencyMinorUnit: 0, amount: 15000, label: expect.stringContaining('Seruni') }], meta: { page: 1, pageSize: 20, total: 1 } });
+      const ids = [];
+      for (const page of [1, 2]) {
+        const result = (await call(path + '/records?page=' + page + '&pageSize=1')).body;
+        expect(result.meta).toEqual({ page, pageSize: 1, total: 2 });
+        ids.push(result.data[0].id);
+      }
+      expect(ids.sort()).toEqual([start.id, end.id].sort());
+      for (const { id } of wrong) {
+        expect([404, 409]).toContain((await call(path + '/record', 'POST', { ...request, id })).status);
+      }
+      await db.expense.update({ where: { id: start.id }, data: { amount: 14999n } });
+      expect([404, 409]).toContain((await call(path + '/record', 'POST', request)).status);
+      expect(await getRow('BANK-EXPENSE')).toMatchObject({ version: entry.version, status: 'unmatched', direction: 'outgoing' });
+      expect((await call(path + '/history')).body.data).toEqual([]);
+    });
+
+    it('claims a record once across two rows, audits unlink and prevents stale links and unlinks after a rematch', async () => {
+      const target = await expense('Biaya pengiriman', first, 9300n);
+      const rows = [await statement('DEBIT-RACE-A', '-9300'), await statement('DEBIT-RACE-B', '-9300')];
+      const pending = (await call('?status=unmatched')).body.meta.unmatched;
+      const payments = await db.payment.count();
+      const requests = rows.map(({ entry }) => ({ kind: 'expense', id: target.id, expectedVersion: entry.version }));
+      const results = await Promise.all(rows.map(({ path }, i) => call(path + '/record', 'POST', requests[i])));
+      expect(results.map(result => result.status).sort()).toEqual([201, 409]);
+      const winner = results.findIndex(result => result.status === 201);
+      const { path, entry } = rows[winner];
+      const matched = results[winner].body.data;
+      expect(matched).toMatchObject({ status: 'matched', recordKind: 'expense', recordId: target.id,
+        recordLabel: expect.stringContaining(target.description), invoiceId: null, receiptPublicId: null });
+      expect(matched.version).not.toBe(entry.version);
+      expect((await call(path + '/record', 'POST', requests[winner])).body.data).toEqual(matched);
+      expect((await call(rows[1 - winner].path + '/records')).body.data).toEqual([]);
+      expect((await call('?status=unmatched')).body.meta.unmatched).toBe(pending - 1);
+      const unlink = { expectedVersion: matched.version, reason: 'Salah memilih baris bank' };
+      for (const reason of [' ', 'a'.repeat(501)]) {
+        expect((await call(path + '/unlink-record', 'POST', { ...unlink, reason })).status).toBe(400);
+      }
+      for (const bearer of [staff, admin, otherOwner]) {
+        expect((await call(path + '/unlink-record', 'POST', unlink, bearer)).status).toBe(bearer === otherOwner ? 404 : 403);
+      }
+      const released = (await call(path + '/unlink-record', 'POST', unlink)).body.data;
+      expect(released).toMatchObject({ status: 'unmatched', recordKind: null, recordId: null, recordLabel: null });
+      expect((await call(path + '/unlink-record', 'POST', unlink)).body.data).toEqual(released);
+      expect((await call('?status=unmatched')).body.meta.unmatched).toBe(pending);
+      expect((await call(path + '/record', 'POST', requests[winner])).status).toBe(409);
+      const history = (await call(path + '/history')).body;
+      expect(history.meta.total).toBe(2);
+      expect(history.data).toMatchObject([
+        { action: 'unlink', sourceRecordLabel: matched.recordLabel, reason: unlink.reason, actorEmail: 'Merchant@example.test' },
+        { action: 'match', targetRecordLabel: matched.recordLabel, targetReceiptEffect: null, reason: null },
+      ]);
+      const again = await call(path + '/record', 'POST', { ...requests[winner], expectedVersion: released.version });
+      expect(again.status).toBe(201);
+      expect((await call(path + '/unlink-record', 'POST', unlink)).status).toBe(409);
+      expect((await call(path + '/history')).body.meta.total).toBe(3);
+      expect(await db.expense.findUniqueOrThrow({ where: { id: target.id } })).toEqual(target);
+      expect(await db.payment.count()).toBe(payments);
+    });
+
+    it('protects a matched expense from changes and deletion until explicitly unlinked', async () => {
+      const target = await expense('Asuransi', first, 84000n);
+      const { path, entry } = await statement('PROTECT-EXPENSE', '-84000');
+      const matched = (await call(path + '/record', 'POST', {
+        kind: 'expense', id: target.id, expectedVersion: entry.version,
+      })).body.data;
+      const mutate = (method: 'PATCH' | 'DELETE') => fetch(origin + '/expenses/' + target.id, {
+        method, headers: { Authorization: 'Bearer ' + owner, 'Content-Type': 'application/json' },
+        body: method === 'PATCH' ? JSON.stringify({ amount: 10 }) : undefined,
+      });
+      expect((await mutate('PATCH')).status).toBe(409);
+      expect((await mutate('DELETE')).status).toBe(409);
+      expect(await db.expense.findUniqueOrThrow({ where: { id: target.id } })).toEqual(target);
+      expect((await call(path + '/unlink-record', 'POST', {
+        expectedVersion: matched.version, reason: 'Hapus catatan pengeluaran yang salah',
+      })).status).toBe(201);
+      expect((await mutate('DELETE')).status).toBe(200);
+      expect((await call(path + '/history')).body.data).toMatchObject([
+        { action: 'unlink', sourceRecordLabel: matched.recordLabel }, { action: 'match', targetRecordLabel: matched.recordLabel },
+      ]);
+    });
+
+    it('matches and unlinks transfers on a closed WIB day without permitting a new cash entry', async () => {
+      const paid = await invoice('WIB-PAID-START', 8750n, 'paid');
+      const tomorrow = await invoice('WIB-PAID-NEXT', 8750n, 'paid');
+      const open = await invoice('WIB-UNPAID', 8750n);
+      await db.invoice.updateMany({ where: { id: { in: [paid.id, tomorrow.id, open.id] } }, data: { issueDate: first } });
+      const transfer = (invoiceId: string, date: Date) => db.payment.create({ data: {
+        invoiceId, date, currencyCode: 'IDR', amount: 8750n, method: 'transfer',
+      } });
+      const previous = await transfer(paid.id, first);
+      const outside = await transfer(tomorrow.id, new Date(last.getTime() + 1));
+      const { path, entry } = await statement('WIB-TRANSFER', '8750');
+      await db.business.update({ where: { id: businessId }, data: { closedThrough: '2026-02' } });
+      try {
+        expect((await call(path + '/candidates?q=WIB-PAID')).body.data).toMatchObject([
+          { id: paid.id, kind: 'payment', paymentId: previous.id },
+        ]);
+        const confirm = (invoiceId: string, paymentId?: string) => call(path + '/confirm', 'POST', { invoiceId, paymentId });
+        expect((await confirm(tomorrow.id, outside.id)).status).toBe(409);
+        expect((await confirm(open.id)).status).toBe(409);
+        const matched = (await confirm(paid.id, previous.id)).body.data;
+        expect(matched).toMatchObject({ status: 'matched', createdPayment: false, receiptPublicId: previous.receiptPublicId });
+        const unlink = await review(path, { mode: 'unlink', expectedVersion: matched.version });
+        expect((await call(path + '/correction', 'POST', unlink.request)).body.data.status).toBe('unmatched');
+        expect(await db.payment.count({ where: { invoiceId: open.id } })).toBe(0);
+        expect(await db.payment.findUniqueOrThrow({ where: { id: previous.id } })).toEqual(previous);
+        // Legacy matching compared UTC days. Release that link without moving tomorrow's money.
+        await db.bankStatementEntry.update({ where: { id: entry.id }, data: {
+          invoiceId: tomorrow.id, invoiceNumber: tomorrow.invoiceNumber, paymentId: outside.id,
+        } });
+        const legacy = await getRow('WIB-TRANSFER');
+        expect((await call(path + '/correction/preview', 'POST', {
+          mode: 'move', invoiceId: open.id, expectedVersion: legacy.version,
+        })).status).toBe(409);
+        const release = await review(path, { mode: 'unlink', expectedVersion: legacy.version });
+        expect((await call(path + '/correction', 'POST', release.request)).body.data.status).toBe('unmatched');
+        expect(await db.payment.findUniqueOrThrow({ where: { id: outside.id } })).toEqual(outside);
+      } finally {
+        await db.business.update({ where: { id: businessId }, data: { closedThrough: null } });
+      }
+    });
+
+    it('matches only additional money transferred on a sales return correction, never the replacement total', async () => {
+      const issued = await invoice('REFUND-DELTA', 300000n, 'paid');
+      const revise = async (ref: string, before: number, after: number) => {
+        const create = (returnNumber: string, refundAmount: number, replacementId?: string) => db.salesReturn.create({ data: {
+          businessId, invoiceId: issued.id, publicId: 'proof-' + returnNumber, requestId: returnNumber, payloadHash: 'test',
+          returnNumber, reason: 'Retur', actorId: 'owner', currencyCode: 'IDR', total: refundAmount, creditAmount: 0,
+          refundAmount, remainingAfter: 0, refundMethod: 'transfer', replacementId,
+          createdAt: replacementId ? new Date(last.getTime() - 86400000) : last, reversedAt: replacementId ? last : null,
+        } });
+        const replacement = await create(ref, after);
+        await create(ref + '-OLD', before, replacement.id);
+        return replacement;
+      };
+      const increased = await revise('RT-MORE', 100000, 150000);
+      await revise('RT-LESS', 200000, 150000);
+      await revise('RT-SAME', 150000, 150000);
+      const full = await statement('DELTA-FULL', '-150000');
+      expect((await call(full.path + '/records')).body.data).toEqual([]);
+      const delta = await statement('DELTA-ONLY', '-50000');
+      expect((await call(delta.path + '/records')).body.data).toMatchObject([{
+        kind: 'customerRefund', id: increased.id, amount: 50000,
+      }]);
+      const match = (row: typeof full) => call(row.path + '/record', 'POST',
+        { kind: 'customerRefund', id: increased.id, expectedVersion: row.entry.version });
+      expect((await match(full)).status).toBe(409);
+      expect((await match(delta)).body.data.status).toBe('matched');
+    });
+
+    it('links only unreversed customer bank refunds and converts historical invoice precision exactly', async () => {
+      const issued = await invoice('CUSTOMER-REFUND-USD', 90n, 'paid', 'USD');
+      await db.invoice.update({ where: { id: issued.id }, data: { currencyMinorUnit: 0 } });
+      const refund = (returnNumber: string, refundMethod: string, reversedAt?: Date) => db.salesReturn.create({ data: {
+        businessId, invoiceId: issued.id, publicId: 'public-' + returnNumber, requestId: returnNumber, payloadHash: 'test',
+        returnNumber, reason: 'Pengembalian', actorId: 'owner', currencyCode: 'USD', total: 12n, creditAmount: 0n,
+        refundAmount: 12n, remainingAfter: 0n, refundMethod, createdAt: last, reversedAt,
+      } });
+      const transfer = await refund('RT-TRANSFER', 'transfer');
+      const cash = await refund('RT-CASH', 'cash');
+      const cancelled = await refund('RT-CANCELLED', 'transfer', new Date('2026-02-02'));
+      const { path, entry } = await statement('REFUND-EXACT', '-12.00', 'USD');
+      const request = { kind: 'customerRefund', id: transfer.id, expectedVersion: entry.version };
+      expect((await call(path + '/records')).body.data).toMatchObject([{
+        kind: request.kind, id: transfer.id, date: day, amount: 12, currencyCode: 'USD', currencyMinorUnit: 0,
+      }]);
+      for (const record of [cash, cancelled]) {
+        expect([404, 409]).toContain((await call(path + '/record', 'POST', { ...request, id: record.id })).status);
+      }
+      for (const [ref, amount] of [['BAD-ROUND', '-12.01'], ['BAD-SIGN', '12.00']]) {
+        const other = await statement(ref, amount, 'USD');
+        expect((await call(other.path + '/records')).body.data).toEqual([]);
+        const forged = { ...request, expectedVersion: other.entry.version };
+        expect([404, 409]).toContain((await call(other.path + '/record', 'POST', forged)).status);
+      }
+      expect((await call(path + '/record', 'POST', request)).body.data).toMatchObject({
+        status: 'matched', amount: 1200, currencyMinorUnit: 2, recordId: transfer.id,
+        recordKind: 'customerRefund', invoiceId: null, receiptPublicId: null,
+      });
+      expect(await db.salesReturn.findUniqueOrThrow({ where: { id: transfer.id } })).toEqual(transfer);
+    });
+
+    it('uses corrected installments and supplier bank refunds on their original WIB dates without reposting money', async () => {
+      const purchases = new PurchaseOrdersService(db);
+      const { id } = await purchases.create(businessId, {
+        vendorName: 'Pemasok Sinar', orderDate: '2026-01-01', paymentTerms: 'credit', dueDate: '2026-03-01',
+        items: [{ description: 'Bahan', qty: 10, unitPrice: 50 }],
+      });
+      await purchases.receiveStock(businessId, id);
+      const clock = jest.spyOn(Date, 'now').mockReturnValue(last.getTime());
+      const next = '2026-02-02';
+      try {
+        const paid = await purchases.paySupplier(businessId, id, {
+          requestId: crypto.randomUUID(), expectedRemainingAmount: 500, amount: 500, date: day,
+        });
+        const line = paid.history[0].items[0];
+        const returned = await purchases.returnPurchase(businessId, id, Number(line.id), {
+          mode: 'refund', qty: 4, requestId: crypto.randomUUID(), expectedVersion: line.returnVersion, reason: 'Rusak',
+        });
+        const claim = returned.returns[0];
+        const transfer = await purchases.settleReturn(businessId, id, claim.id, {
+          requestId: crypto.randomUUID(), date: day, refundMethod: 'transfer', amount: 100, expectedVersion: claim.settlementVersion,
+        });
+        const part = transfer.returns[0].settlements[0];
+        const cash = await purchases.settleReturn(businessId, id, claim.id, {
+          requestId: crypto.randomUUID(), date: day, refundMethod: 'cash', amount: 70,
+          expectedVersion: transfer.returns[0].settlementVersion,
+        });
+        clock.mockReturnValue(Date.parse(next));
+        await purchases.correctReturnSettlement(businessId, id, claim.id, part.id, {
+          requestId: crypto.randomUUID(), date: next, actualAmount: 70, reason: 'Koreksi dana diterima',
+          expectedVersion: cash.returns[0].settlementVersion,
+        });
+        await purchases.correctSupplierPayment(businessId, id, paid.payments[0].id, {
+          requestId: crypto.randomUUID(), expectedRevision: 0, expectedRemainingAmount: 0,
+          actualAmount: 450, date: next, reason: 'Koreksi uang keluar',
+        });
+      } finally { clock.mockRestore(); }
+      const transactions = () => db.supplierPayment.findMany({ where: { purchaseOrderId: id }, orderBy: { id: 'asc' } });
+      const before = await transactions();
+      const installment = before.find(row => row.kind === 'installment')!;
+      const transfer = before.find(row => row.kind === 'supplier_refund' && row.amount === -100n)!;
+      const cash = before.find(row => row.kind === 'supplier_refund' && row.amount === -70n)!;
+      const outgoing = await statement('SUPPLIER-OUT', '-450');
+      const incoming = await statement('SUPPLIER-IN', '70');
+      for (const [ref, amount] of [['ORIGINAL-OUT', '-500'], ['ORIGINAL-IN', '100']]) {
+        const original = await statement(ref, amount);
+        expect((await call(original.path + '/records')).body.data).toEqual([]);
+      }
+      expect([404, 409]).toContain((await call(incoming.path + '/record', 'POST', {
+        expectedVersion: incoming.entry.version, kind: 'supplierRefund', id: cash.id,
+      })).status);
+      for (const [row, kind, record, amount] of [
+        [outgoing, 'supplierPayment', installment, 450], [incoming, 'supplierRefund', transfer, 70],
+      ] as const) {
+        expect((await call(row.path + '/records')).body.data).toMatchObject([{
+          kind, id: record.id, date: day, amount, currencyCode: 'IDR', currencyMinorUnit: 0,
+        }]);
+        const linked = await call(row.path + '/record', 'POST', { kind, id: record.id, expectedVersion: row.entry.version });
+        expect(linked.body.data).toMatchObject({ status: 'matched', recordKind: kind, recordId: record.id,
+          invoiceId: null, receiptPublicId: null });
+      }
+      const inv = await invoice('NO-DOUBLE-BOOKING', 70n);
+      expect((await call(incoming.path + '/confirm', 'POST', { invoiceId: inv.id })).status).toBe(409);
+      expect(await db.payment.count({ where: { invoiceId: inv.id } })).toBe(0);
+      const current = await purchases.findOne(businessId, id);
+      const claim = current.returns[0];
+      const part = claim.settlements.find(row => row.refundMethod === 'transfer')!;
+      await expect(purchases.correctReturnSettlement(businessId, id, claim.id, part.id, {
+        requestId: crypto.randomUUID(), date: next, actualAmount: 50, reason: 'Nominal penerimaan berbeda',
+        expectedVersion: claim.settlementVersion,
+      })).rejects.toMatchObject({ status: 409 });
+      await expect(purchases.correctSupplierPayment(businessId, id, installment.id, {
+        requestId: crypto.randomUUID(), expectedRevision: 1, expectedRemainingAmount: 50,
+        actualAmount: 440, date: next, reason: 'Nominal pembayaran berbeda',
+      })).rejects.toMatchObject({ status: 409 });
+      expect(await transactions()).toEqual(before);
+    });
   });
 });

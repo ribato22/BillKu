@@ -12,6 +12,7 @@ import { documentAmount, paymentView, paymentViewSelect, receiptAccessSelect, re
 import { hasLinkAccess, linkAccessSelect } from '../customers/link-access';
 import type { CurrentUserData } from '../auth/decorators';
 import { captureIssuedCosts } from '../invoices/invoice-margin';
+import { assertPeriodOpen } from '../common/period-lock';
 
 const historyInvoiceSelect = {
   id: true, invoiceNumber: true, status: true, total: true, currencyCode: true, currencyMinorUnit: true,
@@ -145,6 +146,9 @@ export class PaymentsService {
         throw new ConflictException('Pembayaran dengan referensi ini sudah dibatalkan.');
       }
     }
+    // Bank imports and moves also post through this method. Linking an
+    // existing receipt without changing cash needs no new posting.
+    await assertPeriodOpen(tx, businessId, date);
     if (invoice.status === 'paid') {
       throw new BadRequestException('Cannot add payment to an already paid invoice');
     }
@@ -205,6 +209,8 @@ export class PaymentsService {
     }
     const { idempotencyKey, gatewayLinkId, ...original } = payment;
     if (gatewayLinkId) throw new BadRequestException('Penerimaan yang telah dikonfirmasi oleh penyedia pembayaran tidak dapat dibatalkan.');
+    // Cancellation removes the payment from its original reporting month.
+    await assertPeriodOpen(tx, businessId, payment.date);
     const refunds = await tx.salesReturn.aggregate({ where: { businessId, invoiceId, reversedAt: null }, _sum: { refundAmount: true } });
     if ((refunds._sum.refundAmount ?? 0n) > getInvoiceBalance(invoice).totalPaid - payment.amount) {
       throw new ConflictException('Pembayaran ini sudah dipakai untuk pengembalian dana pelanggan.');

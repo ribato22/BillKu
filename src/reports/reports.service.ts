@@ -1,4 +1,5 @@
 import { BadRequestException, Injectable } from '@nestjs/common';
+import type { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { ReceivablesService } from '../receivables/receivables.service';
 import { getInvoiceBalance, invoiceBalanceRelations } from '../invoices/invoice-balance';
@@ -14,6 +15,7 @@ import { issuedCostSelect, returnCostSelect, saleTax } from '../invoices/invoice
 interface Period { from?: string; to?: string; currencyCode?: string }
 
 const refundSelect = { createdAt: true, reversedAt: true, refundAmount: true } as const;
+const isSupplierRefund = (kind: string) => kind === 'supplier_refund' || kind === 'supplier_refund_correction';
 
 // Positive amounts are outflows. A reversal offsets the original refund on
 // its posting day. A replacement contributes its own full amount separately.
@@ -49,14 +51,14 @@ export class ReportsService {
 
   // A payment or refund uses the invoice's stored precision, including after
   // a change to the currency catalog. Aggregate only after normalization.
-  private customerMovements(businessId: string, currencyCode: string, date = dateRange()) {
+  private customerMovements(businessId: string, currencyCode: string, date = dateRange(), db: Prisma.TransactionClient = this.prisma) {
     const scope = { currencyCode, invoice: { businessId, currencyCode, customer: { businessId } } };
     const invoice = { select: { currencyMinorUnit: true } } as const;
     return [
-      this.prisma.payment.findMany({
+      db.payment.findMany({
         where: { ...scope, date }, select: { date: true, amount: true, method: true, invoice },
       }),
-      this.prisma.salesReturn.findMany({
+      db.salesReturn.findMany({
         where: { ...scope, businessId, ...returnActivity(date), refundAmount: { gt: 0n } }, select: { ...refundSelect, invoice },
       }),
     ] as const;
@@ -289,13 +291,14 @@ export class ReportsService {
   /**
    * Profit & Loss report
    */
-  async getProfitLoss(businessId: string, options: Period = {}) {
-    const scope = await reportCurrency(this.prisma, businessId, options.currencyCode);
+  async getProfitLoss(businessId: string, options: Period = {}, tx?: Prisma.TransactionClient) {
+    const db = tx ?? this.prisma;
+    const scope = await reportCurrency(db, businessId, options.currencyCode);
     const { currencyCode } = scope;
     const date = dateRange(options.from, options.to);
     const throughEnd = { ...date, gte: undefined };
-    const [invoices, expenses] = await this.prisma.$transaction([
-      this.prisma.invoice.findMany({
+    const queries = [
+      db.invoice.findMany({
         where: { businessId, currencyCode, status: { not: 'draft' }, customer: { businessId },
           OR: [
             { payments: { some: { currencyCode, date } } },
@@ -305,9 +308,10 @@ export class ReportsService {
           salesReturns: { where: { businessId, currencyCode, createdAt: throughEnd }, select: returnCostSelect },
           payments: { where: { currencyCode, date: throughEnd }, select: { date: true, amount: true } } },
       }),
-      this.prisma.expense.findMany({ where: { businessId, currencyCode, date },
+      db.expense.findMany({ where: { businessId, currencyCode, date },
         select: { categoryType: true, amount: true }, orderBy: { categoryType: 'asc' } }),
-    ]);
+    ] as const;
+    const [invoices, expenses] = tx ? await Promise.all(queries) : await this.prisma.$transaction([...queries]);
     return {
       ...scope, ...cashProfit(invoices, expenses, scope.currencyMinorUnit, date.gte, reportEndExclusive(date), scope.catalogMinorUnit), basis: 'cash',
       period: { from: options.from ?? null, to: options.to ?? null },
@@ -369,7 +373,7 @@ export class ReportsService {
       if (!order.payments.length) supplierPayments += order.paidAmount * factor; // Legacy orders without a payment history.
       for (const payment of order.payments) {
         supplierPayments += payment.amount * factor;
-        if (payment.kind === 'supplier_refund') supplierRefunds -= payment.amount * factor;
+        if (isSupplierRefund(payment.kind)) supplierRefunds -= payment.amount * factor;
       }
       for (const claim of order.returns) {
         // Only the outstanding claim is an asset. Confirmed refunds already
@@ -418,21 +422,24 @@ export class ReportsService {
   async getCashFlowStatement(
     businessId: string,
     options: Period = {},
+    tx?: Prisma.TransactionClient,
   ) {
-    const currency = await reportCurrency(this.prisma, businessId, options.currencyCode);
+    const db = tx ?? this.prisma;
+    const currency = await reportCurrency(db, businessId, options.currencyCode);
     const { currencyCode } = currency;
     const dateFilter = dateRange(options.from, options.to);
 
-    const [payments, refunds, expenses, supplierPayments] = await this.prisma.$transaction([
-      ...this.customerMovements(businessId, currencyCode, dateFilter),
-      this.prisma.expense.findMany({
+    const queries = [
+      ...this.customerMovements(businessId, currencyCode, dateFilter, db),
+      db.expense.findMany({
         where: { businessId, currencyCode, date: dateFilter }, select: { amount: true, date: true, categoryType: true },
       }),
-      this.prisma.supplierPayment.findMany({
+      db.supplierPayment.findMany({
         where: { purchaseOrder: { businessId, currencyCode }, date: dateFilter },
         select: { amount: true, date: true, kind: true, purchaseOrder: { select: { currencyMinorUnit: true } } },
       }),
-    ]);
+    ] as const;
+    const [payments, refunds, expenses, supplierPayments] = tx ? await Promise.all(queries) : await this.prisma.$transaction([...queries]);
     const monthly = new Map<string, { inflow: bigint; outflow: bigint }>();
     function group(rows: { date: Date; amount: bigint; category: string }[], side: 'inflow' | 'outflow') {
       const totals = new Map<string, bigint>();
@@ -452,7 +459,7 @@ export class ReportsService {
     const catalogScale = currencyScale(currency.catalogMinorUnit, currency.currencyMinorUnit);
     const incoming = group([
       ...payments.map(p => ({ date: p.date, amount: p.amount * scale(p.invoice), category: p.method })),
-      ...supplierPayments.filter(p => p.kind === 'supplier_refund').map(p => ({
+      ...supplierPayments.filter(p => isSupplierRefund(p.kind)).map(p => ({
         date: p.date, amount: -p.amount * scale(p.purchaseOrder), category: 'supplierRefunds',
       })),
     ], 'inflow');
@@ -460,7 +467,7 @@ export class ReportsService {
     // reversal in supplier outflows rather than treating it as a customer sale.
     const outgoing = group([
       ...expenses.map(e => ({ date: e.date, amount: e.amount * catalogScale, category: e.categoryType })),
-      ...supplierPayments.filter(p => p.kind !== 'supplier_refund').map(p => ({
+      ...supplierPayments.filter(p => !isSupplierRefund(p.kind)).map(p => ({
         date: p.date, amount: p.amount * scale(p.purchaseOrder), category: 'supplierPayments',
       })),
       ...refundEvents(refunds, dateFilter).map(({ amount, date, row }) => ({
@@ -504,9 +511,10 @@ export class ReportsService {
   async getGeneralLedger(
     businessId: string,
     options: Period & { page?: number; limit?: number } = {},
+    db: Prisma.TransactionClient = this.prisma,
   ) {
     const { page = 1, limit = 50 } = options;
-    const currency = await reportCurrency(this.prisma, businessId, options.currencyCode);
+    const currency = await reportCurrency(db, businessId, options.currencyCode);
     const { currencyCode, currencyMinorUnit } = currency;
     const catalogScale = currencyScale(currency.catalogMinorUnit, currencyMinorUnit);
     const dateFilter = dateRange(options.from, options.to);
@@ -522,7 +530,7 @@ export class ReportsService {
     }> = [];
 
     // 1. Invoices created (Debit: Receivables, Credit: Revenue)
-    const invoices = await this.prisma.invoice.findMany({
+    const invoices = await db.invoice.findMany({
       where: {
         businessId, currencyCode, customer: { businessId }, status: { not: 'draft' }, issueDate: dateFilter,
       },
@@ -541,7 +549,7 @@ export class ReportsService {
     });
 
     // 2. Payments received (Debit: Cash, Credit: Receivables)
-    const payments = await this.prisma.payment.findMany({
+    const payments = await db.payment.findMany({
       where: {
         invoice: { businessId, currencyCode, customer: { businessId } }, currencyCode, date: dateFilter,
       },
@@ -562,7 +570,7 @@ export class ReportsService {
     });
 
     // 3. Expenses recorded (Debit: Expense, Credit: Cash)
-    const expenses = await this.prisma.expense.findMany({
+    const expenses = await db.expense.findMany({
       where: {
         businessId, currencyCode, date: dateFilter,
       },
@@ -579,7 +587,7 @@ export class ReportsService {
       });
     });
 
-    const settlements = await this.prisma.supplierPayment.findMany({
+    const settlements = await db.supplierPayment.findMany({
       where: { purchaseOrder: { businessId, currencyCode }, date: dateFilter },
       orderBy: [{ date: 'desc' }, { createdAt: 'desc' }, { id: 'desc' }],
       select: { date: true, amount: true, kind: true, note: true,
@@ -587,11 +595,13 @@ export class ReportsService {
     });
     for (const row of settlements) {
       const amount = row.amount * currencyScale(row.purchaseOrder.currencyMinorUnit, currencyMinorUnit);
-      if (row.kind === 'supplier_refund') {
+      if (isSupplierRefund(row.kind)) {
+        const changed = row.kind === 'supplier_refund_correction';
         entries.push({
-          date: row.date, reference: row.purchaseOrder.orderNumber, type: 'SUPPLIER_REFUND',
-          description: 'Pengembalian dana dari ' + row.purchaseOrder.vendorName + (row.note ? ' · ' + row.note : ''),
-          debit: 0n, credit: -amount,
+          date: row.date, reference: row.purchaseOrder.orderNumber, type: changed ? 'SUPPLIER_REFUND_CORRECTION' : 'SUPPLIER_REFUND',
+          description: (changed ? 'Koreksi pengembalian dana dari ' : 'Pengembalian dana dari ') +
+            row.purchaseOrder.vendorName + (row.note ? ' · ' + row.note : ''),
+          debit: amount > 0n ? amount : 0n, credit: amount < 0n ? -amount : 0n,
         });
         continue;
       }
@@ -609,7 +619,7 @@ export class ReportsService {
 
     // The applied credit note already accounts for the unpaid portion of a
     // return. Only the refunded portion needs a return entry and cash outflow.
-    const refunds = await this.prisma.salesReturn.findMany({
+    const refunds = await db.salesReturn.findMany({
       where: { businessId, currencyCode, invoice: { businessId, currencyCode, customer: { businessId } },
         ...returnActivity(dateFilter), refundAmount: { gt: 0n } },
       select: { ...refundSelect, returnNumber: true, invoice: { select: { invoiceNumber: true, currencyMinorUnit: true } } },
@@ -630,7 +640,7 @@ export class ReportsService {
     }
 
     // Credits reduce receivables when applied. A reversal restores the amount.
-    const credits = await this.prisma.creditNote.findMany({
+    const credits = await db.creditNote.findMany({
       where: { businessId, currencyCode, appliedAmount: { gt: 0 },
         invoice: { businessId, currencyCode, customer: { businessId } }, status: { in: ['applied', 'cancelled'] } },
       select: { customerId: true, appliedAmount: true, appliedAt: true, cancelledAt: true, status: true,

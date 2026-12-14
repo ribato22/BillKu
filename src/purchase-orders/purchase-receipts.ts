@@ -1,6 +1,8 @@
 import { BadRequestException, ConflictException, NotFoundException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
+import { assertPeriodOpen } from '../common/period-lock';
 import { moveStock } from '../products/stock-ledger';
+import { requireSupplierUnmatched } from '../payments/bank-record-lock';
 import { CorrectPurchaseReceiptDto, ReceivePurchaseDto, ReceivePurchaseItemDto } from './dto';
 
 const owner = { select: { user: { select: { id: true, email: true } } } };
@@ -43,8 +45,10 @@ export async function receivePurchase(tx: Prisma.TransactionClient, businessId: 
     throw new ConflictException('Pesanan ini sudah berubah. Muat ulang rinciannya.');
   }
   const items = new Map(order.items.map(item => [item.id, item]));
+  const createdAt = new Date(Date.now());
+  await assertPeriodOpen(tx, businessId, createdAt);
   const receipt = await tx.purchaseReceipt.create({ data: {
-    id: receiptId, purchaseOrderId: id, actorId: actor.id, actorName: actor.email, createdAt: new Date(),
+    id: receiptId, purchaseOrderId: id, actorId: actor.id, actorName: actor.email, createdAt,
   } });
   let amount = 0n;
   for (const line of request) {
@@ -112,18 +116,23 @@ export async function correctPurchase(
     return;
   }
   const delta = dto.expectedQty - dto.actualQty;
+  if (order.paymentTerms === 'cash') {
+    await requireSupplierUnmatched(tx, businessId, id, 'supplierPayment', 'cash:' + line.receiptId);
+  }
   if (line.actualQty !== dto.expectedQty || line.item.receivedQty < delta) {
     throw new ConflictException('Jumlah penerimaan berubah. Muat ulang pesanan.');
   }
   const returned = line.returns.reduce((sum, row) => sum + row.qty, 0);
   if (dto.actualQty < returned) throw new ConflictException('Jumlah aktual tidak boleh kurang dari jumlah yang sudah diretur.');
+  const createdAt = new Date(Date.now());
+  await assertPeriodOpen(tx, businessId, createdAt);
   if (line.stockProductId) await moveStock(tx, {
     businessId, productId: line.stockProductId, delta: -delta, kind: 'purchase_correction',
     actorId: actor.id, sourceId: requestId, reference: order.orderNumber, reason, reverseSource: String(line.id),
     previouslyReversed: line.qty - line.actualQty + returned,
   });
   const correction = await tx.purchaseCorrection.create({ data: {
-    id: requestId, receiptItemId, actorId: actor.id, actorName: actor.email, reason,
+    id: requestId, receiptItemId, actorId: actor.id, actorName: actor.email, reason, createdAt,
     previousQty: line.actualQty, actualQty: dto.actualQty,
   } });
   await tx.purchaseReceiptItem.update({ where: { id: receiptItemId }, data: { actualQty: dto.actualQty } });

@@ -1,6 +1,7 @@
 import { BadRequestException, ConflictException, NotFoundException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { CurrentUserData } from '../auth/decorators';
+import { jakartaDay } from '../common/jakarta-calendar';
 import { getInvoiceBalance } from '../invoices/invoice-balance';
 import { choices, digest, EntryWithReceipt, entryVersion, Invoice, invoiceSelect, inInvoiceUnits, rowView, withReceipt } from './bank-match';
 import { PaymentsService } from './payments.service';
@@ -64,10 +65,11 @@ async function preview(tx: Tx, row: EntryWithReceipt, input: CorrectionInput) {
   if (keep && (!row.paymentId || row.createdPayment)) throw new ConflictException('Jenis koreksi ini hanya tersedia untuk tautan ke pembayaran lama.');
   const original = await invoiceFor(tx, row.businessId, row.invoiceId);
   const previous = original.payments.find(p => p.id === row.paymentId);
-  const start = row.date.getTime();
+  // Older links compared UTC dates. Keep unlinking those possible without
+  // changing the original receipt, but never move cash across WIB days.
   if (row.paymentId && (!previous || previous.gatewayLinkId || previous.method !== 'transfer' ||
       previous.currencyCode !== row.currencyCode || previous.amount !== inInvoiceUnits(row, original) ||
-      previous.date.getTime() < start || previous.date.getTime() >= start + 86400000)) {
+      (!keep && jakartaDay(previous.date) !== jakartaDay(row.date)))) {
     throw new ConflictException('Pembayaran asal tidak sesuai dengan transfer manual pada mutasi ini.');
   }
   if (!keep && previous && original.status === 'paid' && getInvoiceBalance(original).remaining > 0n) {

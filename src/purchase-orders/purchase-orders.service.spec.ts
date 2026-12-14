@@ -12,7 +12,8 @@ import { moveStock } from '../products/stock-ledger';
 import { captureIssuedCosts, readInvoiceMargin } from '../invoices/invoice-margin';
 import { PurchaseOrdersService } from './purchase-orders.service';
 import {
-  CorrectPurchaseReceiptDto, CorrectSupplierPaymentDto, PurchaseReturnDto, ReceivePurchaseDto, SettlePurchaseReturnDto, SupplierPaymentDto,
+  CorrectPurchaseReceiptDto, CorrectReturnSettlementDto, CorrectSupplierPaymentDto, PurchaseReturnDto,
+  ReceivePurchaseDto, SettlePurchaseReturnDto, SupplierPaymentDto,
 } from './dto';
 
 describe('purchase receipts', () => {
@@ -42,6 +43,9 @@ describe('purchase receipts', () => {
     requestId: randomUUID(), expectedVersion, qty, mode, reason: 'Kemasan rusak',
   });
   const settle = (refundMethod?: string) => ({ requestId: randomUUID(), date: jakartaDateKey(new Date()), refundMethod });
+  const revise = (expectedVersion: string) => ({
+    requestId: randomUUID(), date: jakartaDateKey(new Date()), expectedVersion, reason: 'Salah hitung',
+  });
   const product = () => db.product.findUniqueOrThrow({ where: { id: productId } });
   const products = () => new ProductsService(db, new AuditService(db));
 
@@ -387,6 +391,95 @@ describe('purchase receipts', () => {
     expect((await pay(body)).payments).toHaveLength(3);
     expect(await db.auditLog.count({ where: { resourceId: order.id, action: 'pay-supplier' } })).toBe(3);
     expect(await db.expense.count({ where: { businessId } })).toBe(0);
+  });
+
+  it('uses the actual WIB posting instant for stock receipts, returns and cash adjustments', async () => {
+    const order = await service.create(businessId, { ...request(), paymentTerms: 'cash', orderDate: '2020-01-01' });
+    const receipt = receive(order.items[0].id, 3);
+    const receiveAgain = () => service.receiveStock(businessId, order.id, receipt);
+    const clock = jest.spyOn(Date, 'now').mockReturnValue(Date.parse('2020-01-31T16:59:59.999Z'));
+    try {
+      const posted = await receiveAgain();
+      const line = posted.history[0].items[0];
+      const correction = correct(3, 2);
+      const adjust = () => service.correctReceipt(businessId, order.id, Number(line.id), correction);
+      await db.business.update({ where: { id: businessId }, data: { closedThrough: '2020-01' } });
+      expect(await receiveAgain()).toEqual(posted);
+      await expect(service.receiveStock(businessId, order.id, receive(order.items[0].id, 2, 3)))
+        .rejects.toMatchObject({ status: 409 });
+      await expect(service.returnPurchase(businessId, order.id, Number(line.id), sendBack(line.returnVersion, 1)))
+        .rejects.toMatchObject({ status: 409 });
+      await expect(adjust()).rejects.toMatchObject({ status: 409 });
+      expect(await service.findOne(businessId, order.id)).toEqual(posted);
+      expect((await product()).currentStock).toBe(4);
+      clock.mockReturnValue(Date.parse('2020-01-31T17:00:00Z'));
+      const corrected = await adjust();
+      expect(corrected.payments).toMatchObject([
+        { kind: 'correction', amount: -70, date: new Date('2020-01-31T17:00:00Z') },
+        { kind: 'cash', amount: 210, date: new Date('2020-01-31T16:59:59.999Z') },
+      ]);
+      expect((await product()).currentStock).toBe(3);
+    } finally { clock.mockRestore(); }
+  });
+
+  it('locks prior supplier payments by WIB posting month but allows retries and later signed corrections', async () => {
+    const order = await service.create(businessId, { ...request(), orderDate: '2020-01-01' });
+    await service.receiveStock(businessId, order.id);
+    const original = { ...installment(200, 350), date: '2020-01-30' };
+    const paid = await service.paySupplier(businessId, order.id, original);
+    const amend = (body: CorrectSupplierPaymentDto) =>
+      service.correctSupplierPayment(businessId, order.id, paid.payments[0].id, body);
+    await db.business.update({ where: { id: businessId }, data: { closedThrough: '2020-01' } });
+    expect(await service.paySupplier(businessId, order.id, original)).toEqual(paid);
+    const pay = { ...installment(50, 150), date: '2020-01-31' };
+    await expect(service.paySupplier(businessId, order.id, pay)).rejects.toMatchObject({ status: 409 });
+    const change = correction(170, 150);
+    await expect(amend({ ...change, date: '2020-01-31' })).rejects.toMatchObject({ status: 409 });
+    expect(await service.findOne(businessId, order.id)).toEqual(paid);
+    const corrected = await amend(change);
+    expect(corrected).toMatchObject({ paidAmount: 170, remainingAmount: 180, payments: [
+      { kind: 'installment_correction', date: new Date('2020-01-31T17:00:00Z'), amount: -30 },
+      { kind: 'installment', amount: 200 },
+    ] });
+    await db.business.update({ where: { id: businessId }, data: { closedThrough: '2020-02' } });
+    expect(await amend(change)).toEqual(corrected);
+    expect(await db.auditLog.count({ where: { resourceId: order.id, action: 'correct-supplier-payment' } })).toBe(1);
+  });
+
+  it.each(['refund', 'replacement'] as const)('checks settlement and correction dates of %s claims after replay', async mode => {
+    const order = await service.create(businessId, { ...request(), paymentTerms: 'cash', orderDate: '2020-01-01' });
+    const line = (await service.receiveStock(businessId, order.id)).history[0].items[0];
+    const [claim] = (await service.returnPurchase(businessId, order.id, Number(line.id),
+      sendBack(line.returnVersion, 4, mode))).returns;
+    await db.purchaseReturn.update({ where: { id: claim.id }, data: { createdAt: new Date('2020-01-01') } });
+    const paid = mode === 'refund';
+    const submit = (body: SettlePurchaseReturnDto) => service.settleReturn(businessId, order.id, claim.id, body);
+    const part = { requestId: randomUUID(), expectedVersion: claim.settlementVersion, date: '2020-01-29',
+      ...(paid ? { refundMethod: 'transfer', amount: 140 } : { qty: 2 }) };
+    const settled = await submit(part);
+    const received = settled.returns[0];
+    const amend = (body: CorrectReturnSettlementDto) =>
+      service.correctReturnSettlement(businessId, order.id, claim.id, received.settlements[0].id, body);
+    const correction = { ...revise(received.settlementVersion), date: '2020-01-31',
+      ...(paid ? { actualAmount: 70 } : { actualQty: 1 }) };
+    const stock = await product();
+    await db.business.update({ where: { id: businessId }, data: { closedThrough: '2020-01' } });
+    expect(await submit(part)).toEqual(settled);
+    await expect(submit({ ...part, requestId: randomUUID(), expectedVersion: received.settlementVersion }))
+      .rejects.toMatchObject({ status: 409 });
+    await expect(amend(correction)).rejects.toMatchObject({ status: 409 });
+    expect(await service.findOne(businessId, order.id)).toEqual(settled);
+    expect(await product()).toEqual(stock);
+    const open = { ...correction, date: '2020-02-01' };
+    const corrected = await amend(open);
+    expect(corrected).toMatchObject(paid ? { pendingRefundAmount: 210 } : { pendingReplacementQty: 3 });
+    const rest = { requestId: randomUUID(), expectedVersion: corrected.returns[0].settlementVersion, date: open.date,
+      ...(paid ? { refundMethod: 'transfer', amount: 210 } : { qty: 3 }) };
+    const completed = await submit(rest);
+    expect(completed).toMatchObject({ pendingReplacementQty: 0, pendingRefundAmount: 0 });
+    await db.business.update({ where: { id: businessId }, data: { closedThrough: '2020-02' } });
+    expect(await amend(open)).toEqual(completed);
+    expect(await submit(rest)).toEqual(completed);
   });
 
   it('posts only the installment difference on its WIB date, keeps audit history and reopens settled debt once', async () => {
@@ -764,6 +857,157 @@ describe('purchase receipts', () => {
     expect(again.remainingAmount).toBe(280);
     expect(again.history[0].items[0].returnableQty).toBe(0);
     expect(await product()).toMatchObject({ currentStock: 5, stockValue: '320' });
+  });
+
+  it('corrects a supplier refund by signed differences only, including cancellation, ABA and lost responses', async () => {
+    const order = await service.create(businessId, { ...request(), orderDate: '2020-01-01' });
+    await service.receiveStock(businessId, order.id);
+    const line = (await service.paySupplier(businessId, order.id, installment(300, 350))).history[0].items[0];
+    const [claim] = (await service.returnPurchase(businessId, order.id, Number(line.id), sendBack(line.returnVersion, 4))).returns;
+    const original = settle('transfer');
+    const settled = await service.settleReturn(businessId, order.id, claim.id, original);
+    const part = settled.returns[0].settlements[0];
+    const amend = (dto: CorrectReturnSettlementDto) => service.correctReturnSettlement(businessId, order.id, claim.id, part.id, dto);
+    const first = { ...revise(settled.returns[0].settlementVersion), actualAmount: '100' };
+    await expect(service.correctReturnSettlement((await newBusiness()).id, order.id, claim.id, part.id, first))
+      .rejects.toMatchObject({ status: 404 });
+    await expect(amend({ ...first, actualAmount: 231 })).rejects.toMatchObject({ status: 409 });
+    await expect(amend({ ...first, actualAmount: 230 })).rejects.toMatchObject({ status: 409 });
+    for (const invalid of [{ reason: '  ' }, { actualAmount: -1 }, { actualAmount: 1.1 }, { actualAmount: '00' },
+      { actualAmount: Number.MAX_SAFE_INTEGER + 1 }, { actualAmount: undefined }, { actualQty: 1 }, { date: '2099-01-01' }]) {
+      await expect(amend({ ...first, ...invalid })).rejects.toMatchObject({ status: 400 });
+    }
+    const [reduced, retry] = await Promise.all([amend(first), amend(first)]);
+    expect(retry).toEqual(reduced);
+    expect(reduced).toMatchObject({ receivedAmount: 70, paidAmount: 70, remainingAmount: 0, netPaidAmount: 200,
+      pendingRefundAmount: 130, returns: [{ status: 'pending', settledAt: null, creditAmount: 50, refundAmount: 230,
+        remainingRefundAmount: 130, settlements: [{ amount: 100, cancelled: false, corrections: [
+          { reason: first.reason, previousAmount: 230, actualAmount: 100, actorName: part.actorName },
+        ] }] }] });
+    expect(await service.payables(businessId)).toMatchObject([{ remainingAmount: 0, pendingRefundAmount: 130 }]);
+    expect(reduced.payments).toContainEqual(expect.objectContaining({ kind: 'supplier_refund_correction', amount: 130 }));
+    await expect(amend({ ...first, reason: 'Lain' })).rejects.toMatchObject({ status: 409 });
+    const restored = await amend({ ...revise(reduced.returns[0].settlementVersion), actualAmount: 230 });
+    expect(restored).toMatchObject({ pendingRefundAmount: 0, netPaidAmount: 70, returns: [{ status: 'settled' }] });
+    expect(restored.payments).toContainEqual(expect.objectContaining({ kind: 'supplier_refund_correction', amount: -130 }));
+    expect(await service.payables(businessId)).toEqual([]);
+    await expect(amend({ ...first, requestId: randomUUID() })).rejects.toMatchObject({ status: 409 });
+    const cancel = { ...revise(restored.returns[0].settlementVersion), actualAmount: 0 };
+    const raced = await Promise.allSettled([amend(cancel), amend({ ...cancel, requestId: randomUUID() })]);
+    expect(raced.map(row => row.status).sort()).toEqual(['fulfilled', 'rejected']);
+    const cancelled = await amend(first);
+    expect(cancelled).toMatchObject({ pendingRefundAmount: 230, netPaidAmount: 300, remainingAmount: 0,
+      returns: [{ status: 'pending', settlements: [{ cancelled: true, amount: 0 }] }] });
+    expect(await service.settleReturn(businessId, order.id, claim.id, original)).toEqual(cancelled);
+    await expect(amend({ ...revise(cancelled.returns[0].settlementVersion), actualAmount: 1 })).rejects.toMatchObject({ status: 409 });
+    const paid = await service.settleReturn(businessId, order.id, claim.id,
+      { ...settle('cash'), expectedVersion: cancelled.returns[0].settlementVersion, amount: 230 });
+    expect(paid).toMatchObject({ netPaidAmount: 70, pendingRefundAmount: 0, returns: [{ status: 'settled' }] });
+    expect(paid.payments.reduce((sum, payment) => sum + BigInt(payment.amount), 0n)).toBe(70n);
+    expect(await db.auditLog.count({ where: { action: 'correct-purchase-return-settlement', resourceId: order.id } })).toBe(3);
+    expect(await product()).toMatchObject({ currentStock: 2, stockValue: '110' });
+    expect(() => JSON.stringify(paid)).not.toThrow();
+  });
+
+  it('reopens and closes replacement claims without invalidating the original receipt or returned descendants', async () => {
+    const order = await service.create(businessId, request(100));
+    const line = (await service.receiveStock(businessId, order.id)).history[0].items[0];
+    const send = (dto: PurchaseReturnDto) => service.returnPurchase(businessId, order.id, Number(line.id), dto);
+    const [claim] = (await send(sendBack(line.returnVersion, 4, 'replacement'))).returns;
+    const received = await service.settleReturn(businessId, order.id, claim.id, settle());
+    const part = received.returns[0].settlements[0];
+    const amend = (dto: CorrectReturnSettlementDto) => service.correctReturnSettlement(businessId, order.id, claim.id, part.id, dto);
+    const body = { ...revise(received.returns[0].settlementVersion), actualQty: 2, expectedReturnedQty: 0 };
+    const [partial, retry] = await Promise.all([amend(body), amend(body)]);
+    expect(retry).toEqual(partial);
+    expect(partial).toMatchObject({ remainingAmount: 500, pendingReplacementQty: 2, payments: [],
+      returns: [{ status: 'pending', settlements: [{ qty: 2, returnableQty: 2, corrections: [{ previousQty: 4, actualQty: 2 }] }] }] });
+    expect(await product()).toMatchObject({ currentStock: 4, stockValue: '340' });
+    await expect(send({ ...sendBack(part.returnVersion, 1), sourceSettlementId: part.id })).rejects.toMatchObject({ status: 409 });
+    const active = partial.returns[0];
+    const child = { ...sendBack(active.settlements[0].returnVersion, 1), sourceSettlementId: part.id };
+    const sent = await send(child);
+    expect(sent.remainingAmount).toBe(400);
+    const stale = { ...revise(active.settlementVersion), actualQty: 1, expectedReturnedQty: 0 };
+    await expect(amend(stale)).rejects.toMatchObject({ status: 409 });
+    await expect(amend({ ...stale, actualQty: 0, expectedReturnedQty: 1 })).rejects.toMatchObject({ status: 409 });
+    await expect(amend({ ...stale, actualQty: 5, expectedReturnedQty: 1 })).rejects.toMatchObject({ status: 409 });
+    const done = await amend({ ...stale, actualQty: 4, expectedReturnedQty: 1 });
+    expect(done.returns.find(row => row.id === claim.id)).toMatchObject({
+      status: 'settled', settlements: [{ qty: 4, returnedQty: 1, returnableQty: 3 }],
+    });
+    expect(done.history[0].items[0]).toMatchObject({ actualQty: 5, returnedQty: 4, returnableQty: 1 });
+    expect(await product()).toMatchObject({ currentStock: 5, stockValue: '440' });
+    expect(await send(child)).toEqual(done);
+    expect(await db.stockMovement.count({ where: { businessId, kind: 'purchase_replacement_correction' } })).toBe(2);
+  });
+
+  it('preserves every minor unit when a corrected replacement is returned again', async () => {
+    const order = await service.create(businessId, request(59));
+    const line = (await service.receiveStock(businessId, order.id)).history[0].items[0];
+    await db.$transaction(tx => moveStock(tx, { businessId, productId, delta: -1, kind: 'delivery', sourceId: randomUUID() }));
+    expect(await product()).toMatchObject({ currentStock: 5, stockValue: '279' });
+    const send = (dto: PurchaseReturnDto) => service.returnPurchase(businessId, order.id, Number(line.id), dto);
+    const [claim] = (await send(sendBack(line.returnVersion, 5, 'replacement'))).returns;
+    const [partial] = (await service.settleReturn(businessId, order.id, claim.id,
+      { ...settle(), expectedVersion: claim.settlementVersion, qty: 1 })).returns;
+    expect(await product()).toMatchObject({ currentStock: 1, stockValue: '56' });
+    const [corrected] = (await service.correctReturnSettlement(businessId, order.id, claim.id, partial.settlements[0].id,
+      { ...revise(partial.settlementVersion), actualQty: 5 })).returns;
+    expect(await product()).toMatchObject({ currentStock: 5, stockValue: '279' });
+    const another = await service.create(businessId, request(100));
+    await service.receiveStock(businessId, another.id);
+    const [part] = corrected.settlements;
+    const first = await send({ ...sendBack(part.returnVersion, 2, 'replacement'), sourceSettlementId: part.id });
+    const next = first.returns.find(entry => entry.id === claim.id)!.settlements[0];
+    await send({ ...sendBack(next.returnVersion, 3, 'replacement'), sourceSettlementId: part.id });
+    expect(await product()).toMatchObject({ currentStock: 5, stockValue: '500', unitCost: 100n });
+  });
+
+  it('blocks a correction of consumed replacements even after another order replenishes the product', async () => {
+    const order = await service.create(businessId, request());
+    const line = (await service.receiveStock(businessId, order.id)).history[0].items[0];
+    const [claim] = (await service.returnPurchase(businessId, order.id, Number(line.id),
+      sendBack(line.returnVersion, 5, 'replacement'))).returns;
+    const received = await service.settleReturn(businessId, order.id, claim.id, settle());
+    const part = received.returns[0].settlements[0];
+    await db.$transaction(tx => moveStock(tx, { businessId, productId, delta: -6, kind: 'delivery', sourceId: randomUUID() }));
+    const another = await service.create(businessId, request(120));
+    await service.receiveStock(businessId, another.id);
+    await expect(service.correctReturnSettlement(businessId, order.id, claim.id, part.id, {
+      ...revise(received.returns[0].settlementVersion), actualQty: 0,
+    })).rejects.toMatchObject({ status: 409 });
+    expect(await product()).toMatchObject({ currentStock: 5, stockValue: '600' });
+    expect((await service.findOne(businessId, order.id)).returns).toEqual(received.returns);
+    expect(await db.purchaseReturnSettlementCorrection.count({ where: { settlementId: part.id } })).toBe(0);
+  });
+
+  it('requires explicit cancellation values and applies WIB correction dates to subsequent settlements', async () => {
+    const order = await service.create(businessId, request());
+    const line = (await service.receiveStock(businessId, order.id)).history[0].items[0];
+    const [claim] = (await service.returnPurchase(businessId, order.id, Number(line.id),
+      sendBack(line.returnVersion, 2, 'replacement'))).returns;
+    await db.purchaseReturn.update({ where: { id: claim.id }, data: { createdAt: new Date('2020-01-01T00:00:00Z') } });
+    const received = await service.settleReturn(businessId, order.id, claim.id, { ...settle(), date: '2020-01-31' });
+    const part = received.returns[0].settlements[0];
+    const dto = { ...revise(received.returns[0].settlementVersion), actualQty: 0, date: '2020-02-01' };
+    const pipe = new ValidationPipe({ transform: true, transformOptions: { enableImplicitConversion: true } });
+    for (const actualQty of [null, '', '0', false, 0.1, -1]) {
+      await expect(pipe.transform({ ...dto, actualQty }, { type: 'body', metatype: CorrectReturnSettlementDto }))
+        .rejects.toMatchObject({ status: 400 });
+    }
+    const amend = (body: CorrectReturnSettlementDto) => service.correctReturnSettlement(businessId, order.id, claim.id, part.id, body);
+    await expect(amend({ ...dto, date: '2020-01-30' })).rejects.toMatchObject({ status: 400 });
+    await expect(amend({ ...dto, actualQty: undefined })).rejects.toMatchObject({ status: 400 });
+    const cancelled = await amend(dto);
+    expect(cancelled).toMatchObject({ pendingReplacementQty: 2, returns: [{ minimumSettlementDate: '2020-02-01',
+      settlements: [{ qty: 0, cancelled: true, corrections: [{ date: new Date('2020-01-31T17:00:00Z') }] }] }] });
+    const next = { ...settle(), qty: 2, expectedVersion: cancelled.returns[0].settlementVersion };
+    await expect(service.settleReturn(businessId, order.id, claim.id, { ...next, date: '2020-01-31' }))
+      .rejects.toMatchObject({ status: 400 });
+    const done = await service.settleReturn(businessId, order.id, claim.id, { ...next, date: '2020-02-01' });
+    expect(done.pendingReplacementQty).toBe(0);
+    expect(await product()).toMatchObject({ currentStock: 6, stockValue: '390' });
   });
 
   it('validates return payloads and rolls back the supplier refund if the stock is no longer available', async () => {

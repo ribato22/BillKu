@@ -1,7 +1,7 @@
 import { BadRequestException } from '@nestjs/common';
-import { PrismaService } from '../prisma/prisma.service';
+import type { Prisma } from '@prisma/client';
 
-export async function catalogCurrency(db: PrismaService, businessId: string, requested?: string) {
+export async function catalogCurrency(db: Prisma.TransactionClient, businessId: string, requested?: string) {
   const [business, currencies] = await Promise.all([
     db.business.findUniqueOrThrow({ where: { id: businessId }, select: { defaultCurrencyCode: true } }),
     db.currency.findMany({ select: { code: true, minorUnit: true }, orderBy: { code: 'asc' } }),
@@ -24,7 +24,7 @@ export function currencyScale(from: number, to: number) {
   return 10n ** BigInt(to - from);
 }
 
-export async function reportCurrency(db: PrismaService, businessId: string, requested?: string) {
+export async function reportCurrency(db: Prisma.TransactionClient, businessId: string, requested?: string) {
   const scope = await catalogCurrency(db, businessId, requested);
   const where = { businessId, currencyCode: scope.currencyCode };
   const [sales, purchases] = await Promise.all([

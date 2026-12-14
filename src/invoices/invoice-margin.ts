@@ -1,5 +1,6 @@
 import { InvoiceStatus, Prisma } from '@prisma/client';
 import { NotFoundException } from '@nestjs/common';
+import { assertPeriodOpen } from '../common/period-lock';
 import { lineAmount } from './line-amount';
 
 const CostDecimal = Prisma.Decimal.clone({ precision: 40 });
@@ -86,12 +87,18 @@ export function invoiceMarginFigures(invoice: CostedInvoice & { subtotal: bigint
 // Must run inside the same transaction that first changes the draft to an issued status.
 export async function captureIssuedCosts(tx: Prisma.TransactionClient, id: string, businessId: string, previous: InvoiceStatus) {
   if (previous !== 'draft') return;
-  const items = await tx.invoiceItem.findMany({
-    where: { invoiceId: id, invoice: { businessId } },
-    select: { id: true, qty: true, product: { select: {
-      businessId: true, unitCost: true, unitCostCurrencyCode: true, currentStock: true, stockValue: true, trackStock: true,
-    } } },
+  // Manual publishing, collecting a payment and applying credit can all
+  // issue a draft. Each posts the invoice on its own original issue date.
+  const { issueDate, items, payments } = await tx.invoice.findUniqueOrThrow({
+    where: { id, businessId },
+    select: {
+      issueDate: true, payments: { orderBy: { date: 'asc' }, take: 1, select: { date: true } },
+      items: { select: { id: true, qty: true, product: { select: {
+        businessId: true, unitCost: true, unitCostCurrencyCode: true, currentStock: true, stockValue: true, trackStock: true,
+      } } } },
+    },
   });
+  await assertPeriodOpen(tx, businessId, issueDate, payments[0]?.date);
   await tx.invoiceCostSnapshot.create({ data: {
     invoiceId: id,
     items: { create: items.map(({ id: itemId, qty, product }) => {

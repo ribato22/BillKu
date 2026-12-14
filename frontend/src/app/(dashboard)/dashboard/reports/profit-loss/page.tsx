@@ -9,6 +9,7 @@ import { Label } from "@/components/ui/label";
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/components/ui/card";
 import { CurrencyPicker, type ReportCurrency } from "@/components/report-currency";
 import { HistoricalCosts } from "@/components/historical-costs";
+import { MonthlyClose } from "../monthly-close";
 import { formatMoney, type MinorAmount } from "@/lib/money";
 import { authService } from "@/lib/auth";
 import { defaultReportPeriod } from "@/lib/jakarta-date";
@@ -68,8 +69,11 @@ export default function ProfitLossPage() {
   return <div className="space-y-5">
     <div className="flex flex-wrap items-center justify-between gap-3">
       <h1 className="text-2xl font-bold tracking-tight sm:text-3xl">{t("title")}</h1>
-      {data && <CurrencyPicker value={query.currencyCode || data.currencyCode} options={data.availableCurrencies}
-        onChange={currencyCode => load({ ...query, currencyCode })} />}
+      <div className="flex flex-wrap items-center gap-2">
+        {data && <CurrencyPicker value={query.currencyCode || data.currencyCode} options={data.availableCurrencies}
+          onChange={currencyCode => load({ ...query, currencyCode })} />}
+        <MonthlyClose />
+      </div>
     </div>
     <form className="grid grid-cols-2 items-end gap-3 sm:grid-cols-[1fr_1fr_auto]" onSubmit={event => {
       event.preventDefault();

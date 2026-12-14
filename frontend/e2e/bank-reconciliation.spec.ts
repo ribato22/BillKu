@@ -253,6 +253,171 @@ async function upload(page: Page, account: string, csv: string) {
   return (await response.json()).data;
 }
 
+test("mobile debits link an existing expense, recover after a lost reply and keep the reason for rematching", async ({ page, context, baseURL }) => {
+  test.setTimeout(90_000);
+  await context.addCookies([{ name: "NEXT_LOCALE", value: "id", url: baseURL! }]);
+  await page.setViewportSize({ width: 390, height: 844 });
+  const { api, invoice } = await business(page);
+  const billed = await invoice(32000);
+  const expense = (description: string, amount = 32000) => api("POST", "/expenses", {
+    idempotencyKey: randomUUID(), categoryType: "operational", description, date, amount, currencyCode: "IDR",
+  });
+  const first = await expense("Pengiriman Melati");
+  const second = await expense("Pengiriman Mawar");
+  await expense("Kurir lain", 32001);
+  const before = await api("GET", "/expenses");
+  await page.goto("/dashboard/payments/reconciliation");
+  await page.getByLabel("Nama rekening").fill("Bank usaha");
+  const csv = "Tanggal;Referensi;Keterangan;Kredit;Debit\n" + date + ";REF-OUT;Ongkos kirim;;32000\n" +
+    date + ";REF-IN;Transfer masuk;32000;";
+  await page.getByLabel("Berkas CSV").setInputFiles({ name: "bank.csv", mimeType: "text/csv", buffer: Buffer.from(csv) });
+  const toggle = page.getByRole("checkbox", { name: /Sertakan mutasi keluar/ });
+  const preview = page.getByRole("button", { name: "Pratinjau mutasi" });
+  const review = page.getByRole("region", { name: "Pratinjau mutasi" });
+  await expect(toggle).toBeChecked();
+  await toggle.uncheck();
+  await preview.click();
+  await expect(review).toContainText("1 siap diimpor");
+  await expect(review).toContainText("Dilewati · uang keluar");
+  await toggle.check();
+  await preview.click();
+  await expect(review).toContainText("2 siap diimpor");
+  await expect(review.getByRole("listitem").first()).toContainText(/Uang keluar · Rp\s*32\.000/);
+  await page.getByRole("button", { name: "Impor mutasi", exact: true }).click();
+  const out = page.getByRole("region", { name: "REF-OUT", exact: true });
+  const incoming = page.getByRole("region", { name: "REF-IN", exact: true });
+  await expect(out).toContainText("Uang keluar");
+  await expect(out.getByRole("button", { name: select })).toHaveCount(0);
+  await expect(incoming.getByRole("button", { name: select })).toBeVisible();
+  const dialog = page.getByRole("dialog");
+  const choose = out.getByRole("button", { name: "Cocokkan catatan" });
+  const confirm = dialog.getByRole("button", { name: "Tautkan catatan" });
+  await choose.click();
+  await expect(dialog.getByRole("radio")).toHaveCount(2);
+  await expect(confirm).toBeDisabled();
+  await dialog.getByRole("searchbox", { name: "Cari catatan" }).fill("melati");
+  await expect(dialog.getByRole("radio")).toHaveCount(1);
+  await dialog.getByRole("radio", { name: /Pengiriman Melati/ }).check();
+  await expect(dialog.getByRole("status")).toContainText("Saldo tetap sama");
+  await expect(confirm).toBeInViewport({ ratio: 1 });
+  expect(await dialog.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+  const row = async () => (await api("GET", base)).find((entry: { reference: string }) => entry.reference === "REF-OUT");
+  const original = await row();
+  const path = base + "/" + original.id;
+  await page.route("**/api/v1" + path + "/record", async route => {
+    const committed = await route.fetch();
+    expect(committed.ok()).toBe(true);
+    await committed.dispose();
+    await route.abort("connectionreset");
+  }, { times: 1 });
+  await confirm.click();
+  await expect(dialog.getByRole("alert")).toContainText("belum dapat dipastikan");
+  await dialog.getByRole("button", { name: "Muat ulang mutasi" }).click();
+  await expect(out).toContainText("Pengeluaran · Pengiriman Melati");
+  expect(await row()).toMatchObject({ recordKind: "expense", recordId: first.id, status: "matched", invoiceId: null });
+  await out.getByRole("button", { name: "Lepas tautan catatan" }).click();
+  const release = dialog.getByRole("button", { name: "Lepas tautan", exact: true });
+  await dialog.getByLabel("Alasan koreksi").fill("   ");
+  await expect(release).toBeDisabled();
+  await dialog.getByLabel("Alasan koreksi").fill("Nama kurir pada bukti transfer berbeda");
+  await release.click();
+  await expect(choose).toBeVisible();
+  await choose.click();
+  await dialog.getByRole("radio", { name: /Pengiriman Mawar/ }).check();
+  await confirm.click();
+  await expect(out).toContainText("Pengeluaran · Pengiriman Mawar");
+  await out.getByRole("button", { name: "Lihat riwayat" }).click();
+  await expect(dialog.getByRole("listitem")).toHaveCount(3);
+  await expect(dialog.getByRole("listitem").nth(1)).toContainText("Tautan catatan dilepas");
+  await expect(dialog.getByRole("listitem").nth(1)).toContainText("Nama kurir pada bukti transfer berbeda");
+  await expect(dialog).not.toContainText("Nomor faktur tidak tersedia");
+  await expect(dialog).not.toContainText("Kuitansi");
+  await dialog.getByRole("button", { name: "Tutup" }).click();
+  expect(await row()).toMatchObject({ recordKind: "expense", recordId: second.id, receiptPublicId: null });
+  expect(await api("GET", "/expenses")).toEqual(before);
+  expect(await api("GET", "/invoices/" + billed.id + "/payments")).toHaveLength(0);
+  expect(await upload(page, "Bank usaha", csv)).toMatchObject({ imported: 0, duplicates: 2, excluded: 0 });
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(391);
+});
+
+test("a debit-only file allows manual references and stale selections cannot match a changed expense", async ({ page, context, baseURL }) => {
+  await context.addCookies([{ name: "NEXT_LOCALE", value: "id", url: baseURL! }]);
+  await page.setViewportSize({ width: 390, height: 844 });
+  const { api } = await business(page);
+  const expense = await api("POST", "/expenses", { date, amount: 38500, description: "Kurir",
+    categoryType: "operational", currencyCode: "IDR", idempotencyKey: randomUUID() });
+  await page.goto("/dashboard/payments/reconciliation");
+  await page.getByLabel("Nama rekening").fill("Bank debit");
+  await page.getByLabel("Berkas CSV").setInputFiles({ name: "debit.csv", mimeType: "text/csv",
+    buffer: Buffer.from("Tanggal;Keterangan;Debet\n" + date + ";Ongkir;38500") });
+  const preview = page.getByRole("button", { name: "Pratinjau mutasi" });
+  await preview.click();
+  await page.getByLabel("Referensi manual baris 2").fill("DB-102");
+  await preview.click();
+  await page.getByRole("button", { name: "Impor mutasi", exact: true }).click();
+  const row = page.getByRole("region", { name: "DB-102", exact: true });
+  const dialog = page.getByRole("dialog");
+  await row.getByRole("button", { name: "Cocokkan catatan" }).click();
+  await dialog.getByRole("radio", { name: /Kurir/ }).check();
+  await api("PATCH", "/expenses/" + expense.id, { amount: 38900 });
+  await dialog.getByRole("button", { name: "Tautkan catatan" }).click();
+  await expect(dialog.getByRole("alert")).toContainText("sudah berubah");
+  await dialog.getByRole("button", { name: "Muat ulang mutasi" }).click();
+  await expect(row).toContainText("Belum dicocokkan");
+  await row.getByRole("button", { name: "Cocokkan catatan" }).click();
+  await expect(dialog.getByRole("status")).toContainText("Tidak ada catatan yang cocok");
+});
+
+test("mobile bank records link supplier payments, supplier refunds and customer refunds without reposting cash", async ({ page, context, baseURL }) => {
+  test.setTimeout(90_000);
+  await context.addCookies([{ name: "NEXT_LOCALE", value: "en", url: baseURL! }]);
+  await page.setViewportSize({ width: 390, height: 844 });
+  const { api, invoice } = await business(page);
+  const order = await api("POST", "/purchase-orders", { requestId: randomUUID(), orderDate: "2020-01-01",
+    vendorName: "Toko Sari", paymentTerms: "credit", items: [{ description: "Kertas", qty: 2, unitPrice: 12500 }] });
+  const po = "/purchase-orders/" + order.id;
+  await api("POST", po + "/receive", { requestId: randomUUID(), items: [
+    { itemId: order.items[0].id, qty: 2, expectedReceivedQty: 0, expectedStockProductId: null },
+  ] });
+  const paid = await api("POST", po + "/payments", { requestId: randomUUID(), date, amount: 25000, expectedRemainingAmount: 25000 });
+  const line = paid.history[0].items[0];
+  const claim = (await api("POST", po + "/receipts/" + line.id + "/returns", { requestId: randomUUID(),
+    expectedVersion: line.returnVersion, mode: "refund", qty: 1, reason: "Kertas rusak" })).returns[0];
+  const settled = await api("POST", po + "/returns/" + claim.id + "/settle", { requestId: randomUUID(),
+    expectedVersion: claim.settlementVersion, date: claim.minimumSettlementDate, refundMethod: "transfer", amount: "12500" });
+  const billed = await invoice(7500);
+  const inv = "/invoices/" + billed.id;
+  await api("POST", inv + "/payments", { amount: 7500, date, method: "transfer", idempotencyKey: randomUUID() });
+  const state = await api("GET", inv + "/returns");
+  const refund = await api("POST", inv + "/returns", { requestId: randomUUID(), expectedVersion: state.version, reason: "Pelanggan batal",
+    items: [{ invoiceItemId: state.items[0].invoiceItemId, qty: 1, restock: false }], confirmedRefundAmount: 7500, refundMethod: "transfer" });
+  const returned = new Date(new Date(refund.createdAt).getTime() + 7 * 3600000).toISOString().slice(0, 10);
+  const csv = ["date,reference,description,amount,currency", date + ",PO-OUT,Purchase,-25000,IDR",
+    claim.minimumSettlementDate + ",PO-IN,Replacement refund,12500,IDR", returned + ",RET-OUT,Returned goods,-7500,IDR"].join("\n");
+  await page.goto("/dashboard/payments/reconciliation");
+  expect(await upload(page, "Operations", csv)).toMatchObject({ imported: 3, excluded: 0 });
+  const dialog = page.getByRole("dialog");
+  for (const [reference, kind, label] of [
+    ["PO-OUT", "supplierPayment", "Supplier payment"],
+    ["PO-IN", "supplierRefund", "Supplier refund"],
+    ["RET-OUT", "customerRefund", "Customer refund"],
+  ]) {
+    const row = page.getByRole("region", { name: reference, exact: true });
+    await expect(row.getByRole("button", { name: "Select invoice" })).toHaveCount(reference === "PO-IN" ? 1 : 0);
+    await row.getByRole("button", { name: "Match record" }).click();
+    await dialog.getByRole("radio", { name: new RegExp(label) }).check();
+    await dialog.getByRole("button", { name: "Link record" }).click();
+    await expect(row.getByRole("button", { name: "Unlink record" })).toBeVisible();
+    await expect(row.getByRole("button", { name: "Correct match" })).toHaveCount(0);
+    await expect(row.getByRole("link", { name: openReceipt })).toHaveCount(0);
+    const matched = (await api("GET", base)).find((entry: { reference: string }) => entry.reference === reference);
+    expect(matched).toMatchObject({ recordKind: kind, status: "matched", invoiceId: null, receiptPublicId: null });
+  }
+  expect((await api("GET", po)).payments).toEqual(settled.payments);
+  expect(await api("GET", inv + "/payments")).toHaveLength(1);
+  expect((await api("GET", inv + "/returns")).history).toHaveLength(1);
+});
+
 test("the owner resolves equal amounts by explicitly selecting an installment and duplicate imports keep one receipt", async ({ page, browser, baseURL }) => {
   const { api, invoice } = await business(page);
   const first = await invoice(400000);

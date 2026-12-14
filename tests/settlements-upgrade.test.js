@@ -4,7 +4,7 @@ const { DatabaseSync } = require('node:sqlite');
 const { readdirSync, readFileSync } = require('node:fs');
 const { join } = require('node:path');
 
-test('upgrade from v1.17 through v1.26 preserves costs, documents and old return settlements without replaying money or stock', () => {
+test('upgrade from v1.17 preserves costs, documents and old return settlements without replaying money or stock', () => {
   const dir = join(__dirname, '../prisma/migrations');
   const db = new DatabaseSync(':memory:');
   const migrate = name => db.exec(readFileSync(join(dir, name, 'migration.sql'), 'utf8'));
@@ -73,6 +73,15 @@ test('upgrade from v1.17 through v1.26 preserves costs, documents and old return
     ]);
     assert.equal(db.prepare('SELECT count(*) n FROM purchase_returns WHERE source_settlement_id IS NULL').get().n, 4);
     assert.throws(() => db.exec("UPDATE purchase_returns SET source_settlement_id='missing' WHERE id='open'"), /FOREIGN KEY/);
+    migrate('20261214110000_supplier_settlement_corrections');
+    assert.equal(db.prepare('SELECT count(*) n FROM purchase_return_settlement_corrections').get().n, 0);
+    assert.deepEqual(counts(), v123);
+    assert.deepEqual(db.prepare('SELECT id,amount,qty FROM purchase_return_settlements ORDER BY request_id').all().map(Object.values),
+      [['money',70000,0],['goods',0,2]]);
+    migrate('20261214120000_bank_directions');
+    migrate('20261214130000_monthly_close');
+    assert.equal(db.prepare('SELECT count(*) n FROM businesses WHERE closed_through IS NOT NULL OR closing_revision <> 0').get().n, 0);
+    assert.equal(db.prepare('SELECT count(*) n FROM monthly_closures').get().n, 0);
     assert.deepEqual(oldReturn(), v120);
     assert.deepEqual(snapshot(), before);
     assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), []);

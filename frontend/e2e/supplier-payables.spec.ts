@@ -299,6 +299,181 @@ test("a settled supplier installment can be corrected once after a lost response
   ]);
 });
 
+async function supplierSettlement(page: Page, mode: "refund" | "replacement") {
+  const { api } = await shop(page);
+  await api("PATCH", "business", { defaultCurrencyCode: "USD" });
+  const product = await api("POST", "products", { name: "Benang", price: 850, unit: "pak", currentStock: 0, trackStock: true });
+  const order = await api("POST", "purchase-orders", {
+    requestId: randomUUID(), orderDate: "2020-01-01", paymentTerms: "cash", vendorName: "Toko Benang",
+    items: [{ productId: product.id, expectedStockProductId: product.id, description: "Benang", qty: 4, unitPrice: 625 }],
+  });
+  const path = "purchase-orders/" + order.id;
+  const receipt = await api("POST", path + "/receive", { requestId: randomUUID(), items: [
+    { itemId: order.items[0].id, qty: 4, expectedReceivedQty: 0, expectedStockProductId: product.id },
+  ] });
+  const line = receipt.history[0].items[0];
+  const returnPath = path + "/receipts/" + line.id + "/returns";
+  const pending = (await api("POST", returnPath, {
+    requestId: randomUUID(), expectedVersion: line.returnVersion, mode, qty: 4, reason: "Kemasan rusak",
+  })).returns[0];
+  const claim = path + "/returns/" + pending.id;
+  const entry = (await api("POST", claim + "/settle", {
+    requestId: randomUUID(), expectedVersion: pending.settlementVersion, date: pending.minimumSettlementDate,
+    ...(mode === "refund" ? { amount: "2500", refundMethod: "transfer" } : { qty: 3 }),
+  })).returns[0];
+  const corrections = claim + "/settlements/" + entry.settlements[0].id + "/corrections";
+  const details = () => api("GET", path);
+  const stock = async () => (await api("GET", "products/" + product.id)).currentStock;
+  await page.goto("/dashboard/purchase-orders");
+  await page.getByRole("button", { name: /Toko Benang/ }).click();
+  const dialog = page.getByRole("dialog");
+  const action = (name: string) => dialog.getByRole("button", { name, exact: true });
+  const history = dialog.getByRole("region", { name: "Retur pembelian" });
+  const reason = dialog.getByLabel("Alasan koreksi");
+  const confirm = dialog.getByRole("checkbox", { name: /sudah memeriksa perubahan penerimaan/ });
+  return { api, entry, corrections, details, stock, dialog, action, history, reason, confirm, returnPath };
+}
+
+test("a supplier refund correction survives a lost response and cancellation reopens the claim without debt", async ({ page, context }) => {
+  test.setTimeout(90_000);
+  const { api, entry, corrections, details, stock, dialog, action, history, reason, confirm } = await supplierSettlement(page, "refund");
+  const endpoint = "**/api/v1/" + corrections;
+  const amount = dialog.getByLabel("Nominal yang benar (USD)");
+  const day = dialog.getByLabel("Tanggal koreksi (WIB)");
+  const save = action("Simpan koreksi");
+  await action("Koreksi dana masuk").click();
+  await amount.fill("25,01");
+  await expect(dialog.getByRole("alert")).toContainText("25,00");
+  await amount.fill("25,00");
+  await expect(dialog.getByRole("alert")).toContainText("masih sama");
+  await amount.fill("16,901");
+  await expect(dialog.getByRole("alert")).toContainText("2 angka desimal");
+  await amount.fill("16,90");
+  await expect(dialog.getByRole("status")).toContainText(/Kas berkurang US\$\s*8,10/);
+  await expect(dialog.getByRole("status")).toContainText(/Sisa dana yang ditunggu US\$\s*8,10/);
+  await day.fill("2020-01-03");
+  await expect(dialog.getByRole("alert")).toBeVisible();
+  await day.fill(entry.minimumSettlementDate);
+  await reason.fill("  ");
+  await confirm.check();
+  await expect(save).toBeDisabled();
+  await reason.fill("Biaya kirim tidak dikembalikan");
+  await context.setOffline(true);
+  await expect(save).toBeDisabled();
+  await context.setOffline(false);
+  await expect(save).toBeEnabled();
+  await expect(save).toBeInViewport({ ratio: 1 });
+  expect(await dialog.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+  let original: unknown;
+  await page.route(endpoint, async route => {
+    original = route.request().postDataJSON();
+    const committed = await route.fetch();
+    expect(committed.ok()).toBe(true);
+    await committed.dispose();
+    await route.abort("connectionreset");
+  }, { times: 1 });
+  await save.click();
+  await expect(action("Periksa penyimpanan")).toBeVisible();
+  expect(original).toMatchObject({ actualAmount: "1690", expectedVersion: entry.settlementVersion });
+  await page.reload();
+  const retry = page.waitForRequest(endpoint);
+  await action("Periksa penyimpanan").click();
+  expect((await retry).postDataJSON()).toEqual(original);
+  await expect(history).toContainText(/Dana masuk US\$\s*25,00 → US\$\s*16,90/);
+  await expect(history.getByText("Biaya kirim tidak dikembalikan")).toHaveCount(1);
+  await expect(dialog).toContainText("Koreksi dana dari pemasok");
+  const corrected = await details();
+  expect(corrected).toMatchObject({ netPaidAmount: 810, pendingRefundAmount: 810, remainingAmount: 0 });
+  expect(corrected.returns[0].settlements[0].corrections).toHaveLength(1);
+  expect(corrected.payments).toHaveLength(3);
+
+  await action("Koreksi dana masuk").click();
+  await amount.fill("20");
+  await expect(dialog.getByRole("status")).toContainText(/Kas bertambah US\$\s*3,10/);
+  await reason.fill("Belum diperbarui");
+  await confirm.check();
+  await api("POST", corrections, { requestId: randomUUID(), expectedVersion: corrected.returns[0].settlementVersion,
+    actualAmount: "2150", date: entry.minimumSettlementDate, reason: "Koreksi dari tab lain" });
+  const stale = page.waitForResponse(endpoint);
+  await save.click();
+  expect((await stale).status()).toBe(409);
+  await expect(history).toContainText("Koreksi dari tab lain");
+  await action("Koreksi dana masuk").click();
+  await dialog.getByRole("radio", { name: "Batalkan penerimaan" }).check();
+  await expect(dialog.getByRole("status")).toContainText(/Sisa dana yang ditunggu US\$\s*25,00/);
+  await reason.fill("Dana dibatalkan bank");
+  await confirm.check();
+  await action("Batalkan penerimaan").click();
+  await expect(history).toContainText("Penerimaan dibatalkan");
+  await expect(history).toContainText("Dana dibatalkan bank");
+  await expect(action("Koreksi dana masuk")).toHaveCount(0);
+  await expect(action("Catat dana masuk")).toBeVisible();
+  expect(await details()).toMatchObject({ netPaidAmount: 2500, pendingRefundAmount: 2500, remainingAmount: 0 });
+  expect(await stock()).toBe(0);
+  await action("Tutup").click();
+  await page.goto("/dashboard/payables");
+  await expect(page.getByRole("button", { name: /Toko Benang|Menunggu dana dari pemasok/ })).toContainText(/US\$\s*25,00/);
+});
+
+test("supplier replacement corrections adjust stock, reopen claims and protect re-returned goods", async ({ page }) => {
+  test.setTimeout(90_000);
+  const { api, details, stock, dialog, history, action, reason, confirm, returnPath } = await supplierSettlement(page, "replacement");
+  const qty = dialog.getByLabel("Jumlah pengganti yang benar");
+  const save = action("Simpan koreksi");
+  expect(await stock()).toBe(3);
+  await action("Koreksi pengganti").click();
+  await qty.fill("5");
+  await expect(dialog.getByRole("alert")).toContainText("4 unit");
+  await qty.fill("4");
+  await expect(dialog.getByRole("status")).toContainText("Stok akan bertambah 1 unit");
+  await reason.fill("Paket tambahan datang bersamaan");
+  await confirm.check();
+  await save.click();
+  await expect(history).toContainText("Barang pengganti 3 → 4 unit");
+  await expect(action("Terima pengganti")).toHaveCount(0);
+  expect(await stock()).toBe(4);
+  await action("Koreksi pengganti").click();
+  await qty.fill("2");
+  await expect(dialog.getByRole("status")).toContainText("Stok akan berkurang 2");
+  await expect(dialog.getByRole("status")).toContainText("Sisa pengganti yang ditunggu 2 unit");
+  await reason.fill("Dua paket untuk pesanan lain");
+  await confirm.check();
+  await save.click();
+  await expect(history).toContainText("Barang pengganti 4 → 2 unit");
+  expect(await stock()).toBe(2);
+  await action("Terima pengganti").click();
+  await dialog.getByRole("checkbox", { name: /sudah menerima 2 unit barang pengganti/ }).check();
+  await action("Simpan penerimaan").click();
+  await expect(action("Koreksi pengganti")).toHaveCount(2);
+  expect(await stock()).toBe(4);
+  await history.getByRole("article").filter({ hasNotText: "Dua paket" }).getByRole("button", { name: "Koreksi pengganti" }).click();
+  await dialog.getByRole("radio", { name: "Batalkan penerimaan" }).check();
+  await reason.fill("Kiriman dicatat dua kali");
+  await confirm.check();
+  await action("Batalkan penerimaan").click();
+  await expect(history).toContainText("Kiriman dicatat dua kali");
+  await expect(action("Koreksi pengganti")).toHaveCount(1);
+  await expect(action("Retur barang pengganti")).toHaveCount(1);
+  const reopened = await details();
+  expect(reopened).toMatchObject({ pendingReplacementQty: 2, remainingAmount: 0, netPaidAmount: 2500 });
+  expect(await stock()).toBe(2);
+  const part = reopened.returns[0].settlements.find((row: { cancelled: boolean }) => !row.cancelled);
+  await api("POST", returnPath, { requestId: randomUUID(), sourceSettlementId: part.id, expectedVersion: part.returnVersion,
+    mode: "replacement", qty: 2, reason: "Cacat kembali" });
+  await page.reload();
+  await page.getByRole("button", { name: /Toko Benang/ }).click();
+  await action("Koreksi pengganti").click();
+  await qty.fill("1");
+  await expect(dialog.getByRole("alert")).toContainText("Minimal 2 unit");
+  await dialog.getByRole("radio", { name: "Batalkan penerimaan" }).check();
+  await expect(dialog.getByRole("alert")).toContainText("sudah diretur lagi");
+  await expect(action("Batalkan penerimaan")).toBeDisabled();
+  expect(await stock()).toBe(0);
+  await page.goto("/dashboard/stock");
+  await page.getByRole("row").filter({ hasText: "Benang" }).getByRole("button", { name: "Kartu stok" }).click();
+  await expect(dialog.getByRole("listitem").filter({ hasText: "Koreksi pengganti dari pemasok" })).toHaveCount(3);
+});
+
 test("partial supplier settlements support returning a replacement and retrying a USD refund once", async ({ page }) => {
   test.setTimeout(120_000);
   const { api } = await shop(page);

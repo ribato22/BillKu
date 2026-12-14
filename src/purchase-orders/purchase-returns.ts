@@ -1,7 +1,8 @@
 import { BadRequestException, ConflictException, NotFoundException } from '@nestjs/common';
 import { Prisma, PurchaseOrder, PurchaseReceiptItem, PurchaseReturn, PurchaseReturnSettlement } from '@prisma/client';
 import { createHash } from 'node:crypto';
-import { jakartaDay } from '../common/jakarta-calendar';
+import { jakartaDateKey } from '../common/jakarta-calendar';
+import { assertPeriodOpen } from '../common/period-lock';
 import { documentAmount } from '../payments/payment-receipt';
 import { moveStock } from '../products/stock-ledger';
 import { PurchaseReturnDto, SettlePurchaseReturnDto, supplierRefundMethods } from './dto';
@@ -21,14 +22,34 @@ export function pendingReturn(row: Claim) {
   return { remainingRefundAmount, remainingReplacementQty };
 }
 
-export function settlementVersion(id: string, pending: ReturnType<typeof pendingReturn>) {
-  return digest([id, String(pending.remainingRefundAmount), pending.remainingReplacementQty]);
+type ClaimHistory = {
+  id: string;
+  createdAt: Date;
+  settlements: { date: Date; corrections: { date: Date }[] }[];
+};
+
+export function settlementState(row: ClaimHistory, pending: ReturnType<typeof pendingReturn>) {
+  let latest = row.createdAt;
+  let revisions = 0;
+  for (const part of row.settlements) {
+    if (part.date > latest) latest = part.date;
+    for (const correction of part.corrections) {
+      if (correction.date > latest) latest = correction.date;
+      revisions++;
+    }
+  }
+  // Preserve v1.26 versions until the first correction. A correction that
+  // restores a previous balance must never reactivate stale confirmations.
+  const settlementVersion = digest([row.id, String(pending.remainingRefundAmount), pending.remainingReplacementQty,
+    ...(revisions ? [revisions] : [])]);
+  return { settlementVersion, minimumSettlementDate: jakartaDateKey(latest) };
 }
 
-export function returnVersion(order: PurchaseOrder, line: PurchaseReceiptItem, returnedQty: number, sourceSettlementId?: string) {
+export function returnVersion(order: PurchaseOrder, line: PurchaseReceiptItem, returnedQty: number, sourceSettlementId?: string, revision = 0) {
   // Keep the original hash for requests queued before replacements had their own IDs.
   return digest([order.id, order.currencyCode, String(order.receivedAmount), String(order.paidAmount),
-    line.id, line.itemId, line.stockProductId, line.actualQty, returnedQty, ...(sourceSettlementId ? [sourceSettlementId] : [])]);
+    line.id, line.itemId, line.stockProductId, line.actualQty, returnedQty,
+    ...(sourceSettlementId ? [sourceSettlementId] : []), ...(revision ? [revision] : [])]);
 }
 
 export async function recordPurchaseReturn(
@@ -44,7 +65,7 @@ export async function recordPurchaseReturn(
   }
   const line = await tx.purchaseReceiptItem.findFirst({
     where: { id: receiptItemId, receipt: { purchaseOrder: { id, businessId } }, item: { purchaseOrderId: id } },
-    include: { item: true, returns: { where: { sourceSettlementId: sourceSettlementId ?? null }, select: { qty: true } },
+    include: { item: true, returns: { where: { sourceSettlementId: sourceSettlementId ?? null }, select: { id: true, qty: true } },
       receipt: { include: { purchaseOrder: { include: { business: owner } } } } },
   });
   if (!line) throw new NotFoundException('Penerimaan tidak ditemukan.');
@@ -62,15 +83,20 @@ export async function recordPurchaseReturn(
   if (!line.receipt.billable) throw new ConflictException('Nilai penerimaan lama belum tercatat untuk retur.');
   // A defective replacement consumes only units received in that specific shipment.
   let received = line.actualQty;
+  let reverseReplacement;
   if (sourceSettlementId) {
     const source = await tx.purchaseReturnSettlement.findFirst({
       where: { id: sourceSettlementId, purchaseReturn: { purchaseOrderId: id, receiptItemId, mode: 'replacement' } },
-      select: { qty: true },
+      select: { qty: true, corrections: { select: { id: true } } },
     });
     if (!source) throw new NotFoundException('Penerimaan barang pengganti tidak ditemukan.');
     received = source.qty;
+    reverseReplacement = {
+      correctionIds: source.corrections.map(entry => entry.id), returnIds: line.returns.map(entry => entry.id),
+    };
   }
-  if (dto.expectedVersion !== returnVersion(order, line, returned, sourceSettlementId) || dto.qty > received - returned) {
+  const revision = reverseReplacement?.correctionIds.length ?? 0;
+  if (dto.expectedVersion !== returnVersion(order, line, returned, sourceSettlementId, revision) || dto.qty > received - returned) {
     throw new ConflictException('Saldo atau jumlah yang dapat diretur berubah. Muat ulang pesanan.');
   }
   const total = line.item.unitPrice * BigInt(dto.qty);
@@ -80,6 +106,7 @@ export async function recordPurchaseReturn(
   const refundAmount = refund ? total - creditAmount : 0n;
   const automatic = refund && refundAmount === 0n;
   const createdAt = new Date(Date.now());
+  await assertPeriodOpen(tx, businessId, createdAt);
   // Release the paid portion into a supplier claim. Cash is unchanged until
   // the actual refund is recorded. Replacements leave the whole invoice intact.
   if (refund) await setBalance(tx, order, order.receivedAmount - total, order.paidAmount - refundAmount);
@@ -91,7 +118,7 @@ export async function recordPurchaseReturn(
   if (line.stockProductId) await moveStock(tx, {
     businessId, productId: line.stockProductId, delta: -row.qty, kind: 'purchase_return', actorId: actor.id,
     reference: order.orderNumber, currencyCode: order.currencyCode, reason, sourceId: row.id,
-    reverseSource: sourceSettlementId ?? String(line.id), reverseReplacement: !!sourceSettlementId,
+    reverseSource: sourceSettlementId ?? String(line.id), reverseReplacement,
     previouslyReversed: sourceSettlementId ? returned : line.qty - line.actualQty + returned,
   });
   await tx.auditLog.create({ data: {
@@ -102,7 +129,7 @@ export async function recordPurchaseReturn(
   } });
 }
 
-function refundValue(input: number | string | undefined) {
+export function refundValue(input: number | string | undefined) {
   if (input === undefined || (typeof input === 'string' ? !/^[1-9]\d{0,18}$/.test(input) :
     !Number.isSafeInteger(input) || input < 1)) {
     throw new BadRequestException('Nominal pengembalian dana tidak valid.');
@@ -112,16 +139,22 @@ function refundValue(input: number | string | undefined) {
   return value;
 }
 
-export async function settlePurchaseReturn(
-  tx: Tx, businessId: string, id: string, returnId: string, dto: SettlePurchaseReturnDto,
-) {
+export async function settlementClaim(tx: Tx, businessId: string, id: string, returnId: string) {
   const row = await tx.purchaseReturn.findFirst({
     where: { id: returnId, purchaseOrder: { id, businessId },
       receiptItem: { receipt: { purchaseOrderId: id, billable: true }, item: { purchaseOrderId: id } } },
     include: { purchaseOrder: { include: { business: owner } }, receiptItem: { select: { stockProductId: true } },
-      settlements: { orderBy: { date: 'desc' }, select: { id: true, amount: true, qty: true, date: true } } },
+      settlements: { select: { id: true, requestId: true, amount: true, qty: true, date: true, refundMethod: true,
+        corrections: { select: { id: true, date: true } }, replacementClaims: { select: { id: true, qty: true } } } } },
   });
   if (!row) throw new NotFoundException('Retur pembelian tidak ditemukan.');
+  return row;
+}
+
+export async function settlePurchaseReturn(
+  tx: Tx, businessId: string, id: string, returnId: string, dto: SettlePurchaseReturnDto,
+) {
+  const row = await settlementClaim(tx, businessId, id, returnId);
   const actor = row.purchaseOrder.business.user;
   const date = purchaseDay(dto.date);
   const legacy = dto.expectedVersion === undefined && dto.qty === undefined && dto.amount === undefined;
@@ -145,14 +178,16 @@ export async function settlePurchaseReturn(
     return;
   }
   if (row.settledAt) throw new ConflictException('Retur ini sudah diselesaikan.');
-  if (jakartaDay(date) < jakartaDay(row.settlements[0]?.date ?? row.createdAt) || date.getTime() > Date.now()) {
+  const pending = pendingReturn(row);
+  const state = settlementState(row, pending);
+  if (dto.date < state.minimumSettlementDate || date.getTime() > Date.now()) {
     throw new BadRequestException('Tanggal penerimaan harus antara tanggal retur atau penerimaan terakhir dan hari ini.');
   }
+  await assertPeriodOpen(tx, businessId, date);
   if (refund ? !supplierRefundMethods.includes(dto.refundMethod ?? '') : dto.refundMethod !== undefined) {
     throw new BadRequestException('Isi metode penerimaan hanya untuk pengembalian dana.');
   }
-  const pending = pendingReturn(row);
-  if ((legacy ? row.settlements.length > 0 : settlementVersion(returnId, pending) !== dto.expectedVersion) ||
+  if ((legacy ? row.settlements.length > 0 : state.settlementVersion !== dto.expectedVersion) ||
       amount > pending.remainingRefundAmount || qty > pending.remainingReplacementQty) {
     throw new ConflictException('Sisa retur berubah atau penerimaan terlalu besar. Muat ulang pesanan.');
   }

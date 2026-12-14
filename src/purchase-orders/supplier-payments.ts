@@ -1,7 +1,9 @@
 import { BadRequestException, ConflictException, NotFoundException } from '@nestjs/common';
 import { Prisma, PurchaseOrder } from '@prisma/client';
 import { jakartaDateKey, jakartaDay } from '../common/jakarta-calendar';
+import { assertPeriodOpen } from '../common/period-lock';
 import { documentAmount } from '../payments/payment-receipt';
+import { requireUnmatched } from '../payments/bank-record-lock';
 import { CorrectSupplierPaymentDto, SupplierPaymentDto } from './dto';
 
 export function purchaseDay(value: string) {
@@ -119,6 +121,7 @@ export async function recordInstallment(
   if (jakartaDateKey(date) < jakartaDateKey(order.orderDate) || date > now) {
     throw new BadRequestException('Tanggal pembayaran harus antara tanggal pesanan dan hari ini.');
   }
+  await assertPeriodOpen(tx, businessId, date);
   if (order.paymentTerms !== 'credit' || order.receivedAmount - order.paidAmount !== expectedRemainingAmount ||
       amount > expectedRemainingAmount) {
     throw new ConflictException('Saldo pembelian berubah atau pembayaran melebihi utang. Periksa kembali pesanan.');
@@ -179,10 +182,13 @@ export async function correctInstallment(
   if (!delta || delta > expectedRemainingAmount || order.paidAmount + delta < 0n) {
     throw new ConflictException('Nominal baru harus berbeda dan tidak boleh melebihi utang yang dapat dibayar.');
   }
+  await requireUnmatched(tx, businessId, 'supplierPayment', paymentId);
   const lastDate = corrections.at(-1)?.date ?? payment.date;
   if (jakartaDay(date) < jakartaDay(lastDate) || date.getTime() > Date.now()) {
     throw new BadRequestException('Tanggal koreksi harus antara tanggal terakhir cicilan dan hari ini.');
   }
+  // The original payment stays unchanged. Only the signed delta posts on this date.
+  await assertPeriodOpen(tx, businessId, date);
   const actor = order.business.user;
   await setBalance(tx, order, order.receivedAmount, order.paidAmount + delta);
   const row = await tx.supplierPayment.create({ data: {

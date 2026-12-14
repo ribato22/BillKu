@@ -68,7 +68,7 @@ export interface Installment extends PaymentEntry {
   lastChangeDate: string;
 }
 
-type SupplierEntry = Installment | (PaymentEntry & { kind: "cash" | "correction" | "supplier_refund" }) | (PaymentEntry & {
+type SupplierEntry = Installment | (PaymentEntry & { kind: "cash" | "correction" | "supplier_refund" | "supplier_refund_correction" }) | (PaymentEntry & {
   kind: "installment_correction" | "installment_cancellation";
   correctsPaymentId: string;
   previousAmount: MinorAmount;
@@ -78,6 +78,11 @@ type SupplierEntry = Installment | (PaymentEntry & { kind: "cash" | "correction"
 
 export interface SupplierSettlement {
   id: string;
+  cancelled: boolean;
+  corrections: {
+    id: string; previousAmount: MinorAmount; actualAmount: MinorAmount;
+    previousQty: number; actualQty: number; reason: string; date: string; actorName: string;
+  }[];
   qty: number;
   amount: MinorAmount;
   date: string;
@@ -102,6 +107,7 @@ export interface SupplierReturn {
   remainingRefundAmount: MinorAmount;
   remainingReplacementQty: number;
   settlementVersion: string;
+  minimumSettlementDate: string;
   settlements: SupplierSettlement[];
   createdAt: string;
   reason: string;
@@ -123,6 +129,7 @@ export interface OrderAction {
   receiptItemId?: string;
   returnReceiptId?: string;
   settleReturnId?: string;
+  settlementId?: string;
   payment?: true;
   paymentId?: string;
   status?: "sent" | "cancelled";
@@ -157,7 +164,11 @@ export function orderPath(action: OrderAction) {
   const path = "/purchase-orders/" + encodeURIComponent(action.orderId);
   if (action.status) return path;
   if (action.returnReceiptId) return path + "/receipts/" + encodeURIComponent(action.returnReceiptId) + "/returns";
-  if (action.settleReturnId) return path + "/returns/" + encodeURIComponent(action.settleReturnId) + "/settle";
+  if (action.settleReturnId) {
+    const claim = path + "/returns/" + encodeURIComponent(action.settleReturnId);
+    return action.settlementId ? claim + "/settlements/" + encodeURIComponent(action.settlementId) + "/corrections"
+      : claim + "/settle";
+  }
   if (action.paymentId) return path + "/payments/" + encodeURIComponent(action.paymentId) + "/corrections";
   if (action.payment) return path + "/payments";
   if (action.receiptItemId) return path + "/receipts/" + encodeURIComponent(action.receiptItemId) + "/corrections";

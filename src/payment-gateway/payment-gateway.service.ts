@@ -20,6 +20,7 @@ import { CreateGatewayConfigDto, UpdateGatewayConfigDto, CreatePaymentLinkDto } 
 import { randomUUID } from 'node:crypto';
 import { getInvoiceBalance, invoiceBalanceRelations } from '../invoices/invoice-balance';
 import { captureIssuedCosts } from '../invoices/invoice-margin';
+import { assertPeriodOpen, isPeriodClosed } from '../common/period-lock';
 import { receiptPartiesSelect, receiptSnapshot } from '../payments/payment-receipt';
 import { checkoutReturnUrl } from '../invoices/public-invoice-url';
 import { hasLinkAccess, linkAccessSelect } from '../customers/link-access';
@@ -116,6 +117,8 @@ export class PaymentGatewayService {
     if (invoice.status === InvoiceStatus.paid || remaining === 0n) {
       throw new BadRequestException('Invoice is already paid');
     }
+    // Avoid inviting a customer to pay a draft we can no longer issue.
+    if (invoice.status === 'draft') await assertPeriodOpen(this.prisma, businessId, invoice.issueDate);
     const config = await this.getActiveConfig(businessId, dto.provider);
     if (
       invoice.currencyCode !== 'IDR' ||
@@ -183,6 +186,7 @@ export class PaymentGatewayService {
           where: { id: invoiceId },
           include: invoiceBalanceRelations,
         });
+        if (latest.status === 'draft') await assertPeriodOpen(tx, businessId, latest.issueDate);
         const other = await tx.paymentLink.findFirst({
           where: { invoiceId, status: 'ACTIVE', paidAt: null, id: { not: link.id } },
         });
@@ -208,6 +212,7 @@ export class PaymentGatewayService {
       where: { id: invoiceId, businessId },
       include: {
         ...invoiceBalanceRelations,
+        business: { select: { closedThrough: true } },
         paymentLinks: {
           where: {
             status: 'ACTIVE',
@@ -226,6 +231,7 @@ export class PaymentGatewayService {
     }
 
     const { remaining } = getInvoiceBalance(invoice);
+    if (invoice.status === 'draft' && isPeriodClosed(invoice.business.closedThrough, invoice.issueDate)) return null;
     if (remaining === 0n || invoice.status === 'paid' || invoice.currencyCode !== 'IDR') return null;
     return invoice.paymentLinks.find((link) => link.amount === remaining && hasLinkAccess(link)) ?? null;
   }
@@ -239,7 +245,7 @@ export class PaymentGatewayService {
         invoice: {
           include: {
             customer: { select: { name: true, businessId: true } },
-            business: { select: { name: true, address: true } },
+            business: { select: { name: true, address: true, closedThrough: true } },
             items: { select: { description: true, qty: true, unitPrice: true, total: true } },
             ...invoiceBalanceRelations,
           },
@@ -265,6 +271,7 @@ export class PaymentGatewayService {
       if (link.expiresAt <= new Date()) status = 'EXPIRED';
       else if (
         !link.config.isActive ||
+        (link.invoice.status === 'draft' && isPeriodClosed(link.invoice.business.closedThrough, link.invoice.issueDate)) ||
         link.invoice.status === 'paid' ||
         link.invoice.currencyCode !== 'IDR' ||
         link.invoice.currencyMinorUnit !== 0 ||
@@ -418,6 +425,7 @@ export class PaymentGatewayService {
           if (invoice.currencyCode !== 'IDR' || invoice.currencyMinorUnit !== 0) {
             throw new ConflictException('Mata uang transaksi Midtrans dan faktur berbeda.');
           }
+          await assertPeriodOpen(tx, invoice.businessId, paidAt);
           const { remaining } = getInvoiceBalance(invoice);
           await tx.payment.create({
             data: {

@@ -3,6 +3,7 @@ import { CreditNote, CreditNoteItem, CreditNoteStatus, Prisma } from '@prisma/cl
 import { PrismaService } from '../prisma/prisma.service';
 import { getInvoiceBalance, invoiceBalanceSelect, statusAfterSettlementChange } from '../invoices/invoice-balance';
 import { captureIssuedCosts } from '../invoices/invoice-margin';
+import { assertPeriodOpen } from '../common/period-lock';
 import { CreateCreditNoteDto, UpdateCreditNoteDto } from './dto';
 
 function ownedNote(businessId: string): Prisma.CreditNoteWhereInput {
@@ -105,10 +106,14 @@ export class CreditNotesService {
         (note.status === 'applied' && dto.status !== 'cancelled'))) {
         throw new BadRequestException('Invalid credit note transition. Use the invoice application action to apply a credit.');
       }
+      const cancelledAt = changing && dto.status === 'cancelled' ? new Date() : undefined;
+      // An applied credit keeps its original journal entry. Its reversal is
+      // recorded separately on the cancellation date.
+      if (cancelledAt && note.status === 'applied') await assertPeriodOpen(tx, businessId, cancelledAt);
       const updated = await tx.creditNote.update({
         where: { id }, data: {
           reason: dto.reason, notes: dto.notes, status: dto.status,
-          cancelledAt: changing && dto.status === 'cancelled' ? new Date() : undefined,
+          cancelledAt,
         }, include: { customer: true, items: true },
       });
       if (changing && note.status === 'applied' && note.appliedAmount > 0n && note.invoiceId) {
@@ -159,8 +164,10 @@ export class CreditNotesService {
         if (note.status === 'cancelled' || invoice.status === 'paid' || note.total <= 0n || note.total > remaining) {
           throw new BadRequestException('Credit cannot be applied to the current outstanding balance');
         }
+        const appliedAt = new Date();
+        await assertPeriodOpen(tx, businessId, appliedAt);
         await tx.creditNote.update({
-          where: { id }, data: { status: 'applied', invoiceId, appliedAmount: note.total, appliedAt: new Date() },
+          where: { id }, data: { status: 'applied', invoiceId, appliedAmount: note.total, appliedAt },
         });
         await captureIssuedCosts(tx, invoiceId, businessId, invoice.status);
         await tx.invoice.update({ where: { id: invoiceId }, data: { status: note.total === remaining ? 'paid' : 'partial' } });

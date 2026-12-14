@@ -12,6 +12,7 @@ import { getInvoiceBalance, invoiceBalanceRelations } from './invoice-balance';
 import { documentAmount, paymentView, paymentViewSelect, receiptAccessSelect, receiptNumber } from '../payments/payment-receipt';
 import { activeLinkWhere, hasLinkAccess } from '../customers/link-access';
 import { captureIssuedCosts } from './invoice-margin';
+import { assertPeriodOpen } from '../common/period-lock';
 import { lineAmount } from './line-amount';
 
 function invoiceItems(items: InvoiceItemDto[], amountFor = (item: InvoiceItemDto, _index: number) => lineAmount(item.qty, item.unitPrice)) {
@@ -293,7 +294,10 @@ export class InvoicesService {
   async update(businessId: string, id: string, data: UpdateInvoiceDto) {
     const invoice = await this.prisma.$transaction(async tx => {
       const existing = await tx.invoice.findFirst({
-        where: { id, businessId }, include: { items: { select: { total: true } } },
+        where: { id, businessId }, include: {
+          items: { select: { total: true } },
+          payments: { orderBy: { date: 'asc' }, take: 1, select: { date: true } },
+        },
       });
 
       if (!existing) {
@@ -303,6 +307,9 @@ export class InvoicesService {
       if (existing.status !== 'draft') {
         throw new BadRequestException('Can only edit draft invoices');
       }
+      // Legacy drafts can already have a receipt. Changing their lines would
+      // also change the basis for profit recognized in the receipt's month.
+      if (existing.payments.length) await assertPeriodOpen(tx, businessId, existing.payments[0].date);
 
       // If updating customer, verify exists
       if (data.customerId) {
@@ -414,7 +421,8 @@ export class InvoicesService {
     }
 
     const removed = await this.prisma.invoice.deleteMany({
-      where: { id, businessId, status: 'draft', payments: { none: {} }, paymentLinks: { none: {} }, creditNotes: { none: {} } },
+      where: { id, businessId, status: 'draft', payments: { none: {} }, cancelledPayments: { none: {} },
+        paymentLinks: { none: {} }, creditNotes: { none: {} }, salesReturns: { none: {} } },
     });
     if (!removed.count) {
       throw new BadRequestException('Only a draft without payments or checkout links can be deleted');

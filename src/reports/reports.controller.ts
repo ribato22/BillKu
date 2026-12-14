@@ -1,6 +1,10 @@
 import {
+  Body,
   Controller,
   Get,
+  Header,
+  Param,
+  Post,
   Query,
   Res,
   UseGuards,
@@ -10,11 +14,39 @@ import { ReportsService } from './reports.service';
 import { jakartaDateKey } from '../common/jakarta-calendar';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { CurrentUser, CurrentUserData } from '../auth/decorators';
+import { IsBoolean, IsIn, IsOptional, IsString, IsUUID, Matches, MaxLength } from 'class-validator';
+import { MonthlyCloseService, type CloseRequest } from './monthly-close.service';
+
+class SaveClosureDto implements CloseRequest {
+  @IsIn(['close', 'reopen']) action!: 'close' | 'reopen';
+  @IsString() @Matches(/^[1-9]\d{3}-(0[1-9]|1[0-2])$/) month!: string;
+  @IsUUID() requestId!: string;
+  @IsString() @Matches(/^[a-f0-9]{64}$/) expectedVersion!: string;
+  @IsOptional() @IsBoolean() acknowledgeWarnings?: boolean;
+  @IsOptional() @IsString() @MaxLength(300) reason?: string;
+}
 
 @Controller('reports')
 @UseGuards(JwtAuthGuard)
 export class ReportsController {
-  constructor(private readonly reportsService: ReportsService) {}
+  constructor(private readonly reportsService: ReportsService, private readonly closing: MonthlyCloseService) {}
+
+  @Get('monthly-close')
+  @Header('Cache-Control', 'private, no-store')
+  async monthlyClose(@CurrentUser() user: CurrentUserData, @Query('month') month: string) {
+    return { data: await this.closing.preview(user, month) };
+  }
+
+  @Get('monthly-close/:id')
+  @Header('Cache-Control', 'private, no-store')
+  async archive(@CurrentUser() user: CurrentUserData, @Param('id') id: string) {
+    return { data: await this.closing.archive(user, id) };
+  }
+
+  @Post('monthly-close')
+  async saveMonthlyClose(@CurrentUser() user: CurrentUserData, @Body() dto: SaveClosureDto) {
+    return { data: await this.closing.save(user, dto) };
+  }
 
   /**
    * GET /reports/dashboard

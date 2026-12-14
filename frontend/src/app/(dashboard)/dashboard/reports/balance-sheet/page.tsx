@@ -13,6 +13,7 @@ import { formatMoney, type MinorAmount } from "@/lib/money";
 import { jakartaDay } from "@/lib/jakarta-date";
 import { authService } from "@/lib/auth";
 import { useSync } from "@/components/sync-provider";
+import { MonthlyClose } from "../monthly-close";
 
 interface BalanceSheetData extends ReportCurrency {
   defaultCurrencyCode: string;
@@ -88,7 +89,10 @@ function Report({ currency, setCurrency }: { currency: string; setCurrency: (cod
           <p className="text-muted-foreground">{t("subtitle")}</p>
           <p className="mt-1 max-w-prose text-sm text-muted-foreground">{t("cashScope")}</p>
         </div>
-        <Button variant="outline" onClick={() => setRevision(value => value + 1)}>{t("generateReport")}</Button>
+        <div className="flex flex-wrap items-center gap-2">
+          <Button variant="outline" onClick={() => setRevision(value => value + 1)}>{t("generateReport")}</Button>
+          <MonthlyClose />
+        </div>
       </div>
 
       {data && (
@@ -269,7 +273,7 @@ function MonthlyCashFlow({ currencyCode }: { currencyCode: string }) {
         <dl className="divide-y text-sm">
           {([
             ["inflows", result.operatingActivities.inflows.total],
-            ["supplierRefundShare", Number(received) > 0 ? received : undefined],
+            [Number(received) < 0 ? "supplierRefundCorrection" : "supplierRefundShare", Number(received) ? received : undefined],
             ["outflows", result.operatingActivities.outflows.total],
             ["supplierShare", result.operatingActivities.outflows.supplierPayments],
             [Number(refunds) < 0 ? "refundReversal" : "refundShare", Number(refunds) ? refunds : undefined],
