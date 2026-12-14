@@ -7,12 +7,15 @@ import { Button } from "@/components/ui/button";
 import { authService } from "@/lib/auth";
 import { type MinorAmount } from "@/lib/money";
 import { orderMoney, type Purchase } from "./order";
+import { PendingReturns } from "./supplier-returns";
 
 interface CurrencyGroup {
   currencyCode: string;
   currencyMinorUnit: number;
   remainingAmount: MinorAmount;
   overdueAmount: MinorAmount;
+  pendingRefundAmount: MinorAmount;
+  pendingReplacementQty: number;
   orders: Purchase[];
 }
 
@@ -65,6 +68,7 @@ export function SupplierBalances({ open, pending }: { open: (id: string) => void
       <div className="space-y-2 p-4">
         <h2 className="text-sm font-medium text-muted-foreground">{t("balance")} · {group.currencyCode}</h2>
         <p className="break-all text-2xl font-semibold tabular-nums">{orderMoney(group, group.remainingAmount)}</p>
+        <PendingReturns summary={group} />
         {BigInt(group.overdueAmount) > 0 && <p role="status" className="flex items-center gap-2 text-sm font-medium text-destructive">
           <CalendarClock className="size-4 shrink-0" aria-hidden />
           <span className="min-w-0 break-words">{t("overdueAmount", { amount: orderMoney(group, group.overdueAmount) })}</span>
@@ -86,9 +90,10 @@ export function SupplierBalances({ open, pending }: { open: (id: string) => void
                     <span>{order.orderNumber}</span>
                     <span className="break-all tabular-nums">{orderMoney(group, order.remainingAmount)}</span>
                   </span>
-                  <span className={order.overdue ? "block font-medium text-destructive" : "block text-muted-foreground"}>
+                  {BigInt(order.remainingAmount) > 0 && <span className={order.overdue ? "block font-medium text-destructive" : "block text-muted-foreground"}>
                     {order.dueDate ? t(order.overdue ? "overdue" : "dueOn", { date: dates.format(new Date(order.dueDate)) }) : t("noDue")}
-                  </span>
+                  </span>}
+                  <PendingReturns summary={order} />
                 </span>
                 <ChevronRight aria-hidden className="size-4 shrink-0 text-muted-foreground" />
               </button>

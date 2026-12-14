@@ -26,10 +26,12 @@ export function CorrectInstallment({ order, payment, submit, back, saving, error
   const actualAmount = cancel ? 0 : toMinorUnits(value.trim().replace(",", "."), digits);
   const previous = BigInt(payment.actualAmount);
   const limit = BigInt(order.remainingAmount) + previous;
+  const minimum = previous - BigInt(order.paidAmount);
   const valid = cancel || (Number.isSafeInteger(actualAmount) && actualAmount > 0);
   const unchanged = valid && BigInt(actualAmount) === previous;
   const tooHigh = valid && BigInt(actualAmount) > limit;
-  const ready = valid && !unchanged && !tooHigh;
+  const tooLow = valid && BigInt(actualAmount) < minimum;
+  const ready = valid && !unchanged && !tooHigh && !tooLow;
   const action = t(cancel ? "cancelInstallment" : "saveCorrection");
 
   return <>
@@ -58,10 +60,13 @@ export function CorrectInstallment({ order, payment, submit, back, saving, error
           <Input className="h-11" disabled={saving} required inputMode={digits ? "decimal" : "numeric"}
             value={value} onChange={event => setValue(event.target.value)} aria-invalid={!!value && !ready} />
         </label>
-        {value && !ready && <p role="alert" className="text-destructive">{tooHigh
+        {value && !ready && !tooLow && <p role="alert" className="text-destructive">{tooHigh
           ? t("installmentLimit", { amount: orderMoney(order, String(limit)) })
           : unchanged ? t("unchangedAmount") : t("amountInvalid", { digits })}</p>}
       </>}
+      {tooLow && <p role="alert" className="text-destructive">
+        {t("returnedPayment", { amount: orderMoney(order, String(minimum)) })}
+      </p>}
       {ready && <p role="status" className="break-words rounded-lg bg-muted p-3 tabular-nums">
         {t("balanceAfterChange", { amount: orderMoney(order, String(limit - BigInt(actualAmount))) })}
       </p>}

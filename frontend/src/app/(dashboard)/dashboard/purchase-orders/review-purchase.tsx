@@ -7,7 +7,8 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { generateId } from "@/lib/id";
-import { orderMoney, receiptCost, type Installment, type PurchaseDetail, type ReceiptItem, type SubmitOrder } from "./order";
+import { orderMoney, receiptCost, type Installment, type PurchaseDetail, type ReceiptItem, type SubmitOrder, type SupplierReturn } from "./order";
+import { ReturnHistory, SupplierReturnForm, SettleReturnForm } from "./supplier-returns";
 import { SupplierLedger, SupplierPayment } from "./supplier-payment";
 import { CorrectInstallment } from "./correct-installment";
 
@@ -22,6 +23,8 @@ export function ReviewPurchase({ order, submit, close, saving, error }: {
   const [quantities, setQuantities] = useState<Record<string, string>>({});
   const [correction, setCorrection] = useState<ReceiptItem & { billable: boolean }>();
   const [installment, setInstallment] = useState<Installment>();
+  const [returning, setReturning] = useState<ReceiptItem>();
+  const [settling, setSettling] = useState<SupplierReturn>();
   const [actual, setActual] = useState("");
   const [reason, setReason] = useState("");
   const canReceive = order.status === "draft" || order.status === "sent";
@@ -39,7 +42,7 @@ export function ReviewPurchase({ order, submit, close, saving, error }: {
   const receiptValue = validReceipt ? received.reduce((total, row, index) =>
     total + BigInt(row.qty) * BigInt(remaining[index].unitPrice), BigInt(0)) : BigInt(0);
   const validCorrection = correction && actual !== "" && Number.isInteger(Number(actual))
-    && Number(actual) >= 0 && Number(actual) < correction.actualQty && !!reason.trim();
+    && Number(actual) >= (correction.returnedQty ?? 0) && Number(actual) < correction.actualQty && !!reason.trim();
   const correctedPrice = order.items.find(item => item.id === correction?.itemId)?.unitPrice;
   const reversal = correction?.billable && validCorrection && correctedPrice !== undefined
     ? BigInt(correction.actualQty - Number(actual)) * BigInt(correctedPrice) : BigInt(0);
@@ -57,6 +60,10 @@ export function ReviewPurchase({ order, submit, close, saving, error }: {
     error={error} back={() => setMode("review")} />;
   if (installment) return <CorrectInstallment order={order} payment={installment} submit={submit} saving={saving}
     error={error} back={() => setInstallment(undefined)} />;
+  if (returning) return <SupplierReturnForm order={order} line={returning} submit={submit} saving={saving}
+    error={error} back={() => setReturning(undefined)} />;
+  if (settling) return <SettleReturnForm order={order} entry={settling} submit={submit} saving={saving}
+    error={error} back={() => setSettling(undefined)} />;
 
   return <>
     <DialogHeader className="border-b px-5 py-4 pr-10 text-left">
@@ -73,6 +80,7 @@ export function ReviewPurchase({ order, submit, close, saving, error }: {
           <p className="break-all text-lg font-semibold tabular-nums">{orderMoney(order, order.total)}</p>
         </div>
         {order.notes && <p className="break-words">{order.notes}</p>}
+        <ReturnHistory order={order} settle={setSettling} saving={saving} />
         <SupplierLedger order={order} correct={setInstallment} saving={saving} />
         <ul className="divide-y rounded-lg border">
           {order.items.map(item => <li key={item.id} className="space-y-1 p-3">
@@ -94,7 +102,15 @@ export function ReviewPurchase({ order, submit, close, saving, error }: {
                 <p className="break-words">{change.reason}</p>
                 <p className="break-words text-xs text-muted-foreground">{times.format(new Date(change.createdAt))} WIB · {change.actorName}</p>
               </div>)}
-              {line.actualQty > 0 && <Button variant="outline" disabled={saving} onClick={() => startCorrection(line, event.billable)}>{t("correct")}</Button>}
+              {line.returnedQty > 0 && <p className="text-muted-foreground">
+                {t("returnedUnits", { returned: line.returnedQty, available: line.returnableQty })}
+              </p>}
+              <div className="flex flex-wrap gap-2">
+                {event.billable && line.returnableQty > 0 && line.returnVersion &&
+                  <Button className="h-11" variant="outline" disabled={saving} onClick={() => setReturning(line)}>{t("returnGoods")}</Button>}
+                {line.actualQty > (line.returnedQty ?? 0) && <Button className="h-11" variant="outline"
+                  disabled={saving} onClick={() => startCorrection(line, event.billable)}>{t("correct")}</Button>}
+              </div>
             </div>)}
           </article>)}
         </section>}
@@ -133,13 +149,14 @@ export function ReviewPurchase({ order, submit, close, saving, error }: {
       {mode === "correct" && correction && <>
         <p className="break-words font-medium">{correction.description} · {t("recorded", { qty: correction.actualQty })}</p>
         <label className="block space-y-1.5"><span>{t("actual")}</span>
-          <Input className="h-11" type="number" inputMode="numeric" required min={0} max={correction.actualQty - 1}
+          <Input className="h-11" type="number" inputMode="numeric" required min={correction.returnedQty ?? 0} max={correction.actualQty - 1}
             value={actual} disabled={saving} onChange={event => setActual(event.target.value)} />
         </label>
         <label className="block space-y-1.5"><span>{t("reason")}</span>
           <Input className="h-11" required maxLength={300} disabled={saving} value={reason} onChange={event => setReason(event.target.value)} />
         </label>
         <p className="text-muted-foreground">{t("correctHint")}</p>
+        {correction.returnedQty > 0 && <p className="font-medium">{t("receiptMinimum", { qty: correction.returnedQty })}</p>}
         {exceedsBalance && <p role="alert" className="text-destructive">{t("correctionBlocked")}</p>}
         {validCorrection && <p role="status" className="rounded-lg bg-muted p-3">
           {correction.stockDelta ? t("deduct", { qty: correction.actualQty - Number(actual) }) : t("untracked")}

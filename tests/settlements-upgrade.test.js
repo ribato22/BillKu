@@ -4,7 +4,7 @@ const { DatabaseSync } = require('node:sqlite');
 const { readdirSync, readFileSync } = require('node:fs');
 const { join } = require('node:path');
 
-test('upgrade from v1.17 keeps supplier installments, original costs and customer documents intact', () => {
+test('upgrade from v1.17 through v1.23 keeps installments, costs, customer links and active returns intact', () => {
   const dir = join(__dirname, '../prisma/migrations');
   const db = new DatabaseSync(':memory:');
   const migrate = name => db.exec(readFileSync(join(dir, name, 'migration.sql'), 'utf8'));
@@ -33,6 +33,20 @@ test('upgrade from v1.17 keeps supplier installments, original costs and custome
       assert.equal(db.prepare('SELECT count(*) n FROM ' + table).get().n, 0);
     }
     assert.equal(db.prepare('SELECT count(*) n FROM supplier_payments WHERE corrects_payment_id IS NULL AND revision IS NULL').get().n, 1);
+    db.exec(`INSERT INTO sales_returns(id,request_id,payload_hash,business_id,invoice_id,return_number,public_id,
+        currency_code,total,credit_amount,refund_amount,remaining_after,refund_method,actor_id,reason)
+        VALUES ('ret','req','hash','legacy-business','legacy-invoice','RT-01','old-proof','IDR',
+                80000,0,80000,0,'cash','legacy-user','Damaged');
+      INSERT INTO sales_return_items(id,sales_return_id,invoice_item_id,description,qty,amount,cost_amount,restock)
+        VALUES ('line','ret','legacy-item','Old item',1,80000,'60001',0);`);
+    const oldReturn = () => db.prepare(`SELECT public_id,access_revoked_at,total,refund_amount,remaining_after,qty,cost_amount,restock
+      FROM sales_returns r JOIN sales_return_items i ON i.sales_return_id=r.id`).get();
+    const v120 = oldReturn();
+    migrate('20261214080000_sales_return_revisions');
+    migrate('20261214090000_purchase_returns');
+    assert.deepEqual(oldReturn(), v120);
+    assert.equal(db.prepare('SELECT count(*) n FROM sales_returns WHERE reversed_at IS NULL AND replacement_id IS NULL').get().n, 1);
+    assert.equal(db.prepare('SELECT count(*) n FROM purchase_returns').get().n, 0);
     assert.deepEqual(snapshot(), before);
     assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), []);
     assert.equal(db.prepare('PRAGMA integrity_check').get().integrity_check, 'ok');

@@ -3,6 +3,7 @@ import { NotFoundException } from '@nestjs/common';
 import { lineAmount } from './line-amount';
 
 const CostDecimal = Prisma.Decimal.clone({ precision: 40 });
+export const historicalCostResource = 'invoice-historical-cost';
 
 export const issuedCostSelect = {
   id: true, currencyCode: true, currencyMinorUnit: true, total: true, taxAmount: true,
@@ -13,13 +14,20 @@ export const issuedCostSelect = {
 } as const;
 
 export const returnCostSelect = {
-  currencyCode: true, createdAt: true, total: true, refundAmount: true,
+  currencyCode: true, createdAt: true, reversedAt: true, total: true, refundAmount: true,
   items: { select: { invoiceItemId: true, restock: true, deliveryItemId: true, costAmount: true } },
 } as const;
 
 export type CostedInvoice = Prisma.InvoiceGetPayload<{ select: typeof issuedCostSelect }> & {
   salesReturns: Prisma.SalesReturnGetPayload<{ select: typeof returnCostSelect }>[];
 };
+
+export function issuedLineCost(invoice: CostedInvoice, item: CostedInvoice['items'][number]) {
+  const cost = item.issuedCost;
+  if (!invoice.costSnapshot || !cost || cost.invoiceId !== invoice.id || cost.currencyCode !== invoice.currencyCode) return null;
+  if (cost.lineCost !== null) return /^\d+$/.test(cost.lineCost) ? BigInt(cost.lineCost) : null;
+  return cost.unitCost === null || cost.unitCost < 0n ? null : lineAmount(item.qty, cost.unitCost);
+}
 
 // Use the same issued quantities, rounding and return costs in the invoice
 // margin and in every cash-basis report. Never read a later catalog price.
@@ -28,6 +36,7 @@ export function costAt(invoice: CostedInvoice, before?: Date) {
   const reductions = new Map<string, { amount: bigint; loss: bigint; unknown: boolean }>();
   for (const row of invoice.salesReturns) {
     if (row.currencyCode !== invoice.currencyCode || (before && row.createdAt >= before)) continue;
+    if (row.reversedAt && (!before || row.reversedAt < before)) continue;
     returned += row.total;
     refunded += row.refundAmount;
     returnCount++;
@@ -44,16 +53,11 @@ export function costAt(invoice: CostedInvoice, before?: Date) {
     }
   }
   let saleCost = 0n, loss = 0n, missing = 0;
-  for (const { id, qty, issuedCost: cost } of invoice.items) {
-    const reduction = reductions.get(id);
-    if (!invoice.costSnapshot || !cost || cost.invoiceId !== invoice.id || cost.currencyCode !== invoice.currencyCode ||
-        reduction?.unknown || (cost.lineCost !== null ? !/^\d+$/.test(cost.lineCost) : cost.unitCost === null || cost.unitCost < 0n)) {
-      missing++;
-      continue;
-    }
-    const original = cost.lineCost !== null ? BigInt(cost.lineCost) : lineAmount(qty, cost.unitCost!);
+  for (const item of invoice.items) {
+    const reduction = reductions.get(item.id);
+    const original = issuedLineCost(invoice, item);
     const deducted = reduction?.amount ?? 0n;
-    if (deducted > original) {
+    if (original === null || reduction?.unknown || deducted > original) {
       missing++;
       continue;
     }
@@ -66,6 +70,17 @@ export function costAt(invoice: CostedInvoice, before?: Date) {
 
 export function saleTax(invoice: { total: bigint; taxAmount: bigint }, gross: bigint) {
   return invoice.total > 0n && gross > 0n ? gross * invoice.taxAmount / invoice.total : 0n;
+}
+
+// In a preview, incomplete figures represent only the known cost lines.
+export function invoiceMarginFigures(invoice: CostedInvoice & { subtotal: bigint; discountAmount: bigint }) {
+  const cost = costAt(invoice);
+  const netSales = cost.returnCount ? cost.total - saleTax(invoice, cost.total) : invoice.subtotal - invoice.discountAmount;
+  const totalCost = cost.saleCost + cost.loss;
+  const grossProfit = netSales - totalCost;
+  const marginPercent = netSales === 0n ? null : new CostDecimal(grossProfit.toString())
+    .mul(100).div(netSales.toString()).toDecimalPlaces(2, Prisma.Decimal.ROUND_HALF_UP).toNumber();
+  return { cost, netSales, totalCost, grossProfit, marginPercent };
 }
 
 // Must run inside the same transaction that first changes the draft to an issued status.
@@ -99,8 +114,10 @@ export async function readInvoiceMargin(db: Prisma.TransactionClient, id: string
   });
   if (!invoice) throw new NotFoundException('Invoice not found');
 
-  const cost = costAt(invoice);
-  const netSales = cost.returnCount ? cost.total - saleTax(invoice, cost.total) : invoice.subtotal - invoice.discountAmount;
+  const { cost, netSales, totalCost, grossProfit, marginPercent } = invoiceMarginFigures(invoice);
+  const historicalCostCount = await db.auditLog.count({
+    where: { businessId, resource: historicalCostResource, resourceId: id },
+  });
   const reportedSales = Number(netSales);
   const itemCount = invoice.items.length;
   const base = {
@@ -108,19 +125,16 @@ export async function readInvoiceMargin(db: Prisma.TransactionClient, id: string
     netSales: Number.isSafeInteger(reportedSales) ? reportedSales : null,
     itemCount, missingCostCount: itemCount, totalCost: null, grossProfit: null, marginPercent: null,
     ...(cost.returnCount > 0 && { returnCount: cost.returnCount }),
+    ...(historicalCostCount > 0 && { historicalCostCount }),
   };
   if (invoice.status === 'draft') return { ...base, status: 'draft' };
   if (!invoice.costSnapshot) return { ...base, status: 'historical' };
 
-  const totalCost = cost.saleCost + cost.loss;
   const missingCostCount = cost.missing;
   if (cost.incomplete) return { ...base, missingCostCount, status: 'incomplete' };
-  const grossProfit = netSales - totalCost;
   if (![totalCost, grossProfit, netSales].every(n => Number.isSafeInteger(Number(n)))) {
     return { ...base, missingCostCount, status: 'out_of_range' };
   }
-  const marginPercent = netSales === 0n ? null : new CostDecimal(grossProfit.toString())
-    .mul(100).div(netSales.toString()).toDecimalPlaces(2, Prisma.Decimal.ROUND_HALF_UP).toNumber();
   return {
     ...base, status: 'complete', missingCostCount, totalCost: Number(totalCost), grossProfit: Number(grossProfit), marginPercent,
   };

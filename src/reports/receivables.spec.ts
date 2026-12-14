@@ -11,6 +11,7 @@ import { PurchaseOrdersService } from '../purchase-orders/purchase-orders.servic
 import { captureIssuedCosts, readInvoiceMargin } from '../invoices/invoice-margin';
 import { SalesReturnsService } from '../invoices/sales-returns.service';
 import { DeliveryNotesService } from '../delivery-notes/delivery-notes.service';
+import { jakartaDateKey } from '../common/jakarta-calendar';
 
 describe('receivables across reports', () => {
   const day = 86_400_000;
@@ -145,6 +146,88 @@ describe('receivables across reports', () => {
       assets: { cash: 0, inventory: 300 }, liabilities: { supplierPayables: 300 },
     });
     expect(await reports.getProfitLoss(businessId)).toMatchObject({ totalExpenses: 0, costOfGoodsSold: 0, netProfit: 0 });
+  });
+
+  async function supplierReturn(mode: 'refund' | 'replacement') {
+    const service = new PurchaseOrdersService(db);
+    const product = await db.product.create({ data: { businessId, name: 'Kain', trackStock: true, price: 100 } });
+    const credit = mode === 'refund';
+    const { id } = await service.create(businessId, {
+      vendorName: 'Produsen', orderDate: '2025-01-01', paymentTerms: credit ? 'credit' : 'cash',
+      dueDate: credit ? '2025-02-28' : undefined,
+      items: [{ productId: product.id, description: product.name, qty: 10, unitPrice: 50 }],
+    });
+    const received = await service.receiveStock(businessId, id);
+    const order = credit ? await service.paySupplier(businessId, id, {
+      requestId: crypto.randomUUID(), expectedRemainingAmount: 500, amount: 400,
+    }) : received;
+    const line = order.history[0].items[0];
+    const request = { mode, qty: 4, requestId: crypto.randomUUID(), reason: 'Rusak', expectedVersion: line.returnVersion };
+    const submit = () => service.returnPurchase(businessId, id, Number(line.id), request);
+    const result = await submit();
+    await submit();
+    const settlement = {
+      requestId: crypto.randomUUID(), date: jakartaDateKey(new Date()), refundMethod: credit ? 'transfer' : undefined,
+    };
+    return { id, settle: () => service.settleReturn(businessId, id, result.returns[0].id, settlement) };
+  }
+
+  it('separates a supplier debt reduction from a pending claim and recognizes cash once on confirmation', async () => {
+    const { id, settle } = await supplierReturn('refund');
+    const balance = () => reports.getBalanceSheet(businessId);
+    expect(await balance()).toMatchObject({
+      assets: { cash: -400, inventory: 300, supplierRefundsDue: 100, supplierReplacementsDue: 0, total: 0 },
+      liabilities: { supplierPayables: 0 }, supplierPayments: 400, supplierRefunds: 0, equity: 0,
+    });
+    expect(await reports.getBalanceSheet(businessId, 'USD')).toMatchObject({
+      assets: { supplierRefundsDue: 0, supplierReplacementsDue: 0, cash: 0 }, supplierPayments: 0,
+    });
+    expect(await reports.getCashFlowStatement(businessId)).toMatchObject({
+      netCashFlow: -400, operatingActivities: { inflows: { total: 0, supplierRefunds: 0 } },
+    });
+    expect((await reports.getGeneralLedger(businessId)).entries).toMatchObject([{ type: 'SUPPLIER_PAYMENT', debit: 400 }]);
+    await settle();
+    await settle();
+    expect(await balance()).toMatchObject({
+      assets: { cash: -300, inventory: 300, supplierRefundsDue: 0, total: 0 },
+      liabilities: { supplierPayables: 0 }, supplierPayments: 300, supplierRefunds: 100, equity: 0,
+    });
+    await db.supplierPayment.updateMany({ where: { purchaseOrderId: id, kind: 'installment' }, data: { date: new Date('2025-01-31T16:59:59.999Z') } });
+    await db.supplierPayment.updateMany({ where: { purchaseOrderId: id, kind: 'supplier_refund' }, data: { date: new Date('2025-01-31T17:00:00Z') } });
+    const feb = { from: '2025-02-01', to: '2025-02-28' };
+    expect(await reports.getCashFlowStatement(businessId, feb)).toMatchObject({
+      netCashFlow: 100, operatingActivities: {
+        inflows: { total: 100, supplierRefunds: 100, transactionCount: 1, byMethod: { supplierRefunds: 100 } },
+        outflows: { total: 0, supplierPayments: 0, transactionCount: 0 },
+      },
+    });
+    expect(await reports.getCashFlowStatement(businessId)).toMatchObject({
+      netCashFlow: -300, monthlyBreakdown: [
+        { month: '2025-01', outflow: 400, inflow: 0 }, { month: '2025-02', outflow: 0, inflow: 100 },
+      ],
+    });
+    expect((await reports.getGeneralLedger(businessId, feb)).entries).toMatchObject([
+      { type: 'SUPPLIER_REFUND', credit: 100, debit: 0, description: expect.stringContaining('Produsen') },
+    ]);
+    expect((await reports.getGeneralLedger(businessId)).summary).toMatchObject({ totalCredit: 100, totalDebit: 400, balance: -300 });
+    expect(await reports.getProfitLoss(businessId)).toMatchObject({ revenue: 0, totalExpenses: 0, netProfit: 0 });
+  });
+
+  it('transfers replacement value between inventory and a pending supplier claim without booking cash', async () => {
+    const { settle } = await supplierReturn('replacement');
+    expect(await reports.getBalanceSheet(businessId)).toMatchObject({
+      assets: { cash: -500, inventory: 300, supplierRefundsDue: 0, supplierReplacementsDue: 200, total: 0 },
+      supplierPayments: 500, supplierRefunds: 0, liabilities: { supplierPayables: 0 }, equity: 0,
+    });
+    await settle();
+    await settle();
+    expect(await reports.getBalanceSheet(businessId)).toMatchObject({
+      assets: { cash: -500, inventory: 500, supplierRefundsDue: 0, supplierReplacementsDue: 0, total: 0 }, equity: 0,
+    });
+    expect(await reports.getCashFlowStatement(businessId)).toMatchObject({
+      netCashFlow: -500, operatingActivities: { inflows: { total: 0 }, outflows: { transactionCount: 1, supplierPayments: 500 } },
+    });
+    expect((await reports.getGeneralLedger(businessId)).entries).toMatchObject([{ type: 'SUPPLIER_PAYMENT', debit: 500 }]);
   });
 
   it('uses recorded acquisition costs for stocked units and identifies incomplete valuations', async () => {
@@ -495,6 +578,35 @@ describe('receivables across reports', () => {
       returns: 1100, customerRefunds: paid, revenue: 0, taxCollected: 0, costOfGoodsSold: loss, netProfit: -loss || 0,
     });
     expect(await reports.getCashFlowStatement(businessId)).toMatchObject({ netCashFlow: 0 });
+  });
+
+  it('restores the receivable and offsets only the refunded part when a mixed sales return is cancelled', async () => {
+    await returnedSale(880, 5, true, true);
+    const returns = new SalesReturnsService(db, new AuditService(db));
+    const original = await db.salesReturn.findFirstOrThrow({ where: { businessId } });
+    const { invoiceId, actorId } = original;
+    const { version } = await returns.list(businessId, invoiceId, actorId);
+    await returns.revise(businessId, invoiceId, original.id, actorId, {
+      expectedVersion: version, items: [], requestId: crypto.randomUUID(), reason: 'Batal', confirmedRefundDelta: -330,
+    });
+    const cancelledAt = new Date('2025-02-28T17:00:00Z');
+    await db.salesReturn.update({ where: { id: original.id }, data: { reversedAt: cancelledAt } });
+    await db.creditNote.update({ where: { id: original.creditNoteId! }, data: { cancelledAt } });
+    const march = { from: '2025-03-01', to: '2025-03-31' };
+    expect(await reports.getProfitLoss(businessId, march)).toMatchObject({
+      revenue: 300, costOfGoodsSold: 180, taxCollected: 30, returns: -550, customerRefunds: -330,
+    });
+    expect(await reports.getBalanceSheet(businessId)).toMatchObject({
+      assets: { cash: 880, inventory: 0, receivables: 220 }, tax: { collected: 80, outstanding: 20 },
+    });
+    const ledger = await reports.getGeneralLedger(businessId, march);
+    expect(ledger.entries).toEqual(expect.arrayContaining([
+      expect.objectContaining({ type: 'CREDIT_REVERSAL', debit: 220 }),
+      expect.objectContaining({ type: 'SALES_RETURN_REVERSAL', debit: 330 }),
+      expect.objectContaining({ type: 'CUSTOMER_REFUND_REVERSAL', credit: 330 }),
+    ]));
+    expect(ledger.summary).toMatchObject({ balance: -220, transactionCount: 3 });
+    expect(await reports.getCashFlowStatement(businessId, march)).toMatchObject({ netCashFlow: 330 });
   });
 
   it('counts unknown lines and legacy invoices separately without losing known or zero costs', async () => {

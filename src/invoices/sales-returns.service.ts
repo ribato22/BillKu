@@ -6,8 +6,10 @@ import { jakartaDateKey } from '../common/jakarta-calendar';
 import { activeLinkWhere, hasLinkAccess, linkAccessSelect } from '../customers/link-access';
 import { PrismaService } from '../prisma/prisma.service';
 import { moveStock } from '../products/stock-ledger';
-import { CreateSalesReturnDto, PreviewSalesReturnDto, refundMethods } from './dto/sales-return.dto';
+import { CreateSalesReturnDto, PreviewSalesReturnDto, PreviewReturnRevisionDto, SaveReturnRevisionDto, refundMethods } from './dto/sales-return.dto';
 import { allocateReturn, digest, proofItems, returnState } from './return-allocation';
+import { ReturnPlan, ReturnState, revisionPlan } from './return-revision';
+import { statusAfterSettlementChange } from './invoice-balance';
 
 type Totals = Pick<SalesReturn, 'total' | 'creditAmount' | 'refundAmount' | 'remainingAfter'>;
 type Document = SalesReturn & { items: SalesReturnItem[] };
@@ -18,12 +20,18 @@ function amounts(row: Totals) {
 function itemView(row: Prisma.SalesReturnItemUncheckedCreateWithoutSalesReturnInput) {
   return { description: row.description, qty: Number(row.qty), amount: Number(row.amount), restock: row.restock };
 }
-function proof(row: Document) {
+function proof(row: Document, replacementNumber: string | null = null) {
   return { ...amounts(row), returnNumber: row.returnNumber, refundMethod: row.refundMethod,
+    status: row.reversedAt ? (row.replacementId ? 'corrected' : 'cancelled') : 'active',
+    reversedAt: row.reversedAt, replacementNumber,
     createdAt: row.createdAt, items: row.items.map(itemView) };
 }
-function history(row: Document) {
-  return { ...proof(row), reason: row.reason, publicId: hasLinkAccess(row) ? row.publicId : null };
+function history(row: Document, state: ReturnState, replacementNumber?: string) {
+  return { ...proof(row, replacementNumber ?? state.invoice.salesReturns.find(r => r.id === row.replacementId)?.returnNumber),
+    id: row.id, reason: row.reason, reversalReason: row.reversalReason, publicId: hasLinkAccess(row) ? row.publicId : null,
+    items: row.items.map(item => ({ ...itemView(item), invoiceItemId: item.invoiceItemId,
+      restockableQty: state.lines.find(line => line.id === item.invoiceItemId)?.deliveries.some(
+        d => d.id === item.deliveryItemId && d.eligible) ? Number(item.qty) : 0 })) };
 }
 
 @Injectable()
@@ -31,12 +39,13 @@ export class SalesReturnsService {
   constructor(private readonly prisma: PrismaService, private readonly audit: AuditService) {}
 
   async list(businessId: string, invoiceId: string, actorId: string) {
-    const { invoice, version, lines, balance } = await returnState(this.prisma, businessId, invoiceId, actorId);
+    const state = await returnState(this.prisma, businessId, invoiceId, actorId);
+    const { invoice, version, lines, balance } = state;
     return { version, currencyCode: invoice.currencyCode, currencyMinorUnit: invoice.currencyMinorUnit,
       invoiceNumber: invoice.invoiceNumber, remaining: Number(balance.remaining),
       items: lines.map(line => ({ invoiceItemId: line.id, description: line.description, qty: line.qty.toNumber(),
         availableQty: line.availableQty.toNumber(), restockableQty: line.restockableQty.toNumber(), tracked: line.tracked })),
-      history: invoice.salesReturns.map(history) };
+      history: invoice.salesReturns.map(row => history(row, state)) };
   }
 
   async preview(businessId: string, invoiceId: string, actorId: string, dto: PreviewSalesReturnDto) {
@@ -55,42 +64,105 @@ export class SalesReturnsService {
       const prior = await tx.salesReturn.findUnique({ where: { requestId }, include: proofItems });
       if (prior) {
         if (prior.payloadHash !== payloadHash) throw new ConflictException('Referensi retur sudah digunakan.');
-        return history(prior);
+        return history(prior, state);
       }
       const plan = allocateReturn(state, dto);
-      const { creditAmount, refundAmount, total, remainingAfter } = plan;
+      const { refundAmount } = plan;
       if (Number(refundAmount) !== dto.confirmedRefundAmount ||
           (refundAmount > 0n ? !refundMethods.includes(dto.refundMethod ?? '') : dto.refundMethod !== undefined)) {
         throw new BadRequestException('Konfirmasikan nominal dan metode dana yang sudah dikembalikan.');
       }
-      const createdAt = new Date();
-      const prefix = 'RT-' + jakartaDateKey(createdAt).slice(0, 7).replace('-', '') + '-';
-      const count = await tx.salesReturn.count({ where: { businessId, returnNumber: { startsWith: prefix } } });
-      const returnNumber = prefix + String(count + 1).padStart(4, '0');
-      const { customerId, currencyCode } = state.invoice;
-      // Only the outstanding part creates a credit. The cash refund is a separate outflow.
-      const credit = creditAmount > 0n ? await tx.creditNote.create({ data: {
-        businessId, invoiceId, customerId, currencyCode, creditNoteNumber: 'CN-' + returnNumber,
-        reason: 'Retur ' + returnNumber, status: 'applied', appliedAt: createdAt, issueDate: createdAt,
-        total: creditAmount, subtotal: creditAmount, appliedAmount: creditAmount,
-        items: { create: { description: 'Retur ' + returnNumber, qty: 1, unitPrice: creditAmount, amount: creditAmount } },
-      } }) : null;
-      const row = await tx.salesReturn.create({ data: {
-        businessId, invoiceId, actorId, currencyCode, returnNumber, requestId, payloadHash, reason, createdAt,
-        publicId: randomBytes(16).toString('hex'), creditNoteId: credit?.id, total, creditAmount, refundAmount,
-        remainingAfter, refundMethod: dto.refundMethod,
-      } });
-      for (const { previouslyReversed, ...part } of plan.parts) {
-        const saved = await tx.salesReturnItem.create({ data: { ...part, salesReturnId: row.id } });
-        if (!saved.restock) continue;
-        if (!saved.stockProductId || !saved.deliveryItemId) throw new ConflictException('Stok asal tidak tersedia.');
-        await moveStock(tx, { businessId, productId: saved.stockProductId, actorId, kind: 'return', delta: saved.qty.toNumber(),
-          sourceId: saved.id, reference: returnNumber, reason, reverseSource: saved.deliveryItemId, previouslyReversed });
+      return history(await this.post(tx, state, plan, { actorId, requestId, payloadHash, reason,
+        refundMethod: dto.refundMethod, createdAt: new Date() }), state);
+    });
+  }
+
+  private async post(tx: Prisma.TransactionClient, state: ReturnState, plan: ReturnPlan, meta: {
+    actorId: string; requestId: string; payloadHash: string; reason: string; refundMethod?: string; createdAt: Date; revision?: boolean;
+  }) {
+    const { creditAmount, refundAmount, total, remainingAfter } = plan;
+    const { actorId, requestId, payloadHash, reason, refundMethod, createdAt } = meta;
+    const { businessId, id: invoiceId } = state.invoice;
+    const prefix = 'RT-' + jakartaDateKey(createdAt).slice(0, 7).replace('-', '') + '-';
+    const count = await tx.salesReturn.count({ where: { businessId, returnNumber: { startsWith: prefix } } });
+    const returnNumber = prefix + String(count + 1).padStart(4, '0');
+    const { customerId, currencyCode } = state.invoice;
+    // Only the outstanding part creates a credit. The cash refund is a separate outflow.
+    const credit = creditAmount > 0n ? await tx.creditNote.create({ data: {
+      businessId, invoiceId, customerId, currencyCode, creditNoteNumber: 'CN-' + returnNumber,
+      reason: 'Retur ' + returnNumber, status: 'applied', appliedAt: createdAt, issueDate: createdAt,
+      total: creditAmount, subtotal: creditAmount, appliedAmount: creditAmount,
+      items: { create: { description: 'Retur ' + returnNumber, qty: 1, unitPrice: creditAmount, amount: creditAmount } },
+    } }) : null;
+    const row = await tx.salesReturn.create({ data: {
+      businessId, invoiceId, actorId, currencyCode, returnNumber, requestId, payloadHash, reason, createdAt,
+      publicId: randomBytes(16).toString('hex'), creditNoteId: credit?.id, total, creditAmount, refundAmount,
+      remainingAfter, refundMethod,
+    } });
+    for (const { previouslyReversed, ...part } of plan.parts) {
+      const saved = await tx.salesReturnItem.create({ data: { ...part, salesReturnId: row.id } });
+      if (!saved.restock || meta.revision) continue;
+      if (!saved.stockProductId || !saved.deliveryItemId) throw new ConflictException('Stok asal tidak tersedia.');
+      await moveStock(tx, { businessId, productId: saved.stockProductId, actorId, kind: 'return', delta: saved.qty.toNumber(),
+        sourceId: saved.id, reference: returnNumber, reason, reverseSource: saved.deliveryItemId, previouslyReversed });
+    }
+    if (credit || meta.revision) await tx.invoice.update({ where: { id: invoiceId }, data: {
+      status: credit ? (remainingAfter === 0n ? 'paid' : 'partial') : statusAfterSettlementChange(state.invoice) } });
+    await this.audit.log({ businessId, userId: actorId, action: 'create', resource: 'sales-return', resourceId: row.id,
+      changes: { invoiceId, returnNumber, currencyCode, ...amounts(row), reason, refundMethod: row.refundMethod } }, tx);
+    return tx.salesReturn.findUniqueOrThrow({ where: { id: row.id }, include: proofItems });
+  }
+
+  async previewRevision(businessId: string, invoiceId: string, returnId: string, actorId: string, dto: PreviewReturnRevisionDto) {
+    return this.prisma.$transaction(async tx => {
+      const current = await returnState(tx, businessId, invoiceId, actorId);
+      const { prior, plan, stockChanges, refundDelta } = await revisionPlan(tx, current, returnId, actorId, dto);
+      return { ...amounts(plan), items: plan.parts.map(itemView), previousRefundAmount: Number(prior.refundAmount),
+        refundDelta: Number(refundDelta), stockChanges, stockDelta: stockChanges.reduce((n, row) => n + row.delta, 0) };
+    });
+  }
+
+  async revise(businessId: string, invoiceId: string, returnId: string, actorId: string, dto: SaveReturnRevisionDto) {
+    const reason = dto.reason?.trim();
+    if (!reason || reason.length > 300) throw new BadRequestException('Isi alasan koreksi retur, maksimal 300 karakter.');
+    const reversalId = 'return-revision:' + businessId + ':' + dto.requestId.toLowerCase();
+    const reversalHash = digest([actorId, invoiceId, returnId, dto.expectedVersion, reason, dto.confirmedRefundDelta,
+      dto.refundMethod, dto.items.map(line => [line.invoiceItemId, line.qty, line.restock])]);
+    return this.prisma.$transaction(async tx => {
+      const current = await returnState(tx, businessId, invoiceId, actorId);
+      const done = await tx.salesReturn.findUnique({ where: { reversalId }, include: proofItems });
+      if (done) {
+        if (done.reversalHash !== reversalHash) throw new ConflictException('Referensi koreksi sudah digunakan.');
+        return history(done, current);
       }
-      if (credit) await tx.invoice.update({ where: { id: invoiceId }, data: { status: remainingAfter === 0n ? 'paid' : 'partial' } });
-      await this.audit.log({ businessId, userId: actorId, action: 'create', resource: 'sales-return', resourceId: row.id,
-        changes: { invoiceId, returnNumber, currencyCode, ...amounts(row), reason, refundMethod: row.refundMethod } }, tx);
-      return history(await tx.salesReturn.findUniqueOrThrow({ where: { id: row.id }, include: proofItems }));
+      const { prior, state, plan, changes, refundDelta } = await revisionPlan(tx, current, returnId, actorId, dto);
+      if (dto.confirmedRefundDelta !== Number(refundDelta) ||
+          (refundDelta > 0n ? !refundMethods.includes(dto.refundMethod ?? '') : dto.refundMethod !== undefined)) {
+        throw new BadRequestException('Konfirmasikan selisih dana yang benar-benar diselesaikan.');
+      }
+      const reversedAt = new Date();
+      if (prior.creditNoteId) await tx.creditNote.update({
+        where: { id: prior.creditNoteId, businessId, invoiceId, status: 'applied' },
+        data: { status: 'cancelled', cancelledAt: reversedAt },
+      });
+      const replacement = plan.parts.length ? await this.post(tx, state, plan, {
+        actorId, requestId: reversalId, payloadHash: reversalHash, reason, createdAt: reversedAt, revision: true,
+        refundMethod: plan.refundAmount ? dto.refundMethod ?? prior.refundMethod ?? 'other' : undefined,
+      }) : null;
+      if (!replacement) await tx.invoice.update({ where: { id: invoiceId }, data: { status: statusAfterSettlementChange(state.invoice) } });
+      for (const change of changes.sort((a, b) => b.delta - a.delta)) {
+        await moveStock(tx, { businessId, productId: change.productId, actorId, delta: change.delta, reason,
+          kind: 'return_correction', sourceId: prior.id + ':' + change.deliveryId, reference: prior.returnNumber,
+          reverseSource: change.deliveryId, previouslyReversed: change.previouslyReversed });
+      }
+      const archived = await tx.salesReturn.update({
+        where: { id: returnId, reversedAt: null }, include: proofItems,
+        data: { reversalId, reversalHash, reversalReason: reason, reversedAt, reversedBy: actorId, replacementId: replacement?.id },
+      });
+      await this.audit.log({ businessId, userId: actorId, action: replacement ? 'correct' : 'cancel', resource: 'sales-return',
+        resourceId: returnId, changes: { invoiceId, reason, returnNumber: prior.returnNumber, replacementNumber: replacement?.returnNumber,
+          before: amounts(prior), after: amounts(plan), refundDelta: Number(refundDelta), currencyCode: prior.currencyCode } }, tx);
+      return history(archived, current, replacement?.returnNumber);
     });
   }
 
@@ -105,7 +177,10 @@ export class SalesReturnsService {
     if (!row || row.invoice.businessId !== row.businessId || row.invoice.customer.businessId !== row.businessId ||
         row.currencyCode !== row.invoice.currencyCode) throw new NotFoundException('Bukti retur tidak tersedia.');
     const { invoice } = row;
-    return { ...proof(row), businessName: invoice.business.name, customerName: invoice.customer.name,
+    const replacement = row.replacementId && await this.prisma.salesReturn.findFirst({
+      where: { id: row.replacementId, invoiceId: row.invoiceId, businessId: row.businessId }, select: { returnNumber: true },
+    });
+    return { ...proof(row, replacement ? replacement.returnNumber : null), businessName: invoice.business.name, customerName: invoice.customer.name,
       invoiceNumber: invoice.invoiceNumber, invoicePublicId: hasLinkAccess(invoice, now) ? invoice.publicId : null,
       currencyCode: row.currencyCode, currencyMinorUnit: invoice.currencyMinorUnit };
   }

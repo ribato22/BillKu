@@ -232,3 +232,19 @@ export class CorrectSupplierPaymentDto {
   @MaxLength(300)
   reason: string;
 }
+
+export class PurchaseReturnDto {
+  @Transform(originalValue) @IsUUID() requestId: string;
+  @Transform(originalValue) @Matches(/^[a-f0-9]{64}$/) expectedVersion: string;
+  @Transform(originalValue) @IsInt() @Min(1) @Max(2147483647) qty: number;
+  @Transform(originalValue) @IsIn(['refund', 'replacement']) mode: 'refund' | 'replacement';
+  @Transform(originalValue) @IsString() @Matches(/\S/) @MaxLength(300) reason: string;
+}
+
+export const supplierRefundMethods = ['cash', 'transfer', 'ewallet', 'qris', 'other'];
+
+export class SettlePurchaseReturnDto {
+  @Transform(originalValue) @IsUUID() requestId: string;
+  @Transform(originalValue) @IsDateString({ strict: true }) @Matches(/^\d{4}-\d{2}-\d{2}$/) date: string;
+  @Transform(originalValue) @ValidateIf((_, value) => value !== undefined) @IsIn(supplierRefundMethods) refundMethod?: string;
+}

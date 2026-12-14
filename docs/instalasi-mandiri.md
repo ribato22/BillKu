@@ -38,16 +38,23 @@ Setelah layanan siap, buka [pendaftaran di komputer ini](http://localhost:4001/r
 
 Anda bisa menjalankan pemasang lagi dari folder yang sama. Simpan `.env` beserta kunci sesi di tempat privat. Jika membawa volume dari BillKu v1.1.1, ikuti [prosedur peningkatan versi](https://github.com/ribato22/BillKu#upgrading-a-v111-sqlite-volume) lebih dahulu.
 
-## Image Docker v1.20.0
+## Image Docker v1.23.0
 
-Untuk memakai image siap pakai di server Linux AMD64, gunakan berkas Compose dari tag `v1.20.0`. Untuk **instalasi baru**, ambil tag dengan `git clone --branch v1.20.0 https://github.com/ribato22/BillKu.git`, masuk ke folder `BillKu`, lalu salin `.env.example` menjadi `.env`. Ganti `JWT_SECRET` di dalamnya dengan nilai acak privat, misalnya 32 byte yang dibuat oleh pengelola kata sandi. Untuk server dengan HTTPS, atur juga `FRONTEND_URL` dan `COOKIE_SECURE=true`.
+Untuk memakai image siap pakai di server Linux AMD64, gunakan berkas Compose dari tag `v1.23.0`. Untuk **instalasi baru**, ambil tag dengan `git clone --branch v1.23.0 https://github.com/ribato22/BillKu.git`, masuk ke folder `BillKu`, lalu salin `.env.example` menjadi `.env`. Ganti `JWT_SECRET` di dalamnya dengan nilai acak privat, misalnya 32 byte yang dibuat oleh pengelola kata sandi. Untuk server dengan HTTPS, atur juga `FRONTEND_URL` dan `COOKIE_SECURE=true`.
 
-Jika sudah menggunakan **v1.2.0 hingga v1.17.0**, [buat cadangan SQLite dan uji pemulihannya](pemulihan-cadangan.md) terlebih dahulu. Simpan salinan di luar volume aplikasi. Di folder instalasi yang sama, jalankan `git fetch origin tag v1.20.0` lalu `git switch --detach v1.20.0`. Pertahankan berkas `.env` dan volume. Jalankan kedua perintah Compose di bawah untuk memperbarui API dan web.
+Jika sudah menggunakan **v1.2.0 hingga v1.20.0**, [buat cadangan SQLite dan uji pemulihannya](pemulihan-cadangan.md) terlebih dahulu. Simpan salinan di luar volume aplikasi. Di folder instalasi yang sama, jalankan `git fetch origin tag v1.23.0` lalu `git switch --detach v1.23.0`. Pertahankan berkas `.env` dan volume. Jalankan kedua perintah Compose di bawah untuk memperbarui API dan web.
 
-Saat API dimulai, v1.20.0 menerapkan dua migrasi setelah v1.17.0.
+Saat API dimulai, v1.23.0 menerapkan dua migrasi setelah v1.20.0.
+
+- `20261214080000_sales_return_revisions` mempertahankan bukti retur lama. Dari detail faktur, pilih retur aktif untuk dikoreksi atau dibatalkan. Periksa perubahan stok, sisa tagihan, dan selisih dana. Jika perlu memindahkan uang, selesaikan di luar BillKu sebelum mengonfirmasi. Isi alasan. Tautan lama tetap mengikuti pengaturan akses dan menunjukkan status bukti tersebut.
+- `20261214090000_purchase_returns` menambahkan retur pembelian. Dari detail pembelian, pilih baris penerimaan yang sudah memiliki nilai tagihan. Retur dana mengurangi utang terlebih dahulu. Catat penerimaan sisanya hanya saat pemasok membayar. Untuk penggantian barang, stok berkurang saat retur dan bertambah saat pengganti diterima. Klaim yang masih ditunggu muncul di Neraca. Penerimaan lama tanpa nilai tagihan tidak otomatis menghasilkan klaim. Setiap klaim diselesaikan penuh dalam satu konfirmasi. Bila pemasok akan memenuhi retur dalam beberapa tahap, buat retur terpisah sesuai jumlah barang per tahap.
+
+Untuk **melengkapi HPP historis**, masuk sebagai pemilik dan buka Laba Rugi atau detail faktur. Masukkan harga pokok per unit dari catatan saat transaksi dalam mata uang faktur. Periksa pratinjau margin dan cantumkan sumber angka sebelum menyimpan. Harga yang sudah lengkap terkunci. Bila bukti belum tersedia, biarkan baris tersebut kosong. BillKu menghitung ulang HPP untuk cicilan dan retur tanpa mengubah harga jual, jumlah stok, atau tagihan pelanggan.
+
+Jika memperbarui dari v1.17.0 atau sebelumnya, migrasi berikut juga diterapkan.
 
 - `20261214060000_supplier_payment_corrections` menyimpan riwayat koreksi cicilan. Buka **Utang pemasok**, pilih cicilan yang keliru, lalu isi nominal yang benar atau batalkan dengan alasan. Selisih memengaruhi kas dan utang pada tanggal koreksi. Koreksi penerimaan barang tetap dilakukan dari Pembelian.
-- `20261214070000_sales_returns` menambahkan bukti retur. Di detail faktur terbit, pilih jumlah yang diretur. Centang pengembalian ke stok hanya untuk barang yang sudah diserahkan dan layak dijual. Barang yang belum diserahkan mengurangi sisa yang masih dapat dikirim. Periksa pratinjau sebelum menyimpan karena retur bersifat final. BillKu membuat nota kredit untuk mengurangi sisa tagihan. Jika ada dana yang perlu dikembalikan, lakukan pembayaran ke pelanggan secara terpisah lalu konfirmasikan nominal dan metode di BillKu. Bila koneksi putus, periksa status penyimpanan sebelum melakukan tindakan lain. Tautan bukti dapat dikelola dari halaman Pelanggan.
+- `20261214070000_sales_returns` menambahkan bukti retur. Di detail faktur terbit, pilih jumlah yang diretur. Centang pengembalian ke stok hanya untuk barang yang sudah diserahkan dan layak dijual. Barang yang belum diserahkan mengurangi sisa yang masih dapat dikirim. Periksa pratinjau sebelum menyimpan. BillKu membuat nota kredit untuk mengurangi sisa tagihan. Jika ada dana yang perlu dikembalikan, lakukan pembayaran ke pelanggan secara terpisah lalu konfirmasikan nominal dan metode di BillKu. Bila koneksi putus, periksa status penyimpanan sebelum melakukan tindakan lain. Tautan bukti dapat dikelola dari halaman Pelanggan.
 
 **Laba Rugi** memakai harga pokok saat penerbitan faktur dan mengakuinya secara bertahap mengikuti penerimaan kas per mata uang dan periode WIB. Laporan menandai hasil sementara jika ada harga pokok yang belum tersedia. Jangan mencatat pembelian stok sebagai pengeluaran kedua. Barang yang sudah diserahkan lalu diretur tanpa masuk kembali ke persediaan tetap menjadi biaya.
 
@@ -80,7 +87,7 @@ docker compose -f docker-compose.yaml -f compose.release.yaml pull api frontend
 docker compose -f docker-compose.yaml -f compose.release.yaml up -d --no-build --wait
 ```
 
-Buka `/register` di alamat web instalasi. Kedua image menggunakan tag `v1.20.0`. Web menghubungi layanan `api` di jaringan Compose pada port 4000.
+Buka `/register` di alamat web instalasi. Kedua image menggunakan tag `v1.23.0`. Web menghubungi layanan `api` di jaringan Compose pada port 4000.
 
 ## Upgrade dari v1.1.1 ke v1.2.0
 

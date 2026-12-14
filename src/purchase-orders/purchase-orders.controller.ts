@@ -1,6 +1,9 @@
 import { Controller, Get, Post, Patch, Delete, Param, Body, Query, UseGuards, ParseIntPipe } from '@nestjs/common';
 import { PurchaseOrdersService } from './purchase-orders.service';
-import { CorrectPurchaseReceiptDto, CorrectSupplierPaymentDto, CreatePurchaseOrderDto, ReceivePurchaseDto, SupplierPaymentDto, UpdatePurchaseOrderDto } from './dto';
+import {
+  CorrectPurchaseReceiptDto, CorrectSupplierPaymentDto, CreatePurchaseOrderDto, PurchaseReturnDto,
+  ReceivePurchaseDto, SettlePurchaseReturnDto, SupplierPaymentDto, UpdatePurchaseOrderDto,
+} from './dto';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { CurrentUser, CurrentUserData } from '../auth/decorators';
 
@@ -77,5 +80,21 @@ export class PurchaseOrdersController {
     @Body() dto: CorrectPurchaseReceiptDto,
   ) {
     return { data: await this.service.correctReceipt(user.businessId, id, receiptItemId, dto) };
+  }
+
+  @Post(':id/receipts/:receiptItemId/returns')
+  async returnPurchase(
+    @CurrentUser() user: CurrentUserData, @Param('id') id: string,
+    @Param('receiptItemId', ParseIntPipe) receiptItemId: number, @Body() dto: PurchaseReturnDto,
+  ) {
+    return { data: await this.service.returnPurchase(user.businessId, id, receiptItemId, dto) };
+  }
+
+  @Post(':id/returns/:returnId/settle')
+  async settleReturn(
+    @CurrentUser() user: CurrentUserData, @Param('id') id: string,
+    @Param('returnId') returnId: string, @Body() dto: SettlePurchaseReturnDto,
+  ) {
+    return { data: await this.service.settleReturn(user.businessId, id, returnId, dto) };
   }
 }

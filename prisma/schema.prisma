@@ -1144,6 +1144,12 @@ model SalesReturn {
   refundAmount    BigInt    @map("refund_amount")
   remainingAfter  BigInt    @map("remaining_after")
   refundMethod    String?   @map("refund_method")
+  reversedAt      DateTime? @map("reversed_at")
+  reversedBy      String?   @map("reversed_by")
+  reversalId      String?   @unique @map("reversal_id")
+  reversalHash    String?   @map("reversal_hash")
+  reversalReason  String?   @map("reversal_reason")
+  replacementId   String?   @unique @map("replacement_id")
   actorId         String    @map("actor_id")
   reason          String
   createdAt       DateTime  @default(now()) @map("created_at")
@@ -1155,6 +1161,7 @@ model SalesReturn {
   @@unique([businessId, returnNumber])
   @@index([invoiceId, createdAt])
   @@index([businessId, createdAt])
+  @@index([businessId, reversedAt])
   @@map("sales_returns")
 }
 
@@ -1219,6 +1226,7 @@ model PurchaseOrder {
   items    PurchaseOrderItem[]
   receipts PurchaseReceipt[]
   payments SupplierPayment[]
+  returns  PurchaseReturn[]
 
   @@unique([businessId, orderNumber])
   @@map("purchase_orders")
@@ -1270,6 +1278,7 @@ model PurchaseReceiptItem {
   receipt          PurchaseReceipt   @relation(fields: [receiptId], references: [id], onDelete: Cascade)
   item             PurchaseOrderItem @relation(fields: [itemId], references: [id], onDelete: Cascade)
   corrections      PurchaseCorrection[]
+  returns          PurchaseReturn[]
 
   @@unique([receiptId, itemId])
   @@index([stockProductId, id])
@@ -1289,6 +1298,35 @@ model PurchaseCorrection {
 
   @@unique([receiptItemId, previousQty])
   @@map("purchase_corrections")
+}
+
+model PurchaseReturn {
+  id                  String    @id @default(cuid())
+  purchaseOrderId     String    @map("purchase_order_id")
+  receiptItemId       Int       @map("receipt_item_id")
+  requestId           String    @unique @map("request_id")
+  payloadHash         String    @map("payload_hash")
+  mode                String
+  qty                 Int
+  total               BigInt
+  creditAmount        BigInt    @map("credit_amount")
+  refundAmount        BigInt    @map("refund_amount")
+  reason              String
+  actorId             String    @map("actor_id")
+  actorName           String    @map("actor_name")
+  createdAt           DateTime  @default(now()) @map("created_at")
+  settledAt           DateTime? @map("settled_at")
+  settlementRequestId String?   @unique @map("settlement_request_id")
+  settlementActorId   String?   @map("settlement_actor_id")
+  settlementActorName String?   @map("settlement_actor_name")
+  refundMethod        String?   @map("refund_method")
+
+  purchaseOrder PurchaseOrder       @relation(fields: [purchaseOrderId], references: [id], onDelete: Cascade)
+  receiptItem   PurchaseReceiptItem @relation(fields: [receiptItemId], references: [id], onDelete: Cascade)
+
+  @@index([purchaseOrderId, settledAt])
+  @@index([receiptItemId])
+  @@map("purchase_returns")
 }
 
 model SupplierPayment {

@@ -55,8 +55,8 @@ function expectedBalance(value: string | number) {
 
 // Both amounts change in the same transaction as the receipt or payment.
 // A stale payment or a correction below the paid amount must roll everything back.
-async function setBalance(tx: Prisma.TransactionClient, order: PurchaseOrder, receivedAmount: bigint, paidAmount: bigint) {
-  if (receivedAmount < paidAmount) {
+export async function setBalance(tx: Prisma.TransactionClient, order: PurchaseOrder, receivedAmount: bigint, paidAmount: bigint) {
+  if (receivedAmount < paidAmount || paidAmount < 0n) {
     throw new ConflictException('Nilai barang setelah koreksi lebih kecil dari pembayaran pemasok yang sudah dicatat.');
   }
   const result = await tx.purchaseOrder.updateMany({

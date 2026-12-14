@@ -10,23 +10,25 @@ export function digest(value: unknown) {
   return createHash('sha256').update(JSON.stringify(value, (_, v) => typeof v === 'bigint' ? v.toString() : v)).digest('hex');
 }
 
-export async function returnState(tx: Prisma.TransactionClient, businessId: string, invoiceId: string, actorId: string) {
+export async function returnState(tx: Prisma.TransactionClient, businessId: string, invoiceId: string, actorId: string,
+  exclude?: { id: string; creditNoteId: string | null }) {
+  const active = { reversedAt: null, ...(exclude && { id: { not: exclude.id } }) };
   const invoice = await tx.invoice.findFirst({
     where: { id: invoiceId, businessId, business: { userId: actorId }, customer: { businessId } },
     include: {
       payments: { select: { amount: true, currencyCode: true, id: true }, orderBy: { id: 'asc' } },
-      creditNotes: { ...invoiceBalanceRelations.creditNotes,
+      creditNotes: { where: { ...invoiceBalanceRelations.creditNotes.where, ...(exclude?.creditNoteId && { id: { not: exclude.creditNoteId } }) },
         select: { ...invoiceBalanceRelations.creditNotes.select, id: true }, orderBy: { id: 'asc' } },
       salesReturns: { include: proofItems, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }] },
       items: { orderBy: { id: 'asc' }, include: {
         product: { select: { businessId: true, trackStock: true } }, issuedCost: true,
-        returnItems: { select: { qty: true }, orderBy: { id: 'asc' } },
+        returnItems: { where: { salesReturn: active }, select: { qty: true, amount: true, costAmount: true }, orderBy: { id: 'asc' } },
         deliveryItems: {
           where: { deliveryNote: { invoiceId, businessId, confirmedAt: { not: null } } },
           orderBy: [{ deliveryNote: { confirmedAt: 'asc' } }, { id: 'asc' }],
           include: {
             corrections: { orderBy: { actualQty: 'asc' }, take: 1, select: { actualQty: true } },
-            returnItems: { select: { qty: true, restock: true }, orderBy: { id: 'asc' } },
+            returnItems: { where: { salesReturn: active }, select: { qty: true, restock: true }, orderBy: { id: 'asc' } },
           },
         },
       } },
@@ -35,6 +37,8 @@ export async function returnState(tx: Prisma.TransactionClient, businessId: stri
   if (!invoice) throw new NotFoundException('Faktur tidak ditemukan.');
   if (!['sent', 'partial', 'paid'].includes(invoice.status)) throw new ConflictException('Terbitkan faktur sebelum mencatat retur.');
   const balance = getInvoiceBalance(invoice);
+  // Preview the invoice without the selected return. No temporary writes are needed.
+  if (exclude && invoice.status === 'paid' && balance.remaining > 0n) invoice.status = 'partial';
   if (invoice.salesReturns.some(row => row.businessId !== businessId || row.currencyCode !== invoice.currencyCode)) {
     throw new ConflictException('Riwayat retur perlu diperiksa.');
   }
@@ -46,6 +50,8 @@ export async function returnState(tx: Prisma.TransactionClient, businessId: stri
     subtotal += item.total;
     const gross = grossAt(subtotal) - allocated;
     const returned = item.returnItems.reduce((n, row) => n.plus(row.qty), new Prisma.Decimal(0));
+    const allocatedGross = item.returnItems.reduce((n, row) => n + row.amount, 0n);
+    const allocatedCost = item.returnItems.reduce((n, row) => n + BigInt(row.costAmount ?? 0), 0n);
     const deliveries = item.deliveryItems.map(delivery => {
       const actual = delivery.corrections[0]?.actualQty ?? delivery.qty;
       const available = delivery.returnItems.reduce((n, row) => n.minus(row.qty), actual);
@@ -58,19 +64,30 @@ export async function returnState(tx: Prisma.TransactionClient, businessId: stri
     const issued = item.issuedCost;
     const cost = issued && issued.invoiceId === invoiceId && issued.currencyCode === invoice.currencyCode && issued.unitCost !== null
       ? (issued.lineCost === null ? lineAmount(item.qty, issued.unitCost) : BigInt(issued.lineCost)) : null;
-    return { id: item.id, description: item.description, gross, cost, qty: item.qty, returned, tracked,
+    return { id: item.id, description: item.description, gross, cost, qty: item.qty, returned, tracked, allocatedGross, allocatedCost,
       availableQty: item.qty.minus(returned), restockableQty, deliveries };
   });
   const version = digest([invoiceId, invoice.status, invoice.currencyCode, invoice.total, invoice.payments, invoice.creditNotes,
-    invoice.salesReturns.map(row => row.id), lines]);
-  return { invoice, version, lines, balance, subtotal };
+    invoice.salesReturns.map(row => [row.id, row.reversedAt]), lines]);
+  const activeReturns = invoice.salesReturns.filter(row => !row.reversedAt && row.id !== exclude?.id);
+  return { invoice, version, lines, balance, subtotal, activeReturns };
 }
 
 const Money = Prisma.Decimal.clone({ precision: 50 });
-function portion(amount: bigint, before: Prisma.Decimal, after: Prisma.Decimal, ordered: Prisma.Decimal) {
+export function portion(amount: bigint, before: Prisma.Decimal, after: Prisma.Decimal, ordered: Prisma.Decimal) {
   // Difference between cumulative amounts makes the last return absorb any rounding remainder.
   const at = (qty: Prisma.Decimal) => BigInt(new Money(amount.toString()).times(qty).div(ordered).toFixed(0, Prisma.Decimal.ROUND_HALF_UP));
   return at(after) - at(before);
+}
+
+// A correction can leave later, already issued receipts in place. Preserve
+// their exact amounts and distribute any rounding remainder over the open units.
+export function availablePortion(amount: bigint, allocated: bigint, before: Prisma.Decimal, qty: Prisma.Decimal, ordered: Prisma.Decimal) {
+  const zero = new Money(0);
+  if (allocated > amount || allocated < 0n || !ordered.gt(before)) throw new ConflictException('Periksa nilai retur sebelumnya.');
+  return portion(amount, zero, before, ordered) === allocated
+    ? portion(amount, before, before.plus(qty), ordered)
+    : portion(amount - allocated, zero, qty, ordered.minus(before));
 }
 
 type Part = Prisma.SalesReturnItemUncheckedCreateWithoutSalesReturnInput & { previouslyReversed: number };
@@ -96,14 +113,18 @@ export function allocateReturn(state: Awaited<ReturnType<typeof returnState>>, d
       throw new ConflictException('Jumlah melebihi sisa retur atau stok yang pernah diserahkan.');
     }
     let before = line.returned;
+    let grossUsed = line.allocatedGross, costUsed = line.allocatedCost;
     const take = (qty: Prisma.Decimal, source?: typeof line.deliveries[number]) => {
       const after = before.plus(qty);
+      const amount = availablePortion(line.gross, grossUsed, before, qty, line.qty);
+      const cost = line.cost === null ? null : availablePortion(line.cost, costUsed, before, qty, line.qty);
       parts.push({
         invoiceItemId: line.id, description: line.description, qty, deliveryItemId: source?.id ?? null,
         stockProductId: source?.stockProductId ?? null, restock: row.restock, previouslyReversed: source?.restored ?? 0,
-        amount: portion(line.gross, before, after, line.qty),
-        costAmount: line.cost === null ? null : portion(line.cost, before, after, line.qty).toString(),
+        amount, costAmount: cost?.toString() ?? null,
       });
+      grossUsed += amount;
+      costUsed += cost ?? 0n;
       before = after;
       pending = pending.minus(qty);
     };
@@ -121,7 +142,7 @@ export function allocateReturn(state: Awaited<ReturnType<typeof returnState>>, d
   const total = parts.reduce((n, part) => n + BigInt(part.amount), 0n);
   const creditAmount = total < balance.remaining ? total : balance.remaining;
   const refundAmount = total - creditAmount;
-  const refunded = invoice.salesReturns.reduce((n, row) => n + row.refundAmount, 0n);
+  const refunded = state.activeReturns.reduce((n, row) => n + row.refundAmount, 0n);
   if (total < 0n || refunded + refundAmount > balance.totalPaid) {
     throw new ConflictException('Nilai retur melebihi saldo dan dana yang dapat dikembalikan. Periksa nota kredit.');
   }

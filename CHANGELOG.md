@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.23.0] - 2026-12-14
+
+- Owners can enter missing historical unit costs in invoice currency, preview the margin and record the source. Profit and Loss recalculates costs across installments and returns. Existing costs remain locked.
+- Owners can correct or cancel a sales return with a reason. BillKu reconciles credit notes, confirmed refund differences and returned stock. Previous receipts retain their access controls and show their new status.
+- Purchase returns can reduce an unpaid balance, create a claim for a supplier refund, or request a replacement. Cash or stock is restored once receipt is recorded. Pending claims are visible on the balance sheet.
+- Back up SQLite and verify recovery before upgrading from v1.20.0. Two migrations add return revisions and supplier claims. No historical costs or supplier claims are inferred.
+
 ## [1.20.0] - 2026-12-14
 
 - Profit and Loss now uses the costs stored when invoices were issued. It recognises cost in proportion to collections, shows gross and net margins, and flags incomplete costs. Paying a supplier affects cash flow separately.

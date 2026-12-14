@@ -21,6 +21,53 @@ async function makeShop(request: APIRequestContext, businessName: string, custom
   return { headers, shopId: owner.business.id as string, invoice: (await invoice.json()).data };
 }
 
+test("historical cost review and changes are private to the issuing owner", async ({ request }) => {
+  const shop = await makeShop(request, "Original", "Historical");
+  const path = "/api/v1/invoices/" + shop.invoice.id;
+  const review = path + "/historical-costs";
+  const list = "/api/v1/invoices/historical-costs";
+  expect((await request.patch(path + "/status", { headers: shop.headers, data: { status: "sent" } })).ok()).toBe(true);
+  expect((await request.get(list, { headers: shop.headers })).ok()).toBe(true);
+  const detail = await request.get(review, { headers: shop.headers });
+  expect(detail.ok()).toBe(true);
+  const expectedVersion = (await detail.json()).data.version;
+  const invoiceItemId = shop.invoice.items[0].id;
+  for (const unitCost of ["", null, false, -1, 0.5]) {
+    const invalid = await request.post(review + "/preview", { headers: shop.headers,
+      data: { expectedVersion, items: [{ invoiceItemId, unitCost }] } });
+    expect(invalid.status()).toBe(400);
+  }
+  const submission = { requestId: randomUUID(), expectedVersion, reason: "Owner-only cost receipt",
+    items: [{ invoiceItemId, unitCost: 87123 }] };
+  expect((await request.post(review, { headers: shop.headers, data: submission })).ok()).toBe(true);
+  const publicInvoice = await request.get("/api/v1/invoices/public/" + shop.invoice.publicId);
+  expect(publicInvoice.ok()).toBe(true);
+  expect(await publicInvoice.text()).not.toMatch(/Owner-only cost receipt|:87123\b|unitCost|lineCost/);
+  const other = await makeShop(request, "Other", "Separate");
+  expect((await request.get(review, { headers: other.headers })).status()).toBe(404);
+  const otherList = await request.get(list, { headers: other.headers });
+  expect(otherList.status()).toBe(200);
+  expect(await otherList.text()).not.toContain(shop.invoice.id);
+  for (const role of ["admin", "staff"]) {
+    const email = randomUUID() + "@example.test";
+    const invited = await request.post("/api/v1/team/invite", { headers: shop.headers, data: { email, role } });
+    expect(invited.ok()).toBe(true);
+    const token = new URLSearchParams((await invited.json()).data.invitePath.split("#")[1]).get("token");
+    const member = await request.post("/api/v1/auth/accept-invite", { data: { email, password, token } });
+    expect(member.ok()).toBe(true);
+    const headers = { Authorization: "Bearer " + (await member.json()).data.accessToken };
+    const visible = await request.get(path, { headers });
+    expect(visible.ok()).toBe(true);
+    expect(await visible.text()).not.toMatch(/issuedCost|unitCost|lineCost|costSnapshot|Owner-only cost receipt|:87123\b/);
+    for (const url of [list, review, path + "/returns", "/api/v1/audit-logs"]) {
+      expect((await request.get(url, { headers })).status(), url).toBe(403);
+    }
+    for (const url of [review, review + "/preview"]) {
+      expect((await request.post(url, { headers, data: {} })).status(), url).toBe(403);
+    }
+  }
+});
+
 async function invite(owner: Page, email: string) {
   await owner.goto("/dashboard/team");
   await owner.locator("#invite-email").fill(email);

@@ -174,6 +174,7 @@ test("cash deliveries and corrections update payments automatically and legacy r
   } } }));
   await page.getByRole("button", { name: /Kedai/ }).click();
   await expect(dialog).toContainText("dikecualikan dari perhitungan utang");
+  await expect(action("Retur ke pemasok")).toHaveCount(0);
   await expect(action("Catat pembayaran")).toHaveCount(0);
   await action("Tutup").click();
   await page.getByRole("link", { name: "Utang pemasok" }).click();
@@ -276,4 +277,131 @@ test("a settled supplier installment can be corrected once after a lost response
     { kind: "installment_correction", revision: 1, amount: -425, correctsPaymentId: paymentId },
     { id: paymentId, kind: "installment", amount: 1250, actualAmount: 0, revision: 3 },
   ]);
+});
+
+test("a mobile owner follows supplier refunds and replacements separately from debt, cash and stock", async ({ page, context }) => {
+  const { api } = await shop(page);
+  const product = await api("POST", "products", { name: "Beras", price: 13000, unit: "pak", currentStock: 0, trackStock: true });
+  const order = await api("POST", "purchase-orders", {
+    requestId: randomUUID(), orderDate: "2020-01-01", paymentTerms: "credit", vendorName: "Pemasok Sawah",
+    items: [{ productId: product.id, expectedStockProductId: product.id, description: "Beras", qty: 5, unitPrice: 10000 }],
+  });
+  const path = "purchase-orders/" + order.id;
+  const details = () => api("GET", path);
+  const stock = async () => (await api("GET", "products/" + product.id)).currentStock;
+  await api("POST", path + "/receive", { requestId: randomUUID(), items: [
+    { itemId: order.items[0].id, qty: 5, expectedReceivedQty: 0, expectedStockProductId: product.id },
+  ] });
+  await api("POST", path + "/payments", { requestId: randomUUID(), amount: 40000, expectedRemainingAmount: 50000,
+    date: "2020-01-03", note: "Transfer awal" });
+  const dialog = page.getByRole("dialog");
+  const action = (name: string) => dialog.getByRole("button", { name, exact: true });
+  const returnQty = dialog.getByLabel("Jumlah yang diretur");
+  const returnReason = dialog.getByLabel("Alasan retur");
+  const returned = dialog.getByRole("checkbox", { name: /sudah saya kembalikan/ });
+  const history = dialog.getByRole("region", { name: "Retur pembelian" });
+  await page.goto("/dashboard/purchase-orders");
+  await page.getByRole("button", { name: /Pemasok Sawah/ }).click();
+  await action("Retur ke pemasok").click();
+  await returnQty.fill("6");
+  await expect(dialog.getByRole("alert")).toContainText("1 dan 5");
+  await returnQty.fill("2");
+  await expect(dialog.getByRole("status")).toContainText(/Utang berkurang Rp\s?10\.000/);
+  await expect(dialog.getByRole("status")).toContainText(/Menunggu dana dari pemasok Rp\s?10\.000/);
+  await returnReason.fill("Dua kemasan bocor");
+  await expect(action("Simpan retur")).toBeDisabled();
+  await returned.check();
+  await context.setOffline(true);
+  await expect(action("Simpan retur")).toBeDisabled();
+  await context.setOffline(false);
+  await expect(action("Simpan retur")).toBeInViewport({ ratio: 1 });
+  await action("Simpan retur").click();
+  await expect(history).toContainText("Dua kemasan bocor");
+  await expect(dialog).toContainText(/Kas keluar bersihRp\s?40\.000/);
+  await expect(action("Catat pembayaran")).toHaveCount(0);
+  const initial = await details();
+  expect(initial).toMatchObject({ receivedAmount: 30000, paidAmount: 30000, netPaidAmount: 40000, remainingAmount: 0,
+    pendingRefundAmount: 10000, returns: [{ qty: 2, creditAmount: 10000, refundAmount: 10000, status: "pending" }] });
+  expect(await stock()).toBe(3);
+  await action("Koreksi cicilan").click();
+  await dialog.getByLabel("Nominal yang benar (IDR)").fill("9999");
+  await expect(dialog.getByRole("alert")).toContainText(/Nominal minimal Rp\s?10\.000/);
+  await action("Kembali").click();
+  await action("Retur ke pemasok").click();
+  await dialog.getByRole("radio", { name: "Ganti barang" }).check();
+  await returnQty.fill("1");
+  await expect(dialog.getByRole("status")).toContainText("Utang dan pembayaran tetap sama");
+  await returnReason.fill("Salah varian");
+  await returned.check();
+  await action("Simpan retur").click();
+  await expect(history).toContainText("Menunggu 1 unit pengganti");
+  expect(await stock()).toBe(2);
+  await action("Koreksi penerimaan").click();
+  await dialog.getByLabel("Jumlah yang sebenarnya diterima").fill("2");
+  await dialog.getByLabel("Alasan koreksi").fill("Terlalu sedikit");
+  await expect(dialog).toContainText("minimal 3 karena barang sudah diretur");
+  await expect(action("Simpan koreksi")).toBeDisabled();
+  await action("Kembali").click();
+  await action("Tutup").click();
+  await page.goto("/dashboard/reports/balance-sheet");
+  const refund = page.getByRole("link", { name: "Dana yang ditunggu dari pemasok" });
+  const replacement = page.getByRole("link", { name: "Barang pengganti yang ditunggu" });
+  await expect(refund.locator("..")).toContainText(/Rp\s?10\.000/);
+  await expect(replacement.locator("..")).toContainText(/Rp\s?10\.000/);
+
+  await page.goto("/dashboard/payables");
+  const outstanding = page.getByRole("button").filter({ hasText: order.orderNumber });
+  await expect(outstanding).toContainText("Menunggu 1 unit pengganti");
+  await expect(outstanding).toContainText(/Menunggu dana dari pemasok Rp\s?10\.000/);
+  await outstanding.click();
+  await action("Catat dana masuk").click();
+  await dialog.getByRole("combobox", { name: "Metode penerimaan dana" }).selectOption("transfer");
+  const date = dialog.getByLabel("Tanggal diterima (WIB)");
+  const today = await date.inputValue();
+  await date.fill("2020-01-03");
+  await expect(dialog.getByRole("alert")).toContainText("sejak retur dicatat");
+  await date.fill(today);
+  await expect(action("Simpan penerimaan")).toBeDisabled();
+  await dialog.getByRole("checkbox", { name: /sudah menerima Rp\s?10\.000/ }).check();
+  const settle = "**/api/v1/" + path + "/returns/" + initial.returns[0].id + "/settle";
+  let original: unknown;
+  await page.route(settle, async route => {
+    original = route.request().postDataJSON();
+    const committed = await route.fetch();
+    expect(committed.ok()).toBe(true);
+    await committed.dispose();
+    await route.abort("connectionreset");
+  }, { times: 1 });
+  await action("Simpan penerimaan").click();
+  await expect(action("Periksa penyimpanan")).toBeVisible();
+  await page.reload();
+  const replay = page.waitForRequest(settle);
+  await action("Periksa penyimpanan").click();
+  expect((await replay).postDataJSON()).toEqual(original);
+  await expect(history).toContainText("Dana sudah diterima · Transfer bank");
+  await expect(action("Catat dana masuk")).toHaveCount(0);
+  await expect(dialog).toContainText(/Kas keluar bersihRp\s?30\.000/);
+  expect((await details()).payments).toHaveLength(2);
+  await action("Terima pengganti").click();
+  await expect(dialog.getByRole("combobox")).toHaveCount(0);
+  await expect(dialog).toContainText("Stok akan bertambah 1 unit");
+  await dialog.getByRole("checkbox", { name: /sudah menerima 1 unit barang pengganti/ }).check();
+  await action("Simpan penerimaan").click();
+  await expect(history).toContainText("Barang pengganti diterima");
+  await expect(action("Terima pengganti")).toHaveCount(0);
+  expect(await dialog.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+  expect(await stock()).toBe(3);
+  expect(await details()).toMatchObject({ netPaidAmount: 30000, remainingAmount: 0, pendingRefundAmount: 0, pendingReplacementQty: 0 });
+  await action("Tutup").click();
+  await expect(page.getByRole("heading", { name: /Tidak ada utang pemasok/ })).toBeVisible();
+  await page.goto("/dashboard/reports/balance-sheet");
+  const month = page.getByLabel("Pilih bulan arus kas (WIB)");
+  await month.fill(today.slice(0, 7));
+  await expect(page.getByText("Termasuk dana kembali dari pemasok").locator("..")).toContainText(/Rp\s?10\.000/);
+  await expect(refund).toHaveCount(0);
+  await expect(replacement).toHaveCount(0);
+  await page.goto("/dashboard/stock");
+  await page.getByRole("row").filter({ hasText: "Beras" }).getByRole("button", { name: "Kartu stok" }).click();
+  await expect(dialog.getByRole("listitem").filter({ hasText: "Retur ke pemasok" })).toHaveCount(2);
+  await expect(dialog.getByRole("listitem").filter({ hasText: "Barang pengganti dari pemasok" })).toHaveCount(1);
 });

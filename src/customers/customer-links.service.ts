@@ -14,6 +14,7 @@ type Link = LinkAccess & {
   token: string;
   label: string;
   cancelled?: boolean;
+  returnStatus?: 'active' | 'corrected' | 'cancelled';
   contentVersion?: number;
   generation?: number;
   archived?: boolean;
@@ -36,7 +37,7 @@ async function inventory(tx: Tx, businessId: string, customerId: string, now: Da
           payments: { select: { id: true, ...receiptAccessSelect } },
           cancelledPayments: { select: { id: true, ...receiptAccessSelect } },
           salesReturns: { where: { businessId }, orderBy: { createdAt: 'desc' },
-            select: { id: true, publicId: true, returnNumber: true, ...linkAccessSelect } },
+            select: { id: true, publicId: true, returnNumber: true, reversedAt: true, replacementId: true, ...linkAccessSelect } },
           paymentLinks: { where: { config: { businessId } }, select: { id: true, ...linkAccessSelect } },
         },
       },
@@ -63,6 +64,7 @@ async function inventory(tx: Tx, businessId: string, customerId: string, now: Da
     }
     for (const proof of invoice.salesReturns) rows.push({
       kind: 'return', id: proof.id, token: proof.publicId, label: proof.returnNumber,
+      returnStatus: !proof.reversedAt ? 'active' : proof.replacementId ? 'corrected' : 'cancelled',
       accessRevokedAt: proof.accessRevokedAt, accessExpiresAt: proof.accessExpiresAt,
     });
     // A checkout can still show a paid or expired transaction after leaving the active list.
@@ -86,12 +88,12 @@ async function inventory(tx: Tx, businessId: string, customerId: string, now: Da
   const links = rows.map(link => {
     const state = link.accessRevokedAt ? 'revoked' : hasLinkAccess(link, now) ? 'active' : 'expired';
     const version = fingerprint([businessId, customerId, link.kind, link.id, link.token, link.generation, link.cancelled,
-      link.archived, link.accessRevokedAt, link.accessExpiresAt, state]);
+      link.archived, link.accessRevokedAt, link.accessExpiresAt, state, ...(link.returnStatus ? [link.returnStatus] : [])]);
     return {
       kind: link.kind, label: link.label, state, version,
       path: state === 'active' ? paths[link.kind] + encodeURIComponent(link.token) : null,
       expiresAt: link.accessExpiresAt, revokedAt: link.accessRevokedAt, canRotate: link.kind !== 'checkout' && !link.archived,
-      cancelled: !!link.cancelled, contentVersion: link.contentVersion ?? null,
+      cancelled: !!link.cancelled, returnStatus: link.returnStatus, contentVersion: link.contentVersion ?? null,
     };
   });
   const version = fingerprint([businessId, customerId, links.map(link => link.version).sort()]);

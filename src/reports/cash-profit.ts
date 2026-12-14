@@ -27,7 +27,8 @@ function margin(profit: bigint, revenue: bigint) {
 }
 
 export function cashProfit(
-  invoices: ProfitInvoice[], expenses: Pick<Expense, 'amount' | 'categoryType'>[], minorUnit: number, startDate?: Date,
+  invoices: ProfitInvoice[], expenses: Pick<Expense, 'amount' | 'categoryType'>[], minorUnit: number,
+  startDate?: Date, endExclusive?: Date,
 ) {
   // Historical invoices can predate a change in the currency's decimal precision.
   const currencyMinorUnit = invoices.reduce((digits, row) => Math.max(digits, row.currencyMinorUnit), minorUnit);
@@ -37,8 +38,9 @@ export function cashProfit(
   let missingCostCount = 0, missingInvoiceCount = 0;
   for (const invoice of invoices) {
     const start = startDate ? recognised(invoice, startDate) : { gross: 0n, net: 0n, tax: 0n, cost: 0n, refunded: 0n, returned: 0n };
-    const end = recognised(invoice);
-    if (end.gross === start.gross && end.returned === start.returned && end.cost === start.cost) continue;
+    const end = recognised(invoice, endExclusive);
+    if (end.gross === start.gross && end.returned === start.returned &&
+        end.refunded === start.refunded && end.cost === start.cost) continue;
     const factor = scale(invoice.currencyMinorUnit);
     revenue += (end.net - start.net) * factor;
     taxCollected += (end.tax - start.tax) * factor;

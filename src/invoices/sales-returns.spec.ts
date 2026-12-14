@@ -56,6 +56,12 @@ describe('sales return settlement', () => {
     reason: 'Owner only', requestId: randomUUID(), confirmedRefundAmount: refund, refundMethod: refund ? 'transfer' : undefined,
   });
   const commit = (dto: CreateSalesReturnDto) => returns.create(b, invoiceId, actor, dto);
+  const revision = async (qty: number, confirmedRefundDelta: number, restock = true) => ({
+    expectedVersion: (await list()).version, requestId: randomUUID(), reason: 'Internal correction',
+    items: qty ? [{ invoiceItemId: itemId, qty, restock }] : [],
+    confirmedRefundDelta, refundMethod: confirmedRefundDelta > 0 ? 'cash' : undefined,
+  });
+  const revise = (id: string, dto: Awaited<ReturnType<typeof revision>>) => returns.revise(b, invoiceId, id, actor, dto);
   const deliver = async (qty: number) => {
     const note = await deliveries.create(b, { invoiceId, recipient: 'Buyer', deliveryDate: '2026-01-01',
       items: [{ invoiceItemId: itemId, description: 'Goods', qty }] });
@@ -146,5 +152,73 @@ describe('sales return settlement', () => {
     expect(attempts.map(r => r.status).sort()).toEqual(['fulfilled', 'rejected']);
     expect((await list()).history[0].items).toHaveLength(2);
     expect(await stock()).toMatchObject({ currentStock: 3, stockValue: '100' });
+  });
+
+  it('replaces a mixed credit and refund once, then cancels the replacement with both receipts kept', async () => {
+    await deliver(3);
+    const payment = await pay(200);
+    const first = await commit(await request(2, true, 93));
+    const change = await revision(1, -93);
+    const preview = await returns.previewRevision(b, invoiceId, first.id, actor, change);
+    expect(preview).toMatchObject({ refundDelta: -93, creditAmount: 107, remainingAfter: 15, stockDelta: -1 });
+    expect(await stock()).toMatchObject({ currentStock: 2, stockValue: '67' });
+    await expect(revise(first.id, { ...change, confirmedRefundDelta: 93 })).rejects.toThrow('selisih');
+    await expect(revise(first.id, { ...change, reason: ' ' })).rejects.toThrow('alasan');
+    await expect(returns.revise(b, invoiceId, first.id, 'stranger', change)).rejects.toThrow('ditemukan');
+    const [saved, replay] = await Promise.all([revise(first.id, change), revise(first.id, change)]);
+    expect(replay).toEqual(saved);
+    expect(saved.status).toBe('corrected');
+    await expect(revise(first.id, { ...change, reason: 'Different' })).rejects.toThrow('digunakan');
+    await expect(revise(first.id, { ...change, requestId: randomUUID() })).rejects.toThrow('berubah');
+    const updated = await list();
+    expect(updated).toMatchObject({ remaining: 15, items: [{ availableQty: 2, restockableQty: 2 }] });
+    expect(await stock()).toMatchObject({ currentStock: 1, stockValue: '33' });
+    expect(await db.creditNote.count({ where: { invoiceId, status: 'applied' } })).toBe(1);
+    const second = updated.history.find(row => row.status === 'active')!;
+    const old = await returns.publicProof(first.publicId!);
+    expect(old).toMatchObject({ status: 'corrected', replacementNumber: second.returnNumber });
+    expect(JSON.stringify(old)).not.toContain(second.publicId);
+    expect(JSON.stringify(old)).not.toContain(change.reason);
+    const cancel = await revision(0, 0);
+    expect((await revise(second.id, cancel)).status).toBe('cancelled');
+    expect((await returns.publicProof(second.publicId!)).status).toBe('cancelled');
+    expect((await list()).remaining).toBe(122);
+    expect(await stock()).toMatchObject({ currentStock: 0, stockValue: '0' });
+    expect(await db.creditNote.count({ where: { invoiceId, status: 'applied' } })).toBe(0);
+    expect((await revise(second.id, cancel)).status).toBe('cancelled');
+    expect(await db.stockMovement.count({ where: { businessId: b, kind: 'return_correction' } })).toBe(2);
+    await payments.cancel(b, invoiceId, payment.id, { userId: actor, email: 'owner@example.test' }, null);
+    expect((await list()).remaining).toBe(322);
+  });
+
+  it('preserves rounding when an earlier return is cancelled and the remainder is returned again', async () => {
+    await deliver(3);
+    await pay(322);
+    const first = await commit(await request(1, true, 107));
+    await commit(await request(1, true, 108));
+    await revise(first.id, await revision(0, -107));
+    const final = await commit(await request(2, true, 214));
+    expect(final.refundAmount).toBe(214);
+    const active = await db.salesReturnItem.findMany({ where: { invoiceItemId: itemId, salesReturn: { reversedAt: null } } });
+    expect(active.reduce((n, row) => n + BigInt(row.costAmount!), 0n)).toBe(100n);
+    expect(await stock()).toMatchObject({ currentStock: 3, stockValue: '100' });
+  });
+
+  it('requires the extra refund and rolls back a reversal if returned stock has already been sold', async () => {
+    await deliver(3);
+    await pay(322);
+    const first = await commit(await request(1, true, 107));
+    const more = await revision(2, 108);
+    await expect(revise(first.id, { ...more, refundMethod: undefined })).rejects.toThrow('selisih');
+    await revise(first.id, more);
+    const second = (await list()).history.find(row => row.status === 'active')!;
+    expect(second.refundAmount).toBe(215);
+    await db.product.update({ where: { id: productId }, data: { currentStock: 1, stockValue: '33' } });
+    await expect(revise(second.id, await revision(0, -215))).rejects.toThrow('Stok');
+    expect((await returns.publicProof(second.publicId!)).status).toBe('active');
+    expect((await list()).items[0].availableQty).toBe(1);
+    expect(await stock()).toMatchObject({ currentStock: 1, stockValue: '33' });
+    await revise(second.id, await revision(1, -108));
+    expect((await stock()).currentStock).toBe(0);
   });
 });

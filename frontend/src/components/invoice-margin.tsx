@@ -4,6 +4,7 @@ import { useEffect, useState } from "react";
 import { useLocale, useTranslations } from "next-intl";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
+import { HistoricalCosts } from "@/components/historical-costs";
 import { authService } from "@/lib/auth";
 import { formatMoney } from "@/lib/money";
 
@@ -17,6 +18,7 @@ interface InvoiceMargin {
   marginPercent: number | null;
   missingCostCount: number;
   returnCount?: number;
+  historicalCostCount?: number;
 }
 
 export function InvoiceMarginCard({ invoiceId }: { invoiceId: string }) {
@@ -68,6 +70,9 @@ export function InvoiceMarginCard({ invoiceId }: { invoiceId: string }) {
         {margin.status === "historical" && <p className="text-sm text-muted-foreground">{t("historical")}</p>}
         {margin.status === "out_of_range" && <p className="text-sm text-muted-foreground">{t("outOfRange")}</p>}
         {margin.status === "incomplete" && <p className="text-sm text-muted-foreground">{t("incomplete", { count: margin.missingCostCount })}</p>}
+        {(margin.status === "historical" || margin.status === "incomplete" || !!margin.historicalCostCount) &&
+          <HistoricalCosts entry={{ invoiceId, historyOnly: margin.missingCostCount === 0 && !!margin.historicalCostCount }}
+            refresh={() => { setMargin(null); setAttempt(n => n + 1); }} />}
       </>}
     </Card>
   </section>;
