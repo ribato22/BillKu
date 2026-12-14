@@ -200,3 +200,35 @@ export class SupplierPaymentDto {
   @MaxLength(300)
   note?: string;
 }
+
+export class CorrectSupplierPaymentDto {
+  @IsUUID()
+  requestId: string;
+
+  @Transform(originalValue)
+  @IsInt()
+  @Min(0)
+  @Max(2147483646)
+  expectedRevision: number;
+
+  @Transform(originalValue)
+  @IsDefined()
+  expectedRemainingAmount: number | string;
+
+  // Only an explicit numeric zero cancels a recorded installment.
+  @Transform(originalValue)
+  @IsInt()
+  @Min(0)
+  @Max(Number.MAX_SAFE_INTEGER)
+  actualAmount: number;
+
+  @IsDateString({ strict: true })
+  @Matches(/^\d{4}-\d{2}-\d{2}$/)
+  date: string;
+
+  @Transform(originalValue)
+  @IsString()
+  @Matches(/\S/)
+  @MaxLength(300)
+  reason: string;
+}

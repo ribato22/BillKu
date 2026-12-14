@@ -97,8 +97,9 @@ export class CreditNotesService {
 
   async update(businessId: string, id: string, dto: UpdateCreditNoteDto) {
     return this.prisma.$transaction(async tx => {
-      const note = await tx.creditNote.findFirst({ where: { ...ownedNote(businessId), id } });
+      const note = await tx.creditNote.findFirst({ where: { ...ownedNote(businessId), id }, include: { salesReturn: { select: { id: true } } } });
       if (!note) throw new NotFoundException('Credit Note not found');
+      if (note.salesReturn) throw new BadRequestException('Nota kredit otomatis dari retur tidak dapat diubah atau dibatalkan.');
       const changing = dto.status && dto.status !== note.status;
       if (changing && (dto.status === 'applied' || note.status === 'cancelled' ||
         (note.status === 'applied' && dto.status !== 'cancelled'))) {

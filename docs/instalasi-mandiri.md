@@ -38,13 +38,20 @@ Setelah layanan siap, buka [pendaftaran di komputer ini](http://localhost:4001/r
 
 Anda bisa menjalankan pemasang lagi dari folder yang sama. Simpan `.env` beserta kunci sesi di tempat privat. Jika membawa volume dari BillKu v1.1.1, ikuti [prosedur peningkatan versi](https://github.com/ribato22/BillKu#upgrading-a-v111-sqlite-volume) lebih dahulu.
 
-## Image Docker v1.17.0
+## Image Docker v1.20.0
 
-Untuk memakai image siap pakai di server Linux AMD64, gunakan berkas Compose dari tag `v1.17.0`. Untuk **instalasi baru**, ambil tag dengan `git clone --branch v1.17.0 https://github.com/ribato22/BillKu.git`, masuk ke folder `BillKu`, lalu salin `.env.example` menjadi `.env`. Ganti `JWT_SECRET` di dalamnya dengan nilai acak privat, misalnya 32 byte yang dibuat oleh pengelola kata sandi. Untuk server dengan HTTPS, atur juga `FRONTEND_URL` dan `COOKIE_SECURE=true`.
+Untuk memakai image siap pakai di server Linux AMD64, gunakan berkas Compose dari tag `v1.20.0`. Untuk **instalasi baru**, ambil tag dengan `git clone --branch v1.20.0 https://github.com/ribato22/BillKu.git`, masuk ke folder `BillKu`, lalu salin `.env.example` menjadi `.env`. Ganti `JWT_SECRET` di dalamnya dengan nilai acak privat, misalnya 32 byte yang dibuat oleh pengelola kata sandi. Untuk server dengan HTTPS, atur juga `FRONTEND_URL` dan `COOKIE_SECURE=true`.
 
-Jika sudah menggunakan **v1.2.0 hingga v1.14.0**, [buat cadangan SQLite dan uji pemulihannya](pemulihan-cadangan.md) terlebih dahulu. Simpan salinan di luar volume aplikasi. Di folder instalasi yang sama, jalankan `git fetch origin tag v1.17.0` lalu `git switch --detach v1.17.0`. Pertahankan berkas `.env` dan volume. Jalankan kedua perintah Compose di bawah untuk memperbarui API dan web.
+Jika sudah menggunakan **v1.2.0 hingga v1.17.0**, [buat cadangan SQLite dan uji pemulihannya](pemulihan-cadangan.md) terlebih dahulu. Simpan salinan di luar volume aplikasi. Di folder instalasi yang sama, jalankan `git fetch origin tag v1.20.0` lalu `git switch --detach v1.20.0`. Pertahankan berkas `.env` dan volume. Jalankan kedua perintah Compose di bawah untuk memperbarui API dan web.
 
-Saat API dimulai, v1.17.0 menerapkan tiga migrasi setelah v1.14.0.
+Saat API dimulai, v1.20.0 menerapkan dua migrasi setelah v1.17.0.
+
+- `20261214060000_supplier_payment_corrections` menyimpan riwayat koreksi cicilan. Buka **Utang pemasok**, pilih cicilan yang keliru, lalu isi nominal yang benar atau batalkan dengan alasan. Selisih memengaruhi kas dan utang pada tanggal koreksi. Koreksi penerimaan barang tetap dilakukan dari Pembelian.
+- `20261214070000_sales_returns` menambahkan bukti retur. Di detail faktur terbit, pilih jumlah yang diretur. Centang pengembalian ke stok hanya untuk barang yang sudah diserahkan dan layak dijual. Barang yang belum diserahkan mengurangi sisa yang masih dapat dikirim. Periksa pratinjau sebelum menyimpan karena retur bersifat final. BillKu membuat nota kredit untuk mengurangi sisa tagihan. Jika ada dana yang perlu dikembalikan, lakukan pembayaran ke pelanggan secara terpisah lalu konfirmasikan nominal dan metode di BillKu. Bila koneksi putus, periksa status penyimpanan sebelum melakukan tindakan lain. Tautan bukti dapat dikelola dari halaman Pelanggan.
+
+**Laba Rugi** memakai harga pokok saat penerbitan faktur dan mengakuinya secara bertahap mengikuti penerimaan kas per mata uang dan periode WIB. Laporan menandai hasil sementara jika ada harga pokok yang belum tersedia. Jangan mencatat pembelian stok sebagai pengeluaran kedua. Barang yang sudah diserahkan lalu diretur tanpa masuk kembali ke persediaan tetap menjadi biaya.
+
+Untuk pembaruan dari v1.14.0 atau versi sebelumnya, tiga migrasi tambahan berikut juga dijalankan.
 
 - `20261214030000_supplier_payments` menambahkan pilihan tunai atau tempo di **Pembelian**. Penerimaan tunai mencatat pembayaran otomatis. Untuk tempo, buka **Utang pemasok** untuk meninjau jatuh tempo WIB dan mencatat cicilan. Nilai utang dihitung dari barang yang diterima setelah pembaruan. BillKu tidak menebak pembayaran atau utang dari penerimaan lama. Periksa kewajiban lama secara terpisah. Hindari mencatat pembayaran pemasok yang sama di Pengeluaran.
 - `20261214040000_stock_movements` menjadikan jumlah stok saat pembaruan sebagai saldo awal **Kartu stok**. Penerimaan berikutnya memakai rata-rata tertimbang dan menyimpan nilai total sebelum harga satuan dibulatkan. Lengkapi harga perolehan untuk stok awal yang belum punya harga. Koreksi penerimaan tempo yang membuat nilai penerimaan lebih rendah dari pembayaran akan ditolak. Harga pokok faktur yang sudah terbit tetap tersimpan.
@@ -73,7 +80,7 @@ docker compose -f docker-compose.yaml -f compose.release.yaml pull api frontend
 docker compose -f docker-compose.yaml -f compose.release.yaml up -d --no-build --wait
 ```
 
-Buka `/register` di alamat web instalasi. Kedua image menggunakan tag `v1.17.0`. Web menghubungi layanan `api` di jaringan Compose pada port 4000.
+Buka `/register` di alamat web instalasi. Kedua image menggunakan tag `v1.20.0`. Web menghubungi layanan `api` di jaringan Compose pada port 4000.
 
 ## Upgrade dari v1.1.1 ke v1.2.0
 

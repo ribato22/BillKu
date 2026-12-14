@@ -19,6 +19,7 @@ interface BalanceSheetData extends ReportCurrency {
   inventoryValuation?: { basis: "unitCost"; applicable: boolean; missingCostCount: number };
   assets: { cash: MinorAmount; receivables: MinorAmount; inventory: MinorAmount; total: MinorAmount };
   supplierPayments?: MinorAmount;
+  customerRefunds?: MinorAmount;
   liabilities: { expenses: MinorAmount; supplierPayables?: MinorAmount; total: MinorAmount };
   equity: MinorAmount;
   tax: { collected: MinorAmount; outstanding: MinorAmount };
@@ -148,6 +149,8 @@ function Report({ currency, setCurrency }: { currency: string; setCurrency: (cod
                     <div>{t("cash")}
                       <p className="text-xs text-muted-foreground">{t("deductedExpenses", { amount: formatCurrency(data.liabilities.expenses) })}</p>
                       {data.supplierPayments != null && <p className="text-xs text-muted-foreground">{t("paidSuppliers", { amount: formatCurrency(data.supplierPayments) })}</p>}
+                      {data.customerRefunds != null && Number(data.customerRefunds) > 0 &&
+                        <p className="text-xs text-muted-foreground">{t("refundedCustomers", { amount: formatCurrency(data.customerRefunds) })}</p>}
                     </div>
                     <span className="font-medium text-green-600">{formatCurrency(data.assets.cash)}</span>
                   </div>
@@ -216,7 +219,10 @@ function Report({ currency, setCurrency }: { currency: string; setCurrency: (cod
 }
 
 interface CashFlow {
-  operatingActivities: { inflows: { total: MinorAmount }; outflows: { total: MinorAmount; supplierPayments?: MinorAmount } };
+  operatingActivities: {
+    inflows: { total: MinorAmount };
+    outflows: { total: MinorAmount; supplierPayments?: MinorAmount; customerRefunds?: MinorAmount };
+  };
   netCashFlow: MinorAmount;
 }
 
@@ -240,6 +246,7 @@ function MonthlyCashFlow({ currency }: { currency: ReportCurrency }) {
     void load().catch(() => { if (!controller.signal.aborted) setResult("error"); });
     return () => controller.abort();
   }, [month, currencyCode]);
+  const refunds = result && result !== "error" ? result.operatingActivities.outflows.customerRefunds : undefined;
   return <Card>
     <CardHeader className="flex flex-wrap items-center justify-between gap-2">
       <CardTitle>{t("cashFlow")}</CardTitle>
@@ -253,8 +260,9 @@ function MonthlyCashFlow({ currency }: { currency: ReportCurrency }) {
             ["inflows", result.operatingActivities.inflows.total],
             ["outflows", result.operatingActivities.outflows.total],
             ["supplierShare", result.operatingActivities.outflows.supplierPayments],
+            ["refundShare", Number(refunds) > 0 ? refunds : undefined],
             ["netFlow", result.netCashFlow],
-          ] as const).map(([label, value]) => value != null && <div key={label} className={`flex flex-wrap justify-between gap-2 py-3 ${label === "supplierShare" ? "pl-3 text-muted-foreground" : label === "netFlow" ? "font-semibold" : ""}`}>
+          ] as const).map(([label, value]) => value != null && <div key={label} className={`flex flex-wrap justify-between gap-2 py-3 ${label === "supplierShare" || label === "refundShare" ? "pl-3 text-muted-foreground" : label === "netFlow" ? "font-semibold" : ""}`}>
             <dt>{t(label)}</dt><dd className="tabular-nums">{formatMoney(value, currencyCode, currencyMinorUnit)}</dd>
           </div>)}
         </dl>}

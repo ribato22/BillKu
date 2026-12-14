@@ -8,12 +8,15 @@ import { Input } from "@/components/ui/input";
 import { generateId } from "@/lib/id";
 import { jakartaDay } from "@/lib/jakarta-date";
 import { toMinorUnits } from "@/lib/money";
-import { orderMoney, type PurchaseDetail, type SubmitOrder } from "./order";
+import { orderMoney, type Installment, type PurchaseDetail, type SubmitOrder } from "./order";
 
-export function SupplierLedger({ order }: { order: PurchaseDetail }) {
+export function SupplierLedger({ order, correct, saving }: {
+  order: PurchaseDetail; correct: (payment: Installment) => void; saving: boolean;
+}) {
   const t = useTranslations("purchaseOrders");
   const dates = new Intl.DateTimeFormat(useLocale(), { timeZone: "Asia/Jakarta", dateStyle: "medium" });
   const hasActivity = BigInt(order.receivedAmount ?? 0) > 0 || !!order.payments?.length;
+  const entries = new Map(order.payments?.map(entry => [entry.id, entry]));
   if (order.status === "cancelled") return null;
   return <section className="space-y-3 rounded-lg bg-muted/60 p-3">
     <div className="flex flex-wrap items-center justify-between gap-2">
@@ -39,17 +42,32 @@ export function SupplierLedger({ order }: { order: PurchaseDetail }) {
     </dl>}
     {!!order.payments?.length && <div className="space-y-2 border-t pt-3">
       <h4 className="font-medium">{t("paymentHistory")}</h4>
-      <ul className="space-y-2">
-        {order.payments.map(payment => <li key={payment.id}>
-          <div className="flex flex-wrap justify-between gap-x-2">
-            <span>{t(payment.kind === "cash" ? "cashPayment" : payment.kind)}</span>
-            <span className="break-all font-medium tabular-nums">{orderMoney(order, payment.amount)}</span>
-          </div>
-          <p className="break-words text-xs text-muted-foreground">
-            {dates.format(new Date(payment.date))} · {payment.actorName}
-          </p>
-          {payment.note && <p className="break-words">{payment.note}</p>}
-        </li>)}
+      <ul className="divide-y">
+        {order.payments.map(payment => {
+          const original = "correctsPaymentId" in payment ? entries.get(payment.correctsPaymentId) : null;
+          const installment = payment.kind === "installment" && payment.actualAmount != null ? payment : null;
+          const cancelled = installment && BigInt(installment.actualAmount) === BigInt(0);
+          return <li key={payment.id} className="space-y-1 py-3 first:pt-0 last:pb-0">
+            <div className="flex flex-wrap justify-between gap-x-2">
+              <span>{t(payment.kind === "cash" ? "cashPayment" : payment.kind)}</span>
+              <span className="break-all font-medium tabular-nums">{orderMoney(order, payment.amount)}</span>
+            </div>
+            <p className="break-words text-xs text-muted-foreground">
+              {dates.format(new Date(payment.date))} · {payment.actorName}
+            </p>
+            {payment.note && <p className="break-words">{payment.note}</p>}
+            {original && "previousAmount" in payment && <p className="break-words text-muted-foreground">
+              {t("changedInstallment", { date: dates.format(new Date(original.date)), revision: payment.revision,
+                before: orderMoney(order, payment.previousAmount), after: orderMoney(order, payment.actualAmount) })}
+            </p>}
+            {installment && installment.revision > 0 && <p className="break-words font-medium">
+              {cancelled ? t("cancelled") : t("effectiveAmount", { amount: orderMoney(order, installment.actualAmount) })}
+            </p>}
+            {installment && order.paymentTerms === "credit" && !cancelled &&
+              <Button variant="outline" disabled={saving} className="mt-1 h-11"
+                onClick={() => correct(installment)}>{t("correctInstallment")}</Button>}
+          </li>;
+        })}
       </ul>
     </div>}
   </section>;

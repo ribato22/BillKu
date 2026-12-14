@@ -9,6 +9,10 @@ import { JwtStrategy } from '../auth/jwt.strategy';
 import { getJwtSecret } from '../auth/session-token';
 import { PrismaModule } from '../prisma/prisma.module';
 import { PrismaService } from '../prisma/prisma.service';
+import { InvoiceNumberingService } from '../invoice-numbering/invoice-numbering.service';
+import { InvoicesService } from '../invoices/invoices.service';
+import { SalesReturnsService } from '../invoices/sales-returns.service';
+import { AuditService } from '../audit/audit.service';
 import { CustomersModule } from './customers.module';
 import type { CustomerLinksService } from './customer-links.service';
 import { receiptNumber } from '../payments/payment-receipt';
@@ -221,6 +225,72 @@ describe('customer statements over HTTP', () => {
     expect(replacement).not.toBe(statementPath);
     expect((await request(statementPath)).status).toBe(404);
     expect(await db.invoice.findUnique({ where: { id: foreign.id } })).toMatchObject({ accessRevokedAt: null });
+  });
+
+  it('rotates, expires and revokes return proofs without erasing the amounts or leaking bearer links', async () => {
+    const invoices = new InvoicesService(db, new InvoiceNumberingService(db));
+    const returns = new SalesReturnsService(db, new AuditService(db));
+    const account = await customer('Retur');
+    const invoice = await issue(account.id, 'INV-RETUR', 500n);
+    const { path, load } = access(account.id);
+    const before = await load();
+    const salesReturn = {
+      publicId: 'abcd'.repeat(8), requestId: 'request-return', payloadHash: 'private-hash', businessId,
+      invoiceId: invoice.id, returnNumber: 'RET-1', currencyCode: 'IDR', total: 250n, creditAmount: 200n,
+      refundAmount: 50n, remainingAfter: 0n, actorId: 'private-actor', refundMethod: 'cash', reason: 'private-note',
+    };
+    const proof = await db.salesReturn.create({ data: salesReturn });
+    // A malformed historic tenant reference must not expose a foreign proof.
+    const foreign = await db.salesReturn.create({ data: {
+      ...salesReturn, businessId: otherBusinessId, publicId: 'ef01'.repeat(8), requestId: 'foreign-return',
+    } });
+    const getRow = (view: Inventory) => view.links.find(row => row.kind === 'return')!;
+    const visibleReturns = async () => (await invoices.findByPublicId(invoice.publicId)).salesReturns;
+    const amounts = { returnNumber: 'RET-1', total: 250, creditAmount: 200, refundAmount: 50, createdAt: proof.createdAt };
+    expect(await visibleReturns()).toEqual([{ ...amounts, publicId: proof.publicId }]);
+    const document = await returns.publicProof(proof.publicId);
+    expect(document).toMatchObject({ ...amounts, invoicePublicId: invoice.publicId });
+    expect(JSON.stringify(document)).not.toContain('private-');
+    await expect(returns.publicProof(foreign.publicId)).rejects.toMatchObject({ status: 404 });
+    expect((await request(path, 'POST', owner, { action: 'revoke-all', expectedVersion: before.version })).status).toBe(409);
+    const initial = await load();
+    expect(initial.links).toHaveLength(2);
+    const first = getRow(initial);
+    expect(first).toMatchObject({ label: 'RET-1', path: '/retur/' + proof.publicId, canRotate: true, state: 'active' });
+    const expiresAt = new Date(Date.now() + 60000).toISOString();
+    const scheduled = getRow(await load({ action: 'expire', expectedVersion: first.version, expiresAt }));
+    expect(scheduled).toMatchObject({ expiresAt, state: 'active', path: first.path });
+    await db.salesReturn.update({ where: { id: proof.id }, data: { accessExpiresAt: new Date(0) } });
+    const expired = getRow(await load());
+    expect(expired).toMatchObject({ state: 'expired', path: null });
+    expect(await visibleReturns()).toEqual([{ ...amounts, publicId: null }]);
+    await expect(returns.publicProof(proof.publicId)).rejects.toMatchObject({ status: 404 });
+    const rotated = getRow(await load({ action: 'rotate', expectedVersion: expired.version }));
+    expect(rotated.path).toMatch(/^\/retur\/[a-f0-9]{32}$/);
+    expect(rotated.path).not.toBe(first.path);
+    const replacement = rotated.path!.split('/').pop()!;
+    expect(await visibleReturns()).toEqual([{ ...amounts, publicId: replacement }]);
+    await expect(returns.publicProof(proof.publicId)).rejects.toMatchObject({ status: 404 });
+    expect(await returns.publicProof(replacement)).toEqual(document);
+    const revoked = getRow(await load({ action: 'revoke', expectedVersion: rotated.version }));
+    expect(revoked).toMatchObject({ state: 'revoked', path: null });
+    expect(await visibleReturns()).toEqual([{ ...amounts, publicId: null }]);
+    await expect(returns.publicProof(replacement)).rejects.toMatchObject({ status: 404 });
+    const restored = await load({ action: 'rotate', expectedVersion: revoked.version });
+    const restoredToken = getRow(restored).path!.split('/').pop()!;
+    const invoiceLink = restored.links.find(row => row.kind === 'invoice')!;
+    const invoiceClosed = await load({ action: 'revoke', expectedVersion: invoiceLink.version });
+    expect(await returns.publicProof(restoredToken)).toEqual({ ...document, invoicePublicId: null });
+    const closed = await load({ action: 'revoke-all', expectedVersion: invoiceClosed.version });
+    expect(getRow(closed)).toMatchObject({ state: 'revoked', path: null });
+    await expect(returns.publicProof(restoredToken)).rejects.toMatchObject({ status: 404 });
+    expect(await db.salesReturn.findUnique({ where: { id: proof.id } })).toMatchObject({
+      accessRevokedAt: expect.any(Date), returnNumber: proof.returnNumber, total: 250n, refundAmount: 50n, creditAmount: 200n,
+    });
+    expect(await db.salesReturn.findUnique({ where: { id: foreign.id } })).toMatchObject({ accessRevokedAt: null });
+    const logs = await db.auditLog.findMany({ where: { resourceId: account.id } });
+    expect(JSON.stringify(logs)).not.toContain(proof.publicId);
+    expect(JSON.stringify(logs)).not.toContain(replacement);
   });
 
   it('enforces access deadlines, requires a new token after expiry and keeps legacy statement controls safe', async () => {

@@ -1,6 +1,6 @@
 import { Controller, Get, Post, Patch, Delete, Param, Body, Query, UseGuards, ParseIntPipe } from '@nestjs/common';
 import { PurchaseOrdersService } from './purchase-orders.service';
-import { CorrectPurchaseReceiptDto, CreatePurchaseOrderDto, ReceivePurchaseDto, SupplierPaymentDto, UpdatePurchaseOrderDto } from './dto';
+import { CorrectPurchaseReceiptDto, CorrectSupplierPaymentDto, CreatePurchaseOrderDto, ReceivePurchaseDto, SupplierPaymentDto, UpdatePurchaseOrderDto } from './dto';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { CurrentUser, CurrentUserData } from '../auth/decorators';
 
@@ -60,6 +60,14 @@ export class PurchaseOrdersController {
   @Post(':id/payments')
   async paySupplier(@CurrentUser() user: CurrentUserData, @Param('id') id: string, @Body() dto: SupplierPaymentDto) {
     return { data: await this.service.paySupplier(user.businessId, id, dto) };
+  }
+
+  @Post(':id/payments/:paymentId/corrections')
+  async correctSupplierPayment(
+    @CurrentUser() user: CurrentUserData, @Param('id') id: string, @Param('paymentId') paymentId: string,
+    @Body() dto: CorrectSupplierPaymentDto,
+  ) {
+    return { data: await this.service.correctSupplierPayment(user.businessId, id, paymentId, dto) };
   }
 
   @Post(':id/receipts/:receiptItemId/corrections')

@@ -7,7 +7,7 @@ import { ManageCustomerLinkDto } from './dto';
 import { hasLinkAccess, LinkAccess, linkAccessSelect } from './link-access';
 
 type Tx = Prisma.TransactionClient;
-const paths = { invoice: '/i/', receipt: '/r/', checkout: '/pay/', statement: '/s/', quotation: '/q/' };
+const paths = { invoice: '/i/', receipt: '/r/', return: '/retur/', checkout: '/pay/', statement: '/s/', quotation: '/q/' };
 type Link = LinkAccess & {
   kind: keyof typeof paths;
   id: string;
@@ -35,6 +35,8 @@ async function inventory(tx: Tx, businessId: string, customerId: string, now: Da
           id: true, publicId: true, invoiceNumber: true, status: true, ...linkAccessSelect,
           payments: { select: { id: true, ...receiptAccessSelect } },
           cancelledPayments: { select: { id: true, ...receiptAccessSelect } },
+          salesReturns: { where: { businessId }, orderBy: { createdAt: 'desc' },
+            select: { id: true, publicId: true, returnNumber: true, ...linkAccessSelect } },
           paymentLinks: { where: { config: { businessId } }, select: { id: true, ...linkAccessSelect } },
         },
       },
@@ -59,6 +61,10 @@ async function inventory(tx: Tx, businessId: string, customerId: string, now: Da
         });
       }
     }
+    for (const proof of invoice.salesReturns) rows.push({
+      kind: 'return', id: proof.id, token: proof.publicId, label: proof.returnNumber,
+      accessRevokedAt: proof.accessRevokedAt, accessExpiresAt: proof.accessExpiresAt,
+    });
     // A checkout can still show a paid or expired transaction after leaving the active list.
     for (const link of invoice.paymentLinks) rows.push({ kind: 'checkout', ...link, label, token: link.id });
   }
@@ -113,6 +119,8 @@ async function changeOne(tx: Tx, link: Link, dto: ManageCustomerLinkDto, now: Da
         data: { ...access, publicId: token } });
     case 'invoice':
       return tx.invoice.updateMany({ where: { id: link.id, publicId: link.token }, data: { ...access, publicId: token } });
+    case 'return':
+      return tx.salesReturn.updateMany({ where: { id: link.id, publicId: link.token }, data: { ...access, publicId: token } });
     case 'checkout':
       return tx.paymentLink.updateMany({ where: { id: link.id }, data: access });
     case 'receipt': {
@@ -142,6 +150,7 @@ async function revokeAll(tx: Tx, businessId: string, customerId: string, now: Da
   await tx.invoice.updateMany({ where: { ...issued, accessRevokedAt: null }, data });
   await tx.payment.updateMany({ where: receipt, data });
   await tx.cancelledPayment.updateMany({ where: receipt, data });
+  await tx.salesReturn.updateMany({ where: { businessId, invoice, accessRevokedAt: null }, data });
   await tx.paymentLink.updateMany({ where: { invoice, config: { businessId }, accessRevokedAt: null }, data });
   await tx.quotationApprovalLink.updateMany({
     where: { sharedCustomerId: customerId, quotation: { businessId }, revokedAt: null },

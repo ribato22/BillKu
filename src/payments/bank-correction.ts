@@ -73,6 +73,12 @@ async function preview(tx: Tx, row: EntryWithReceipt, input: CorrectionInput) {
   if (!keep && previous && original.status === 'paid' && getInvoiceBalance(original).remaining > 0n) {
     throw new ConflictException('Rekonsiliasi saldo lama faktur asal sebelum mengoreksi pembayaran.');
   }
+  if (!keep && previous) {
+    const refunds = await tx.salesReturn.aggregate({ where: { businessId: row.businessId, invoiceId: row.invoiceId }, _sum: { refundAmount: true } });
+    if ((refunds._sum.refundAmount ?? 0n) > getInvoiceBalance(original).totalPaid - previous.amount) {
+      throw new ConflictException('Pembayaran asal sudah dipakai untuk pengembalian dana pelanggan.');
+    }
+  }
   const oldBalance = getInvoiceBalance(keep || !previous ? original : {
     ...original, payments: original.payments.filter(payment => payment.id !== previous.id),
   }).remaining;

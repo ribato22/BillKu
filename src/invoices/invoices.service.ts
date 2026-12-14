@@ -103,6 +103,7 @@ export class InvoicesService {
         creditNotes: {
           select: {
             ...invoiceBalanceRelations.creditNotes.select, id: true, creditNoteNumber: true,
+            salesReturn: { select: { returnNumber: true } },
             issueDate: true, total: true, reason: true, appliedAt: true, cancelledAt: true,
           },
           orderBy: { createdAt: 'desc' },
@@ -161,6 +162,11 @@ export class InvoicesService {
           select: { ...receiptAccessSelect, amount: true, date: true, method: true, currencyCode: true },
           orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
         },
+        salesReturns: {
+          select: { businessId: true, currencyCode: true, publicId: true, accessRevokedAt: true, accessExpiresAt: true,
+            returnNumber: true, total: true, creditAmount: true, refundAmount: true, createdAt: true },
+          orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+        },
         paymentLinks: {
           where: { status: 'ACTIVE', paidAt: null, expiresAt: { gt: now }, config: { isActive: true }, ...activeLinkWhere(now) },
           orderBy: { createdAt: 'desc' },
@@ -189,6 +195,13 @@ export class InvoicesService {
       receipts: invoice.payments.filter(p => p.currencyCode === invoice.currencyCode && p.amount > 0n && hasLinkAccess(p, now)).map(p => ({
         publicId: p.receiptPublicId, receiptNumber: receiptNumber(p.receiptPublicId, p.originalReceiptNumber),
         date: p.date, amount: documentAmount(p.amount), method: p.method,
+      })),
+      // Closing a proof link does not erase a credit or refund from the customer ledger.
+      salesReturns: invoice.salesReturns.filter(row =>
+        row.businessId === invoice.businessId && row.currencyCode === invoice.currencyCode
+      ).map(row => ({
+        publicId: hasLinkAccess(row, now) ? row.publicId : null, returnNumber: row.returnNumber, createdAt: row.createdAt,
+        total: documentAmount(row.total), creditAmount: documentAmount(row.creditAmount), refundAmount: documentAmount(row.refundAmount),
       })),
       bankTransfer: collectible && invoice.business.bankName && invoice.business.bankAccountNumber ? {
         bankName: invoice.business.bankName, accountNumber: invoice.business.bankAccountNumber, accountName: invoice.business.bankAccountName,

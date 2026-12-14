@@ -1,7 +1,8 @@
 import { BadRequestException, ConflictException, NotFoundException } from '@nestjs/common';
 import { Prisma, PurchaseOrder } from '@prisma/client';
-import { jakartaDateKey } from '../common/jakarta-calendar';
-import { SupplierPaymentDto } from './dto';
+import { jakartaDateKey, jakartaDay } from '../common/jakarta-calendar';
+import { documentAmount } from '../payments/payment-receipt';
+import { CorrectSupplierPaymentDto, SupplierPaymentDto } from './dto';
 
 export function purchaseDay(value: string) {
   const date = new Date(value + 'T00:00:00+07:00');
@@ -9,6 +10,47 @@ export function purchaseDay(value: string) {
     throw new BadRequestException('Tanggal pembelian tidak valid.');
   }
   return date;
+}
+
+export const supplierPayments = {
+  // Fold each installment before its signed changes, even if they share a date.
+  orderBy: { revision: { sort: 'asc', nulls: 'first' } },
+  select: { id: true, amount: true, kind: true, date: true, note: true, actorName: true,
+    correctsPaymentId: true, revision: true, createdAt: true },
+} satisfies Prisma.SupplierPaymentFindManyArgs;
+
+type Payment = Prisma.SupplierPaymentGetPayload<{ select: typeof supplierPayments.select }>;
+
+export function paymentHistory(payments: Payment[]) {
+  const snapshots = new Map<string, { amount: bigint; date: Date; revision: number }>();
+  for (const row of payments) {
+    if (row.kind === 'installment') {
+      snapshots.set(row.id, { amount: row.amount, date: row.date, revision: 0 });
+    } else if (row.correctsPaymentId) {
+      const prior = snapshots.get(row.correctsPaymentId)!;
+      const next = { amount: prior.amount + row.amount, date: row.date, revision: row.revision! };
+      // Keep a snapshot at this revision as well as the latest state of the original.
+      snapshots.set(row.id, next);
+      snapshots.set(row.correctsPaymentId, next);
+    }
+  }
+  return payments.sort((a, b) => jakartaDay(b.date) - jakartaDay(a.date) ||
+    b.createdAt.getTime() - a.createdAt.getTime() || (b.revision ?? 0) - (a.revision ?? 0) || b.id.localeCompare(a.id)
+  ).map(({ createdAt, ...row }) => {
+    const current = snapshots.get(row.id);
+    return {
+      ...row, amount: documentAmount(row.amount), revision: current?.revision ?? null,
+      previousAmount: row.correctsPaymentId && current ? documentAmount(current.amount - row.amount) : undefined,
+      actualAmount: current && documentAmount(current.amount), lastChangeDate: current?.date,
+    };
+  });
+}
+
+function expectedBalance(value: string | number) {
+  if (typeof value === 'string' ? !/^(0|[1-9]\d{0,18})$/.test(value) : !Number.isSafeInteger(value) || value < 0) {
+    throw new BadRequestException('Saldo pembelian tidak valid.');
+  }
+  return BigInt(value);
 }
 
 // Both amounts change in the same transaction as the receipt or payment.
@@ -51,9 +93,8 @@ export async function applyReceiptAmount(tx: Prisma.TransactionClient, change?: 
 export async function recordInstallment(
   tx: Prisma.TransactionClient, businessId: string, id: string, dto: SupplierPaymentDto,
 ) {
-  const expected = dto.expectedRemainingAmount;
-  if (!Number.isSafeInteger(dto.amount) || dto.amount < 1 ||
-      (typeof expected === 'string' ? !/^[1-9]\d{0,18}$/.test(expected) : !Number.isSafeInteger(expected) || expected < 1)) {
+  const expectedRemainingAmount = expectedBalance(dto.expectedRemainingAmount);
+  if (!Number.isSafeInteger(dto.amount) || dto.amount < 1 || expectedRemainingAmount < 1n) {
     throw new BadRequestException('Nominal pembayaran atau saldo tidak valid.');
   }
   const order = await tx.purchaseOrder.findFirst({
@@ -62,7 +103,6 @@ export async function recordInstallment(
   if (!order) throw new NotFoundException('Pesanan pembelian tidak ditemukan.');
   const actor = order.business.user;
   const amount = BigInt(dto.amount);
-  const expectedRemainingAmount = BigInt(expected);
   const requestId = 'installment:' + businessId + ':' + dto.requestId.toLowerCase();
   const note = dto.note?.trim() || null;
   const now = new Date(Date.now());
@@ -91,5 +131,68 @@ export async function recordInstallment(
   await tx.auditLog.create({ data: {
     businessId, userId: actor.id, action: 'pay-supplier', resource: 'purchase-order', resourceId: id,
     changes: JSON.stringify({ paymentId: payment.id, amount: dto.amount, currencyCode: order.currencyCode, date, note }),
+  } });
+}
+
+export async function correctInstallment(
+  tx: Prisma.TransactionClient, businessId: string, id: string, paymentId: string, dto: CorrectSupplierPaymentDto,
+) {
+  const expectedRemainingAmount = expectedBalance(dto.expectedRemainingAmount);
+  const reason = dto.reason?.trim();
+  if (!reason || reason.length > 300 || !Number.isSafeInteger(dto.actualAmount) || dto.actualAmount < 0 ||
+      !Number.isInteger(dto.expectedRevision) || dto.expectedRevision < 0 || dto.expectedRevision > 2147483646) {
+    throw new BadRequestException('Periksa nominal cicilan, revisi dan alasan koreksi.');
+  }
+  const date = purchaseDay(dto.date);
+  const payment = await tx.supplierPayment.findFirst({
+    where: { id: paymentId, purchaseOrderId: id, purchaseOrder: { businessId } },
+    include: {
+      purchaseOrder: { include: { business: { select: { user: { select: { id: true, email: true } } } } } },
+      corrections: { where: { purchaseOrderId: id }, orderBy: { revision: 'asc' }, select: { amount: true, date: true } },
+    },
+  });
+  if (!payment) throw new NotFoundException('Pembayaran pemasok tidak ditemukan.');
+  const { purchaseOrder: order, corrections } = payment;
+  if (order.paymentTerms !== 'credit' || payment.kind !== 'installment') {
+    throw new ConflictException('Pilih cicilan awal pada pesanan tempo untuk dikoreksi.');
+  }
+
+  // Reconstruct the amount *at the requested revision*. An exact retry must
+  // still succeed after another correction or cancellation, without reposting.
+  const previous = corrections.slice(0, dto.expectedRevision).reduce((sum, row) => sum + row.amount, payment.amount);
+  const delta = BigInt(dto.actualAmount) - previous;
+  const requestId = 'installment-correction:' + businessId + ':' + dto.requestId.toLowerCase();
+  const revision = dto.expectedRevision + 1;
+  const prior = await tx.supplierPayment.findUnique({ where: { requestId } });
+  if (prior) {
+    if (prior.purchaseOrderId !== id || prior.correctsPaymentId !== paymentId || prior.revision !== revision ||
+        prior.amount !== delta || prior.expectedRemainingAmount !== expectedRemainingAmount ||
+        prior.note !== reason || prior.date.getTime() !== date.getTime()) {
+      throw new ConflictException('Referensi koreksi cicilan ini sudah digunakan.');
+    }
+    return;
+  }
+  if (corrections.length !== dto.expectedRevision || previous <= 0n ||
+      order.receivedAmount - order.paidAmount !== expectedRemainingAmount) {
+    throw new ConflictException('Cicilan atau saldo pembelian berubah. Muat ulang pesanan.');
+  }
+  if (!delta || delta > expectedRemainingAmount || order.paidAmount + delta < 0n) {
+    throw new ConflictException('Nominal baru harus berbeda dan tidak boleh melebihi utang yang dapat dibayar.');
+  }
+  const lastDate = corrections.at(-1)?.date ?? payment.date;
+  if (jakartaDay(date) < jakartaDay(lastDate) || date.getTime() > Date.now()) {
+    throw new BadRequestException('Tanggal koreksi harus antara tanggal terakhir cicilan dan hari ini.');
+  }
+  const actor = order.business.user;
+  await setBalance(tx, order, order.receivedAmount, order.paidAmount + delta);
+  const row = await tx.supplierPayment.create({ data: {
+    purchaseOrderId: id, requestId, correctsPaymentId: paymentId, revision,
+    kind: dto.actualAmount ? 'installment_correction' : 'installment_cancellation',
+    amount: delta, expectedRemainingAmount, date, note: reason, actorId: actor.id, actorName: actor.email,
+  } });
+  await tx.auditLog.create({ data: {
+    businessId, userId: actor.id, action: 'correct-supplier-payment', resource: 'purchase-order', resourceId: id,
+    changes: JSON.stringify({ paymentId, correctionId: row.id, revision, previousAmount: documentAmount(previous),
+      actualAmount: dto.actualAmount, currencyCode: order.currencyCode, date, reason }),
   } });
 }

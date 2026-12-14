@@ -47,18 +47,39 @@ export interface ReceiptItem {
   }[];
 }
 
+interface PaymentEntry {
+  id: string;
+  amount: MinorAmount;
+  date: string;
+  note: string | null;
+  actorName: string;
+}
+
+export interface Installment extends PaymentEntry {
+  kind: "installment";
+  actualAmount: MinorAmount;
+  revision: number;
+  lastChangeDate: string;
+}
+
+type SupplierEntry = Installment | (PaymentEntry & { kind: "cash" | "correction" }) | (PaymentEntry & {
+  kind: "installment_correction" | "installment_cancellation";
+  correctsPaymentId: string;
+  previousAmount: MinorAmount;
+  actualAmount: MinorAmount;
+  revision: number;
+});
+
 export interface PurchaseDetail extends Purchase {
   history: { id: string; createdAt: string; actorName: string; billable: boolean; items: ReceiptItem[] }[];
-  payments: {
-    id: string; amount: MinorAmount; kind: "cash" | "installment" | "correction";
-    date: string; note: string | null; actorName: string;
-  }[];
+  payments: SupplierEntry[];
 }
 
 export interface OrderAction {
   orderId?: string;
   receiptItemId?: string;
   payment?: true;
+  paymentId?: string;
   status?: "sent" | "cancelled";
   label: string;
   body?: object;
@@ -90,6 +111,7 @@ export function orderPath(action: OrderAction) {
   if (!action.orderId) return "/purchase-orders";
   const path = "/purchase-orders/" + encodeURIComponent(action.orderId);
   if (action.status) return path;
+  if (action.paymentId) return path + "/payments/" + encodeURIComponent(action.paymentId) + "/corrections";
   if (action.payment) return path + "/payments";
   if (action.receiptItemId) return path + "/receipts/" + encodeURIComponent(action.receiptItemId) + "/corrections";
   return path + "/receive";

@@ -32,6 +32,12 @@ for (const doc of [
     currencyCode: "IDR", currencyMinorUnit: 0, status: "active", invoiceTotal: 50000,
     remainingAfter: 35000, currentRemaining: 35000,
   } }, label: "R-WAKE" },
+  { path: "retur", api: "returns/public", reply: { data: {
+    ...shared, invoiceNumber: invoice.invoiceNumber, invoicePublicId: null,
+    returnNumber: "RET-WAKE", createdAt: invoice.issueDate, total: 40000,
+    currencyCode: "IDR", currencyMinorUnit: 0, creditAmount: 35000, refundAmount: 5000,
+    refundMethod: "transfer", remainingAfter: 0, items: [{ description: "Buku", qty: 2, amount: 40000 }],
+  } }, label: "RET-WAKE" },
   { path: "s", api: "statements/public", reply: { data: { ...shared, groups: [] } }, label: shared.customerName },
   { path: "q", api: "quotation-approvals", reply: { data: offer }, label: offer.quotationNumber },
   { path: "pay", api: "pay", reply: checkout, label: invoice.invoiceNumber },
@@ -50,6 +56,10 @@ for (const doc of [
     awake = true;
     expect(failures).toBeGreaterThan(0);
     await expect(page.getByText(doc.label).first()).toBeVisible();
+    if (doc.path === "retur") {
+      await expect(page.getByRole("link", { name: "Lihat faktur" })).toHaveCount(0);
+      await expect(page.getByText("Transfer bank", { exact: true })).toBeVisible();
+    }
     if (doc.path === "pay") {
       await expect(page.getByRole("button", { name: /bayar sekarang/i })).toBeInViewport();
     }

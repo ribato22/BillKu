@@ -18,7 +18,7 @@ function rounded(numerator: bigint, denominator: number) {
 type Change = {
   businessId: string;
   productId: string;
-  kind: 'purchase' | 'purchase_correction' | 'delivery' | 'delivery_correction' | 'adjustment' | 'count' | 'sale' | 'edit' | 'cost';
+  kind: 'purchase' | 'purchase_correction' | 'delivery' | 'delivery_correction' | 'return' | 'adjustment' | 'count' | 'sale' | 'edit' | 'cost';
   delta: number;
   actorId?: string;
   sourceId?: string;
@@ -85,10 +85,13 @@ export async function moveStock(tx: Tx, change: Change) {
         businessId, productId, sourceId: change.reverseSource,
         kind: kind === 'purchase_correction' ? 'purchase' : 'delivery',
       } });
-      // A later owner revaluation or a depleted lot supersedes the original basis.
+      // Returns and delivery corrections restore the original outflow even if
+      // another shipment depleted the shelf. An explicit revaluation wins.
+      const superseded: Prisma.StockMovementWhereInput[] = [{ kind: 'cost' }];
+      if (kind === 'purchase_correction') superseded.push({ currentStock: 0 });
       if (origin && origin.currencyCode === currencyCode && (origin.previousValue !== null || !origin.previousStock) && origin.stockValue !== null &&
           !await tx.stockMovement.findFirst({ where: { businessId, productId, id: { gt: origin.id },
-            OR: [{ kind: 'cost' }, { currentStock: 0 }] }, select: { id: true } })) {
+            OR: superseded }, select: { id: true } })) {
         const difference = BigInt(origin.stockValue) - BigInt(origin.previousValue ?? '0');
         const original = difference < 0n ? -difference : difference;
         // Split reversals must return the exact same value as a single correction.

@@ -62,6 +62,7 @@ function ReceiptShareButton({ receipt, confirmation }: { receipt: ShareableRecei
 
 type DocumentLinksProps = (
   { kind: "invoice" | "receipt"; publicId: string } |
+  { kind: "return"; publicId: string; returnNumber: string } |
   { kind: "receiptHistory"; receipt: ShareableReceipt } |
   { kind: "receiptConfirmation"; receipt: PublicReceipt }
 ) & { focusPrimary?: boolean };
@@ -70,16 +71,35 @@ export function CustomerDocumentLinks(props: DocumentLinksProps) {
   const { kind, focusPrimary = false } = props;
   const invoice = useTranslations("customerInvoice");
   const receipt = useTranslations("paymentReceipt");
+  const returns = useTranslations("invoiceReturns");
   const compact = kind === "receipt";
   const nativeShare = useSyncExternalStore(subscribe, supportsSharing, () => false) && !compact;
   const history = kind === "receiptHistory";
   const publicId = "receipt" in props ? props.receipt.publicId : props.publicId;
-  const path = kind === "invoice" ? "/i/" + encodeURIComponent(publicId) : receiptPath(publicId);
-  const open = kind === "invoice" ? invoice("open") : receipt("open");
-  const copy = kind === "invoice" ? invoice("copy") : receipt("copy");
+  const path = kind === "invoice" ? "/i/" + encodeURIComponent(publicId)
+    : kind === "return" ? "/retur/" + encodeURIComponent(publicId) : receiptPath(publicId);
+  const labels = kind === "invoice" ? invoice : kind === "return" ? returns : receipt;
+  const open = labels("open");
+  const copy = labels("copy");
   const [manualCopy, setManualCopy] = useState("");
   const [copied, setCopied] = useState(false);
   const manualInput = useRef<HTMLInputElement>(null);
+  const [shareFailed, setShareFailed] = useState(false);
+  const [sharing, setSharing] = useState(false);
+
+  async function shareReturn() {
+    if (props.kind !== "return" || sharing) return;
+    setSharing(true);
+    setShareFailed(false);
+    try {
+      await navigator.share({
+        title: returns("shareTitle", { number: props.returnNumber }),
+        url: new URL(path, window.location.origin).href,
+      });
+    } catch (error) {
+      if (!(error instanceof Error && error.name === "AbortError")) setShareFailed(true);
+    } finally { setSharing(false); }
+  }
 
   async function copyLink() {
     const url = new URL(path, window.location.origin).href;
@@ -113,10 +133,15 @@ export function CustomerDocumentLinks(props: DocumentLinksProps) {
   );
 
   return <div className={compact || history ? "flex min-w-0 flex-wrap items-center gap-2" : "flex min-w-0 flex-col items-center gap-1 sm:flex-row sm:flex-wrap sm:gap-2"}>
-    {nativeShare && ("receipt" in props
+    {nativeShare && (kind === "return"
+      ? <Button type="button" className="min-h-11 w-full sm:w-auto" disabled={sharing} onClick={shareReturn}>
+          <Share2 aria-hidden="true" />{returns("share")}
+        </Button>
+      : "receipt" in props
       ? <ReceiptShareButton receipt={props.receipt} confirmation={props.kind === "receiptConfirmation" ? props.receipt : undefined} />
       : <InvoiceShareButton publicId={publicId} path={path} autoFocus={focusPrimary} />)}
     {compact ? <>{openLink}{copyButton}</> : <>{copyButton}{openLink}</>}
+    {shareFailed && <p role="alert" className="text-sm text-muted-foreground">{returns("shareFailed")}</p>}
     <span role="status" className="sr-only">{copied ? invoice("copied") : ""}</span>
     {manualCopy && <div className="w-full min-w-0 space-y-1">
       <p role="status" className="text-sm text-muted-foreground">{invoice("copyManually")}</p>

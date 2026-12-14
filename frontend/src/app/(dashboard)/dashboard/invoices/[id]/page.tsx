@@ -38,6 +38,7 @@ import { formatMoney, minorUnits } from "@/lib/money";
 import { InvoiceCreditNotes } from "@/components/invoice-credit-notes";
 import { InvoiceDeliveryProgress } from "../../delivery-notes/invoice-delivery-progress";
 import { InvoiceMarginCard } from "@/components/invoice-margin";
+import { InvoiceReturns } from "@/components/invoice-returns";
 import { InvoiceEmailActions } from "@/components/invoice-email-actions";
 import { CustomerDocumentLinks } from "@/components/customer-document-links";
 
@@ -196,6 +197,7 @@ function InvoiceDetail({ id, owner }: { id: string; owner: boolean }) {
   const td = useTranslations("deliveryPilot");
   const [historyOpen, setHistoryOpen] = useState(false);
   const [historyRevision, setHistoryRevision] = useState(0);
+  const [detailRevision, setDetailRevision] = useState(0);
   const [sendingReminder, setSendingReminder] = useState(false);
   const [changingStatus, setChangingStatus] = useState(false);
   const [justIssued, setJustIssued] = useState(false);
@@ -230,7 +232,7 @@ function InvoiceDetail({ id, owner }: { id: string; owner: boolean }) {
     const controller = new AbortController();
     detailRequest.current = controller;
     try {
-      const invoiceRes = await authService.fetchWithAuth(`/invoices/${id}`, { signal: controller.signal });
+      const invoiceRes = await authService.fetchWithAuth(`/invoices/${id}`, { signal: controller.signal, cache: "no-store" });
       if (!invoiceRes.ok) {
         if ([403, 404, 410].includes(invoiceRes.status)) {
           setNotFound(true);
@@ -243,12 +245,20 @@ function InvoiceDetail({ id, owner }: { id: string; owner: boolean }) {
       const detail = invoiceData.data || invoiceData;
       if (detail.id !== id) throw new Error("Unexpected invoice");
       setInvoice(detail);
+      setDetailRevision(current => current + 1);
       setNotFound(false);
     } catch {
       if (invoice && !controller.signal.aborted) toast.error(t("failedLoadInvoice"));
     } finally {
       if (!controller.signal.aborted) setLoading(false);
     }
+  }
+
+  function refreshAfterReturn() {
+    // A failed read must not leave a payment action for the old balance.
+    setInvoice(null);
+    setLoading(true);
+    void loadData();
   }
 
   function getStatusBadge(status: string) {
@@ -682,8 +692,11 @@ function InvoiceDetail({ id, owner }: { id: string; owner: boolean }) {
         )}
       </div>
 
-      {owner && ["sent", "partial", "paid"].includes(invoice.status) && <InvoiceMarginCard invoiceId={id} />}
-      {owner && ["sent", "partial", "paid"].includes(invoice.status) && <InvoiceDeliveryProgress key={id} invoiceId={id} />}
+      {owner && ["sent", "partial", "paid"].includes(invoice.status) && <>
+        <InvoiceMarginCard key={"margin:" + detailRevision} invoiceId={id} />
+        <InvoiceDeliveryProgress key={"delivery:" + detailRevision} invoiceId={id} />
+        <InvoiceReturns key={"returns:" + detailRevision} invoiceId={id} refresh={refreshAfterReturn} />
+      </>}
 
       <InvoiceCreditNotes readOnly={!owner} invoiceId={id} customerId={invoice.customerId} currencyCode={invoice.currencyCode}
         digits={digits} available={isOpen ? remainingBalance : 0} notes={invoice.creditNotes ?? []} refresh={loadData} />

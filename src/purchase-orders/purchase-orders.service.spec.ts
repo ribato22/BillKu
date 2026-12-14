@@ -10,7 +10,7 @@ import { StockCountDto } from '../products/dto';
 import { moveStock } from '../products/stock-ledger';
 import { captureIssuedCosts, readInvoiceMargin } from '../invoices/invoice-margin';
 import { PurchaseOrdersService } from './purchase-orders.service';
-import { CorrectPurchaseReceiptDto, ReceivePurchaseDto, SupplierPaymentDto } from './dto';
+import { CorrectPurchaseReceiptDto, CorrectSupplierPaymentDto, ReceivePurchaseDto, SupplierPaymentDto } from './dto';
 
 describe('purchase receipts', () => {
   let dir: string, db: PrismaService, service: PurchaseOrdersService;
@@ -30,6 +30,10 @@ describe('purchase receipts', () => {
   });
   const installment = (amount: number, expectedRemainingAmount: number | string) => ({
     requestId: randomUUID(), amount, expectedRemainingAmount,
+  });
+  const correction = (actualAmount: number, expectedRemainingAmount: number | string, expectedRevision = 0) => ({
+    requestId: randomUUID(), actualAmount, expectedRemainingAmount, expectedRevision,
+    date: '2020-02-01', reason: 'Salah catat transfer',
   });
   const product = () => db.product.findUniqueOrThrow({ where: { id: productId } });
   const products = () => new ProductsService(db, new AuditService(db));
@@ -378,6 +382,99 @@ describe('purchase receipts', () => {
     expect(await db.expense.count({ where: { businessId } })).toBe(0);
   });
 
+  it('posts only the installment difference on its WIB date, keeps audit history and reopens settled debt once', async () => {
+    const order = await service.create(businessId, { ...request(), orderDate: '2020-01-01', dueDate: '2020-01-31' });
+    await service.receiveStock(businessId, order.id);
+    const first = { ...installment(300, 350), date: '2020-01-30', note: 'Transfer' };
+    const paymentId = (await service.paySupplier(businessId, order.id, first)).payments[0].id;
+    await service.paySupplier(businessId, order.id, { ...installment(50, 50), date: '2020-01-31' });
+    expect(await service.payables(businessId)).toEqual([]);
+    const amend = (body: CorrectSupplierPaymentDto) => service.correctSupplierPayment(businessId, order.id, paymentId, body);
+    const change = correction(200, '0');
+    const [reduced, retry] = await Promise.all([amend(change), amend(change)]);
+    expect(reduced).toEqual(retry);
+    expect(reduced).toMatchObject({
+      paidAmount: 250, remainingAmount: 100, overdue: true, payments: [
+        { kind: 'installment_correction', correctsPaymentId: paymentId, amount: -100, previousAmount: 300,
+          actualAmount: 200, note: change.reason, date: new Date('2020-01-31T17:00:00Z'), revision: 1 },
+        { kind: 'installment', amount: 50, actualAmount: 50, revision: 0 },
+        { id: paymentId, kind: 'installment', amount: 300, actualAmount: 200, note: first.note,
+          date: new Date('2020-01-29T17:00:00Z'), lastChangeDate: new Date('2020-01-31T17:00:00Z'), revision: 1 },
+      ],
+    });
+    await expect(service.correctSupplierPayment(businessId, order.id, reduced.payments[0].id, correction(0, 100)))
+      .rejects.toMatchObject({ status: 409 });
+    const restored = await amend(correction(300, 100, 1));
+    expect(restored).toMatchObject({ paidAmount: 350, remainingAmount: 0 });
+    expect(restored.payments[0]).toMatchObject({ amount: 100, revision: 2, previousAmount: 200, actualAmount: 300 });
+    // The balance is the same as it was at revision zero, but that dialog is now stale.
+    await expect(amend(correction(100, 0, 0))).rejects.toMatchObject({ status: 409 });
+    const cancellation = correction(0, 0, 2);
+    const cancelled = await amend(cancellation);
+    expect(cancelled).toMatchObject({ paidAmount: 50, receivedAmount: 350, remainingAmount: 300 });
+    expect(cancelled.payments[0]).toMatchObject({ kind: 'installment_cancellation', amount: -300, actualAmount: 0, revision: 3 });
+    expect(cancelled.payments.find(row => row.id === paymentId)).toMatchObject({ amount: 300, actualAmount: 0, revision: 3 });
+    expect(await amend(cancellation)).toEqual(cancelled);
+    expect(await amend(change)).toEqual(cancelled);
+    expect(await service.paySupplier(businessId, order.id, first)).toEqual(cancelled);
+    await expect(amend(correction(1, 300, 3))).rejects.toMatchObject({ status: 409 });
+    expect(await service.payables(businessId)).toMatchObject([{ remainingAmount: 300, overdueAmount: 300 }]);
+    expect(await db.auditLog.count({ where: { resourceId: order.id, action: 'correct-supplier-payment' } })).toBe(3);
+    expect(await db.expense.count({ where: { businessId } })).toBe(0);
+    expect(await product()).toMatchObject({ currentStock: 6, stockValue: '390' });
+    expect(() => JSON.stringify(cancelled)).not.toThrow();
+  });
+
+  it('rejects invalid, cross-order and concurrent installment corrections and changed retries', async () => {
+    const newOrder = async () => {
+      const order = await service.create(businessId, { ...request(), orderDate: '2020-01-01' });
+      await service.receiveStock(businessId, order.id);
+      return service.paySupplier(businessId, order.id, { ...installment(100, 350), date: '2020-01-31' });
+    };
+    const order = await newOrder(), other = await newOrder();
+    const paymentId = order.payments[0].id;
+    const amend = (body: CorrectSupplierPaymentDto) => service.correctSupplierPayment(businessId, order.id, paymentId, body);
+    const change = correction(150, 250);
+    await expect(service.correctSupplierPayment((await newBusiness()).id, order.id, paymentId, change)).rejects.toMatchObject({ status: 404 });
+    await expect(service.correctSupplierPayment(businessId, other.id, paymentId, change)).rejects.toMatchObject({ status: 404 });
+    for (const overrides of [
+      { reason: ' ' }, { date: '2020-01-30' }, { date: '2020-02-30' }, { date: '2999-01-01' },
+      { actualAmount: -1 }, { actualAmount: 0.5 }, { expectedRemainingAmount: '0250' },
+    ]) {
+      await expect(amend({ ...change, ...overrides })).rejects.toMatchObject({ status: 400 });
+    }
+    for (const overrides of [{ actualAmount: 100 }, { actualAmount: 351 }, { expectedRemainingAmount: 251 }]) {
+      await expect(amend({ ...change, ...overrides })).rejects.toMatchObject({ status: 409 });
+    }
+    const bodies = [change, correction(160, 250)];
+    const competing = await Promise.allSettled(bodies.map(amend));
+    expect(competing.map(result => result.status).sort()).toEqual(['fulfilled', 'rejected']);
+    const accepted = bodies[competing.findIndex(row => row.status === 'fulfilled')];
+    const saved = await amend(accepted);
+    expect(saved.payments).toHaveLength(2);
+    expect(saved.paidAmount).toBe(accepted.actualAmount);
+    for (const overrides of [
+      { reason: 'Alasan lain' }, { date: '2020-02-02' }, { expectedRevision: 1 }, { actualAmount: 0 }, { expectedRemainingAmount: 240 },
+    ]) {
+      await expect(amend({ ...accepted, ...overrides })).rejects.toMatchObject({ status: 409 });
+    }
+    await expect(service.correctSupplierPayment(businessId, other.id, other.payments[0].id, accepted)).rejects.toMatchObject({ status: 409 });
+    await expect(amend({ ...correction(0, saved.remainingAmount, 1), date: '2020-01-31' })).rejects.toMatchObject({ status: 400 });
+    expect(await service.findOne(businessId, order.id)).toEqual(saved);
+  });
+
+  it('requires an explicit numeric zero and a reason to cancel a supplier installment', async () => {
+    const pipe = new ValidationPipe({ transform: true, transformOptions: { enableImplicitConversion: true } });
+    const parse = (overrides: object) => pipe.transform({ ...correction(0, 0), ...overrides }, { type: 'body', metatype: CorrectSupplierPaymentDto });
+    await expect(parse({})).resolves.toMatchObject({ actualAmount: 0 });
+    for (const actualAmount of [null, false, '', '0', undefined, Number.MAX_SAFE_INTEGER + 1]) {
+      await expect(parse({ actualAmount })).rejects.toMatchObject({ status: 400 });
+    }
+    for (const overrides of [{ reason: '  ' }, { reason: 'X'.repeat(301) }, { expectedRevision: false }, { date: '2020-01-01T00:00:00Z' }]) {
+      await expect(parse(overrides)).rejects.toMatchObject({ status: 400 });
+    }
+  });
+
   it('pays each delivery once for cash, including untracked lines and signed correction history', async () => {
     const payload = request();
     const order = await service.create(businessId, {
@@ -400,6 +497,8 @@ describe('purchase receipts', () => {
     expect(detail).toMatchObject({ paidAmount: 305, receivedAmount: 305, remainingAmount: 0 });
     expect(detail.payments.map(p => p.amount).sort((a, b) => Number(a) - Number(b))).toEqual([-70, 165, 210]);
     expect(detail.payments.find(p => p.kind === 'correction')).toMatchObject({ note: change.reason });
+    await expect(service.correctSupplierPayment(businessId, order.id, detail.payments[0].id, correction(0, 0)))
+      .rejects.toMatchObject({ status: 409 });
     expect(await service.payables(businessId)).toEqual([]);
     await expect(service.paySupplier(businessId, order.id, installment(1, 1))).rejects.toMatchObject({ status: 409 });
     expect(await db.expense.count({ where: { businessId } })).toBe(0);

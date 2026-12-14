@@ -13,7 +13,7 @@ import { refreshReminderLedger } from "@/lib/db/remote-cache";
 
 interface CustomerLink {
   version: string;
-  kind: "invoice" | "receipt" | "statement" | "quotation" | "checkout";
+  kind: "invoice" | "receipt" | "return" | "statement" | "quotation" | "checkout";
   label: string;
   state: "active" | "expired" | "revoked";
   path: string | null;
@@ -33,7 +33,7 @@ function statusOf(link: CustomerLink, now: number) {
 }
 
 function publicAddress(link: CustomerLink, now: number) {
-  if (statusOf(link, now) !== "active" || !link.path || !/^\/(i|s|q|r|pay)\/[\w-]+$/.test(link.path)) return null;
+  if (statusOf(link, now) !== "active" || !link.path || !/^\/(i|s|q|r|retur|pay)\/[\w-]+$/.test(link.path)) return null;
   return new URL(link.path, window.location.origin).href;
 }
 

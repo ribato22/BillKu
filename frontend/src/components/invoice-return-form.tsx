@@ -1,0 +1,181 @@
+"use client";
+
+import { useState } from "react";
+import { useLocale, useTranslations } from "next-intl";
+import { Button } from "@/components/ui/button";
+import { DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { Input } from "@/components/ui/input";
+import { authService } from "@/lib/auth";
+import { generateId } from "@/lib/id";
+import { formatMoney } from "@/lib/money";
+
+interface Preview {
+  total: number;
+  creditAmount: number;
+  refundAmount: number;
+  remainingAfter: number;
+  items: { description: string; qty: number; amount: number; restock: boolean }[];
+}
+
+export interface ReturnPlan {
+  version: string;
+  invoiceNumber: string;
+  currencyCode: string;
+  currencyMinorUnit: number;
+  remaining: number;
+  items: {
+    invoiceItemId: string; description: string; qty: number;
+    availableQty: number; restockableQty: number; tracked: boolean;
+  }[];
+  history: (Preview & {
+    returnNumber: string; refundMethod: string | null; reason: string; createdAt: string; publicId: string | null;
+  })[];
+}
+
+export interface ReturnSubmission {
+  requestId: string;
+  expectedVersion: string;
+  items: { invoiceItemId: string; qty: number; restock: boolean }[];
+  reason: string;
+  refundMethod?: string;
+  confirmedRefundAmount: number;
+}
+
+export function ReturnSummary({ plan, result }: { plan: ReturnPlan; result: Preview }) {
+  const t = useTranslations("invoiceReturns");
+  const money = (amount: number) => formatMoney(amount, plan.currencyCode, plan.currencyMinorUnit);
+  const qty = new Intl.NumberFormat(useLocale(), { maximumFractionDigits: 6 });
+  return <div className="space-y-3 rounded-lg bg-muted/60 p-3">
+    <ul className="space-y-2">
+      {result.items.map((item, index) => <li key={index} className="break-words">
+        {qty.format(item.qty)} × {item.description} · {money(item.amount)}
+        <p className="text-xs text-muted-foreground">{t(item.restock ? "restocked" : "noStock")}</p>
+      </li>)}
+    </ul>
+    <dl className="space-y-1 border-t pt-2 tabular-nums">
+      {(["total", "creditAmount", "refundAmount", "remainingAfter"] as const).map(key => <div key={key}
+        className={"flex flex-wrap justify-between gap-x-2 " + (key === "refundAmount" ? "font-semibold" : "")}>
+        <dt>{t(key)}</dt><dd className="break-all">{money(result[key])}</dd>
+      </div>)}
+    </dl>
+  </div>;
+}
+
+export function InvoiceReturnForm({ plan, path, save, saving, close, reload }: {
+  plan: ReturnPlan; path: string; save: (body: ReturnSubmission) => void;
+  saving: boolean; close: () => void; reload: () => void;
+}) {
+  const t = useTranslations("invoiceReturns"), common = useTranslations("common");
+  const methods = useTranslations("paymentReceipt.methods");
+  const locale = useLocale();
+  const quantities = new Intl.NumberFormat(locale, { maximumFractionDigits: 6 });
+  const money = (amount: number) => formatMoney(amount, plan.currencyCode, plan.currencyMinorUnit);
+  const [changes, setChanges] = useState<Record<string, { input: string; restock: boolean }>>({});
+  const [reason, setReason] = useState("");
+  const [preview, setPreview] = useState<Preview>();
+  const [method, setMethod] = useState("");
+  const [confirmed, setConfirmed] = useState(false);
+  const [checking, setChecking] = useState(false);
+  const [changed, setChanged] = useState(false);
+  const [error, setError] = useState("");
+  const busy = saving || checking;
+  const rows = plan.items.filter(line => line.availableQty > 0).map(line => {
+    const { input = "", restock = false } = changes[line.invoiceItemId] || {};
+    const qty = Number(input.replace(",", "."));
+    const valid = !input || ((line.tracked ? /^\d+$/ : /^\d+([.,]\d{1,6})?$/).test(input) && qty <= line.availableQty);
+    const canRestock = valid && Number.isInteger(qty) && qty > 0 && qty <= line.restockableQty;
+    return { ...line, input, qty, valid, canRestock, restock: canRestock && restock };
+  });
+  const items = rows.filter(row => row.qty > 0).map(({ invoiceItemId, qty, restock }) => ({ invoiceItemId, qty, restock }));
+  const ready = rows.every(row => row.valid) && items.length > 0 && reason.trim().length > 0;
+  const request = { items, expectedVersion: plan.version };
+
+  async function check() {
+    setChecking(true);
+    setError("");
+    try {
+      const response = await authService.fetchWithAuth(path + "/preview", { method: "POST", body: JSON.stringify(request) });
+      const result = await response.json().catch(() => null);
+      if (response.status === 409) {
+        setChanged(true);
+        setError(locale === "id" && typeof result?.message === "string" ? result.message : t("changed"));
+      } else if (!response.ok) {
+        setError(locale === "id" && typeof result?.message === "string" ? result.message : t("previewFailed"));
+      } else {
+        const data = result?.data;
+        if (!Number.isSafeInteger(data?.refundAmount) || data.refundAmount < 0 || !Array.isArray(data.items)) throw new Error();
+        setPreview(data);
+        setMethod("");
+        setConfirmed(false);
+      }
+    } catch { setError(t("previewFailed")); }
+    finally { setChecking(false); }
+  }
+
+  return <>
+    <DialogHeader className="border-b px-5 py-4 pr-10 text-left">
+      <DialogTitle>{t(preview ? "review" : "create")}</DialogTitle>
+      <DialogDescription className="break-words">{plan.invoiceNumber} · {t("remaining", { amount: money(plan.remaining) })}</DialogDescription>
+    </DialogHeader>
+    <div key={preview ? "review" : "select"} className="min-h-0 space-y-4 overflow-y-auto px-5 py-4 text-sm">
+      {preview ? <>
+        <ReturnSummary plan={plan} result={preview} />
+        <p className="break-words">{t("reason")} · {reason.trim()}</p>
+        {preview.refundAmount > 0 ? <>
+          <p>{t("refundHint")}</p>
+          <label className="grid gap-2">{t("method")}
+            <select className="h-11 rounded-lg border bg-background px-3" value={method}
+              disabled={busy} onChange={event => { setMethod(event.target.value); setConfirmed(false); }}>
+              <option value="">{t("chooseMethod")}</option>
+              {["cash", "transfer", "ewallet", "qris", "other"].map(value =>
+                <option key={value} value={value}>{methods(value)}</option>)}
+            </select>
+          </label>
+          <label className="flex min-h-11 cursor-pointer items-start gap-3 rounded-lg border p-3 font-medium">
+            <input className="size-5 shrink-0 accent-primary" type="checkbox" checked={confirmed}
+              disabled={busy || !method} onChange={event => setConfirmed(event.target.checked)} />
+            {t("confirmed", { amount: money(preview.refundAmount) })}
+          </label>
+        </> : <p>{t("creditOnly")}</p>}
+      </> : <>
+        <p>{t("hint")}</p>
+        {rows.map(row => <div key={row.invoiceItemId} className="space-y-2 rounded-lg border p-3">
+          <p className="break-words font-semibold">{row.description}</p>
+          <p className="text-muted-foreground">{t("available", { qty: quantities.format(row.availableQty) })}</p>
+          <label className="grid gap-1">{t("qty")}
+            <Input className="h-11" inputMode={row.tracked ? "numeric" : "decimal"} value={row.input} placeholder="0"
+              disabled={busy} aria-invalid={!row.valid} onChange={event => setChanges({
+                ...changes, [row.invoiceItemId]: { input: event.target.value, restock: false },
+              })} />
+          </label>
+          {!row.valid && <p role="alert" className="text-destructive">{t(row.tracked ? "integer" : "decimal")}</p>}
+          {row.restockableQty > 0 ? <label className="flex min-h-11 items-center gap-2">
+            <input className="size-5 shrink-0 accent-primary" type="checkbox" disabled={busy || !row.canRestock}
+              checked={row.restock} onChange={event => setChanges({ ...changes,
+                [row.invoiceItemId]: { input: row.input, restock: event.target.checked },
+              })} />
+            {t("restock", { qty: quantities.format(row.restockableQty) })}
+          </label> : <p className="text-muted-foreground">{t("noStock")}</p>}
+        </div>)}
+        <label className="grid gap-1">{t("reason")}
+          <Input className="h-11" required value={reason} disabled={busy} maxLength={300} onChange={event => setReason(event.target.value)} />
+        </label>
+      </>}
+    </div>
+    <div className="space-y-2 border-t p-4">
+      {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
+      <DialogFooter className="grid grid-cols-[auto_1fr] sm:flex">
+        <Button variant="outline" className="h-11" disabled={busy}
+          onClick={() => preview ? setPreview(undefined) : close()}>{common(preview ? "back" : "cancel")}</Button>
+        {changed ? <Button className="h-11" onClick={reload}>{t("reload")}</Button>
+          : preview ? <Button className="h-11" disabled={busy || (preview.refundAmount > 0 && (!confirmed || !method))}
+            onClick={() => save({ ...request, requestId: generateId(), reason: reason.trim(),
+              confirmedRefundAmount: preview.refundAmount, refundMethod: method || undefined })}>
+            {saving ? common("loading") : t("save")}
+          </Button> : <Button className="h-11" disabled={busy || !ready} onClick={check}>
+            {checking ? common("loading") : t("preview")}
+          </Button>}
+      </DialogFooter>
+    </div>
+  </>;
+}

@@ -25,6 +25,7 @@ function readAttempt(storageKey: string): OrderAction | null {
     if (action.orderId && !/^[a-z0-9_-]+$/i.test(action.orderId)) return null;
     if (action.receiptItemId && !/^\d+$/.test(action.receiptItemId)) return null;
     if (action.payment && (!action.orderId || !action.body?.requestId || action.status || action.receiptItemId)) return null;
+    if (action.paymentId !== undefined && (!action.payment || !/^[a-z0-9_-]+$/i.test(action.paymentId))) return null;
     return action;
   } catch { return null; }
 }
@@ -139,7 +140,7 @@ function Purchases({ businessId, storageKey, payables }: { businessId: string; s
       if (action.orderId && !action.status && !action.payment) {
         void refreshProducts(true).catch(() => toast.warning(t("cachePending")));
       }
-      toast.success(t(action.payment ? "paymentSaved" : "saved"));
+      toast.success(t(action.paymentId ? "paymentCorrectionSaved" : action.payment ? "paymentSaved" : "saved"));
     } catch {
       setPending(action);
       setModal("pending");
