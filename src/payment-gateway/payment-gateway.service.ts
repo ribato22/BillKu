@@ -22,6 +22,9 @@ import { assertPeriodOpen, isPeriodClosed } from '../common/period-lock';
 import { finishPendingPayment, listPendingPayments, loadPending, pendingCount, postOrHold, requireNoPendingPayment } from './pending-payment';
 import { checkoutReturnUrl } from '../invoices/public-invoice-url';
 import { hasLinkAccess, linkAccessSelect } from '../customers/link-access';
+import { checkoutMode, matchesCheckoutMode } from './checkout-mode';
+
+type CheckCaller = { type: 'owner'; businessId: string; userId: string } | { type: 'customer' | 'automatic' };
 
 @Injectable()
 export class PaymentGatewayService {
@@ -131,6 +134,9 @@ export class PaymentGatewayService {
       include: { config: true },
       orderBy: { createdAt: 'desc' },
     });
+    if (activeLinks.some(link => !matchesCheckoutMode(link))) {
+      throw new ConflictException('Periksa mode Midtrans pada tautan lama sebelum membuat tautan baru.');
+    }
     const current = activeLinks.find(
       (link) => link.configId === config.id && link.amount === remaining && link.expiresAt > new Date() && hasLinkAccess(link),
     );
@@ -175,6 +181,7 @@ export class PaymentGatewayService {
             invoiceId,
             configId: config.id,
             externalId: result.externalId,
+            checkoutSandbox: config.isSandbox,
             paymentUrl: result.paymentUrl,
             amount: remaining,
             expiresAt: result.expiresAt,
@@ -235,7 +242,7 @@ export class PaymentGatewayService {
     if (invoice._count.paymentLinks) return null;
     if (invoice.status === 'draft' && isPeriodClosed(invoice.business.closedThrough, invoice.issueDate)) return null;
     if (remaining === 0n || invoice.status === 'paid' || invoice.currencyCode !== 'IDR') return null;
-    return invoice.paymentLinks.find((link) => link.amount === remaining && hasLinkAccess(link)) ?? null;
+    return invoice.paymentLinks.find(link => link.amount === remaining && hasLinkAccess(link) && matchesCheckoutMode(link)) ?? null;
   }
 
   // Public method for customer payment page
@@ -274,7 +281,7 @@ export class PaymentGatewayService {
     if (status === 'ACTIVE') {
       if (link.expiresAt <= new Date()) status = 'EXPIRED';
       else if (
-        !link.config.isActive ||
+        !link.config.isActive || !matchesCheckoutMode(link) ||
         link.invoice._count.paymentLinks > 0 ||
         (link.invoice.status === 'draft' && isPeriodClosed(link.invoice.business.closedThrough, link.invoice.issueDate)) ||
         link.invoice.status === 'paid' ||
@@ -300,7 +307,7 @@ export class PaymentGatewayService {
       expiresAt: link.accessExpiresAt && link.accessExpiresAt < link.expiresAt ? link.accessExpiresAt : link.expiresAt,
       paidAt: link.paidAt,
       provider: link.config.provider,
-      isSandbox: link.config.isSandbox,
+      isSandbox: checkoutMode(link),
       invoice: {
         accessible: invoiceAccessible,
         ...(link.invoice._count.paymentLinks > 0 && { pendingPosting: true }),
@@ -349,6 +356,7 @@ export class PaymentGatewayService {
   }
 
   private async cancelActiveLink(link: PaymentLink & { config: PaymentGatewayConfig }) {
+    if (!matchesCheckoutMode(link)) throw new ConflictException('Periksa mode Midtrans pada tautan ini.');
     const adapter = this.adapterFactory.getAdapter(link.config.provider);
     const outcome = await adapter.cancelPaymentLink(link.paymentUrl, link.config);
     let status: PaymentLinkStatus = 'CANCELLED';
@@ -376,6 +384,61 @@ export class PaymentGatewayService {
   }
 
   // ============== Webhook Processing ==============
+
+  async listRecovery(businessId: string, userId: string) {
+    const links = await this.prisma.paymentLink.findMany({
+      where: { status: 'ACTIVE', paidAt: null, externalId: { not: null },
+        config: { provider: 'MIDTRANS', businessId, isActive: true },
+        invoice: { businessId, business: { userId }, customer: { businessId }, currencyCode: 'IDR', currencyMinorUnit: 0 } },
+      select: { id: true, invoiceId: true, amount: true, lastCheckedAt: true, expiresAt: true, checkoutSandbox: true, paymentUrl: true,
+        config: { select: { isSandbox: true } }, invoice: { select: { invoiceNumber: true } } },
+      orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+    });
+    return links.filter(row => row.amount > 0n && row.amount <= BigInt(Number.MAX_SAFE_INTEGER)).map(row => ({
+      linkId: row.id, invoiceId: row.invoiceId, invoiceNumber: row.invoice.invoiceNumber,
+      amount: Number(row.amount), currencyCode: 'IDR', isSandbox: checkoutMode(row),
+      expiresAt: row.expiresAt, lastCheckedAt: row.lastCheckedAt,
+    }));
+  }
+
+  // A redirect is a reason to ask Midtrans, never evidence of payment.
+  async checkSettlement(linkId: string, caller: CheckCaller, now = new Date()) {
+    const owner = caller.type === 'owner' ? { businessId: caller.businessId, business: { userId: caller.userId } } : {};
+    const link = await this.prisma.paymentLink.findFirst({
+      where: { id: linkId, invoice: owner, config: { provider: 'MIDTRANS' } },
+      include: { config: true, pendingPayment: { select: { processedAt: true } }, invoice: {
+        select: { businessId: true, customer: { select: { businessId: true } }, currencyCode: true, currencyMinorUnit: true },
+      } },
+    });
+    if (!link || link.config.businessId !== link.invoice.businessId || link.invoice.customer.businessId !== link.invoice.businessId ||
+        (caller.type === 'customer' && !hasLinkAccess(link, now))) throw new NotFoundException('Tautan pembayaran tidak tersedia.');
+    if (link.paidAt || link.status === 'PAID') {
+      return { status: 'PAID', ...(link.pendingPayment?.processedAt === null && { pendingPosting: true }) };
+    }
+    if (link.status !== 'ACTIVE') return { status: link.status };
+    const invalid = !link.config.isActive || !link.externalId || !matchesCheckoutMode(link) || link.invoice.currencyCode !== 'IDR' ||
+      link.invoice.currencyMinorUnit !== 0 || link.amount < 1n || link.amount > BigInt(Number.MAX_SAFE_INTEGER);
+    const unique = !invalid && await this.prisma.paymentLink.count({
+      where: { externalId: link.externalId, config: { provider: 'MIDTRANS' } },
+    }) === 1;
+    if (!unique && caller.type !== 'automatic') throw new ConflictException('Periksa mode, nomor dan nominal transaksi Midtrans.');
+    // One remote status request per link per interval, including concurrent returns and restarts.
+    const cutoff = new Date(now.getTime() - (caller.type === 'automatic' ? 15 * 60_000 : 15_000));
+    const claim = await this.prisma.paymentLink.updateMany({
+      where: { id: link.id, status: 'ACTIVE', paidAt: null, externalId: link.externalId,
+        OR: [{ lastCheckedAt: null }, { lastCheckedAt: { lte: cutoff } }] },
+      data: { lastCheckedAt: now },
+    });
+    if (!claim.count) return { status: 'WAIT' };
+    // Rotate invalid legacy attempts out of this batch as well. They must
+    // neither contact the provider nor starve other shops on the next run.
+    if (!unique || !link.externalId) return { status: 'UNAVAILABLE' };
+    const verified = await this.adapterFactory.getAdapter('MIDTRANS').getPaymentStatus(link.externalId, link.config);
+    if (!verified) return { status: 'UNAVAILABLE' };
+    const result = await this.applyVerifiedStatus(link, verified);
+    return { status: result.status === 'ACTIVE' ? verified.status === 'failed' ? 'FAILED' : 'PENDING' : result.status,
+      ...(result.pendingPosting && { pendingPosting: true }) };
+  }
 
   async listPending(businessId: string, userId: string) {
     return listPendingPayments(this.prisma, businessId, userId);
@@ -408,6 +471,7 @@ export class PaymentGatewayService {
     });
     if (links.length !== 1) throw new NotFoundException('Tautan pembayaran tidak ditemukan atau tidak unik.');
     const [link] = links;
+    if (!matchesCheckoutMode(link)) throw new ConflictException('Mode Midtrans telah berubah.');
     if (!adapter.validateWebhook(payload, signature, link.config)) {
       throw new UnauthorizedException('Tanda tangan notifikasi tidak valid.');
     }
@@ -424,7 +488,7 @@ export class PaymentGatewayService {
     verified: PaymentStatus,
   ) {
     if (
-      verified.externalId !== link.externalId ||
+      !matchesCheckoutMode(link) || verified.externalId !== link.externalId ||
       verified.currency !== 'IDR' ||
       !verified.paidAmount || !Number.isSafeInteger(verified.paidAmount) || verified.paidAmount < 1 ||
       BigInt(verified.paidAmount) !== link.amount

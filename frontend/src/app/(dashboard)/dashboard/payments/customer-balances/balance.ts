@@ -2,6 +2,8 @@ import { formatMoney, reportUnits, type MinorAmount } from "@/lib/money";
 
 export const endpoint = "/customer-balances";
 
+export type Change = { action: "correct" | "cancel"; original: Use };
+
 export type Use = {
   id: string;
   kind: "refund" | "apply";
@@ -15,6 +17,13 @@ export type Use = {
   targetInvoiceNumber: string | null;
   receiptPublicId: string | null;
   receiptNumber: string | null;
+  reversal?: {
+    action: Change["action"];
+    reason: string;
+    actorName: string;
+    createdAt: string;
+    replacementProofNumber: string | null;
+  } | null;
 };
 
 export type Source = {
@@ -25,6 +34,7 @@ export type Source = {
   currencyCode: string;
   currencyMinorUnit: number;
   available: MinorAmount;
+  sourceRemaining?: MinorAmount;
   pendingPosting: boolean;
   earliestDate: string;
   targets: {
@@ -40,13 +50,55 @@ export type Source = {
 export type Review = {
   availableBefore: MinorAmount;
   availableAfter: MinorAmount;
+  sourceRemainingBefore?: MinorAmount;
+  sourceRemainingAfter?: MinorAmount;
   targetBefore: MinorAmount | null;
   targetAfter: MinorAmount | null;
   targetMinorUnit: number | null;
-  targetAmount: MinorAmount | null;
+  oldTargetBefore?: MinorAmount | null;
+  oldTargetAfter?: MinorAmount | null;
+  oldTargetCreditBefore?: MinorAmount | null;
+  oldTargetCreditAfter?: MinorAmount | null;
+  oldTargetInvoiceNumber?: string | null;
+  oldTargetMinorUnit?: number | null;
   targetInvoiceNumber: string | null;
   reviewVersion: string;
 };
+
+// Changes restore the old application before applying the replacement, possibly
+// on an invoice issued with different currency precision. Never round the split.
+export function validReview(review: Review, source: Source, amount: number, targetId: string, original?: Use) {
+  const previous = BigInt(original?.amount ?? 0);
+  const next = BigInt(amount);
+  if (!review?.reviewVersion) return false;
+  const dueBefore = BigInt(review.sourceRemainingBefore ?? 0);
+  const dueAfter = BigInt(review.sourceRemainingAfter ?? 0);
+  if (dueAfter < BigInt(0) || dueAfter > dueBefore || (dueAfter > BigInt(0) && next > BigInt(0)) ||
+    BigInt(review.availableBefore) + previous - next - (dueBefore - dueAfter) !== BigInt(review.availableAfter)
+    || BigInt(review.availableAfter) < BigInt(0)) return false;
+  const same = !!targetId && targetId === original?.targetInvoiceId;
+  const target = source.targets.find(row => row.invoiceId === targetId);
+
+  function matches(before: MinorAmount | null | undefined, after: MinorAmount | null | undefined,
+    unit: number | null | undefined, decrease: bigint, restoring: boolean) {
+    if (before == null || after == null || unit == null || !Number.isInteger(unit) || unit < 0 || unit > 9) return false;
+    const precision = Math.max(source.currencyMinorUnit, unit);
+    // A later overpayment on the original target is reduced before any debt reopens.
+    const creditBefore = restoring ? BigInt(review.oldTargetCreditBefore ?? 0) : BigInt(0);
+    const creditAfter = restoring ? BigInt(review.oldTargetCreditAfter ?? 0) : BigInt(0);
+    if (creditBefore < creditAfter || creditAfter < BigInt(0)) return false;
+    const difference = BigInt(before) - BigInt(after) + creditAfter - creditBefore;
+    return BigInt(before) >= BigInt(0) && BigInt(after) >= BigInt(0) &&
+      reportUnits(difference.toString(), unit, precision) ===
+        reportUnits(decrease.toString(), source.currencyMinorUnit, precision);
+  }
+  if (original?.kind === "apply" && !same && (review.oldTargetInvoiceNumber !== original.targetInvoiceNumber ||
+    !matches(review.oldTargetBefore, review.oldTargetAfter, review.oldTargetMinorUnit, -previous, true))) return false;
+  if (!targetId) return true;
+  return review.targetInvoiceNumber === (same ? original?.targetInvoiceNumber : target?.invoiceNumber)
+    && (!target || target.currencyMinorUnit === review.targetMinorUnit)
+    && matches(review.targetBefore, review.targetAfter, review.targetMinorUnit, same ? next - previous : next, same);
+}
 
 export function groupByCustomer(sources: Source[]) {
   const groups = new Map<string, Source[]>();

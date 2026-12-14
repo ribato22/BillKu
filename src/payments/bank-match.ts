@@ -33,6 +33,7 @@ export interface Candidate {
   id: string; invoiceNumber: string; customerName: string; remaining: number | string;
   currencyCode: string; currencyMinorUnit: number; kind: 'payment' | 'invoice'; reason: Reason;
   paymentId: string | null; receiptNumber: string | null;
+  excess?: number; reviewVersion?: string;
 }
 export const rank: Record<Reason, number> = { recorded: 0, reference: 1, amount: 2, manual: 3 };
 
@@ -69,7 +70,7 @@ function hasInvoiceNumber(row: BankStatementEntry, number: string) {
   return pattern.test(row.description) || pattern.test(row.reference);
 }
 
-export function choices(row: BankStatementEntry, invoice: Invoice): Candidate[] {
+export function choices(row: BankStatementEntry, invoice: Invoice, includeExcess = false): Candidate[] {
   const amount = inInvoiceUnits(row, invoice);
   if (amount === null || invoice.status === 'draft') return [];
   const { remaining } = getInvoiceBalance(invoice);
@@ -81,7 +82,15 @@ export function choices(row: BankStatementEntry, invoice: Invoice): Candidate[] 
     p.method === 'transfer' && !p.gatewayLinkId && !p.bankEntry && !p.bankAllocation && jakartaDay(p.date) === day);
   if (existing.length) return existing.map(p => ({ ...common, kind: 'payment', reason: 'recorded',
     paymentId: p.id, receiptNumber: receiptNumber(p.receiptPublicId, p.originalReceiptNumber) }));
-  if (invoice.paymentLinks.length || invoice.status === 'paid' || amount > remaining || amount > BigInt(Number.MAX_SAFE_INTEGER)) return [];
+  if (invoice.paymentLinks.length || invoice.status === 'paid' || remaining <= 0n || amount > BigInt(Number.MAX_SAFE_INTEGER)) return [];
+  if (amount > remaining) {
+    if (!includeExcess) return [];
+    // Issue a preview only for new matches. Legacy clients, corrections and
+    // split transfers cannot silently create a customer balance.
+    const excess = Number(amount - remaining);
+    const reviewVersion = digest([entryVersion(row), common, invoice.customerId, excess, row.date, invoice.payments.map(p => p.id).sort()]);
+    return [{ ...common, kind: 'invoice', reason: 'manual', paymentId: null, receiptNumber: null, excess, reviewVersion }];
+  }
   const reason = hasInvoiceNumber(row, invoice.invoiceNumber) ? 'reference' : remaining === amount ? 'amount' : 'manual';
   return [{ ...common, kind: 'invoice', reason, paymentId: null, receiptNumber: null }];
 }

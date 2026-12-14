@@ -2,9 +2,10 @@
 
 import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
-import { useTranslations } from "next-intl";
+import { useLocale, useTranslations } from "next-intl";
 import { ArrowRight, CircleCheck } from "lucide-react";
 import { CustomerDocumentLinks } from "@/components/customer-document-links";
+import { useAuth } from "@/components/auth-provider";
 import { Button } from "@/components/ui/button";
 import { API_BASE_URL, authService } from "@/lib/auth";
 import { formatMoney, type MinorAmount } from "@/lib/money";
@@ -15,6 +16,7 @@ export interface RecordedPayment {
   invoiceId: string;
   receiptPublicId: string | null;
   amount: number;
+  excessAmount?: number;
   amountExact?: string;
   currencyCode: string;
   currencyMinorUnit?: number;
@@ -25,6 +27,9 @@ export function PaymentConfirmation({ invoiceId, paymentId, initialPayment, retu
   returnHref: string; returnLabel: "continueAging" | "continueOverdue" | "viewPayments";
 }) {
   const t = useTranslations("paymentNew");
+  const balances = useTranslations("customerBalances");
+  const english = useLocale() === "en";
+  const { role } = useAuth();
   const r = useTranslations("paymentReceipt");
   const common = useTranslations("common");
   const [payment, setPayment] = useState(initialPayment);
@@ -102,6 +107,7 @@ export function PaymentConfirmation({ invoiceId, paymentId, initialPayment, retu
 
   const digits = receipt?.currencyMinorUnit ?? payment.currencyMinorUnit;
   const money = (value: MinorAmount) => formatMoney(value, payment.currencyCode, digits);
+  const excess = payment.excessAmount ?? 0;
   return <section className="mx-auto w-full max-w-xl space-y-5 py-2">
     <header className="flex items-center gap-3">
       <CircleCheck className="size-6 shrink-0 text-primary" aria-hidden="true" />
@@ -113,6 +119,16 @@ export function PaymentConfirmation({ invoiceId, paymentId, initialPayment, retu
           <dt className="text-sm text-muted-foreground">{r("received")}</dt>
           <dd className="wrap-anywhere text-3xl font-semibold tracking-tight text-primary tabular-nums">{money(payment.amountExact ?? payment.amount)}</dd>
         </div>}
+        {digits !== undefined && excess > 0 && <>
+          <div className="flex flex-wrap items-baseline justify-between gap-x-4">
+            <dt className="text-sm">{english ? "Applied to this invoice" : "Untuk pelunasan faktur"}</dt>
+            <dd className="wrap-anywhere font-medium tabular-nums">{money(payment.amount - excess)}</dd>
+          </div>
+          <div className="flex flex-wrap items-baseline justify-between gap-x-4">
+            <dt className="text-sm">{english ? "Added to customer credit" : "Ditambahkan ke saldo pelanggan"}</dt>
+            <dd className="wrap-anywhere font-medium tabular-nums">{money(excess)}</dd>
+          </div>
+        </>}
         {receipt && <>
           {receipt.remainingAfter !== null && <div className="flex flex-wrap items-baseline justify-between gap-x-4 border-b pb-3">
             <dt className="text-sm">{r("remainingAfter")}</dt>
@@ -134,6 +150,11 @@ export function PaymentConfirmation({ invoiceId, paymentId, initialPayment, retu
           <Button type="button" variant="outline" onClick={retry}>{common("tryAgain")}</Button>
         </div> : <p role="status" className="text-sm text-muted-foreground">{common("loading")}</p>}
     </div>
+    {excess > 0 && role === "owner" && <Button asChild variant="outline" className="min-h-11 w-full">
+      <Link href={"/dashboard/payments/customer-balances?source=" + encodeURIComponent(invoiceId)}>
+        {balances("manage")} <ArrowRight aria-hidden="true" />
+      </Link>
+    </Button>}
     {onward}
   </section>;
 }

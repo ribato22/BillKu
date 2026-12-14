@@ -66,6 +66,22 @@ export class PaymentGatewayController {
 
   // ============== Payment Link Endpoints ==============
 
+  @Get('payment-gateway/recovery')
+  @UseGuards(JwtAuthGuard)
+  @Header('Cache-Control', 'private, no-store')
+  async recovery(@Req() req: AuthRequest) {
+    return { data: await this.paymentGatewayService.listRecovery(req.user.businessId, req.user.userId) };
+  }
+
+  @Post('payment-gateway/recovery/:linkId/check')
+  @UseGuards(JwtAuthGuard)
+  @HttpCode(200)
+  @Header('Cache-Control', 'private, no-store')
+  async check(@Req() req: AuthRequest, @Param('linkId') linkId: string) {
+    return { data: await this.paymentGatewayService.checkSettlement(linkId, { type: 'owner',
+      businessId: req.user.businessId, userId: req.user.userId }) };
+  }
+
   @Get('payment-gateway/pending')
   @UseGuards(JwtAuthGuard)
   @Header('Cache-Control', 'private, no-store')
@@ -148,6 +164,14 @@ export class WebhookController {
 @Controller('pay')
 export class PublicPaymentController {
   constructor(private readonly paymentGatewayService: PaymentGatewayService) {}
+
+  @Post(':linkId/check')
+  @HttpCode(200)
+  @Header('Cache-Control', 'private, no-store')
+  @Header('X-Robots-Tag', 'noindex, nofollow')
+  async checkSettlement(@Param('linkId') linkId: string) {
+    return { data: await this.paymentGatewayService.checkSettlement(linkId, { type: 'customer' }) };
+  }
 
   @Get(':linkId')
   @Header('Cache-Control', 'private, no-store')

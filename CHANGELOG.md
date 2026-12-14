@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.38.0] - 2026-12-14
+
+- Owners can explicitly allocate excess from a manual payment or a single incoming bank match to customer credit. Receipts preserve the original split and customer statements show available balances separately by currency.
+- Correct an application, move it to another eligible invoice, or correct or cancel a recorded refund. Review the effect first. The original proof stays in history, the old receipt shows cancellation and the accounting date stays fixed. Unlink matched refunds before correction.
+- Recover missing Midtrans notifications using authenticated status checks on customer return, by owner request and in bounded batches after startup and every 15 minutes while running. The same settlement can post only once. Closed periods still require owner review.
+- Test restoring a SQLite backup before upgrading API and web together. Three additive migrations after v1.35.0 store receipt splits, balance reversals and checkout verification metadata.
+
 ## [1.35.0] - 2026-12-14
 
 - Track excess payments as liabilities per customer and currency. Owners can apply a balance to another invoice or record a refund already paid, with a preview, proof and history. Applying credit does not create another cash inflow.

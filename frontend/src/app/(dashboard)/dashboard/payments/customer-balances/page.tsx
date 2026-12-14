@@ -14,7 +14,7 @@ import { authService } from "@/lib/auth";
 import { refreshReminderLedger } from "@/lib/db/remote-cache";
 import { formatMoney } from "@/lib/money";
 import { receiptDate, receiptPath } from "@/lib/receipts";
-import { endpoint, groupByCustomer, type Source, type Use } from "./balance";
+import { endpoint, groupByCustomer, type Change, type Source, type Use } from "./balance";
 import { UseBalanceDialog } from "./use-balance-dialog";
 
 export default function CustomerBalances() {
@@ -32,8 +32,9 @@ function Balances({ business }: { business: string }) {
   const [revision, setRevision] = useState(0);
   const [result, setResult] = useState<{ revision: number; rows: Source[]; error?: boolean } | null>(null);
   const [search, setSearch] = useState("");
-  const [selection, setSelection] = useState<{ source: Source; kind: Use["kind"] } | null>(null);
-  const [proof, setProof] = useState<{ source: Source; item: Use; saved?: boolean } | null>(null);
+  const [selection, setSelection] = useState<{ source: Source; kind: Use["kind"]; change?: Change } | null>(null);
+  const [proof, setProof] = useState<{ source: Source; item: Use; saved?: string } | null>(null);
+  const [cancelled, setCancelled] = useState<string | null>(null);
   const reload = () => setRevision(value => value + 1);
 
   useEffect(() => {
@@ -73,6 +74,7 @@ function Balances({ business }: { business: string }) {
         <RefreshCw aria-hidden />{t("refresh")}
       </Button>
     </header>
+    {cancelled && <p role="status" className="rounded-lg border p-3 text-sm font-medium">{t("cancelledStatus", { proof: cancelled })}</p>}
     {sourceId ? <Link className="text-sm text-primary underline" href="/dashboard/payments/customer-balances">{t("all")}</Link>
       : rows.length > 0 && <Input className="min-h-11 max-w-md" type="search" value={search} aria-label={t("search")}
         onChange={event => setSearch(event.target.value)} placeholder={t("search")} />}
@@ -108,13 +110,28 @@ function Balances({ business }: { business: string }) {
           {source.history.length > 0 && <details>
             <summary className="cursor-pointer py-2 font-medium">{t("history", { count: source.history.length })}</summary>
             <ul className="divide-y">
-              {source.history.map(item => <li key={item.id} className="flex flex-wrap items-center justify-between gap-2 py-2">
-                <div className="min-w-0">
+              {source.history.map(item => <li key={item.id} className="flex flex-wrap items-center justify-between gap-2 py-3">
+                <div className="min-w-0 space-y-1">
+                  {item.reversal && <p className="font-semibold">{t(item.reversal.action === "cancel" ? "cancelled" : "corrected")}</p>}
                   <p className="break-words">{item.kind === "refund" ? t("refunded") : t("applied", { number: item.targetInvoiceNumber ?? "" })}</p>
                   <p className="break-all text-xs text-muted-foreground">{receiptDate(item.date, locale)} · {item.proofNumber}</p>
+                  {item.reversal?.replacementProofNumber && <p className="wrap-anywhere text-xs">
+                    {t("replacement")} · {item.reversal.replacementProofNumber}
+                  </p>}
                 </div>
-                <p className="break-all font-medium tabular-nums">{formatMoney(item.amount, source.currencyCode, source.currencyMinorUnit)}</p>
-                <Button className="min-h-11" variant="outline" onClick={() => setProof({ source, item })}>{t("proof")}</Button>
+                <p className={"break-all font-medium tabular-nums" + (item.reversal ? " text-muted-foreground line-through" : "")}>
+                  {formatMoney(item.amount, source.currencyCode, source.currencyMinorUnit)}
+                </p>
+                <div className="flex flex-wrap gap-2">
+                  <Button className="min-h-11" variant="outline" onClick={() => setProof({ source, item })}>
+                    {t(item.reversal ? "changeDetail" : "proof")}
+                  </Button>
+                  {!item.reversal && !source.pendingPosting && (["correct", "cancel"] as const).map(action =>
+                    <Button key={action} variant="ghost" className={"min-h-11 px-2" + (action === "cancel" ? " text-destructive" : "")}
+                      onClick={() => setSelection({ source, kind: item.kind, change: { action, original: item } })}>
+                      {t(action)}
+                    </Button>)}
+                </div>
               </li>)}
             </ul>
           </details>}
@@ -122,7 +139,9 @@ function Balances({ business }: { business: string }) {
       </section>)}
     {selection && <UseBalanceDialog {...selection} onClose={check => { setSelection(null); if (check) reload(); }}
       onSaved={item => {
-        setProof({ source: selection.source, item, saved: true });
+        const original = selection.change?.original.proofNumber;
+        setCancelled(item ? null : original ?? null);
+        if (item) setProof({ source: selection.source, item, saved: original ? t("correctedStatus", { proof: original }) : t("saved") });
         setSelection(null);
         reload();
         void refreshReminderLedger().catch(() => {});
@@ -132,17 +151,19 @@ function Balances({ business }: { business: string }) {
 }
 
 function Proof({ source, item, business, saved, onClose }: {
-  source: Source; item: Use; business: string; saved?: boolean; onClose: () => void;
+  source: Source; item: Use; business: string; saved?: string; onClose: () => void;
 }) {
   const t = useTranslations("customerBalances");
   const locale = useLocale();
   return <Dialog open onOpenChange={open => { if (!open) onClose(); }}>
     <DialogContent id="customer-balance-proof" className="max-h-[90dvh] overflow-y-auto break-words">
       <DialogHeader className="pr-5 text-left">
-        {saved && <p role="status" className="text-sm font-medium text-primary print:hidden">{t("saved")}</p>}
-        <DialogTitle>{item.kind === "refund" ? t("refundProof") : t("applyProof")}</DialogTitle>
+        {saved && <p role="status" className="text-sm font-medium text-primary print:hidden">{saved}</p>}
+        <DialogTitle>{t(item.reversal ? item.reversal.action === "cancel" ? "cancelled" : "corrected" :
+          item.kind === "refund" ? "refundProof" : "applyProof")}</DialogTitle>
         <DialogDescription>{item.proofNumber} · {receiptDate(item.date, locale)} WIB</DialogDescription>
       </DialogHeader>
+      {item.reversal && <p className="rounded-lg border p-3 font-semibold">{t("inactive")}</p>}
       <p className="font-medium">{business}</p>
       <p className="break-all text-2xl font-semibold tabular-nums">{formatMoney(item.amount, source.currencyCode, source.currencyMinorUnit)}</p>
       <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-3 border-y py-4 text-sm [&_dt]:text-muted-foreground">
@@ -153,13 +174,17 @@ function Proof({ source, item, business, saved, onClose }: {
         <dt className="print:hidden">{t("by")}</dt><dd className="print:hidden">{item.actorName}</dd>
         <dt className="print:hidden">{t("reason")}</dt><dd className="print:hidden">{item.reason}</dd>
       </dl>
-      <p className="text-sm text-muted-foreground">{t(item.kind === "refund" ? "proofNote" : "noncash")}</p>
-      <div className="flex flex-wrap gap-2 print:hidden">
+      {item.reversal ? <div className="space-y-2 text-sm">
+        <p>{receiptDate(item.reversal.createdAt, locale)} WIB <span className="print:hidden">· {item.reversal.actorName}</span></p>
+        <p className="print:hidden">{t("changeReason")} · {item.reversal.reason}</p>
+        {item.reversal.replacementProofNumber && <p>{t("replacement")} · {item.reversal.replacementProofNumber}</p>}
+      </div> : <p className="text-sm text-muted-foreground">{t(item.kind === "refund" ? "proofNote" : "noncash")}</p>}
+      {!item.reversal && <div className="flex flex-wrap gap-2 print:hidden">
         {item.receiptPublicId && <Button variant="outline" className="min-h-11" asChild>
           <Link target="_blank" rel="noopener noreferrer" href={receiptPath(item.receiptPublicId)}>{t("openReceipt")}</Link>
         </Button>}
         <Button className="min-h-11" onClick={() => window.print()}><Printer aria-hidden />{t("print")}</Button>
-      </div>
+      </div>}
       <style>{`@media print {
         body > :not(#customer-balance-proof), #customer-balance-proof > button { display:none !important; }
         #customer-balance-proof { position:static; width:100%; max-width:none; max-height:none; transform:none; translate:none;

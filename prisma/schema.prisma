@@ -361,6 +361,7 @@ model Invoice {
   costSnapshot      InvoiceCostSnapshot?
   payments          Payment[]
   balanceUses       CustomerBalanceUse[]
+  balanceReversals  CustomerBalanceReversal[]
   cancelledPayments CancelledPayment[]
   reversedPaymentRequests ReversedPaymentRequest[]
   reminderLogs      ReminderLog[]
@@ -431,6 +432,7 @@ model Payment {
   accessRevokedAt DateTime? @map("access_revoked_at")
   accessExpiresAt DateTime? @map("access_expires_at")
   receiptRemainingAfter BigInt? @map("receipt_remaining_after")
+  receiptExcessAmount BigInt? @map("receipt_excess_amount")
   receiptInvoiceTotal BigInt? @map("receipt_invoice_total")
   receiptInvoiceNumber String? @map("receipt_invoice_number")
   receiptBusinessName String? @map("receipt_business_name")
@@ -473,6 +475,27 @@ model CustomerBalanceUse {
   @@index([sourceInvoiceId])
   @@index([businessId, currencyCode, date])
   @@map("customer_balance_uses")
+}
+
+// Retain the original proof and request key separately from active ledger entries.
+model CustomerBalanceReversal {
+  id                String   @id
+  businessId        String   @map("business_id")
+  sourceInvoiceId   String   @map("source_invoice_id")
+  originalRequestId String   @map("original_request_id")
+  requestId         String   @map("request_id")
+  payloadHash       String   @map("payload_hash")
+  originalProof     String   @map("original_proof")
+  replacementId     String?  @map("replacement_id")
+  reason            String
+  actorName         String   @map("actor_name")
+  createdAt         DateTime @default(now()) @map("created_at")
+  sourceInvoice     Invoice  @relation(fields: [sourceInvoiceId], references: [id], onDelete: Restrict)
+
+  @@unique([businessId, requestId])
+  @@unique([businessId, originalRequestId])
+  @@index([sourceInvoiceId])
+  @@map("customer_balance_reversals")
 }
 
 model MonthlyClosure {
@@ -571,6 +594,7 @@ model CancelledPayment {
   receiptBusinessName    String   @map("receipt_business_name")
   receiptCustomerName    String   @map("receipt_customer_name")
   receiptRemainingAfter  BigInt?  @map("receipt_remaining_after")
+  receiptExcessAmount    BigInt?  @map("receipt_excess_amount")
   receiptInvoiceTotal    BigInt?  @map("receipt_invoice_total")
   cancelledAt            DateTime @default(now()) @map("cancelled_at")
   cancelledByUserId      String   @map("cancelled_by_user_id")
@@ -772,6 +796,8 @@ model PaymentLink {
   expiresAt     DateTime               @map("expires_at")
   paidAt        DateTime?              @map("paid_at")
   webhookData   String?                @map("webhook_data")
+  lastCheckedAt DateTime?              @map("last_checked_at")
+  checkoutSandbox Boolean?             @map("checkout_sandbox")
   
   createdAt     DateTime               @default(now()) @map("created_at")
   updatedAt     DateTime               @updatedAt @map("updated_at")
@@ -783,6 +809,7 @@ model PaymentLink {
 
   @@index([invoiceId])
   @@index([externalId])
+  @@index([status, lastCheckedAt])
   @@index([status])
   @@map("payment_links")
 }

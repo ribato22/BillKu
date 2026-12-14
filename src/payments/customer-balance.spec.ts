@@ -9,7 +9,10 @@ import { JwtStrategy } from '../auth/jwt.strategy';
 import { getJwtSecret } from '../auth/session-token';
 import { PrismaModule } from '../prisma/prisma.module';
 import { PrismaService } from '../prisma/prisma.service';
+import { ReceivablesService } from '../receivables/receivables.service';
+import { ReportsService } from '../reports/reports.service';
 import { PaymentsModule } from './payments.module';
+import { CreditNotesService } from '../credit-notes/credit-notes.service';
 
 describe('customer overpayment settlement over HTTP', () => {
   const jwt = new JwtService({ secret: getJwtSecret() });
@@ -215,5 +218,263 @@ describe('customer overpayment settlement over HTTP', () => {
     expect((await summary(target)).data).toMatchObject({ remaining: 0 });
     expect((await call(base)).data[0].targets).toHaveLength(0);
     expect((await preview({ ...refund(1), date: '2025-02-02' })).status).toBe(409);
+  });
+
+  describe('correcting and cancelling an existing balance use', () => {
+    async function saved(input: ReturnType<typeof apply> | ReturnType<typeof refund>) {
+      const response = await post({ ...await reviewed(input), ...(input.kind === 'refund' && { confirmed: true }) });
+      expect(response.status).toBe(201);
+      return response.data;
+    }
+    const change = (id: string) => base + '/' + source + '/uses/' + id + '/change';
+    const cancel = () => ({ requestId: randomUUID(), action: 'cancel', reason: 'Salah catat' });
+    const correct = (amount: number, targetInvoiceId = target) =>
+      ({ requestId: randomUUID(), action: 'correct', reason: 'Revisi alokasi', amount, targetInvoiceId });
+    async function checked<T extends object>(id: string, body: T) {
+      const review = await call(change(id) + '/preview', body);
+      expect(review.status).toBe(201);
+      expect(review.data.reviewVersion).toMatch(/^[a-f0-9]{64}$/);
+      return { preview: review.data, body: { ...body, confirmed: true, reviewVersion: review.data.reviewVersion } };
+    }
+    const receipt = async (publicId: string) => call('/receipts/public/' + publicId, undefined, '');
+    async function checkCash(refunded = 0) {
+      const reports = new ReportsService(db, new ReceivablesService(db));
+      expect(await reports.getCashFlowStatement(businessId, { from: '2025-01-01', to: '2025-02-28' })).toMatchObject({
+        netCashFlow: 1400000 - refunded,
+        operatingActivities: { inflows: { total: 1400000, transactionCount: 2 },
+          outflows: { total: refunded, transactionCount: refunded ? 1 : 0 } },
+      });
+    }
+
+    async function withAppliedCredit(amount: number) {
+      await db.payment.update({ where: { id: paidId }, data: { amount: 1000000 - amount } });
+      const note = await db.creditNote.create({ data: { businessId, customerId, invoiceId: source, issueDate: issuedAt,
+        status: 'applied', creditNoteNumber: 'CN-REOPEN', currencyCode: 'IDR', appliedAmount: amount, total: amount, appliedAt: issuedAt } });
+      return () => new CreditNotesService(db).update(businessId, note.id, { status: 'cancelled' });
+    }
+
+    it('restores the source debt first when cancelling an allocation after its supporting note was cancelled', async () => {
+      const withdraw = await withAppliedCredit(400000);
+      const use = await saved(apply(300000));
+      const stale = await checked(use.id, cancel());
+      await withdraw();
+      expect((await summary(source)).data).toMatchObject({ remaining: 300000, overpaid: 0 });
+      expect((await call(change(use.id), stale.body)).status).toBe(409);
+      expect((await call(change(use.id) + '/preview', correct(1))).status).toBe(409);
+      const undo = await checked(use.id, cancel());
+      expect(undo.preview).toMatchObject({ availableBefore: 0, availableAfter: 0,
+        sourceRemainingBefore: 300000, sourceRemainingAfter: 0, oldTargetBefore: 0, oldTargetAfter: 300000 });
+      expect((await call(change(use.id), undo.body)).status).toBe(201);
+      expect((await summary(source)).data).toMatchObject({ remaining: 0, overpaid: 0 });
+      expect(await db.invoice.findUnique({ where: { id: source } })).toMatchObject({ status: 'paid' });
+      expect((await summary(target)).data).toMatchObject({ remaining: 300000, paymentCount: 0 });
+      expect((await receipt(use.receiptPublicId)).data.status).toBe('cancelled');
+    });
+
+    it('limits a replacement refund to real credit after the source reopens and shows only the net amount returned', async () => {
+      const withdraw = await withAppliedCredit(200000);
+      const use = await saved(refund(300000));
+      await withdraw();
+      const edit = { requestId: randomUUID(), action: 'correct', reason: 'Revisi', amount: 150000, method: 'cash' };
+      expect((await call(base)).data[0]).toMatchObject({ sourceRemaining: 100000, available: 0 });
+      expect((await call(change(use.id) + '/preview', { ...edit, amount: 200001 })).status).toBe(409);
+      const update = await checked(use.id, edit);
+      expect(update.preview).toMatchObject({ availableBefore: 0, availableAfter: 50000,
+        sourceRemainingBefore: 100000, sourceRemainingAfter: 0 });
+      expect((await call(change(use.id), update.body)).status).toBe(201);
+      expect((await summary(source)).data).toMatchObject({ remaining: 0, overpaid: 50000 });
+      expect(await db.invoice.findUnique({ where: { id: source } })).toMatchObject({ status: 'paid' });
+    });
+
+    it('moves an allocation once, reopens the old invoice, then cancels its replacement without touching cash', async () => {
+      const next = await invoice('INV-3');
+      const initial = await reviewed(apply(300000));
+      const original = (await post(initial)).data;
+      const move = correct(250000, next);
+      const review = await checked(original.id, move);
+      expect(review.preview).toMatchObject({ availableBefore: 100000, availableAfter: 150000,
+        oldTargetBefore: 0, oldTargetAfter: 300000, oldTargetInvoiceNumber: 'INV-2', oldTargetMinorUnit: 0,
+        targetBefore: 300000, targetAfter: 50000, targetInvoiceNumber: 'INV-3', targetMinorUnit: 0 });
+      expect((await summary(target)).data).toMatchObject({ remaining: 0, paymentCount: 1 });
+      const submit = () => call(change(original.id), review.body);
+      const [first, replay] = await Promise.all([submit(), submit()]);
+      expect(first.status).toBe(201);
+      expect(replay).toEqual(first);
+      expect(first.data).toMatchObject({ action: 'correct', originalProofNumber: original.proofNumber,
+        replacement: { kind: 'apply', amount: 250000, targetInvoiceId: next, date: day, receiptPublicId: expect.any(String) } });
+      const replacement = first.data.replacement;
+      expect(replacement.proofNumber).not.toBe(original.proofNumber);
+      expect((await receipt(original.receiptPublicId)).data).toMatchObject({
+        status: 'cancelled', receiptNumber: original.receiptNumber, currentRemaining: 300000,
+      });
+      expect((await receipt(replacement.receiptPublicId)).data).toMatchObject({
+        fromCustomerBalance: true, currentRemaining: 50000, amount: 250000,
+      });
+      expect((await summary(source)).data).toMatchObject({ overpaid: 150000 });
+      expect((await summary(target)).data).toMatchObject({ remaining: 300000, paymentCount: 0 });
+      expect((await summary(next)).data).toMatchObject({ remaining: 50000, paymentCount: 1 });
+      const [row] = (await call(base)).data;
+      expect(row.history).toHaveLength(2);
+      expect(row.history).toContainEqual(expect.objectContaining({ id: original.id, receiptPublicId: null, reversal: expect.objectContaining({
+        action: 'correct', reason: move.reason, actorName: expect.any(String), createdAt: expect.any(String),
+        replacementProofNumber: replacement.proofNumber,
+      }) }));
+      expect((await call(change(original.id), { ...review.body, amount: 1 })).status).toBe(409);
+      expect((await post(initial)).status).toBe(409);
+      await checkCash();
+      const undo = await checked(replacement.id, cancel());
+      expect(undo.preview).toMatchObject({ availableBefore: 150000, availableAfter: 400000,
+        oldTargetBefore: 50000, oldTargetAfter: 300000, targetBefore: null, targetAfter: null });
+      const cancelled = await call(change(replacement.id), undo.body);
+      expect(cancelled.status).toBe(201);
+      expect(cancelled.data).toMatchObject({ action: 'cancel', originalProofNumber: replacement.proofNumber, replacement: null });
+      expect(await call(change(replacement.id), undo.body)).toEqual(cancelled);
+      expect((await receipt(replacement.receiptPublicId)).data).toMatchObject({ status: 'cancelled', currentRemaining: 300000 });
+      expect((await summary(next)).data).toMatchObject({ remaining: 300000, paymentCount: 0 });
+      expect((await summary(source)).data.overpaid).toBe(400000);
+      expect((await call(base)).data[0].history).toContainEqual(expect.objectContaining({
+        id: replacement.id, reversal: expect.objectContaining({ action: 'cancel', reason: undo.body.reason }),
+      }));
+      await checkCash();
+    });
+
+    it('changes only the difference on the same invoice and respects a revoked receipt and prior installments', async () => {
+      await db.payment.create({ data: { invoiceId: target, date: paidAt, method: 'cash', amount: 50000, currencyCode: 'IDR' } });
+      const original = await saved(apply(250000));
+      await db.payment.update({ where: { receiptPublicId: original.receiptPublicId }, data: { accessRevokedAt: paidAt } });
+      const review = await checked(original.id, correct(125000));
+      expect(review.preview).toMatchObject({ availableBefore: 150000, availableAfter: 275000,
+        targetBefore: 0, targetAfter: 125000, targetInvoiceNumber: 'INV-2' });
+      expect((await call(change(original.id), review.body)).status).toBe(201);
+      expect((await receipt(original.receiptPublicId)).status).toBe(404);
+      expect((await summary(target)).data).toMatchObject({ totalPaid: 175000, remaining: 125000, paymentCount: 2 });
+      expect((await call(base)).data[0].available).toBe(275000);
+    });
+
+    it('converts each corrected allocation using its invoice precision and rejects rounding or overspending', async () => {
+      await db.invoice.update({ where: { id: source }, data: { currencyMinorUnit: 2 } });
+      const next = await invoice('INV-3', { currencyMinorUnit: 1 });
+      const original = await saved(apply(300000));
+      const path = change(original.id);
+      expect((await call(path + '/preview', correct(150001, next))).status).toBe(400);
+      expect((await call(path + '/preview', correct(400010, next))).status).toBe(409);
+      const review = await checked(original.id, correct(150010, next));
+      expect(review.preview).toMatchObject({ availableBefore: 100000, availableAfter: 249990,
+        oldTargetBefore: 297000, oldTargetAfter: 300000, oldTargetMinorUnit: 0,
+        targetBefore: 300000, targetAfter: 284999, targetMinorUnit: 1 });
+      const update = await call(path, review.body);
+      expect(update.status).toBe(201);
+      expect(update.data.replacement.amount).toBe(150010);
+      expect((await receipt(update.data.replacement.receiptPublicId)).data).toMatchObject({
+        currencyMinorUnit: 1, amount: 15001, remainingAfter: 284999,
+      });
+      expect((await summary(source)).data.overpaid).toBe(249990);
+    });
+
+    it('changes the method and amount of a refund, counts cash once, and blocks reversal while bank-linked', async () => {
+      const original = await saved(refund(250000));
+      const revise = { requestId: randomUUID(), action: 'correct', reason: 'Tunai, bukan transfer', amount: 150000, method: 'cash' };
+      const review = await checked(original.id, revise);
+      expect(review.preview).toMatchObject({ availableBefore: 150000, availableAfter: 250000, oldTargetBefore: null,
+        oldTargetAfter: null, targetBefore: null, targetAfter: null });
+      const linked = await db.bankStatementEntry.create({ data: { businessId, account: 'Bank', accountKey: 'bank',
+        reference: randomUUID(), description: 'Refund', date: paidAt, direction: 'outgoing', amount: 250000,
+        currencyCode: 'IDR', currencyMinorUnit: 0, recordKind: 'customerRefund', recordId: original.id } });
+      expect((await call(change(original.id), review.body)).status).toBe(409);
+      expect((await call(change(original.id) + '/preview', cancel())).status).toBe(409);
+      await checkCash(250000);
+      await db.bankStatementEntry.update({ where: { id: linked.id }, data: { recordKind: null, recordId: null } });
+      const ready = await checked(original.id, revise);
+      const updated = await call(change(original.id), ready.body);
+      expect(updated.status).toBe(201);
+      expect(updated.data.replacement).toMatchObject({ kind: 'refund', amount: 150000, method: 'cash', date: day, receiptPublicId: null });
+      expect((await summary(source)).data.overpaid).toBe(250000);
+      await checkCash(150000);
+      const replacement = updated.data.replacement.id;
+      const undo = await checked(replacement, cancel());
+      expect((await call(change(replacement), undo.body)).status).toBe(201);
+      expect((await summary(source)).data.overpaid).toBe(400000);
+      await checkCash();
+    });
+
+    it('requires an owner, the original transaction, valid same-kind fields, a reason and explicit confirmation', async () => {
+      const original = await saved(apply(80000));
+      const path = change(original.id);
+      const other = await business();
+      const foreign = await invoice('OTHER-SHOP', { businessId: other.businessId, customerId: other.customerId });
+      const customer = await db.customer.create({ data: { businessId, name: 'Other customer' } });
+      const proposal = correct(50000);
+      const review = await checked(original.id, proposal);
+      expect((await call(path, review.body, '')).status).toBe(401);
+      expect((await call(path, review.body, other.owner)).status).toBe(404);
+      expect((await call(path.replace(source, target), review.body)).status).toBe(404);
+      for (const role of ['staff', 'admin'] as const) {
+        const member = await db.businessMember.create({ data: { business: { connect: { id: businessId } }, role, acceptedAt: issuedAt,
+          user: { create: { email: randomUUID() + '@example.test', passwordHash: 'test' } } } });
+        const token = jwt.sign({ sub: member.userId, membershipId: member.id, businessId, sessionVersion: 0, type: 'access' });
+        expect((await call(path + '/preview', proposal, token)).status).toBe(403);
+        expect((await call(path, review.body, token)).status).toBe(403);
+      }
+      for (const id of [foreign, await invoice('OTHER-BUYER', { customerId: customer.id }),
+        await invoice('OTHER-CURRENCY', { currencyCode: 'USD', currencyMinorUnit: 2 })]) {
+        expect((await call(path + '/preview', correct(50000, id))).status).toBe(404);
+      }
+      for (const invalid of [{ ...cancel(), reason: '   ' }, { ...cancel(), amount: 1 },
+        { ...proposal, amount: 0 }, { ...proposal, amount: '2' }, { ...proposal, method: 'cash' },
+        { ...proposal, date: day }, { ...proposal, targetInvoiceId: undefined }]) {
+        expect((await call(path + '/preview', invalid)).status).toBe(400);
+      }
+      for (const confirmed of [false, 'true', 'false', 1, undefined]) {
+        expect((await call(path, { ...review.body, confirmed })).status).toBe(400);
+      }
+      expect((await call(path, { ...proposal, confirmed: true })).status).toBe(400);
+      expect((await summary(target)).data).toMatchObject({ totalPaid: 80000, paymentCount: 1 });
+      expect((await call(base)).data[0].history).toHaveLength(1);
+    });
+
+    it('rejects a stale preview, competing changes, and a subsequent attempt to reverse the same use', async () => {
+      const original = await saved(apply(100000));
+      const path = change(original.id);
+      const next = await invoice('INV-3');
+      const stale = await checked(original.id, correct(100000, next));
+      await db.payment.create({ data: { invoiceId: next, date: paidAt, method: 'cash', amount: 10000, currencyCode: 'IDR' } });
+      expect((await call(path, stale.body)).status).toBe(409);
+      expect((await summary(target)).data.totalPaid).toBe(100000);
+      expect((await summary(next)).data.totalPaid).toBe(10000);
+      const one = await checked(original.id, correct(150000, next));
+      const two = await checked(original.id, cancel());
+      const outcomes = await Promise.all([call(path, one.body), call(path, two.body)]);
+      expect(outcomes.map(row => row.status).sort()).toEqual([201, 409]);
+      expect((await call(path + '/preview', cancel())).status).toBe(409);
+      const moved = outcomes[0].status === 201;
+      expect((await summary(source)).data.overpaid).toBe(moved ? 250000 : 400000);
+      expect((await summary(target)).data).toMatchObject({ remaining: 300000, paymentCount: 0 });
+      expect((await summary(next)).data.totalPaid).toBe(moved ? 160000 : 10000);
+      expect((await call(base)).data[0].history).toHaveLength(moved ? 2 : 1);
+    });
+
+    it('rechecks pending payments on both targets and the source, and the original posting period at commit time', async () => {
+      const original = await saved(apply(100000));
+      const next = await invoice('INV-3');
+      const path = change(original.id);
+      const config = await db.paymentGatewayConfig.create({ data: { businessId, provider: 'MIDTRANS', serverKey: 'fixture' } });
+      for (const invoiceId of [source, target, next]) {
+        const review = await checked(original.id, correct(150000, next));
+        const externalId = randomUUID();
+        const link = await db.paymentLink.create({ data: { invoiceId, configId: config.id, externalId, amount: 1, paidAt,
+          expiresAt: paidAt, status: 'PAID', paymentUrl: 'fixture', pendingPayment: { create: { amount: 1, externalId, paidAt, isSandbox: true } } } });
+        expect((await call(path, review.body)).status).toBe(409);
+        await db.paymentLink.delete({ where: { id: link.id } });
+      }
+      const undo = await checked(original.id, cancel());
+      await db.business.update({ where: { id: businessId }, data: { closedThrough: '2025-02' } });
+      expect((await call(path, undo.body)).status).toBe(409);
+      expect((await call(path + '/preview', cancel())).status).toBe(409);
+      expect((await summary(target)).data).toMatchObject({ totalPaid: 100000, paymentCount: 1 });
+      expect((await summary(next)).data.paymentCount).toBe(0);
+      expect((await summary(source)).data.overpaid).toBe(300000);
+      expect((await receipt(original.receiptPublicId)).data.amount).toBe(100000);
+      expect((await call(base)).data[0].history).toHaveLength(1);
+    });
   });
 });

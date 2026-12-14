@@ -5,6 +5,7 @@ import { join, resolve } from 'node:path';
 import { PrismaService } from '../prisma/prisma.service';
 import { MidtransAdapter, PaymentAdapterFactory } from './adapters';
 import { PaymentGatewayService } from './payment-gateway.service';
+import { MidtransRecovery } from './midtrans-recovery';
 import { PaymentsService } from '../payments/payments.service';
 import { CreditNotesService } from '../credit-notes/credit-notes.service';
 import { InvoicesService } from '../invoices/invoices.service';
@@ -472,6 +473,70 @@ describe('Midtrans invoice checkout', () => {
     expect(await db.payment.findFirst({ where: { id: { not: 'legacy-payment' } } })).toMatchObject({
       method,
     });
+  });
+
+  it('recovers on wake despite expiry and a manual overlap, then absorbs concurrent and late callbacks', async () => {
+    const link = await existingLink();
+    await db.paymentLink.update({ where: { id: link.id }, data: { expiresAt: new Date(Date.now() - 3600000) } });
+    await new PaymentsService(db).create('legacy-business', link.invoiceId, {
+      method: 'transfer', amount: 40000, date: '2026-05-01',
+    });
+    jest.mocked(fetch).mockImplementation(async () => Response.json(notification));
+    const job = new MidtransRecovery(db, service);
+    const wake = jest.spyOn(job, 'run');
+    job.onApplicationBootstrap();
+    expect(wake).toHaveBeenCalledTimes(1);
+    await Promise.all([wake.mock.results[0].value, job.run(), new MidtransRecovery(db, service).run()]);
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(String(jest.mocked(fetch).mock.calls[0][0])).toContain('sandbox.midtrans.com/v2/order-local/status');
+    await Promise.all([service.processWebhook(provider, notification), service.processWebhook(provider, notification)]);
+    expect(await db.payment.count({ where: { gatewayLinkId: link.id } })).toBe(1);
+    const stored = await service.getPaymentLinkById(link.id);
+    expect(stored).toMatchObject({ status: 'PAID', paymentUrl: null, receiptPublicId: expect.any(String) });
+    expect(await new PaymentsService(db).findPublicReceipt(stored.receiptPublicId)).toMatchObject({
+      amount: 125000, excessAmount: 40000, remainingAfter: 0, currentRemaining: 0,
+    });
+    await job.run();
+    expect(fetch).toHaveBeenCalledTimes(3);
+  });
+
+  it('keeps a bounded wake pass, skips old links and allows a later manual recovery after a provider outage', async () => {
+    const link = await existingLink();
+    const job = new MidtransRecovery(db, service);
+    await db.paymentLink.update({ where: { id: link.id }, data: { expiresAt: new Date(Date.now() - 8 * 86400000) } });
+    await job.run();
+    expect(fetch).not.toHaveBeenCalled();
+    await db.paymentLink.update({ where: { id: link.id }, data: { expiresAt: new Date() } });
+    jest.mocked(fetch).mockResolvedValueOnce(Response.json({ status_code: '404' }, { status: 404 }));
+    await job.run();
+    await job.run();
+    expect(fetch).toHaveBeenCalledTimes(1);
+    const check = () => service.checkSettlement(link.id, { type: 'customer' });
+    expect(await check()).toMatchObject({ status: 'WAIT' });
+    expect(await db.payment.count({ where: { gatewayLinkId: link.id } })).toBe(0);
+    await db.paymentLink.update({ where: { id: link.id }, data: { lastCheckedAt: new Date(Date.now() - 16000) } });
+    jest.mocked(fetch).mockResolvedValueOnce(Response.json(notification));
+    expect(await check()).toMatchObject({ status: 'PAID' });
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
+
+  it('skips revoked customer URLs, ambiguous references and changed sandbox mode before contacting Midtrans', async () => {
+    const link = await existingLink();
+    const check = () => service.checkSettlement(link.id, { type: 'customer' });
+    await db.paymentLink.update({ where: { id: link.id }, data: { accessExpiresAt: new Date(0) } });
+    await expect(check()).rejects.toMatchObject({ status: 404 });
+    await db.paymentLink.update({ where: { id: link.id }, data: { accessExpiresAt: null, checkoutSandbox: false } });
+    await expect(check()).rejects.toMatchObject({ status: 409 });
+    expect(await service.getPaymentLinkById(link.id)).toMatchObject({ status: 'CANCELLED', isSandbox: false, paymentUrl: null });
+    expect(await service.getPaymentLink('legacy-business', link.invoiceId)).toBeNull();
+    await expect(service.createPaymentLink('legacy-business', link.invoiceId, {})).rejects.toMatchObject({ status: 409 });
+    await expect(service.cancelPaymentLink('legacy-business', link.id)).rejects.toMatchObject({ status: 409 });
+    await new MidtransRecovery(db, service).run();
+    expect((await db.paymentLink.findUniqueOrThrow({ where: { id: link.id } })).lastCheckedAt).toBeInstanceOf(Date);
+    await db.paymentLink.update({ where: { id: link.id }, data: { checkoutSandbox: true } });
+    await existingLink();
+    await expect(check()).rejects.toMatchObject({ status: 409 });
+    expect(fetch).not.toHaveBeenCalled();
   });
 
   it('records actual settled funds once when a manual payment overlapped checkout', async () => {

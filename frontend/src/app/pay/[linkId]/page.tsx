@@ -59,6 +59,34 @@ function checkoutUrl(link: PaymentLinkData) {
   return !link.pendingPosting && !link.invoice.pendingPosting && link.status === 'ACTIVE' && new Date(link.expiresAt).getTime() > Date.now() ? link.paymentUrl : null;
 }
 
+type Confirmation = 'CHECKING' | 'PENDING' | 'WAIT' | 'UNAVAILABLE' | 'FAILED' | 'EXPIRED' | 'CANCELLED';
+
+// This endpoint only verifies an existing transaction. Never replay the POST
+// on a lost response or use a redirect parameter as evidence of settlement.
+async function checkMidtrans(endpoint: string, signal: AbortSignal): Promise<Confirmation | 'PAID'> {
+  const attempt = new AbortController();
+  const abort = () => attempt.abort();
+  const timeout = setTimeout(abort, 12000);
+  signal.addEventListener('abort', abort, { once: true });
+  try {
+    const response = await fetch(endpoint + '/check', {
+      method: 'POST', signal: attempt.signal, cache: 'no-store', credentials: 'omit',
+    });
+    if (response.status === 429) return 'WAIT';
+    if (!response.ok) return 'UNAVAILABLE';
+    const status = (await response.json())?.data?.status;
+    switch (status) {
+      case 'PAID': case 'PENDING': case 'WAIT': case 'FAILED': case 'EXPIRED': case 'CANCELLED': return status;
+      default: return 'UNAVAILABLE';
+    }
+  } catch {
+    return 'UNAVAILABLE';
+  } finally {
+    clearTimeout(timeout);
+    signal.removeEventListener('abort', abort);
+  }
+}
+
 async function readPaymentLink(endpoint: string, signal: AbortSignal, onRetry?: () => void) {
   const result = await readPublicJson<PaymentLinkData>(endpoint, signal, onRetry);
   if ('error' in result) return result;
@@ -96,7 +124,8 @@ function PublicPayment({ linkId }: { linkId: string }) {
 
   const [checking, setChecking] = useState(false);
   const [refreshCount, setRefreshCount] = useState(0);
-  const [awaiting, setAwaiting] = useState(false);
+  const [confirmation, setConfirmation] = useState<Confirmation | null>(null);
+  const nextCheck = useRef(0);
   const [invoiceOrigin, setInvoiceOrigin] = useState<string | null>(null);
   const checkout = useRef<AbortController | null>(null);
   const endpoint = `${API_BASE_URL}/pay/${encodeURIComponent(linkId)}`;
@@ -106,6 +135,7 @@ function PublicPayment({ linkId }: { linkId: string }) {
     const returned = new URLSearchParams(window.location.search).get('return') === '1';
     let timer: ReturnType<typeof setTimeout> | undefined;
     let attempts = 0;
+    let finalCheck = false;
     async function refresh() {
       const result = await readPaymentLink(endpoint, controller.signal, () => setState('retrying'));
       if (controller.signal.aborted) return;
@@ -118,9 +148,29 @@ function PublicPayment({ linkId }: { linkId: string }) {
       setInvoiceOrigin(checkoutInvoicePath(linkId));
       setData(link);
       setError(null);
-      const waiting = returned && link.status === 'ACTIVE';
-      setAwaiting(waiting);
-      if (waiting && ++attempts < 12) timer = setTimeout(refresh, 5000);
+      if (!returned || link.provider !== 'MIDTRANS' || link.status === 'PAID' || link.invoice.pendingPosting) {
+        setConfirmation(null);
+        return;
+      }
+      // A recently expired link can still settle. Only a fresh read can
+      // reveal the receipt and the exact balance (or a closed-period hold).
+      if (attempts++ === 0) {
+        if (Date.now() < nextCheck.current) {
+          setConfirmation('WAIT');
+        } else {
+          nextCheck.current = Date.now() + 15000;
+          setConfirmation('CHECKING');
+          const status = await checkMidtrans(endpoint, controller.signal);
+          if (controller.signal.aborted) return;
+          setConfirmation(status === 'PAID' ? 'PENDING' : status);
+          finalCheck = status === 'EXPIRED' || status === 'CANCELLED' || status === 'FAILED';
+          if (status === 'PAID' || finalCheck) {
+            await refresh();
+            return;
+          }
+        }
+      }
+      if (!finalCheck && attempts < 12) timer = setTimeout(refresh, 5000);
     }
     void refresh();
     return () => { controller.abort(); clearTimeout(timer); checkout.current?.abort(); };
@@ -146,7 +196,7 @@ function PublicPayment({ linkId }: { linkId: string }) {
   }, [activeExpiry]);
 
   async function startCheckout() {
-    if (checkout.current) return;
+    if (checkout.current || confirmation) return;
     const controller = new AbortController();
     checkout.current = controller;
     setChecking(true);
@@ -210,12 +260,23 @@ function PublicPayment({ linkId }: { linkId: string }) {
   const isPaid = data.status === 'PAID';
   const isExpired = data.status === 'EXPIRED';
   const pending = data.pendingPosting || data.invoice.pendingPosting;
-  const isActive = !pending && data.status === 'ACTIVE' && Boolean(data.paymentUrl);
+  const isActive = !pending && !confirmation && data.status === 'ACTIVE' && Boolean(data.paymentUrl);
   const invoicePath = data.invoice.publicId ? '/i/' + encodeURIComponent(data.invoice.publicId)
     : data.invoice.accessible === false || isPaid ? null : invoiceOrigin;
   const money = (amount: string) => formatCurrency(amount, data.invoice.currencyCode);
-  const showBalance = !pending && data.invoice.remaining !== undefined &&
+  const showBalance = !pending && !confirmation && data.invoice.remaining !== undefined &&
     !(data.invoice.status === 'paid' && Number(data.invoice.remaining) > 0);
+  const english = locale.startsWith('en');
+  const confirmationMessages = {
+    CHECKING: gateway('checking'),
+    PENDING: bill('checking'),
+    WAIT: bill('checking'),
+    UNAVAILABLE: english ? 'Could not reach Midtrans' : 'Midtrans belum dapat dihubungi',
+    FAILED: english ? 'Midtrans reported a failed payment' : 'Midtrans melaporkan pembayaran gagal',
+    EXPIRED: t('linkExpired'),
+    CANCELLED: t('linkInactive'),
+  };
+  const terminal = confirmation === 'FAILED' || confirmation === 'EXPIRED' || confirmation === 'CANCELLED';
 
   return (
     <main className="min-h-screen bg-muted/70 text-foreground">
@@ -247,18 +308,21 @@ function PublicPayment({ linkId }: { linkId: string }) {
           {pending && !data.pendingPosting && <div role="status" className="mt-4 rounded-md bg-muted p-3 text-sm">
             <p className="font-semibold">{gateway('label')}</p><p>{gateway('customer')}</p>
           </div>}
-          {!pending && isExpired && <div role="status" className="mt-4 flex items-start gap-2">
+          {!pending && !confirmation && isExpired && <div role="status" className="mt-4 flex items-start gap-2">
             <Clock aria-hidden="true" className="mt-0.5 size-5 shrink-0" />
             <div><p className="font-semibold">{t('linkExpired')}</p><p className="text-sm text-muted-foreground">{t('requestNewLink')}</p></div>
           </div>}
-          {!pending && !isPaid && !isExpired && !isActive && <div role="status" className="mt-4 flex items-start gap-2">
+          {!pending && !confirmation && !isPaid && !isExpired && !isActive && <div role="status" className="mt-4 flex items-start gap-2">
             <XCircle aria-hidden="true" className="mt-0.5 size-5 shrink-0" />
             <div><p className="font-semibold">{t('linkInactive')}</p>
               {data.status === 'CANCELLED' && <p className="text-sm text-muted-foreground">{t('linkCancelled')}</p>}
             </div>
           </div>}
-          {isActive && awaiting && <div role="status" className="mt-4 rounded-md bg-muted p-3 text-sm">
-            <p className="font-semibold">{bill('checking')}</p><p>{bill('checkHint')}</p>
+          {confirmation && <div role="status" className="mt-4 space-y-1 rounded-md bg-muted p-3 text-sm">
+            <p className="font-semibold">{confirmationMessages[confirmation]}</p>
+            <p>{terminal
+              ? english ? 'If you were charged, contact the seller before paying again.' : 'Jika dana sudah terpotong, hubungi penjual sebelum membayar lagi.'
+              : english ? 'Do not pay again. Refresh the status in 15 seconds.' : 'Jangan bayar lagi. Perbarui status dalam 15 detik.'}</p>
           </div>}
 
           <dl className="mt-5 space-y-2">
@@ -266,7 +330,7 @@ function PublicPayment({ linkId }: { linkId: string }) {
               <dt className="text-sm font-medium text-muted-foreground">{data.pendingPosting ? gateway('received') : bill('linkAmount')}</dt>
               <dd className="break-words text-3xl font-semibold tracking-tight text-primary tabular-nums">{money(data.amount)}</dd>
             </div>}
-            {!pending && Number(data.invoice.totalPaid) > 0 && <div className="flex flex-wrap justify-between gap-x-3 text-sm">
+            {!pending && !confirmation && Number(data.invoice.totalPaid) > 0 && <div className="flex flex-wrap justify-between gap-x-3 text-sm">
               <dt className="text-muted-foreground">{bill('cash')}</dt><dd className="tabular-nums">{money(data.invoice.totalPaid)}</dd>
             </div>}
             {Number(data.invoice.totalCredited) > 0 && <div className="flex flex-wrap justify-between gap-x-3 text-sm">
@@ -283,7 +347,7 @@ function PublicPayment({ linkId }: { linkId: string }) {
             </Button>}
             {isPaid && data.receiptPublicId ? <Button asChild className="min-h-11 w-full">
               <Link href={receiptPath(data.receiptPublicId)} prefetch={false}><ReceiptText aria-hidden="true" />{receipt('open')}</Link>
-            </Button> : !isActive && invoicePath && <Button asChild variant="outline" className="min-h-11 w-full">
+            </Button> : !isActive && !confirmation && invoicePath && <Button asChild variant="outline" className="min-h-11 w-full">
               <Link href={invoicePath} prefetch={false}><ArrowLeft aria-hidden="true" />{isPaid ? receipt('viewInvoice') : t('backToInvoice')}</Link>
             </Button>}
             {error && <p role="alert" className="mt-2 text-sm text-destructive">{error}</p>}
@@ -296,7 +360,7 @@ function PublicPayment({ linkId }: { linkId: string }) {
             {isActive && <p className="mt-2 flex items-center gap-2 text-muted-foreground">
               <Clock aria-hidden="true" className="size-4 shrink-0" />{getTimeRemaining(data.expiresAt)}
             </p>}
-            <button type="button" className="mt-1 inline-flex min-h-11 items-center rounded-sm font-medium text-primary underline underline-offset-4 focus-visible:outline-2 focus-visible:outline-primary" onClick={() => setRefreshCount(n => n + 1)}>
+            <button type="button" disabled={confirmation === 'CHECKING'} className="mt-1 inline-flex min-h-11 items-center rounded-sm font-medium text-primary underline underline-offset-4 focus-visible:outline-2 focus-visible:outline-primary disabled:opacity-60" onClick={() => setRefreshCount(n => n + 1)}>
               {bill('refresh')}
             </button>
           </div>

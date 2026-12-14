@@ -24,6 +24,7 @@ interface CurrencyGroup {
   currencyCode: string;
   currencyMinorUnit: number;
   remaining: MinorAmount;
+  available?: MinorAmount;
   invoices: OpenInvoice[];
 }
 interface Statement {
@@ -36,6 +37,7 @@ function InvoiceGroup({ group }: { group: CurrencyGroup }) {
   const t = useTranslations("customerStatement");
   const gateway = useTranslations("pendingGateway");
   const locale = useLocale();
+  const english = locale.startsWith("en");
   const digits = group.currencyMinorUnit;
   const formatter = new Intl.NumberFormat(locale, {
     style: "currency", currency: group.currencyCode, minimumFractionDigits: digits, maximumFractionDigits: digits,
@@ -48,7 +50,16 @@ function InvoiceGroup({ group }: { group: CurrencyGroup }) {
       <dl className="text-end"><dt className="text-sm text-muted-foreground">{t("outstanding")}</dt>
         <dd className="break-all text-xl font-semibold tabular-nums">{money(group.remaining)}</dd></dl>
     </header>
-    <ul className="divide-y">
+    {group.available !== undefined && BigInt(group.available) > BigInt(0) && <div className="space-y-1 border-b px-4 py-4 sm:px-6">
+      <dl className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1">
+        <dt className="text-sm font-medium">{english ? "Available credit" : "Saldo tersedia"}</dt>
+        <dd className="break-all text-lg font-semibold tabular-nums text-primary">{money(group.available)}</dd>
+      </dl>
+      <p className="text-sm text-muted-foreground">{english
+        ? "Overpayments are kept separately. Contact the business to apply your credit to an invoice or request a refund."
+        : "Kelebihan pembayaran tidak otomatis mengurangi tagihan. Hubungi penjual untuk memakai saldo atau meminta pengembalian dana."}</p>
+    </div>}
+    {group.invoices.length > 0 && <ul className="divide-y">
       {group.invoices.map(invoice => <li key={invoice.invoiceNumber} className="space-y-3 px-4 py-4 sm:px-6">
         <div className="space-y-1">
           <h3 className="break-all font-semibold">{invoice.publicId
@@ -67,7 +78,7 @@ function InvoiceGroup({ group }: { group: CurrencyGroup }) {
           <div><dt className="text-muted-foreground">{t("remaining")}</dt><dd className="break-all font-semibold tabular-nums">{money(invoice.remaining)}</dd></div>
         </dl>}
       </li>)}
-    </ul>
+    </ul>}
   </section>;
 }
 

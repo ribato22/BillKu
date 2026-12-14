@@ -14,6 +14,7 @@ import { activeLinkWhere, hasLinkAccess } from '../customers/link-access';
 import { captureIssuedCosts } from './invoice-margin';
 import { assertPeriodOpen } from '../common/period-lock';
 import { pendingCount, requireNoPendingPayment } from '../payment-gateway/pending-payment';
+import { matchesCheckoutMode } from '../payment-gateway/checkout-mode';
 import { lineAmount } from './line-amount';
 
 function invoiceItems(items: InvoiceItemDto[], amountFor = (item: InvoiceItemDto, _index: number) => lineAmount(item.qty, item.unitPrice)) {
@@ -178,7 +179,7 @@ export class InvoicesService {
         paymentLinks: {
           where: { status: 'ACTIVE', paidAt: null, expiresAt: { gt: now }, config: { isActive: true }, ...activeLinkWhere(now) },
           orderBy: { createdAt: 'desc' },
-          select: { id: true, amount: true, config: { select: { businessId: true } } },
+          select: { id: true, amount: true, paymentUrl: true, checkoutSandbox: true, config: { select: { businessId: true, isSandbox: true } } },
         },
       },
     });
@@ -191,7 +192,7 @@ export class InvoicesService {
     const pendingPosting = invoice._count.paymentLinks > 0;
     const collectible = !pendingPosting && invoice.status !== 'paid' && remaining > 0n;
     const link = collectible && invoice.currencyCode === 'IDR' && invoice.currencyMinorUnit === 0 && remaining <= BigInt(Number.MAX_SAFE_INTEGER)
-      ? invoice.paymentLinks.find(entry => entry.config.businessId === invoice.businessId && entry.amount === remaining)
+      ? invoice.paymentLinks.find(entry => entry.config.businessId === invoice.businessId && entry.amount === remaining && matchesCheckoutMode(entry))
       : undefined;
     return {
       invoiceNumber: invoice.invoiceNumber, issueDate: invoice.issueDate, dueDate: invoice.dueDate,

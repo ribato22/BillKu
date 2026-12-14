@@ -25,6 +25,7 @@ export default function CandidatePicker({ path, correction, disabled, selected, 
   }, [query]);
   const params = new URLSearchParams({ q: search, page: String(page), pageSize: String(pageSize) });
   if (correction) params.set("correction", correction);
+  else params.set("includeExcess", "true");
   const result = useLedgerPage<Candidate>(path + "/candidates?" + params, revision);
   const list = search === query.trim() ? result : null;
 
@@ -49,7 +50,9 @@ export default function CandidatePicker({ path, correction, disabled, selected, 
               <span className="font-medium">{item.invoiceNumber}</span>
               <span>{item.customerName}</span>
               <span>{t("balance", { amount: money(item.remaining, item, locale) })}</span>
-              <span className="text-muted-foreground">{t(item.reason)}{item.receiptNumber ? " · " + item.receiptNumber : ""}</span>
+              {item.excess ? <span className="font-medium text-primary">
+                {locale === "id" ? "Kelebihan" : "Excess"} {money(item.excess, item, locale)}
+              </span> : <span className="text-muted-foreground">{t(item.reason)}{item.receiptNumber ? " · " + item.receiptNumber : ""}</span>}
             </span>
           </label>;
         })}

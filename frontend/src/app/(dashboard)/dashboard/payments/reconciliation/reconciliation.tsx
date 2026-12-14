@@ -65,6 +65,8 @@ export interface Candidate extends Currency {
   invoiceNumber: string;
   customerName: string;
   remaining: number | string;
+  excess?: number;
+  reviewVersion?: string;
   reason: "recorded" | "reference" | "amount" | "manual";
 }
 

@@ -87,6 +87,7 @@ test("a guest returns from checkout and sees settlement only when the verified s
   let paid = false;
   const checkout = "https://payments.example.test/checkout";
   await page.route(checkout, route => route.fulfill({ contentType: "text/html", body: "<p>Checkout simulator</p>" }));
+  await page.route(`**/api/v1/pay/${id}/check`, route => route.fulfill({ json: { data: { status: "PENDING" } } }));
   await page.route(`**/api/v1/pay/${id}`, route => route.fulfill({ json: {
     id, status: paid ? "PAID" : "ACTIVE", paymentUrl: paid ? null : checkout, amount: "500000",
     receiptPublicId: paid ? receiptId : null,
@@ -101,6 +102,7 @@ test("a guest returns from checkout and sees settlement only when the verified s
   await expect(page).toHaveURL(checkout);
   await page.goto("/pay/" + id + "?return=1&transaction_status=settlement");
   await expect(page.getByText(/menunggu konfirmasi pembayaran|awaiting payment confirmation/i)).toBeVisible();
+  await expect(page.getByRole("button", { name: /bayar sekarang|pay now/i })).toHaveCount(0);
   await expect(page.getByText(/pembayaran berhasil|payment successful/i)).toHaveCount(0);
   const receipt = page.getByRole("link", { name: /buka kuitansi|open receipt/i });
   await expect(receipt).toHaveCount(0);

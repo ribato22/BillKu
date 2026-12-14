@@ -29,6 +29,8 @@ function CustomerReceipt({ publicId }: { publicId: string }) {
     missing={t("missing")} missingHint={t("missingHint")} />;
 
   const money = (value: MinorAmount) => formatMoney(value, receipt.currencyCode, receipt.currencyMinorUnit);
+  const english = locale.startsWith("en");
+  const excess = receipt.status === "cancelled" ? BigInt(0) : BigInt(receipt.excessAmount ?? 0);
   const current = receipt.pendingPosting
     ? <div className="border-t pt-3"><dt className="font-semibold">{gateway("label")}</dt><dd>{gateway("customer")}</dd></div>
     : <div className="flex flex-wrap justify-between gap-3 border-t pt-3 font-semibold"><dt>{t("currentRemaining")}</dt><dd className="tabular-nums">{money(receipt.currentRemaining)}</dd></div>;
@@ -52,11 +54,21 @@ function CustomerReceipt({ publicId }: { publicId: string }) {
           {current}
         </dl>
       </> : <>
-        <dl>
+        <dl className="space-y-2">
           <div>
             <dt className="text-sm font-medium">{t("received")}</dt>
             <dd className="mt-1 break-words text-3xl font-semibold tabular-nums tracking-tight text-primary print:text-black">{money(receipt.amount)}</dd>
           </div>
+          {excess > BigInt(0) && <>
+            <div className="flex flex-wrap justify-between gap-x-3 border-t pt-2 text-sm">
+              <dt>{english ? "Applied to this invoice" : "Untuk faktur ini"}</dt>
+              <dd className="break-all font-medium tabular-nums">{money((BigInt(receipt.amount) - excess).toString())}</dd>
+            </div>
+            <div className="flex flex-wrap justify-between gap-x-3 text-sm">
+              <dt>{english ? "Added to your balance at payment" : "Masuk ke saldo saat pembayaran"}</dt>
+              <dd className="break-all font-medium tabular-nums">{money(excess.toString())}</dd>
+            </div>
+          </>}
         </dl>
         <dl className="grid gap-x-6 gap-y-4 rounded-lg border bg-muted/30 p-4 text-sm min-[380px]:grid-cols-2 sm:p-5 print:bg-white">
             <div><dt className="text-muted-foreground">{t("payer")}</dt><dd className="mt-0.5 break-words font-medium">{receipt.customerName}</dd></div>

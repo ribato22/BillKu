@@ -4,6 +4,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import type { CurrentUserData } from '../auth/decorators';
 import { balanceProofNumber } from '../payments/customer-balance-proof';
+import { PaymentsService } from '../payments/payments.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { ReceivablesService } from '../receivables/receivables.service';
 import { MonthlyCloseService } from './monthly-close.service';
@@ -55,6 +56,22 @@ describe('customer credit across accounting reports', () => {
       date: used, reason: 'Sample', actorName: actor.email,
     } });
   }
+
+  it('takes one real excess payment through monthly cash, profit, liability and the receipt snapshot', async () => {
+    const row = await db.invoice.create({ data: { businessId, customerId, invoiceNumber: 'MANUAL', publicId: randomUUID(), currencyMinorUnit: 0,
+      status: 'sent', issueDate: received, dueDate: received, subtotal: 1000000, total: 1000000, currencyCode: 'IDR' } });
+    const service = new PaymentsService(db);
+    const receipt = await service.create(businessId, row.id, { date: received.toISOString(), amount: 1400000, method: 'transfer',
+      saveExcess: true, expectedRemaining: 1000000, idempotencyKey: randomUUID() }, actor.userId);
+    expect(await reports.getBalanceSheet(businessId)).toMatchObject({
+      assets: { cash: 1400000 }, liabilities: { customerBalances: 400000 }, equity: 1000000,
+    });
+    expect(await reports.getProfitLoss(businessId, january)).toMatchObject({ revenue: 1000000 });
+    expect(await reports.getCashFlowStatement(businessId, january)).toMatchObject({ netCashFlow: 1400000 });
+    await use(row.id, 200000);
+    expect(await service.findPublicReceipt(receipt.receiptPublicId)).toMatchObject({ excessAmount: 400000 });
+    expect(await service.getSummary(businessId, row.id)).toMatchObject({ overpaid: 200000 });
+  });
 
   it('books excess as a liability, recognizes a later application without cash and records only an actual refund as an outflow', async () => {
     const source = await invoice('SOURCE', 1000000, 1400000, 'IDR', 0, 100000);

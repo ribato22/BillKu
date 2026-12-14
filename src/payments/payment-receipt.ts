@@ -10,6 +10,7 @@ export const receiptAccessSelect = {
 } as const;
 
 export const paymentViewSelect = {
+  receiptExcessAmount: true,
   balanceUse: { select: { id: true } },
   bankAllocation: { select: { entryId: true } },
   id: true, invoiceId: true, amount: true, currencyCode: true, method: true,
@@ -32,9 +33,10 @@ export function visibleReceiptId(payment?: (LinkAccess & { receiptPublicId: stri
   return payment && hasLinkAccess(payment) ? payment.receiptPublicId : null;
 }
 
-export function paymentView<T extends ReceiptAccess & { balanceUse?: unknown; bankAllocation?: unknown }>(payment: T) {
-  const { receiptPublicId, originalReceiptNumber, accessRevokedAt, accessExpiresAt, balanceUse, bankAllocation, ...fields } = payment;
+export function paymentView<T extends ReceiptAccess & { balanceUse?: unknown; bankAllocation?: unknown; receiptExcessAmount?: bigint | null }>(payment: T) {
+  const { receiptPublicId, originalReceiptNumber, accessRevokedAt, accessExpiresAt, balanceUse, bankAllocation, receiptExcessAmount, ...fields } = payment;
   return {
+    ...(receiptExcessAmount && { excessAmount: documentAmount(receiptExcessAmount) }),
     ...(balanceUse ? { fromCustomerBalance: true } : {}),
     ...(balanceUse || bankAllocation ? { canCancel: false } : {}),
     ...fields, receiptPublicId: visibleReceiptId(payment),
@@ -50,6 +52,7 @@ export function receiptSnapshot(
   return {
     receiptPublicId: randomBytes(16).toString('hex'),
     receiptRemainingAfter: remainingBefore > amount ? remainingBefore - amount : 0n,
+    receiptExcessAmount: amount > remainingBefore ? amount - remainingBefore : null,
     receiptInvoiceTotal: invoice.total,
     receiptInvoiceNumber: invoice.invoiceNumber,
     receiptBusinessName: invoice.business.name,
