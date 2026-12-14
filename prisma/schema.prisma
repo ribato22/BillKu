@@ -1304,6 +1304,7 @@ model PurchaseReturn {
   id                  String    @id @default(cuid())
   purchaseOrderId     String    @map("purchase_order_id")
   receiptItemId       Int       @map("receipt_item_id")
+  sourceSettlementId  String?   @map("source_settlement_id")
   requestId           String    @unique @map("request_id")
   payloadHash         String    @map("payload_hash")
   mode                String
@@ -1323,10 +1324,33 @@ model PurchaseReturn {
 
   purchaseOrder PurchaseOrder       @relation(fields: [purchaseOrderId], references: [id], onDelete: Cascade)
   receiptItem   PurchaseReceiptItem @relation(fields: [receiptItemId], references: [id], onDelete: Cascade)
+  settlements   PurchaseReturnSettlement[] @relation("ReturnSettlements")
+  sourceSettlement PurchaseReturnSettlement? @relation("ReplacementClaims", fields: [sourceSettlementId], references: [id], onDelete: NoAction, onUpdate: NoAction)
 
   @@index([purchaseOrderId, settledAt])
   @@index([receiptItemId])
+  @@index([sourceSettlementId])
   @@map("purchase_returns")
+}
+
+model PurchaseReturnSettlement {
+  id               String    @id @default(cuid())
+  purchaseReturnId String    @map("purchase_return_id")
+  requestId        String    @unique @map("request_id")
+  payloadHash      String?   @map("payload_hash")
+  qty              Int       @default(0)
+  amount           BigInt    @default(0)
+  date             DateTime
+  refundMethod     String?   @map("refund_method")
+  actorId          String    @map("actor_id")
+  actorName        String    @map("actor_name")
+  createdAt        DateTime  @default(now()) @map("created_at")
+
+  purchaseReturn PurchaseReturn @relation("ReturnSettlements", fields: [purchaseReturnId], references: [id], onDelete: Cascade)
+  replacementClaims PurchaseReturn[] @relation("ReplacementClaims")
+
+  @@index([purchaseReturnId, date])
+  @@map("purchase_return_settlements")
 }
 
 model SupplierPayment {

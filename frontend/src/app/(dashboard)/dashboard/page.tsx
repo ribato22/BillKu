@@ -8,7 +8,7 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { ArrowRight, FilePlus2, FileText, Plus, RefreshCw, TrendingUp, Users, Wallet } from "lucide-react";
 import { CurrencyPicker, type ReportCurrency } from "@/components/report-currency";
-import { formatMoney } from "@/lib/money";
+import { formatMoney, type MinorAmount } from "@/lib/money";
 import { calendarDaysPastDue, invoiceListHref, reportJakartaDay } from "@/lib/invoice-list";
 import { authService } from "@/lib/auth";
 import { useAuth } from "@/components/auth-provider";
@@ -33,19 +33,19 @@ interface DashboardData extends ReportCurrency {
     overdue: number;
   };
   revenue: {
-    total: number;
-    thisMonth: number;
-    outstanding: number;
+    total: MinorAmount;
+    thisMonth: MinorAmount;
+    outstanding: MinorAmount;
   };
   customers: {
     total: number;
   };
 }
 
-interface ChartData {
+interface ChartData extends ReportCurrency {
   monthlyRevenue: {
     month: string;
-    revenue: number;
+    revenue: MinorAmount;
     invoiceCount: number;
     paidCount: number;
   }[];
@@ -58,7 +58,7 @@ interface ChartData {
   topDebtors: {
     id: string;
     name: string;
-    total: number;
+    total: MinorAmount;
   }[];
 }
 
@@ -139,6 +139,7 @@ function Report({ currency, setCurrency }: { currency: string; setCurrency: (cod
         const responses = await Promise.all(routes.map(route => authService.fetchWithAuth(route, { signal: controller.signal })));
         if (!responses.every(response => response.ok)) throw new Error();
         const [summary, charts, recent] = await Promise.all(responses.map(r => r.json()));
+        if (summary.data.currencyCode !== charts.data.currencyCode) throw new Error();
         if (!controller.signal.aborted) {
           setDashboard(summary.data);
           setChartData(charts.data);
@@ -161,8 +162,6 @@ function Report({ currency, setCurrency }: { currency: string; setCurrency: (cod
     setRevision(value => value + 1);
   }
 
-  const formatFullCurrency = (value: number) => formatMoney(value, dashboard?.currencyCode, dashboard?.currencyMinorUnit);
-  const formatCurrency = (value: number) => new Intl.NumberFormat("id-ID", { style: "currency", currency: dashboard?.currencyCode ?? "IDR", notation: "compact", maximumFractionDigits: 1 }).format(value / 10 ** (dashboard?.currencyMinorUnit ?? 0));
   if (loading) {
     return <div role="status" className="flex h-64 items-center justify-center gap-2 text-sm text-muted-foreground">
       <RefreshCw aria-hidden className="size-4 motion-safe:animate-spin" />{tc("loading")}
@@ -175,6 +174,10 @@ function Report({ currency, setCurrency }: { currency: string; setCurrency: (cod
     </div>;
   }
 
+  const formatFullCurrency = (value: MinorAmount) => formatMoney(value, dashboard.currencyCode, dashboard.currencyMinorUnit);
+  const chartMoney = (value: MinorAmount) => formatMoney(value, chartData.currencyCode, chartData.currencyMinorUnit);
+  const chartAxis = new Intl.NumberFormat("id-ID", { style: "currency", currency: chartData.currencyCode, notation: "compact", maximumFractionDigits: 1 });
+  const monthly = chartData.monthlyRevenue.map(row => ({ ...row, plotted: Number(row.revenue) }));
   const hasInvoices = dashboard.invoices.total > 0;
   const firstInvoice = dashboard.customers.total === 0 && (!currency || dashboard.currencyCode === business?.defaultCurrencyCode);
   const stats = [
@@ -258,22 +261,23 @@ function Report({ currency, setCurrency }: { currency: string; setCurrency: (cod
               ? <p className="py-4 text-sm text-muted-foreground">{t("noOutstandingDebt")}</p>
               : <ul className="divide-y">{chartData.topDebtors.map(debtor =>
                 <li key={debtor.id} className="flex items-baseline justify-between gap-3 py-3 text-sm">
-                  <span className="min-w-0 break-words">{debtor.name}</span><span className="shrink-0 font-semibold tabular-nums">{formatFullCurrency(debtor.total)}</span>
+                  <span className="min-w-0 break-words">{debtor.name}</span><span className="shrink-0 font-semibold tabular-nums">{chartMoney(debtor.total)}</span>
                 </li>)}</ul>}</CardContent>
           </Card>
         </div>
         <div className="grid gap-5 lg:grid-cols-[1.35fr_1fr]">
           <Card className="min-w-0 gap-3 shadow-none">
             <CardHeader><CardTitle>{t("revenueTrend")}</CardTitle></CardHeader>
-            <CardContent>{chartData.monthlyRevenue.some(month => month.revenue !== 0)
+            <CardContent>{monthly.some(month => month.plotted !== 0)
               ? <ResponsiveContainer width="100%" height={230}>
-                <AreaChart data={chartData.monthlyRevenue} margin={{ left: 0, right: 8 }}>
+                <AreaChart data={monthly} margin={{ left: 0, right: 8 }}>
                   <CartesianGrid strokeDasharray="3 3" vertical={false} className="stroke-border" />
                   <XAxis dataKey="month" tickLine={false} axisLine={false} tick={{ fill: "var(--muted-foreground)", fontSize: 12 }} />
-                  <YAxis tickLine={false} axisLine={false} tick={{ fill: "var(--muted-foreground)", fontSize: 11 }} tickFormatter={formatCurrency} />
-                  <Tooltip formatter={(value: number | undefined) => [formatFullCurrency(value ?? 0), t("payments")]}
+                  <YAxis tickLine={false} axisLine={false} tick={{ fill: "var(--muted-foreground)", fontSize: 11 }}
+                    tickFormatter={value => chartAxis.format(value / 10 ** chartData.currencyMinorUnit)} />
+                  <Tooltip formatter={(_, __, item) => [chartMoney(item.payload.revenue), t("payments")]}
                     contentStyle={{ backgroundColor: "var(--card)", color: "var(--card-foreground)", border: "1px solid var(--border)", borderRadius: "8px" }} />
-                  <Area isAnimationActive={false} type="monotone" dataKey="revenue" stroke="var(--primary)" strokeWidth={2} fill="var(--primary)" fillOpacity={0.09} />
+                  <Area isAnimationActive={false} type="monotone" dataKey="plotted" stroke="var(--primary)" strokeWidth={2} fill="var(--primary)" fillOpacity={0.09} />
                 </AreaChart>
               </ResponsiveContainer> : <p className="py-4 text-sm text-muted-foreground">{t("noRevenueData")}</p>}
             </CardContent>

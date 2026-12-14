@@ -130,7 +130,10 @@ function Review({ storageKey, entry, refresh }: { storageKey: string; entry: Ent
         </DialogHeader>
         {!isOnline && <p role="status" className="px-5 pt-3 text-sm font-medium">{t("offline")}</p>}
         {pending ? <>
-          <p className="break-words px-5 py-4 text-sm">{pending.invoiceNumber} · {t("entryCount", { count: pending.body.items.length })}</p>
+          <p className="break-words px-5 py-4 text-sm">
+            {pending.body.correction && <strong className="block">{t("correction")}</strong>}
+            {pending.invoiceNumber} · {t("entryCount", { count: pending.body.items.length })}
+          </p>
           <DialogFooter className="px-5 pb-5">
             <Button variant="outline" disabled={saving} onClick={close}>{common("close")}</Button>
             <Button disabled={saving || !isOnline} onClick={() => save(pending)}>{saving ? common("loading") : t("check")}</Button>

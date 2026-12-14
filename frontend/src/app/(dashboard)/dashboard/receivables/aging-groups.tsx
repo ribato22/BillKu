@@ -16,6 +16,7 @@ interface AgingInvoice {
   customerName: string;
   dueDate: string;
   remaining: number | string;
+  invoiceCurrencyMinorUnit?: number;
 }
 
 export interface AgingGroup {
@@ -97,7 +98,7 @@ export function AgingGroups({ groups, selected, onSelect, currency, digits, owne
                           <DialogTitle>{t("previewReminder")}</DialogTitle>
                           <DialogDescription className="wrap-anywhere">{invoice.invoiceNumber} · {invoice.customerName}</DialogDescription>
                         </DialogHeader>
-                        <ReminderPreview invoice={{ id: invoice.id, currencyCode: currency, currencyMinorUnit: digits }} serverId={invoice.id} />
+                        <ReminderPreview invoice={{ id: invoice.id, currencyCode: currency, currencyMinorUnit: invoice.invoiceCurrencyMinorUnit ?? digits }} serverId={invoice.id} />
                       </DialogContent>
                     </Dialog>
                   </div>}

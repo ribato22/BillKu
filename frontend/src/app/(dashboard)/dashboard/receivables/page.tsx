@@ -101,7 +101,8 @@ function ReceivablesReport({ currency, selected, onCurrencyChange, onSelect }: {
           if (!response.ok) throw new Error("Failed to load receivables");
           return (await response.json()).data;
         }));
-        if (summary.currencyCode !== aging.currencyCode || !Array.isArray(aging.groups) || aging.groups.length !== 5
+        if (summary.currencyCode !== aging.currencyCode || summary.currencyMinorUnit !== aging.currencyMinorUnit
+          || !Array.isArray(aging.groups) || aging.groups.length !== 5
           || !aging.groups.every((group: AgingGroup) => isAgingKey(group.key) && Array.isArray(group.invoices))) {
           throw new Error("Incomplete aging report");
         }

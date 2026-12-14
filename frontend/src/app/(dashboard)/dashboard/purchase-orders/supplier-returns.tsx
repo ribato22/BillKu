@@ -8,7 +8,8 @@ import { DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/co
 import { Input } from "@/components/ui/input";
 import { generateId } from "@/lib/id";
 import { jakartaDay } from "@/lib/jakarta-date";
-import { orderMoney, type Purchase, type PurchaseDetail, type ReceiptItem, type SubmitOrder, type SupplierReturn } from "./order";
+import { exactMinorUnits } from "@/lib/money";
+import { orderMoney, type Purchase, type PurchaseDetail, type ReceiptItem, type SubmitOrder, type SupplierReturn, type SupplierSettlement } from "./order";
 
 type Summary = Pick<Purchase, "currencyCode" | "currencyMinorUnit" | "pendingRefundAmount" | "pendingReplacementQty">;
 
@@ -22,37 +23,65 @@ export function PendingReturns({ summary }: { summary: Summary }) {
   </span>;
 }
 
-export function ReturnHistory({ order, settle, saving }: {
+export function ReturnHistory({ order, settle, returnReplacement, saving }: {
   order: PurchaseDetail; settle: (entry: SupplierReturn) => void; saving: boolean;
+  returnReplacement: (line: ReceiptItem, source: SupplierSettlement) => void;
 }) {
   const t = useTranslations("purchaseOrders"), methods = useTranslations("paymentReceipt.methods");
   const dates = new Intl.DateTimeFormat(useLocale(), { timeZone: "Asia/Jakarta", dateStyle: "medium" });
   if (!order.returns?.length) return null;
+  const lines = new Map(order.history.flatMap(receipt => receipt.items.map(line => [line.id, line] as const)));
+  const settlements = new Map(order.returns.flatMap(row => (row.settlements ?? []).map(part => [part.id, part] as const)));
   return <section aria-label={t("returnHistory")} className="space-y-2">
     <h3 className="font-semibold">{t("returnHistory")}</h3>
     <PendingReturns summary={order} />
     <ul className="divide-y rounded-lg border">
-      {order.returns.map(entry => <li key={entry.id} className="space-y-2 break-words p-3">
+      {order.returns.map(entry => {
+        const line = lines.get(entry.receiptItemId);
+        const source = entry.sourceSettlementId && settlements.get(entry.sourceSettlementId);
+        const parts = entry.settlements ?? [];
+        return <li key={entry.id} className="space-y-2 break-words p-3">
         <div className="flex flex-wrap justify-between gap-x-3 font-medium">
           <span>{entry.qty} × {entry.description}</span>
           <span className="tabular-nums">{orderMoney(order, entry.total)}</span>
         </div>
         <p className="text-xs text-muted-foreground">{dates.format(new Date(entry.createdAt))} · {entry.actorName}</p>
+        {source && <p className="text-sm font-medium">{t("replacementSource", {
+          qty: source.qty, date: dates.format(new Date(source.date)),
+        })}</p>}
         <p>{entry.reason}</p>
         {entry.mode === "replacement" ? <p>{t("exchange")}</p> : <>
           <p>{t("creditValue", { amount: orderMoney(order, entry.creditAmount) })}</p>
           {BigInt(entry.refundAmount) > 0 && <p>{t("refundValue", { amount: orderMoney(order, entry.refundAmount) })}</p>}
         </>}
-        {entry.status === "pending" ? <Button className="h-11" disabled={saving} onClick={() => settle(entry)}>
-          {t(entry.mode === "refund" ? "collectRefund" : "receiveReplacement")}
-        </Button> : <>
+        {parts.map(part => <article key={part.id} className="space-y-1 border-l-2 pl-3">
+          <p className="font-medium tabular-nums">
+            {entry.mode === "refund" ? t("fundsReceived", { amount: orderMoney(order, part.amount) })
+              : t("goodsReceived", { qty: part.qty })}
+            {part.refundMethod && " · " + methods(part.refundMethod)}
+          </p>
+          <p className="text-xs text-muted-foreground">{dates.format(new Date(part.date))} · {part.actorName}</p>
+          {part.returnedQty > 0 && <p>{t("returnedUnits", { returned: part.returnedQty, available: part.returnableQty })}</p>}
+          {entry.mode === "replacement" && line && part.returnableQty > 0 && part.returnVersion &&
+            <Button className="min-h-11 max-w-full whitespace-normal" variant="outline" disabled={saving}
+              onClick={() => returnReplacement(line, part)}>{t("returnReplacement")}</Button>}
+        </article>)}
+        {entry.status === "pending" ? <>
+          {!!parts.length && <p className="font-medium tabular-nums">{entry.mode === "refund"
+            ? t("refundRemaining", { amount: orderMoney(order, entry.remainingRefundAmount) })
+            : t("replacementRemaining", { qty: entry.remainingReplacementQty })}</p>}
+          <Button className="h-11" disabled={saving || !entry.settlementVersion} onClick={() => settle(entry)}>
+            {t(entry.mode === "refund" ? "collectRefund" : "receiveReplacement")}
+          </Button>
+        </> : <>
           <p className="font-medium">{t(entry.mode === "replacement" ? "replacementReceived" :
             BigInt(entry.refundAmount) > 0 ? "refundReceived" : "credited")}
-            {entry.refundMethod && " · " + methods(entry.refundMethod)}</p>
-          {entry.settledAt && <p className="text-xs text-muted-foreground">{dates.format(new Date(entry.settledAt))}
+            {parts.length <= 1 && entry.refundMethod && " · " + methods(entry.refundMethod)}</p>
+          {!parts.length && entry.settledAt && <p className="text-xs text-muted-foreground">{dates.format(new Date(entry.settledAt))}
             {entry.settlementActorName && " · " + entry.settlementActorName}</p>}
         </>}
-      </li>)}
+      </li>;
+      })}
     </ul>
   </section>;
 }
@@ -88,16 +117,18 @@ function FormFrame({ order, saving, error, back, title, label, valid, confirm, c
   </>;
 }
 
-export function SupplierReturnForm({ line, submit, ...props }: FormProps & { line: ReceiptItem }) {
+export function SupplierReturnForm({ line, source, submit, ...props }: FormProps & { line: ReceiptItem; source?: SupplierSettlement }) {
   const { order, saving } = props;
   const t = useTranslations("purchaseOrders");
+  const locale = useLocale();
   const [mode, setMode] = useState<SupplierReturn["mode"]>("refund");
   const [input, setInput] = useState("");
   const [reason, setReason] = useState("");
   const [confirmed, setConfirmed] = useState(false);
   const item = order.items.find(row => row.id === line.itemId);
   const qty = Number(input);
-  const valid = !!item && /^\d+$/.test(input) && Number.isSafeInteger(qty) && qty > 0 && qty <= line.returnableQty;
+  const { returnableQty, returnVersion } = source ?? line;
+  const valid = !!item && /^\d+$/.test(input) && Number.isSafeInteger(qty) && qty > 0 && qty <= returnableQty;
   const tracked = line.stockDelta > 0;
   const insufficient = tracked && valid && !!item.product && item.product.currentStock < qty;
   const total = valid ? BigInt(qty) * BigInt(item.unitPrice) : BigInt(0);
@@ -105,16 +136,19 @@ export function SupplierReturnForm({ line, submit, ...props }: FormProps & { lin
   const credit = total < balance ? total : balance;
   const money = (value: bigint) => orderMoney(order, String(value));
   const replacing = mode === "replacement";
-  return <FormFrame {...props} title={t("returnGoods")} label={t("saveReturn")}
+  const title = t(source ? "returnReplacement" : "returnGoods");
+  return <FormFrame {...props} title={title} label={t("saveReturn")}
     valid={valid && !insufficient && !!reason.trim() && confirmed} confirm={() => submit({
       orderId: order.id, returnReceiptId: line.id,
-      label: order.orderNumber + " · " + t("returnGoods") + " · " + qty + " × " + line.description,
-      body: { requestId: generateId(), expectedVersion: line.returnVersion, mode, qty, reason: reason.trim() },
+      label: order.orderNumber + " · " + title + " · " + qty + " × " + line.description,
+      body: { requestId: generateId(), expectedVersion: returnVersion, sourceSettlementId: source?.id, mode, qty, reason: reason.trim() },
     })}>
     <div className="space-y-1 break-words">
       <p className="font-semibold">{line.description}</p>
-      <p>{t("returnAvailable", { qty: line.returnableQty })} · {item && orderMoney(order, item.unitPrice)}</p>
-      <p className="text-muted-foreground">{t("returnHint")}</p>
+      <p>{t("returnAvailable", { qty: returnableQty })} · {item && orderMoney(order, item.unitPrice)}</p>
+      <p className="text-muted-foreground">{source ? t("replacementSource", {
+        qty: source.qty, date: new Date(source.date).toLocaleDateString(locale, { dateStyle: "medium", timeZone: "Asia/Jakarta" }),
+      }) : t("returnHint")}</p>
     </div>
     <fieldset className="grid grid-cols-2 gap-2" disabled={saving}>
       <legend className="mb-2 font-medium">{t("returnMode")}</legend>
@@ -126,11 +160,11 @@ export function SupplierReturnForm({ line, submit, ...props }: FormProps & { lin
       </label>)}
     </fieldset>
     <label className="grid gap-1.5">{t("returnQty")}
-      <Input className="h-11" inputMode="numeric" type="number" min={1} max={line.returnableQty} step={1}
+      <Input className="h-11" inputMode="numeric" type="number" min={1} max={returnableQty} step={1}
         required disabled={saving} value={input} aria-invalid={!!input && (!valid || insufficient)}
         onChange={event => { setInput(event.target.value); setConfirmed(false); }} />
     </label>
-    {input && !valid && <p role="alert" className="text-destructive">{t("invalidReturnQty", { qty: line.returnableQty })}</p>}
+    {input && !valid && <p role="alert" className="text-destructive">{t("invalidReturnQty", { qty: returnableQty })}</p>}
     {insufficient && <p role="alert" className="text-destructive">{t("stockTooLow")}</p>}
     {valid && !insufficient && <div role="status" className="space-y-1 break-words rounded-lg bg-muted p-3 tabular-nums">
       <p className="font-semibold">{t("returnTotal", { amount: money(total) })}</p>
@@ -158,25 +192,51 @@ export function SettleReturnForm({ entry, submit, ...props }: FormProps & { entr
   const [method, setMethod] = useState("");
   const [date, setDate] = useState(() => jakartaDay.format(new Date()));
   const [confirmed, setConfirmed] = useState(false);
-  const minDay = jakartaDay.format(new Date(entry.createdAt));
+  const latestReceipt = entry.settlements[0]?.date;
+  const minDay = jakartaDay.format(new Date(latestReceipt ?? entry.createdAt));
   const today = jakartaDay.format(new Date());
   const validDay = date >= minDay && date <= today;
   const refund = entry.mode === "refund";
-  const amount = orderMoney(order, entry.refundAmount);
+  const balance = BigInt(refund ? entry.remainingRefundAmount : entry.remainingReplacementQty);
+  const digits = refund ? order.currencyMinorUnit : 0;
+  const [input, setInput] = useState(() => {
+    const raw = String(balance).padStart(digits + 1, "0");
+    return digits ? raw.slice(0, -digits) + "." + raw.slice(-digits) : raw;
+  });
+  const value = BigInt(exactMinorUnits(input.trim().replace(",", "."), digits) ?? 0);
+  const amount = orderMoney(order, value.toString());
+  const qty = Number(value);
+  const valid = value > 0 && value <= balance;
+  const ready = valid && validDay && (!refund || !!method);
   const title = t(refund ? "collectRefund" : "receiveReplacement");
   const tracked = order.history.some(receipt => receipt.items.some(line => line.id === entry.receiptItemId && line.stockDelta > 0));
   return <FormFrame {...props} title={title} label={t("saveSettlement")}
-    valid={confirmed && validDay && (!refund || !!method)} confirm={() => submit({
+    valid={confirmed && ready} confirm={() => submit({
       orderId: order.id, settleReturnId: entry.id,
-      label: order.orderNumber + " · " + title + " · " + (refund ? amount : entry.qty + " × " + entry.description),
-      body: { requestId: generateId(), date, refundMethod: refund ? method : undefined },
+      label: order.orderNumber + " · " + title + " · " + (refund ? amount : qty + " × " + entry.description),
+      body: { requestId: generateId(), date, expectedVersion: entry.settlementVersion,
+        ...(refund ? { amount: value.toString(), refundMethod: method } : { qty }) },
     })}>
     <div className="space-y-2 break-words rounded-lg bg-muted p-3">
       <p className="font-medium">{entry.qty} × {entry.description}</p>
       <p>{entry.reason}</p>
-      {refund ? <p className="text-xl font-semibold tabular-nums">{amount}</p>
-        : <p>{tracked ? t("replacementStock", { qty: entry.qty }) : t("returnUntracked")}</p>}
+      <p className="font-semibold tabular-nums">{refund
+        ? t("pendingRefund", { amount: orderMoney(order, entry.remainingRefundAmount) })
+        : t("pendingReplacement", { qty: entry.remainingReplacementQty })}</p>
     </div>
+    <p className="text-muted-foreground">{t("partialHint")}</p>
+    <label className="grid gap-1.5">{refund ? t("fundsInput", { code: order.currencyCode }) : t("replacementInput")}
+      <Input className="h-11" disabled={saving} required maxLength={30} inputMode={digits ? "decimal" : "numeric"}
+        value={input} aria-invalid={!!input && !valid}
+        onChange={event => { setInput(event.target.value); setConfirmed(false); }} />
+    </label>
+    {valid ? <div role="status" className="space-y-1 break-words tabular-nums">
+      {!refund && <p>{tracked ? t("replacementStock", { qty }) : t("returnUntracked")}</p>}
+      <p className="font-medium">{refund ? t("refundRemaining", { amount: orderMoney(order, String(balance - value)) })
+        : t("replacementRemaining", { qty: Number(balance - value) })}</p>
+    </div> : input && <p role="alert" className="text-destructive">{refund
+      ? value > balance ? t("excessRefund") : t("amountInvalid", { digits })
+      : t("invalidReturnQty", { qty: entry.remainingReplacementQty })}</p>}
     {refund && <label className="grid gap-1.5">{t("refundMethod")}
       <select required className="h-11 rounded-md border bg-background px-3" disabled={saving} value={method}
         onChange={event => { setMethod(event.target.value); setConfirmed(false); }}>
@@ -189,11 +249,11 @@ export function SettleReturnForm({ entry, submit, ...props }: FormProps & { entr
       <Input className="h-11" type="date" required value={date} disabled={saving} min={minDay} max={today}
         onChange={event => { setDate(event.target.value); setConfirmed(false); }} />
     </label>
-    {!validDay && <p role="alert" className="text-destructive">{t("invalidSettlementDate")}</p>}
-    <label className="flex min-h-11 cursor-pointer items-start gap-3 rounded-lg border p-3 font-medium">
+    {!validDay && <p role="alert" className="text-destructive">{t(latestReceipt ? "invalidPartDate" : "invalidSettlementDate")}</p>}
+    {valid && <label className="flex min-h-11 cursor-pointer items-start gap-3 rounded-lg border p-3 font-medium">
       <input type="checkbox" className="size-5 shrink-0 accent-primary" checked={confirmed}
-        disabled={saving || !validDay || (refund && !method)} onChange={event => setConfirmed(event.target.checked)} />
-      {refund ? t("receivedFunds", { amount }) : t("receivedReplacement", { qty: entry.qty })}
-    </label>
+        disabled={saving || !ready} onChange={event => setConfirmed(event.target.checked)} />
+      {refund ? t("receivedFunds", { amount }) : t("receivedReplacement", { qty })}
+    </label>}
   </FormFrame>;
 }

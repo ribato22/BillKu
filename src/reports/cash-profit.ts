@@ -1,6 +1,7 @@
 import { Expense } from '@prisma/client';
 import { costAt, CostedInvoice, saleTax } from '../invoices/invoice-margin';
 import { documentAmount } from '../payments/payment-receipt';
+import { currencyScale } from './report-currency';
 
 type ProfitInvoice = CostedInvoice & {
   payments: { date: Date; amount: bigint }[];
@@ -27,12 +28,9 @@ function margin(profit: bigint, revenue: bigint) {
 }
 
 export function cashProfit(
-  invoices: ProfitInvoice[], expenses: Pick<Expense, 'amount' | 'categoryType'>[], minorUnit: number,
-  startDate?: Date, endExclusive?: Date,
+  invoices: ProfitInvoice[], expenses: Pick<Expense, 'amount' | 'categoryType'>[], currencyMinorUnit: number,
+  startDate?: Date, endExclusive?: Date, catalogMinorUnit = currencyMinorUnit,
 ) {
-  // Historical invoices can predate a change in the currency's decimal precision.
-  const currencyMinorUnit = invoices.reduce((digits, row) => Math.max(digits, row.currencyMinorUnit), minorUnit);
-  const scale = (digits: number) => 10n ** BigInt(currencyMinorUnit - digits);
   let revenue = 0n, taxCollected = 0n, costOfGoodsSold = 0n;
   let customerRefunds = 0n, returns = 0n;
   let missingCostCount = 0, missingInvoiceCount = 0;
@@ -41,7 +39,8 @@ export function cashProfit(
     const end = recognised(invoice, endExclusive);
     if (end.gross === start.gross && end.returned === start.returned &&
         end.refunded === start.refunded && end.cost === start.cost) continue;
-    const factor = scale(invoice.currencyMinorUnit);
+    // Allocate in the invoice's original units before normalizing the totals.
+    const factor = currencyScale(invoice.currencyMinorUnit, currencyMinorUnit);
     revenue += (end.net - start.net) * factor;
     taxCollected += (end.tax - start.tax) * factor;
     costOfGoodsSold += (end.cost - start.cost) * factor;
@@ -54,7 +53,7 @@ export function cashProfit(
   // Supplier settlements belong to cash flow. Their inventory cost enters
   // profit through the invoice snapshot as the customer pays.
   const totals = new Map<Expense['categoryType'], bigint>();
-  const expenseScale = scale(minorUnit);
+  const expenseScale = currencyScale(catalogMinorUnit, currencyMinorUnit);
   let totalExpenses = 0n;
   for (const { amount, categoryType } of expenses) {
     const value = amount * expenseScale;

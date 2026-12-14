@@ -6,6 +6,12 @@ export function minorUnits(currencyCode: string): number {
 
 export type MinorAmount = number | string;
 
+// Reports use at least the precision of each document. Only scale up when adding
+// amounts, leaving the document's original minor units intact for payments.
+export function reportUnits(amount: MinorAmount, documentDigits: number, reportDigits: number): bigint {
+  return BigInt(amount) * BigInt(10) ** BigInt(reportDigits - documentDigits);
+}
+
 // The API accepts decimal quantities and rounds each line to a whole minor unit.
 export function lineTotal(quantity: number, unitPrice: number): number {
   if (!Number.isFinite(quantity) || quantity < 0 || !Number.isSafeInteger(unitPrice) || unitPrice < 0) return NaN;
@@ -40,9 +46,13 @@ export function formatMinor(amount: number | string, digits: number, formatter: 
   ).join("");
 }
 
-export function toMinorUnits(value: string, digits: number): number {
-  if (!/^\d+(\.\d+)?$/.test(value) || (value.split(".")[1]?.length ?? 0) > digits) return NaN;
+export function exactMinorUnits(value: string, digits: number): string | null {
+  if (!/^\d+(\.\d+)?$/.test(value) || (value.split(".")[1]?.length ?? 0) > digits) return null;
   const [whole, fraction = ""] = value.split(".");
-  const result = Number(whole + fraction.padEnd(digits, "0"));
+  return (whole + fraction.padEnd(digits, "0")).replace(/^0+(?=\d)/, "");
+}
+
+export function toMinorUnits(value: string, digits: number): number {
+  const result = Number(exactMinorUnits(value, digits) ?? NaN);
   return Number.isSafeInteger(result) ? result : NaN;
 }

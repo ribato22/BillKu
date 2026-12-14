@@ -222,14 +222,14 @@ function Report({ currency, setCurrency }: { currency: string; setCurrency: (cod
               </div>
             </CardContent>
           </Card>
-          <MonthlyCashFlow key={revision} currency={data} />
+          <MonthlyCashFlow key={revision} currencyCode={data.currencyCode} />
         </>
       )}
     </div>
   );
 }
 
-interface CashFlow {
+interface CashFlow extends ReportCurrency {
   operatingActivities: {
     inflows: { total: MinorAmount; supplierRefunds?: MinorAmount };
     outflows: { total: MinorAmount; supplierPayments?: MinorAmount; customerRefunds?: MinorAmount };
@@ -237,11 +237,10 @@ interface CashFlow {
   netCashFlow: MinorAmount;
 }
 
-function MonthlyCashFlow({ currency }: { currency: ReportCurrency }) {
+function MonthlyCashFlow({ currencyCode }: { currencyCode: string }) {
   const t = useTranslations("reports.balanceSheet");
   const [month, setMonth] = useState(() => jakartaDay.format(new Date()).slice(0, 7));
   const [result, setResult] = useState<CashFlow | "error" | null>(null);
-  const { currencyCode, currencyMinorUnit } = currency;
   useEffect(() => {
     if (!month) return;
     const controller = new AbortController();
@@ -252,7 +251,7 @@ function MonthlyCashFlow({ currency }: { currency: ReportCurrency }) {
       const response = await authService.fetchWithAuth("/reports/cash-flow?" + params, { signal: controller.signal });
       if (!response.ok) throw Error();
       const { data } = await response.json();
-      if (!controller.signal.aborted) setResult(data ?? "error");
+      if (!controller.signal.aborted) setResult(data?.currencyCode === currencyCode ? data : "error");
     }
     void load().catch(() => { if (!controller.signal.aborted) setResult("error"); });
     return () => controller.abort();
@@ -276,7 +275,7 @@ function MonthlyCashFlow({ currency }: { currency: ReportCurrency }) {
             [Number(refunds) < 0 ? "refundReversal" : "refundShare", Number(refunds) ? refunds : undefined],
             ["netFlow", result.netCashFlow],
           ] as const).map(([label, value]) => value != null && <div key={label} className={`flex flex-wrap justify-between gap-2 py-3 ${label === "netFlow" ? "font-semibold" : label === "inflows" || label === "outflows" ? "" : "pl-3 text-muted-foreground"}`}>
-            <dt>{t(label)}</dt><dd className="tabular-nums">{formatMoney(value, currencyCode, currencyMinorUnit)}</dd>
+            <dt>{t(label)}</dt><dd className="tabular-nums">{formatMoney(value, currencyCode, result.currencyMinorUnit)}</dd>
           </div>)}
         </dl>}
     </CardContent>

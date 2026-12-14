@@ -236,6 +236,8 @@ export class CorrectSupplierPaymentDto {
 export class PurchaseReturnDto {
   @Transform(originalValue) @IsUUID() requestId: string;
   @Transform(originalValue) @Matches(/^[a-f0-9]{64}$/) expectedVersion: string;
+  @Transform(originalValue) @ValidateIf((_, value) => value !== undefined)
+  @IsString() @MaxLength(128) @Matches(/\S/) sourceSettlementId?: string;
   @Transform(originalValue) @IsInt() @Min(1) @Max(2147483647) qty: number;
   @Transform(originalValue) @IsIn(['refund', 'replacement']) mode: 'refund' | 'replacement';
   @Transform(originalValue) @IsString() @Matches(/\S/) @MaxLength(300) reason: string;
@@ -247,4 +249,12 @@ export class SettlePurchaseReturnDto {
   @Transform(originalValue) @IsUUID() requestId: string;
   @Transform(originalValue) @IsDateString({ strict: true }) @Matches(/^\d{4}-\d{2}-\d{2}$/) date: string;
   @Transform(originalValue) @ValidateIf((_, value) => value !== undefined) @IsIn(supplierRefundMethods) refundMethod?: string;
+
+  // v1.23 clients sent neither a quantity nor an amount for one full settlement.
+  @Transform(originalValue)
+  @ValidateIf(dto => dto.expectedVersion !== undefined || dto.amount !== undefined || dto.qty !== undefined)
+  @Matches(/^[a-f0-9]{64}$/) expectedVersion?: string;
+  @Transform(originalValue) @ValidateIf((_, value) => value !== undefined)
+  @IsInt() @Min(1) @Max(2147483647) qty?: number;
+  @Transform(originalValue) @ValidateIf((_, value) => value !== undefined) @IsDefined() amount?: number | string;
 }

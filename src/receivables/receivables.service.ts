@@ -1,7 +1,8 @@
 import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
 import { getInvoiceBalance, invoiceBalanceRelations } from '../invoices/invoice-balance';
 import { PrismaService } from '../prisma/prisma.service';
-import { reportCurrency } from '../reports/report-currency';
+import { currencyScale, reportCurrency } from '../reports/report-currency';
+import { documentAmount as jsonAmount } from '../payments/payment-receipt';
 import { reminderDay as jakartaDay } from '../whatsapp/invoice-reminder';
 
 const agingBands = [
@@ -26,6 +27,7 @@ export interface AgingInvoice {
   dueDate: Date;
   daysOverdue: number;
   remaining: number | string;
+  invoiceCurrencyMinorUnit?: number;
 }
 
 export interface CustomerBalance {
@@ -37,26 +39,21 @@ export interface CustomerBalance {
   oldestDueDate: Date;
 }
 
-function jsonAmount(value: bigint) {
-  const numeric = Number(value);
-  return Number.isSafeInteger(numeric) ? numeric : value.toString();
-}
-
 @Injectable()
 export class ReceivablesService {
   constructor(private prisma: PrismaService) {}
 
-  async getOpenInvoices(businessId: string, currencyCode: string) {
-    const invoices = await this.getOpenLedger(businessId, currencyCode);
-    return invoices.map(invoice => ({ ...invoice, remaining: Number(invoice.remaining) }));
+  async getOpenInvoices(businessId: string, currencyCode: string, digits: number) {
+    const invoices = await this.getOpenLedger(businessId, currencyCode, digits);
+    return invoices.map(invoice => ({ ...invoice, remaining: jsonAmount(invoice.remaining) }));
   }
 
-  private async getOpenLedger(businessId: string, currencyCode: string) {
+  private async getOpenLedger(businessId: string, currencyCode: string, digits: number) {
     const invoices = await this.prisma.invoice.findMany({
       where: { businessId, customer: { businessId }, currencyCode, status: { in: ['sent', 'partial'] } },
       orderBy: [{ dueDate: 'asc' }, { invoiceNumber: 'asc' }, { id: 'asc' }],
       select: {
-        id: true, invoiceNumber: true, dueDate: true, total: true, taxAmount: true,
+        id: true, invoiceNumber: true, dueDate: true, total: true, taxAmount: true, currencyMinorUnit: true,
         customer: { select: { id: true, name: true } },
         businessId: true, customerId: true, currencyCode: true, ...invoiceBalanceRelations,
       },
@@ -65,11 +62,13 @@ export class ReceivablesService {
     return invoices.flatMap(invoice => {
       const { remaining } = getInvoiceBalance(invoice);
       if (remaining === 0n) return [];
+      const scale = currencyScale(invoice.currencyMinorUnit, digits);
       return [{
         id: invoice.id, invoiceNumber: invoice.invoiceNumber, customer: invoice.customer, dueDate: invoice.dueDate,
-        total: Number(invoice.total),
-        taxAmount: Number(invoice.taxAmount),
-        remaining,
+        total: jsonAmount(invoice.total * scale),
+        taxAmount: jsonAmount(invoice.taxAmount * scale),
+        remaining: remaining * scale,
+        ...(scale !== 1n && { invoiceCurrencyMinorUnit: invoice.currencyMinorUnit }),
         daysOverdue: Math.max(0, today - jakartaDay(invoice.dueDate)),
       }];
     });
@@ -78,11 +77,11 @@ export class ReceivablesService {
   async getSummary(businessId: string, requested?: string) {
     const currency = await reportCurrency(this.prisma, businessId, requested);
     const [invoices, paidInvoices] = await Promise.all([
-      this.getOpenLedger(businessId, currency.currencyCode),
+      this.getOpenLedger(businessId, currency.currencyCode, currency.currencyMinorUnit),
       this.prisma.invoice.findMany({
           where: { businessId, customer: { businessId }, currencyCode: currency.currencyCode, status: 'paid' },
         select: {
-          id: true, invoiceNumber: true, businessId: true, customerId: true, currencyCode: true,
+          id: true, invoiceNumber: true, businessId: true, customerId: true, currencyCode: true, currencyMinorUnit: true,
           customer: { select: { name: true } }, total: true, ...invoiceBalanceRelations,
         },
         orderBy: [{ issueDate: 'asc' }, { id: 'asc' }],
@@ -90,10 +89,11 @@ export class ReceivablesService {
     ]);
     const reconciliation = paidInvoices.flatMap(invoice => {
       const balance = getInvoiceBalance(invoice);
+      const scale = currencyScale(invoice.currencyMinorUnit, currency.currencyMinorUnit);
       return balance.remaining > 0n ? [{
         id: invoice.id, invoiceNumber: invoice.invoiceNumber, customerName: invoice.customer.name,
-        total: Number(invoice.total), totalPaid: Number(balance.totalPaid),
-        totalCredited: Number(balance.totalCredited), remaining: Number(balance.remaining),
+        total: jsonAmount(invoice.total * scale), totalPaid: jsonAmount(balance.totalPaid * scale),
+        totalCredited: jsonAmount(balance.totalCredited * scale), remaining: jsonAmount(balance.remaining * scale),
       }] : [];
     });
     let totalOutstanding = 0n;
@@ -122,9 +122,9 @@ export class ReceivablesService {
     }
 
     return {
-      totalOutstanding: Number(totalOutstanding),
-      totalOverdue: Number(totalOverdue),
-      totalCurrent: Number(totalOutstanding - totalOverdue),
+      totalOutstanding: jsonAmount(totalOutstanding),
+      totalOverdue: jsonAmount(totalOverdue),
+      totalCurrent: jsonAmount(totalOutstanding - totalOverdue),
       invoiceCount: invoices.length,
       overdueCount,
       customerCount: customers.size,
@@ -142,13 +142,14 @@ export class ReceivablesService {
 
   async getAging(businessId: string, requested?: string, details = false) {
     const currency = await reportCurrency(this.prisma, businessId, requested);
-    const invoices = await this.getOpenLedger(businessId, currency.currencyCode);
+    const invoices = await this.getOpenLedger(businessId, currency.currencyCode, currency.currencyMinorUnit);
 
     const groups = agingBands.map(({ key }) => ({ key, count: 0, totalAmount: 0n, invoices: [] as AgingInvoice[] }));
-    for (const { id, invoiceNumber, customer, dueDate, daysOverdue, remaining } of invoices) {
+    for (const { id, invoiceNumber, customer, dueDate, daysOverdue, remaining, invoiceCurrencyMinorUnit } of invoices) {
       const index = agingBands.findIndex(band => daysOverdue <= band.through);
       const group = groups[index];
-      group.invoices.push({ id, invoiceNumber, customerName: customer.name, dueDate, daysOverdue, remaining: jsonAmount(remaining) });
+      group.invoices.push({ id, invoiceNumber, customerName: customer.name, dueDate, daysOverdue, remaining: jsonAmount(remaining),
+        ...(invoiceCurrencyMinorUnit != null && { invoiceCurrencyMinorUnit }) });
       group.count++;
       group.totalAmount += remaining;
     }

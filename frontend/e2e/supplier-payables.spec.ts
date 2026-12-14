@@ -50,6 +50,26 @@ async function startOrder(page: Page, vendor: string, quantity: string, price: s
   return { dialog, action, save };
 }
 
+test("supplier balances add historical and current orders with different USD precision", async ({ page }) => {
+  const { api, unpaid } = await shop(page);
+  await api("PATCH", "business", { defaultCurrencyCode: "USD" });
+  const legacy = await unpaid("Kopi Lama", 700);
+  await unpaid("Kopi Lama", 250);
+  await unpaid("Kopi Baru", 100);
+  await page.route("**/api/v1/purchase-orders/payables", async route => {
+    const response = await route.fetch();
+    const json = await response.json();
+    const order = json.data[0].orders.find((row: { id: string }) => row.id === legacy.id);
+    Object.assign(order, { currencyMinorUnit: 0, total: 7, receivedAmount: 7, remainingAmount: 7 });
+    await route.fulfill({ response, json });
+  });
+  await page.goto("/dashboard/payables");
+  const group = page.getByRole("region", { name: "USD" });
+  await expect(group).toContainText(/US\$\s*10,50/);
+  await expect(group.getByRole("heading", { name: "Kopi Lama" }).locator("..")).toContainText(/US\$\s*9,50/);
+  await expect(group.getByRole("button", { name: new RegExp(legacy.orderNumber) })).toContainText(/US\$\s*7/);
+});
+
 test("a mobile owner pays a supplier in installments with one entry after a lost response", async ({ page }) => {
   const { api, unpaid } = await shop(page);
   await unpaid("Sumber Kopi", 70000);
@@ -277,6 +297,135 @@ test("a settled supplier installment can be corrected once after a lost response
     { kind: "installment_correction", revision: 1, amount: -425, correctsPaymentId: paymentId },
     { id: paymentId, kind: "installment", amount: 1250, actualAmount: 0, revision: 3 },
   ]);
+});
+
+test("partial supplier settlements support returning a replacement and retrying a USD refund once", async ({ page }) => {
+  test.setTimeout(120_000);
+  const { api } = await shop(page);
+  await api("PATCH", "business", { defaultCurrencyCode: "USD" });
+  const product = await api("POST", "products", { name: "Kain", price: 2000, unit: "pak", currentStock: 0, trackStock: true });
+  const order = await api("POST", "purchase-orders", {
+    requestId: randomUUID(), orderDate: "2020-01-01", paymentTerms: "cash", vendorName: "Pemasok Kain",
+    items: [{ productId: product.id, expectedStockProductId: product.id, description: "Kain", qty: 4, unitPrice: 1250 }],
+  });
+  const path = "purchase-orders/" + order.id;
+  const details = () => api("GET", path);
+  const stock = async () => (await api("GET", "products/" + product.id)).currentStock;
+  const delivery = await api("POST", path + "/receive", { requestId: randomUUID(), items: [
+    { itemId: order.items[0].id, qty: 4, expectedReceivedQty: 0, expectedStockProductId: product.id },
+  ] });
+  const line = delivery.history[0].items[0];
+  await api("POST", path + "/receipts/" + line.id + "/returns", {
+    requestId: randomUUID(), expectedVersion: line.returnVersion, mode: "replacement", qty: 4, reason: "Warna keliru",
+  });
+  expect(await stock()).toBe(0);
+  await page.goto("/dashboard/payables");
+  const row = page.getByRole("button").filter({ hasText: order.orderNumber });
+  await expect(row).toContainText("Menunggu 4 unit pengganti");
+  await row.click();
+  const dialog = page.getByRole("dialog");
+  const button = (name: string) => dialog.getByRole("button", { name, exact: true });
+  const history = dialog.getByRole("region", { name: "Retur pembelian" });
+  const replacement = dialog.getByLabel("Jumlah pengganti diterima kali ini");
+  const save = button("Simpan penerimaan");
+  await button("Terima pengganti").click();
+  await expect(replacement).toHaveValue("4");
+  await replacement.fill("5");
+  await expect(dialog.getByRole("alert")).toContainText("1 dan 4");
+  await expect(save).toBeDisabled();
+  await replacement.fill("2");
+  await expect(dialog.getByRole("status")).toContainText("Sisa pengganti yang ditunggu 2 unit");
+  await dialog.getByRole("checkbox", { name: /sudah menerima 2 unit barang pengganti/ }).check();
+  await save.click();
+  await expect(history).toContainText("Diterima 2 unit pengganti");
+  expect(await stock()).toBe(2);
+  await expect(button("Retur ke pemasok")).toHaveCount(0);
+  const pending = (await details()).returns[0];
+  expect(pending).toMatchObject({ status: "pending", remainingReplacementQty: 2, settlements: [{ qty: 2, returnableQty: 2 }] });
+  await button("Retur barang pengganti").click();
+  await expect(dialog).toContainText("Dari 2 unit pengganti");
+  const returnQty = dialog.getByLabel("Jumlah yang diretur");
+  await returnQty.fill("3");
+  await expect(dialog.getByRole("alert")).toContainText("1 dan 2");
+  await returnQty.fill("1");
+  await expect(dialog.getByRole("status")).toContainText(/US\$\s*12,50/);
+  await dialog.getByLabel("Alasan retur").fill("Satu pengganti sobek");
+  await dialog.getByRole("checkbox", { name: /sudah saya kembalikan/ }).check();
+  await button("Simpan retur").click();
+  await expect(history).toContainText("Sudah diretur 1 · Bisa diretur lagi 1");
+  expect(await stock()).toBe(1);
+  const claim = (await details()).returns[0];
+  expect(claim).toMatchObject({ sourceSettlementId: pending.settlements[0].id, remainingRefundAmount: 1250 });
+
+  await button("Catat dana masuk").click();
+  const amount = dialog.getByLabel("Dana diterima kali ini (USD)");
+  const method = dialog.getByLabel("Metode penerimaan dana");
+  await expect(amount).toHaveValue("12.50");
+  await amount.fill("12.51");
+  await expect(dialog.getByRole("alert")).toContainText("melebihi sisa dana");
+  await amount.fill("4,257");
+  await expect(dialog.getByRole("alert")).toContainText("2 angka desimal");
+  await amount.fill("4,25");
+  await expect(dialog.getByRole("status")).toContainText(/Sisa dana yang ditunggu US\$\s*8,25/);
+  await method.selectOption("transfer");
+  await dialog.getByRole("checkbox", { name: /sudah menerima US\$\s*4,25/ }).check();
+  await amount.fill("4.25");
+  await expect(save).toBeDisabled();
+  await dialog.getByRole("checkbox", { name: /sudah menerima US\$\s*4,25/ }).check();
+  await expect(save).toBeInViewport({ ratio: 1 });
+  const endpoint = "**/api/v1/" + path + "/returns/" + claim.id + "/settle";
+  let original: unknown;
+  await page.route(endpoint, async route => {
+    original = route.request().postDataJSON();
+    const committed = await route.fetch();
+    expect(committed.ok()).toBe(true);
+    await committed.dispose();
+    await route.abort("connectionreset");
+  }, { times: 1 });
+  await save.click();
+  await expect(button("Periksa penyimpanan")).toBeVisible();
+  expect(original).toMatchObject({ amount: "425", expectedVersion: claim.settlementVersion });
+  await page.reload();
+  const retry = page.waitForRequest(endpoint);
+  await button("Periksa penyimpanan").click();
+  expect((await retry).postDataJSON()).toEqual(original);
+  await expect(history).toContainText(/Diterima US\$\s*4,25 · Transfer bank/);
+  const partial = await details();
+  expect(partial).toMatchObject({ pendingRefundAmount: 825, pendingReplacementQty: 2, remainingAmount: 0, netPaidAmount: 4575 });
+  expect(partial.returns[0].settlements).toHaveLength(1);
+  expect(partial.payments).toHaveLength(2);
+  await button("Tutup").click();
+  await expect(row).toContainText(/Menunggu dana dari pemasok US\$\s*8,25/);
+  await expect(row).toContainText("Menunggu 2 unit pengganti");
+  await page.goto("/dashboard/reports/balance-sheet");
+  await expect(page.getByRole("link", { name: "Dana yang ditunggu dari pemasok" }).locator("..")).toContainText(/US\$\s*8,25/);
+  await expect(page.getByRole("link", { name: "Barang pengganti yang ditunggu" }).locator("..")).toContainText(/US\$\s*25,00/);
+  await expect(page.getByText("Termasuk dana kembali dari pemasok").locator("..")).toContainText(/US\$\s*4,25/);
+  await page.goto("/dashboard/payables");
+  await row.click();
+  await button("Catat dana masuk").click();
+  await expect(amount).toHaveValue("8.25");
+  const date = dialog.getByLabel("Tanggal diterima (WIB)");
+  const today = await date.inputValue();
+  await date.fill("2020-01-03");
+  await expect(dialog.getByRole("alert")).toContainText("sejak penerimaan terakhir");
+  await date.fill(today);
+  await method.selectOption("cash");
+  await dialog.getByRole("checkbox", { name: /sudah menerima US\$\s*8,25/ }).check();
+  await save.click();
+  await expect(history).toContainText(/Diterima US\$\s*8,25/);
+  await expect(button("Catat dana masuk")).toHaveCount(0);
+  await button("Terima pengganti").click();
+  await expect(replacement).toHaveValue("2");
+  await dialog.getByRole("checkbox", { name: /sudah menerima 2 unit barang pengganti/ }).check();
+  await save.click();
+  await expect(history).toContainText("Barang pengganti diterima");
+  await expect(button("Retur barang pengganti")).toHaveCount(2);
+  expect(await dialog.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+  expect(await stock()).toBe(3);
+  expect(await details()).toMatchObject({ pendingRefundAmount: 0, pendingReplacementQty: 0, netPaidAmount: 3750 });
+  await button("Tutup").click();
+  await expect(row).toHaveCount(0);
 });
 
 test("a mobile owner follows supplier refunds and replacements separately from debt, cash and stock", async ({ page, context }) => {

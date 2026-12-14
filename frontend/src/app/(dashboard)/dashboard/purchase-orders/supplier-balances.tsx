@@ -5,7 +5,7 @@ import { useLocale, useTranslations } from "next-intl";
 import { CalendarClock, ChevronRight } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { authService } from "@/lib/auth";
-import { type MinorAmount } from "@/lib/money";
+import { reportUnits, type MinorAmount } from "@/lib/money";
 import { orderMoney, type Purchase } from "./order";
 import { PendingReturns } from "./supplier-returns";
 
@@ -75,7 +75,8 @@ export function SupplierBalances({ open, pending }: { open: (id: string) => void
         </p>}
       </div>
       {bySupplier(group.orders).map(([vendor, orders]) => {
-        const total = orders.reduce((sum, order) => sum + BigInt(order.remainingAmount), BigInt(0));
+        const total = orders.reduce((sum, order) =>
+          sum + reportUnits(order.remainingAmount, order.currencyMinorUnit, group.currencyMinorUnit), BigInt(0));
         return <div key={vendor}>
           <div className="flex flex-wrap justify-between gap-x-3 gap-y-1 bg-muted/50 px-4 py-3 font-semibold">
             <h3 className="min-w-0 break-words">{vendor}</h3>
@@ -88,7 +89,7 @@ export function SupplierBalances({ open, pending }: { open: (id: string) => void
                 <span className="min-w-0 flex-1 space-y-1">
                   <span className="flex flex-wrap justify-between gap-x-2 font-medium">
                     <span>{order.orderNumber}</span>
-                    <span className="break-all tabular-nums">{orderMoney(group, order.remainingAmount)}</span>
+                    <span className="break-all tabular-nums">{orderMoney(order, order.remainingAmount)}</span>
                   </span>
                   {BigInt(order.remainingAmount) > 0 && <span className={order.overdue ? "block font-medium text-destructive" : "block text-muted-foreground"}>
                     {order.dueDate ? t(order.overdue ? "overdue" : "dueOn", { date: dates.format(new Date(order.dueDate)) }) : t("noDue")}

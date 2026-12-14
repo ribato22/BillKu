@@ -7,7 +7,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { generateId } from "@/lib/id";
-import { orderMoney, receiptCost, type Installment, type PurchaseDetail, type ReceiptItem, type SubmitOrder, type SupplierReturn } from "./order";
+import { orderMoney, receiptCost, type Installment, type PurchaseDetail, type ReceiptItem, type SubmitOrder, type SupplierReturn, type SupplierSettlement } from "./order";
 import { ReturnHistory, SupplierReturnForm, SettleReturnForm } from "./supplier-returns";
 import { SupplierLedger, SupplierPayment } from "./supplier-payment";
 import { CorrectInstallment } from "./correct-installment";
@@ -23,7 +23,7 @@ export function ReviewPurchase({ order, submit, close, saving, error }: {
   const [quantities, setQuantities] = useState<Record<string, string>>({});
   const [correction, setCorrection] = useState<ReceiptItem & { billable: boolean }>();
   const [installment, setInstallment] = useState<Installment>();
-  const [returning, setReturning] = useState<ReceiptItem>();
+  const [returning, setReturning] = useState<{ line: ReceiptItem; source?: SupplierSettlement }>();
   const [settling, setSettling] = useState<SupplierReturn>();
   const [actual, setActual] = useState("");
   const [reason, setReason] = useState("");
@@ -60,7 +60,7 @@ export function ReviewPurchase({ order, submit, close, saving, error }: {
     error={error} back={() => setMode("review")} />;
   if (installment) return <CorrectInstallment order={order} payment={installment} submit={submit} saving={saving}
     error={error} back={() => setInstallment(undefined)} />;
-  if (returning) return <SupplierReturnForm order={order} line={returning} submit={submit} saving={saving}
+  if (returning) return <SupplierReturnForm order={order} {...returning} submit={submit} saving={saving}
     error={error} back={() => setReturning(undefined)} />;
   if (settling) return <SettleReturnForm order={order} entry={settling} submit={submit} saving={saving}
     error={error} back={() => setSettling(undefined)} />;
@@ -80,7 +80,8 @@ export function ReviewPurchase({ order, submit, close, saving, error }: {
           <p className="break-all text-lg font-semibold tabular-nums">{orderMoney(order, order.total)}</p>
         </div>
         {order.notes && <p className="break-words">{order.notes}</p>}
-        <ReturnHistory order={order} settle={setSettling} saving={saving} />
+        <ReturnHistory order={order} settle={setSettling} saving={saving}
+          returnReplacement={(line, source) => setReturning({ line, source })} />
         <SupplierLedger order={order} correct={setInstallment} saving={saving} />
         <ul className="divide-y rounded-lg border">
           {order.items.map(item => <li key={item.id} className="space-y-1 p-3">
@@ -107,7 +108,7 @@ export function ReviewPurchase({ order, submit, close, saving, error }: {
               </p>}
               <div className="flex flex-wrap gap-2">
                 {event.billable && line.returnableQty > 0 && line.returnVersion &&
-                  <Button className="h-11" variant="outline" disabled={saving} onClick={() => setReturning(line)}>{t("returnGoods")}</Button>}
+                  <Button className="h-11" variant="outline" disabled={saving} onClick={() => setReturning({ line })}>{t("returnGoods")}</Button>}
                 {line.actualQty > (line.returnedQty ?? 0) && <Button className="h-11" variant="outline"
                   disabled={saving} onClick={() => startCorrection(line, event.billable)}>{t("correct")}</Button>}
               </div>

@@ -53,6 +53,9 @@ describe('owner supplied historical invoice costs', () => {
   const draftInput = (expectedVersion: string, invoiceItemId: string, unitCost: number) => ({
     expectedVersion, items: [{ invoiceItemId, unitCost }], requestId: randomUUID(), reason: 'Nota pembelian lama',
   });
+  const correction = (version: string, item: string, price: number) => ({
+    ...draftInput(version, item, price), correction: true, reason: 'Perbaikan salah ketik',
+  });
   async function sale(paid = 300) {
     const product = await db.product.create({ data: {
       businessId, name: 'Kain', unit: 'm', unitCost: 150, unitCostCurrencyCode: 'IDR', price: 200,
@@ -125,6 +128,108 @@ describe('owner supplied historical invoice costs', () => {
     expect((await detail(id)).history).toHaveLength(2);
     expect(await costs.list(businessId, actor)).toMatchObject({ total: 0 });
     expect((await reports.getProfitLoss(businessId)).costOfGoodsSold).toBe(230);
+  });
+
+  it('limits corrections to manual rows, including v1.23 entries, and rejects foreign owners and mixed operations', async () => {
+    const { id, items: [frozen] } = await sale();
+    const add = (description: string) => db.invoiceItem.create({ data: { invoiceId: id, description, unitPrice: 0 } });
+    const manual = await add('Entered manually');
+    const missing = await add('Unknown');
+    await captureIssuedCosts(db, id, businessId, 'draft');
+    const first = draftInput((await detail(id)).version, manual.id, 7);
+    await save(id, first);
+    // Initial entries in v1.23 have no correction flag.
+    const log = await db.auditLog.findFirstOrThrow({ where: { businessId, resource: historicalCostResource, resourceId: id } });
+    const initial = JSON.parse(log.changes!);
+    delete initial.correction;
+    await db.auditLog.update({ where: { id: log.id }, data: { changes: JSON.stringify(initial) } });
+    const state = await detail(id);
+    expect(state.items).toEqual(expect.arrayContaining([
+      expect.objectContaining({ invoiceItemId: frozen.id, correctable: false, missing: false }),
+      expect.objectContaining({ invoiceItemId: missing.id, correctable: false, missing: true }),
+      expect.objectContaining({ invoiceItemId: manual.id, correctable: true, missing: false }),
+    ]));
+    const update = correction(state.version, manual.id, 8);
+    for (const item of [frozen, missing]) {
+      const denied = correction(state.version, item.id, 8);
+      await expect(costs.preview(businessId, id, actor, denied)).rejects.toMatchObject({ status: 409 });
+      await expect(save(id, denied)).rejects.toMatchObject({ status: 409 });
+      await expect(save(id, { ...update, items: [...update.items, ...denied.items] })).rejects.toMatchObject({ status: 409 });
+    }
+    const other = await db.business.create({ data: {
+      name: 'Other', user: { create: { email: randomUUID() + '@example.test', passwordHash: 'test' } },
+    } });
+    await expect(costs.preview(businessId, id, other.userId, update)).rejects.toMatchObject({ status: 404 });
+    await expect(costs.save(other.id, id, other.userId, update)).rejects.toMatchObject({ status: 404 });
+    expect(await detail(id)).toEqual(state);
+    expect((await save(id, update)).after).toMatchObject({ totalCost: 233, missingCostCount: 1 });
+    expect((await detail(id)).items.find(row => row.invoiceItemId === frozen.id)).toMatchObject({ unitCost: 150, lineCost: 225 });
+  });
+
+  it('audits manual corrections through explicit zero, rejects stale A to B to A previews and safely replays retries', async () => {
+    const { id, items: [line] } = await sale();
+    await save(id, draftInput((await detail(id)).version, line.id, 80));
+    const { version } = await detail(id);
+    const stale = correction(version, line.id, 95);
+    const zero = correction(version, line.id, 0);
+    await expect(save(id, correction(version, line.id, 80))).rejects.toMatchObject({ status: 400 });
+    await expect(save(id, { ...zero, reason: '  ' })).rejects.toMatchObject({ status: 400 });
+    for (const value of [null, 'true', 'false', 1, 0]) {
+      const dto = plainToInstance(SaveHistoricalCostDto, { ...zero, correction: value }, { enableImplicitConversion: true });
+      expect(await validate(dto)).not.toHaveLength(0);
+    }
+    const preview = await costs.preview(businessId, id, actor, zero);
+    expect(preview.before.totalCost).toBe(120);
+    expect(preview.after).toMatchObject({ totalCost: 0, grossProfit: 300, missingCostCount: 0 });
+    expect(await Promise.all([save(id, zero), save(id, zero)])).toEqual([preview, preview]);
+    await expect(save(id, { ...zero, correction: false })).rejects.toMatchObject({ status: 409 });
+    await expect(save(id, { ...stale, requestId: zero.requestId })).rejects.toMatchObject({ status: 409 });
+    const current = await detail(id);
+    expect(current.items[0]).toMatchObject({ unitCost: 0, correctable: true, missing: false });
+    expect(current.history).toHaveLength(2);
+    expect(current.history[0]).toMatchObject({
+      correction: true, reason: zero.reason, actorName: expect.stringContaining('@example.test'),
+      items: [{ invoiceItemId: line.id, unitCost: 0, lineCost: 0, previous: { unitCost: '80', lineCost: '120' } }],
+    });
+    await save(id, correction(current.version, line.id, 80));
+    const restored = await detail(id);
+    expect(restored.version).not.toBe(version);
+    expect(restored.before.totalCost).toBe(120);
+    expect(restored.history[0]).toMatchObject({ correction: true, items: [{ unitCost: 80, previous: { unitCost: '0' } }] });
+    await expect(costs.preview(businessId, id, actor, stale)).rejects.toMatchObject({ status: 409 });
+    await expect(save(id, stale)).rejects.toMatchObject({ status: 409 });
+    expect(await save(id, zero)).toEqual(preview);
+    expect(await detail(id)).toEqual(restored);
+  });
+
+  it('reallocates corrected costs over WIB installments and later fractional returns without changing cash or documents', async () => {
+    const { id, items: [line] } = await sale(120);
+    await save(id, draftInput((await detail(id)).version, line.id, 80));
+    await db.invoice.update({ where: { id }, data: { status: 'paid', payments: {
+      create: { date: second, amount: 180, method: 'transfer', currencyCode: 'IDR' },
+    } } });
+    const { version } = await returns.list(businessId, id, actor);
+    const proof = await returns.create(businessId, id, actor, {
+      expectedVersion: version, requestId: randomUUID(), reason: 'Retur', items: [{ invoiceItemId: line.id, qty: 0.5, restock: false }],
+      confirmedRefundAmount: 100, refundMethod: 'transfer',
+    });
+    await db.salesReturn.updateMany({ where: { invoiceId: id }, data: { createdAt: new Date('2026-02-28T17:00:00Z') } });
+    const originalProof = await returns.publicProof(proof.publicId!);
+    const cash = await reports.getCashFlowStatement(businessId);
+    const march = { from: '2026-03-01', to: '2026-03-31' };
+    const costsByMonth = () => Promise.all([january, february, march].map(async period =>
+      (await reports.getProfitLoss(businessId, period)).costOfGoodsSold));
+    const update = correction((await detail(id)).version, line.id, 5);
+    const preview = await costs.preview(businessId, id, actor, update);
+    expect(preview.before).toMatchObject({ totalCost: 80, netSales: 200, grossProfit: 120 });
+    expect(preview.after).toMatchObject({ totalCost: 5, netSales: 200, grossProfit: 195, marginPercent: 97.5 });
+    expect(await costsByMonth()).toEqual([48, 72, -40]);
+    expect(await save(id, update)).toEqual(preview);
+    expect(await costsByMonth()).toEqual([3, 5, -3]);
+    expect(await db.salesReturnItem.findFirstOrThrow({ where: { invoiceItemId: line.id } })).toMatchObject({ costAmount: '3' });
+    expect(await readInvoiceMargin(db, id, businessId, actor)).toMatchObject({ totalCost: 5, grossProfit: 195 });
+    expect(await reports.getCashFlowStatement(businessId)).toEqual(cash);
+    expect(await returns.publicProof(proof.publicId!)).toEqual(originalProof);
   });
 
   it('uses the original cumulative allocation for fractional returns posted across different WIB months', async () => {
