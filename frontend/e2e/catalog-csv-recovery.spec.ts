@@ -106,10 +106,21 @@ test("admin templates omit acquisition cost, malformed CSV is actionable, and st
   await expect(dialog.getByRole("listitem")).toHaveCount(0);
   await chooseFile(page, "nama;harga;satuan\nKue;1000;pak");
   await expect(dialog.getByRole("listitem")).toContainText("Siap disimpan");
+  let confirms = 0;
+  let refreshes = 0;
+  page.on("request", request => {
+    if (request.url().endsWith("/products/import/confirm")) confirms++;
+  });
+  await page.route("**/products?page=1&pageSize=100", route => {
+    if (confirms && ++refreshes === 1) return route.fulfill({ status: 500 });
+    return route.continue();
+  });
   await dialog.getByRole("button", { name: "Simpan 1 baris" }).click();
   await expect(dialog.getByRole("listitem")).toContainText("Tersimpan");
   await dialog.getByRole("button", { name: "Selesai" }).click();
   await expect(page.getByRole("row").filter({ hasText: "Kue" })).toBeVisible();
+  expect(refreshes).toBeGreaterThanOrEqual(2);
+  expect(confirms).toBe(1);
   await member(page, headers, "staff");
   for (const catalog of ["products", "customers"]) {
     await page.goto("/dashboard/" + catalog);

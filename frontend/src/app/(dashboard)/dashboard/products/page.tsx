@@ -229,7 +229,8 @@ function ProductCatalog() {
         {canEdit && <div className="flex flex-wrap gap-2">
           <CatalogCsvImport kind="products" owner={role === "owner"} currency={currency} onImported={async () => {
             setCurrencyRevision(value => value + 1);
-            await refreshProducts(true);
+            const rows = await productService.getAll(true);
+            setProducts(rows);
             setSearchQuery("");
           }} />
           <Dialog open={isDialogOpen} onOpenChange={setIsDialogOpen}>
