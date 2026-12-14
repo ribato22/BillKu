@@ -13,6 +13,7 @@ import {
   Header,
 } from '@nestjs/common';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
+import { Public } from '../auth/decorators/public.decorator';
 import { PaymentGatewayService } from './payment-gateway.service';
 import { CreateGatewayConfigDto, UpdateGatewayConfigDto, CreatePaymentLinkDto } from './dto';
 import { PaymentGatewayProvider } from '@prisma/client';
@@ -165,6 +166,9 @@ export class WebhookController {
 export class PublicPaymentController {
   constructor(private readonly paymentGatewayService: PaymentGatewayService) {}
 
+  // A customer has no business session. The service requires the same
+  // unrevoked, unexpired bearer link as the public checkout.
+  @Public()
   @Post(':linkId/check')
   @HttpCode(200)
   @Header('Cache-Control', 'private, no-store')

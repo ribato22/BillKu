@@ -248,6 +248,7 @@ describe('closed sales periods', () => {
       const queue = base + '/payment-gateway/recovery';
       const ownerCheck = queue + '/' + linkId + '/check';
       const guestCheck = base + '/pay/' + linkId + '/check';
+      expect((await fetch(base + '/pay/' + randomUUID() + '/check', { method: 'POST' })).status).toBe(404);
       const check = () => fetch(ownerCheck, { method: 'POST', headers });
       expect((await fetch(queue)).status).toBe(401);
       expect((await fetch(ownerCheck, { method: 'POST' })).status).toBe(401);
@@ -264,13 +265,15 @@ describe('closed sales periods', () => {
       expect(JSON.stringify(body)).not.toMatch(/serverKey|fixture-key|webhookData|paymentUrl|externalId/);
       await db.paymentLink.update({ where: { id: linkId }, data: { accessRevokedAt: new Date() } });
       expect((await fetch(guestCheck, { method: 'POST' })).status).toBe(404);
+      await db.paymentLink.update({ where: { id: linkId }, data: { accessRevokedAt: null, accessExpiresAt: new Date(0) } });
+      expect((await fetch(guestCheck, { method: 'POST' })).status).toBe(404);
       expect(verify).not.toHaveBeenCalled();
       verify.mockResolvedValueOnce({ ...evidence, status: 'pending', paidAt: undefined });
       expect(await (await check()).json()).toMatchObject({ data: { status: 'PENDING' } });
       expect(await (await check()).json()).toMatchObject({ data: { status: 'WAIT' } });
       expect(verify).toHaveBeenCalledTimes(1);
       expect((await payments.getSummary(businessId, id)).paymentCount).toBe(0);
-      await db.paymentLink.update({ where: { id: linkId }, data: { accessRevokedAt: null, lastCheckedAt: null } });
+      await db.paymentLink.update({ where: { id: linkId }, data: { accessExpiresAt: null, lastCheckedAt: null } });
       const [owner, guest] = await Promise.all([check(), fetch(guestCheck, { method: 'POST' })]);
       const results = await Promise.all([owner.json(), guest.json()]);
       expect(results.map(r => r.data.status)).toContain('PAID');
