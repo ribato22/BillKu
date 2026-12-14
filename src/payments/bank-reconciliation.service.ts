@@ -108,7 +108,7 @@ export class BankReconciliationService {
       linkRecord(tx, await this.entry(tx, user.businessId, id), user.userId, input));
   }
 
-  async candidates(businessId: string, id: string, q: string, page: number, pageSize: number, correction?: string) {
+  async candidates(businessId: string, id: string, q: string, page: number, pageSize: number, correction?: string, includeExcess = false) {
     const { skip, take } = pageOptions(page, pageSize);
     if (typeof q !== 'string' || q.length > 128) throw new BadRequestException('Kata pencarian terlalu panjang.');
     const entry = await this.entry(this.prisma, businessId, id);
@@ -127,22 +127,37 @@ export class BankReconciliationService {
         ...(term ? [{ OR: [{ invoiceNumber: { contains: term } }, { customer: { name: { contains: term } } }] }] : []),
       ] }, select: invoiceSelect,
     });
-    const candidates = invoices.flatMap(invoice => choices(entry, invoice)).filter(c => correction !== 'relink' || c.kind === 'payment')
-      .sort((a, b) => rank[a.reason] - rank[b.reason] ||
+    const candidates = invoices.flatMap(invoice => choices(entry, invoice, includeExcess && !correction)).filter(c => correction !== 'relink' || c.kind === 'payment')
+      .sort((a, b) => Number(!!a.excess) - Number(!!b.excess) || rank[a.reason] - rank[b.reason] ||
       a.invoiceNumber.localeCompare(b.invoiceNumber) || (a.paymentId ?? '').localeCompare(b.paymentId ?? ''));
     return { data: candidates.slice(skip, skip + take), meta: { total: candidates.length, page, pageSize } };
   }
 
-  async confirm(businessId: string, userId: string, id: string, invoiceId: string, paymentId?: string, expectedVersion?: string) {
+  async confirm(businessId: string, userId: string, id: string, invoiceId: string, paymentId?: string, expectedVersion?: string,
+    { saveExcess, expectedRemaining, reviewVersion }: { saveExcess?: boolean; expectedRemaining?: number; reviewVersion?: string } = {}) {
     if (!invoiceId || typeof invoiceId !== 'string' || invoiceId.length > 128 ||
         (paymentId !== undefined && (!paymentId || typeof paymentId !== 'string' || paymentId.length > 128))) {
       throw new BadRequestException('Pilih faktur atau pembayaran yang sah.');
+    }
+    if (saveExcess === true ? (paymentId !== undefined || !expectedVersion || !Number.isSafeInteger(expectedRemaining) ||
+        expectedRemaining! < 1 || typeof reviewVersion !== 'string' || !/^[0-9a-f]{64}$/.test(reviewVersion))
+      : (saveExcess !== undefined && saveExcess !== false) || expectedRemaining !== undefined || reviewVersion !== undefined) {
+      throw new BadRequestException('Periksa sisa faktur dan konfirmasi kelebihan sebagai saldo pelanggan.');
     }
     return this.prisma.$transaction(async tx => {
       const row = await this.entry(tx, businessId, id);
       if (row.direction !== 'incoming' || row.recordId || row.allocations.length) throw new ConflictException('Mutasi ini tidak bisa membayar faktur.');
       if (row.invoiceId) {
-        if (row.paymentId && row.invoiceId === invoiceId && (paymentId ? paymentId === row.paymentId : row.createdPayment)) return rowView(row);
+        if (row.paymentId && row.invoiceId === invoiceId && (paymentId ? paymentId === row.paymentId : row.createdPayment)) {
+          if (saveExcess) {
+            const audit = await tx.auditLog.findFirst({ where: { id: matchAuditId(id, row.matchVersion), businessId, userId, action: 'match' },
+              select: { changes: true } });
+            const saved = audit?.changes && JSON.parse(audit.changes);
+            if (!saved || saved.reviewVersion !== reviewVersion || saved.expectedVersion !== expectedVersion ||
+                saved.expectedRemaining !== expectedRemaining) throw new ConflictException('Rincian saldo pelanggan berubah.');
+          }
+          return rowView(row);
+        }
         throw new ConflictException('Mutasi ini sudah diproses. Muat ulang daftar mutasi.');
       }
       // Old clients can confirm a fresh import. A reopened entry requires the current version to stop delayed requests.
@@ -153,17 +168,21 @@ export class BankReconciliationService {
         where: { id: invoiceId, businessId, customer: { businessId } }, select: invoiceSelect,
       });
       if (!invoice) throw new NotFoundException('Faktur tidak ditemukan.');
-      const choice = choices(row, invoice).find(c => c.paymentId === (paymentId ?? null));
-      if (!choice) throw new ConflictException('Pilihan tidak lagi sesuai. Periksa saldo dan pembayaran transfer yang sudah tercatat.');
+      const choice = choices(row, invoice, saveExcess).find(c => c.paymentId === (paymentId ?? null));
+      if (!choice || (saveExcess && (!choice.excess || choice.reviewVersion !== reviewVersion || choice.remaining !== expectedRemaining))) {
+        throw new ConflictException('Pilihan tidak lagi sesuai. Periksa saldo dan pembayaran transfer yang sudah tercatat.');
+      }
       // Only post new funds after rechecking eligible old transfers and the balance in this transaction.
       const matchedId = paymentId ?? (await this.payments.recordInTransaction(tx, businessId, invoiceId, {
         date: row.date.toISOString(), amount: Number(inInvoiceUnits(row, invoice)), method: 'transfer',
+        ...(saveExcess && { saveExcess, expectedRemaining }),
       }, userId)).id;
       const updated = await tx.bankStatementEntry.update({ where: { id },
         data: { invoiceId, invoiceNumber: invoice.invoiceNumber, paymentId: matchedId, createdPayment: !paymentId,
           matchVersion: { increment: 1 } }, include: withReceipt });
       await tx.auditLog.create({ data: { id: matchAuditId(id, updated.matchVersion), businessId, userId, action: 'match', resource: 'bank-reconciliation',
-        resourceId: id, changes: JSON.stringify({ invoiceId, invoiceNumber: invoice.invoiceNumber, paymentId: matchedId, createdPayment: !paymentId }) } });
+        resourceId: id, changes: JSON.stringify({ invoiceId, invoiceNumber: invoice.invoiceNumber, paymentId: matchedId, createdPayment: !paymentId,
+          ...(saveExcess && { reviewVersion, expectedVersion, expectedRemaining, excess: choice.excess, currencyMinorUnit: invoice.currencyMinorUnit }) }) } });
       return rowView(updated);
     });
   }

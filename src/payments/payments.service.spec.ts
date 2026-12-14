@@ -58,6 +58,29 @@ describe('invoice payments', () => {
     return payments.create(businessId, invoiceId, { date, amount, method: 'transfer' });
   }
 
+  it('requires explicit excess allocation at the reviewed balance, preserves the split and replays once', async () => {
+    const id = await draft();
+    const data = { date, method: 'transfer' as const, amount: 1400000, idempotencyKey: randomUUID() };
+    await expect(payments.create(businessId, id, data)).rejects.toMatchObject({ status: 400 });
+    await expect(payments.create(businessId, id, { ...data, saveExcess: true, expectedRemaining: 950000 }))
+      .rejects.toMatchObject({ status: 409 });
+    const accepted = { ...data, saveExcess: true, expectedRemaining: 1000000 };
+    await expect(payments.create(businessId, id, { ...accepted, idempotencyKey: undefined })).rejects.toMatchObject({ status: 400 });
+    const [first, retry] = await Promise.all([payments.create(businessId, id, accepted), payments.create(businessId, id, accepted)]);
+    expect(first).toEqual(retry);
+    await expect(payments.create(businessId, id, data)).rejects.toMatchObject({ status: 409 });
+    expect(first).toMatchObject({ amount: 1400000, excessAmount: 400000 });
+    expect(await payments.findPublicReceipt(first.receiptPublicId)).toMatchObject({
+      amount: 1400000, remainingAfter: 0, currentRemaining: 0, excessAmount: 400000,
+    });
+    expect(await payments.findByInvoice(businessId, id)).toMatchObject([{ excessAmount: 400000 }]);
+    expect(await invoices.findOne(businessId, id)).toMatchObject({ status: 'paid', remaining: 0, overpaid: 400000 });
+    expect(() => JSON.stringify(first)).not.toThrow();
+    await payments.cancel(businessId, id, first.id, actor, { reason: 'Batal uji' });
+    expect(await payments.findPublicReceipt(first.receiptPublicId)).toMatchObject({ status: 'cancelled', currentRemaining: 1000000 });
+    await expect(payments.create(businessId, id, accepted)).rejects.toMatchObject({ status: 409 });
+  });
+
   it('automatically issues a distinct public receipt for every installment', async () => {
     const id = await draft();
     const first = await transfer(id, 400000);

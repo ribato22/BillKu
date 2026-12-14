@@ -39,6 +39,7 @@ export class PaymentsService {
     } as const;
     const active = await this.prisma.payment.findUnique({ where, select: {
       balanceUse: { select: { id: true } },
+      receiptExcessAmount: true,
       ...select, date: true, method: true, receiptRemainingAfter: true, receiptInvoiceTotal: true,
     } });
     const payment = active ?? await this.prisma.cancelledPayment.findUnique({ where, select: { ...select, cancelledAt: true } });
@@ -60,6 +61,7 @@ export class PaymentsService {
     return {
       ...document, date: payment.date, amount: documentAmount(payment.amount), method: payment.method,
       ...(payment.balanceUse && { fromCustomerBalance: true }),
+      ...(payment.receiptExcessAmount && { excessAmount: documentAmount(payment.receiptExcessAmount) }),
       invoiceTotal: documentAmount(payment.receiptInvoiceTotal ?? invoice.total),
       remainingAfter: payment.receiptRemainingAfter === null ? null : documentAmount(payment.receiptRemainingAfter),
     };
@@ -127,6 +129,9 @@ export class PaymentsService {
    * Record a payment for an invoice
    */
   async create(businessId: string, invoiceId: string, data: CreatePaymentDto, recordedBy?: string) {
+    if (data.saveExcess === true && !data.idempotencyKey) {
+      throw new BadRequestException('Gunakan referensi unik untuk mencatat kelebihan pembayaran.');
+    }
     return this.prisma.$transaction(tx => this.recordInTransaction(tx, businessId, invoiceId, data, recordedBy));
   }
 
@@ -148,6 +153,8 @@ export class PaymentsService {
       const existing = await tx.payment.findUnique({ where, select: paymentViewSelect });
       if (existing) {
         if (existing.amount !== amount || existing.method !== data.method ||
+            Boolean(existing.receiptExcessAmount) !== (data.saveExcess === true) ||
+            (existing.receiptExcessAmount && Number(amount - existing.receiptExcessAmount) !== data.expectedRemaining) ||
             existing.date.getTime() !== date.getTime() || existing.note !== (data.note ?? null)) {
           throw new ConflictException('Referensi pembayaran sudah dipakai untuk data pembayaran lain.');
         }
@@ -165,7 +172,12 @@ export class PaymentsService {
       throw new BadRequestException('Cannot add payment to an already paid invoice');
     }
     const { remaining } = getInvoiceBalance(invoice);
-    if (amount > remaining) {
+    if (data.saveExcess === true) {
+      if (remaining < 1n || amount <= remaining || !Number.isSafeInteger(data.expectedRemaining) ||
+          data.expectedRemaining !== Number(remaining)) {
+        throw new ConflictException('Sisa tagihan berubah. Periksa kembali pembagian pembayaran dan saldo pelanggan.');
+      }
+    } else if (amount > remaining) {
       throw new BadRequestException(`Payment amount exceeds remaining balance (${remaining})`);
     }
     const payment = await tx.payment.create({
@@ -178,12 +190,13 @@ export class PaymentsService {
     await captureIssuedCosts(tx, invoiceId, businessId, invoice.status);
     await tx.invoice.update({
       where: { id: invoiceId },
-      data: { status: amount === remaining ? 'paid' : 'partial' },
+      data: { status: amount >= remaining ? 'paid' : 'partial' },
     });
     if (recordedBy) {
       await tx.auditLog.create({ data: {
         businessId, userId: recordedBy, action: 'create', resource: 'payment', resourceId: payment.id,
-        changes: JSON.stringify({ invoiceId, amount: data.amount, method: data.method }),
+        changes: JSON.stringify({ invoiceId, amount: data.amount, method: data.method,
+          ...(amount > remaining && { excessAmount: Number(amount - remaining) }) }),
       } });
     }
     return { ...paymentView(payment), amount: Number(payment.amount) };

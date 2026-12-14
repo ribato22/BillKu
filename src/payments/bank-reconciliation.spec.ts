@@ -876,4 +876,78 @@ describe('bank reconciliation over HTTP', () => {
       expect(await transactions()).toEqual(before);
     });
   });
+
+  it('previews an excess only on request, saves the full transfer once, and protects the balance on a move', async () => {
+    const inv = await invoice('MORE-SOURCE', 1000000n);
+    const smaller = await invoice('MORE-SMALL', 800000n);
+    const target = await invoice('MORE-TARGET', 1500000n);
+    await importRows(['2026-12-02,MORE-REF,Transfer MORE-SOURCE,1400000,IDR']);
+    const row = await getRow('MORE-REF');
+    const path = '/' + row.id;
+    const find = path + '/candidates?q=MORE-SOURCE';
+    expect((await call(find)).body.data).toEqual([]);
+    const lookup = find + '&includeExcess=true';
+    expect((await call(lookup, 'GET', undefined, staff)).status).toBe(403);
+    expect((await call(lookup, 'GET', undefined, otherOwner)).status).toBe(404);
+    const [candidate] = (await call(lookup)).body.data;
+    expect(candidate).toMatchObject({ id: inv.id, remaining: 1000000, excess: 400000, reviewVersion: expect.any(String) });
+    const input = { invoiceId: inv.id, expectedVersion: row.version, saveExcess: true,
+      expectedRemaining: candidate.remaining, reviewVersion: candidate.reviewVersion };
+    const confirm = (changes: object = {}) => call(path + '/confirm', 'POST', { ...input, ...changes });
+    expect((await call(path + '/confirm', 'POST', { invoiceId: inv.id })).status).toBe(409);
+    for (const patch of [{ saveExcess: 'true' }, { saveExcess: false }, { reviewVersion: undefined },
+      { paymentId: 'old' }, { expectedRemaining: '1000000' }, { expectedVersion: undefined }]) {
+      expect((await confirm(patch)).status).toBe(400);
+    }
+    expect((await confirm({ invoiceId: smaller.id })).status).toBe(409);
+    expect((await confirm({ expectedRemaining: 1 })).status).toBe(409);
+    expect(await db.payment.count({ where: { invoiceId: inv.id } })).toBe(0);
+    const [first, retry] = await Promise.all([confirm(), confirm()]);
+    expect(first.status).toBe(201);
+    expect(retry).toEqual(first);
+    expect((await confirm({ reviewVersion: '0'.repeat(64) })).status).toBe(409);
+    const matched = first.body.data;
+    expect(await db.payment.findMany({ where: { invoiceId: inv.id } })).toMatchObject([
+      { amount: 1400000n, receiptRemainingAfter: 0n, receiptExcessAmount: 400000n },
+    ]);
+    expect(await receipt(matched.receiptPublicId)).toMatchObject({ amount: 1400000, currentRemaining: 0 });
+    const payments = app.get(PaymentsService);
+    expect(await payments.getSummary(businessId, inv.id)).toMatchObject({ overpaid: 400000, remaining: 0 });
+    const move = { mode: 'move', expectedVersion: matched.version, invoiceId: target.id };
+    expect((await call(path + '/candidates?q=MORE-SMALL&correction=move&includeExcess=true')).body.data).toEqual([]);
+    expect((await call(path + '/correction/preview', 'POST', { ...move, invoiceId: smaller.id })).status).toBe(409);
+    const checked = await review(path, move);
+    expect(checked.view.source).toMatchObject({ remainingBefore: 0, remainingAfter: 1000000, excessBefore: 400000, excessAfter: 0 });
+    await db.customerBalanceUse.create({ data: { businessId, sourceInvoiceId: inv.id, kind: 'refund', amount: 100000,
+      currencyCode: 'IDR', date, requestId: crypto.randomUUID(), payloadHash: 'test', reason: 'Refund', actorName: 'Owner', method: 'cash' } });
+    expect((await call(path + '/correction', 'POST', checked.request)).status).toBe(409);
+    expect(await getRow('MORE-REF')).toEqual(matched);
+    expect(await payments.getSummary(businessId, inv.id)).toMatchObject({ overpaid: 300000, remaining: 0 });
+    expect(await db.payment.count({ where: { invoiceId: target.id } })).toBe(0);
+  });
+
+  it('rechecks previewed balances and invoice units, and links an existing transfer instead of creating a second receipt', async () => {
+    const inv = await invoice('WHOLE-EXCESS', 12n, 'sent', 'USD');
+    await db.invoice.update({ where: { id: inv.id }, data: { currencyMinorUnit: 0 } });
+    await importRows(['2026-12-02,MORE-USD,Transfer,15.00,USD', '2026-12-02,MORE-CENTS,Transfer,15.01,USD']);
+    const row = await getRow('MORE-USD');
+    const query = '/candidates?q=WHOLE-EXCESS&includeExcess=true';
+    expect((await call('/' + (await getRow('MORE-CENTS')).id + query)).body.data).toEqual([]);
+    const path = '/' + row.id;
+    const [candidate] = (await call(path + query)).body.data;
+    expect(candidate).toMatchObject({ remaining: 12, excess: 3, currencyMinorUnit: 0 });
+    const input = { invoiceId: inv.id, expectedVersion: row.version, saveExcess: true,
+      expectedRemaining: 12, reviewVersion: candidate.reviewVersion };
+    await db.payment.create({ data: { invoiceId: inv.id, currencyCode: 'USD', date, method: 'cash', amount: 2 } });
+    expect((await call(path + '/confirm', 'POST', input)).status).toBe(409);
+    const existing = await app.get(PaymentsService).create(businessId, inv.id, {
+      date: date.toISOString(), amount: 15, method: 'transfer', idempotencyKey: crypto.randomUUID(),
+      saveExcess: true, expectedRemaining: 10,
+    });
+    expect((await call(path + query)).body.data).toMatchObject([{ kind: 'payment', paymentId: existing.id }]);
+    expect((await call(path + '/confirm', 'POST', input)).status).toBe(409);
+    const link = await call(path + '/confirm', 'POST', { invoiceId: inv.id, paymentId: existing.id });
+    expect(link.body.data).toMatchObject({ createdPayment: false, receiptPublicId: existing.receiptPublicId });
+    expect(await db.payment.count({ where: { invoiceId: inv.id } })).toBe(2);
+  });
 });

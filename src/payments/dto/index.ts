@@ -3,6 +3,7 @@ import {
   IsOptional,
   IsDateString,
   IsInt,
+  IsBoolean,
   Max,
   IsEnum,
   IsUUID,
@@ -36,6 +37,18 @@ export class CreatePaymentDto {
   @Min(1)
   @Max(Number.MAX_SAFE_INTEGER)
   amount!: number; // Minor units
+
+  @Transform(({ obj }) => obj.saveExcess)
+  @IsOptional()
+  @IsBoolean()
+  saveExcess?: boolean;
+
+  @Transform(({ obj }) => obj.expectedRemaining)
+  @IsOptional()
+  @IsInt()
+  @Min(1)
+  @Max(Number.MAX_SAFE_INTEGER)
+  expectedRemaining?: number;
 
   @IsEnum(['cash', 'transfer', 'ewallet', 'qris', 'other'])
   method!: 'cash' | 'transfer' | 'ewallet' | 'qris' | 'other';

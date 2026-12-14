@@ -18,6 +18,7 @@ import { formatMoney } from "@/lib/money";
 import { jakartaDay, paymentHistoryCsv, readOfflineHistory, readServerHistory, summarizePayments, type HistoryPayment } from "@/lib/payment-history";
 import { receiptDate } from "@/lib/receipts";
 import { PendingGateway } from "./pending-gateway";
+import { MidtransRecovery } from "./midtrans-recovery";
 
 export default function PaymentsPage() {
   const t = useTranslations("payments");
@@ -28,6 +29,7 @@ export default function PaymentsPage() {
   const locale = useLocale();
   const owner = useAuth().role === "owner";
   const [rows, setRows] = useState<HistoryPayment[]>([]);
+  const [pendingRevision, setPendingRevision] = useState(0);
   const [source, setSource] = useState<"loading" | "online" | "offline" | "error">("loading");
   const [selectedCurrency, setCurrency] = useState("");
   const [search, setSearch] = useState("");
@@ -114,7 +116,13 @@ export default function PaymentsPage() {
         <Button asChild><Link href="/dashboard/payments/new"><Plus />{t("addPayment")}</Link></Button>
       </div>}
     </header>
-    {owner && <PendingGateway onPosted={load} />}
+    {owner && <>
+      <PendingGateway key={pendingRevision} onPosted={load} />
+      <MidtransRecovery onPaid={pending => {
+        if (pending) setPendingRevision(value => value + 1);
+        void load();
+      }} />
+    </>}
 
     {source === "loading" && <p role="status" className="flex items-center gap-2 py-8"><Loader2 className="size-4 animate-spin" />{tc("loading")}</p>}
     {source === "error" && <Card className="gap-3 p-5">

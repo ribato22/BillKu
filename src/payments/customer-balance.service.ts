@@ -1,10 +1,10 @@
 import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
 import type { Prisma } from '@prisma/client';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import type { CurrentUserData } from '../auth/decorators';
 import { jakartaDateKey } from '../common/jakarta-calendar';
 import { assertPeriodOpen } from '../common/period-lock';
-import { getInvoiceBalance, invoiceBalanceSelect } from '../invoices/invoice-balance';
+import { getInvoiceBalance, invoiceBalanceSelect, statusAfterSettlementChange } from '../invoices/invoice-balance';
 import { pendingCount, requireNoPendingPayment } from '../payment-gateway/pending-payment';
 import { PrismaService } from '../prisma/prisma.service';
 import { balanceProofNumber } from './customer-balance-proof';
@@ -16,9 +16,14 @@ export type BalanceInput = {
   method?: 'transfer' | 'cash'; targetInvoiceId?: string; confirmed?: boolean; reviewVersion?: string;
 };
 
+export type ChangeInput = Pick<BalanceInput, 'requestId' | 'reason' | 'method' | 'targetInvoiceId' | 'confirmed' | 'reviewVersion'> & {
+  action: 'cancel' | 'correct'; amount?: number;
+};
+
 const historySelect = {
+  requestId: true,
   id: true, businessId: true, currencyCode: true, kind: true, amount: true, date: true, method: true, actorName: true, reason: true,
-  targetPayment: { select: { ...receiptAccessSelect, invoiceId: true, invoice: { select: { invoiceNumber: true } } } },
+  targetPayment: { select: { ...receiptAccessSelect, id: true, invoiceId: true, invoice: { select: { invoiceNumber: true } } } },
 } as const;
 const invoiceSelect = {
   ...invoiceBalanceSelect, id: true, status: true, currencyMinorUnit: true, issueDate: true, invoiceNumber: true,
@@ -104,7 +109,9 @@ export class CustomerBalanceService {
 
   async list(user: CurrentUserData) {
     const invoices = await this.db.invoice.findMany({
-      where: { ...scope(user), status: { not: 'draft' } }, select: invoiceSelect, orderBy: [{ dueDate: 'asc' }, { id: 'asc' }],
+      where: { ...scope(user), status: { not: 'draft' } },
+      select: { ...invoiceSelect, balanceReversals: { where: { businessId: user.businessId }, orderBy: { createdAt: 'desc' } } },
+      orderBy: [{ dueDate: 'asc' }, { id: 'asc' }],
     });
     const targets = new Map<string, { invoiceId: string; invoiceNumber: string; remaining: number | string;
       currencyMinorUnit: number; issueDate: string }[]>();
@@ -117,13 +124,164 @@ export class CustomerBalanceService {
         currencyMinorUnit: row.currencyMinorUnit, issueDate: jakartaDateKey(row.issueDate) });
       targets.set(key(row), items);
     }
-    return balances.flatMap(({ row, overpaid }) => {
+    return balances.flatMap(({ row, overpaid, remaining }) => {
       const history = row.balanceUses.filter(use => use.businessId === row.businessId && use.currencyCode === row.currencyCode);
-      if (!overpaid && !history.length) return [];
+      if (!overpaid && !history.length && !row.balanceReversals.length) return [];
+      const archived = row.balanceReversals.map(entry => ({
+        ...JSON.parse(entry.originalProof) as ReturnType<typeof proof>,
+        reversal: { action: entry.replacementId ? 'correct' : 'cancel', reason: entry.reason, actorName: entry.actorName,
+          createdAt: entry.createdAt, replacementProofNumber: entry.replacementId ? balanceProofNumber(entry.replacementId) : null },
+      }));
       return [{ invoiceId: row.id, invoiceNumber: row.invoiceNumber, customerId: row.customerId, customerName: row.customer.name,
         currencyCode: row.currencyCode, currencyMinorUnit: row.currencyMinorUnit, available: documentAmount(overpaid),
+        ...(remaining > 0n && { sourceRemaining: documentAmount(remaining) }),
         pendingPosting: row._count.paymentLinks > 0, earliestDate: earliestDate(row),
-        targets: overpaid ? targets.get(key(row)) ?? [] : [], history: history.map(proof) }];
+        targets: overpaid || history.some(h => h.kind === 'apply')
+          ? (targets.get(key(row)) ?? []).filter(target => target.invoiceId !== row.id) : [],
+        history: [...history.map(proof), ...archived] }];
+    });
+  }
+
+  async change(user: CurrentUserData, sourceInvoiceId: string, useId: string, input: ChangeInput, commit: boolean) {
+    const { businessId, userId } = user;
+    const { action, targetInvoiceId, method, reason } = input;
+    const requestId = input.requestId.toLowerCase();
+    const cancelling = action === 'cancel';
+    if (!reason?.trim() || (commit && (!input.reviewVersion || input.confirmed !== true))) {
+      throw new BadRequestException('Isi alasan, periksa pratinjau dan konfirmasi perubahan saldo.');
+    }
+    if (cancelling ? [input.amount, method, targetInvoiceId].some(x => x !== undefined)
+      : !Number.isSafeInteger(input.amount) || input.amount! <= 0) {
+      throw new BadRequestException('Periksa data perubahan saldo.');
+    }
+    const selection = [businessId, userId, sourceInvoiceId, useId, action, input.amount, targetInvoiceId, method, reason];
+    const payloadHash = hash([selection, input.reviewVersion]);
+    return this.db.$transaction(async tx => {
+      const originalProofNumber = balanceProofNumber(useId);
+      const conflict = () => new ConflictException('Transaksi saldo berubah. Muat ulang riwayat dan periksa kembali.');
+      const previous = await tx.customerBalanceReversal.findFirst({
+        where: { businessId, OR: [{ requestId }, { originalRequestId: requestId }, { id: useId }] },
+      });
+      if (previous) {
+        if (!commit || previous.requestId !== requestId || previous.payloadHash !== payloadHash) throw conflict();
+        const replacement = previous.replacementId ? await tx.customerBalanceUse.findFirst({
+          where: { id: previous.replacementId, businessId, sourceInvoiceId }, select: historySelect,
+        }) : null;
+        if (previous.replacementId && !replacement) throw conflict();
+        return { action, originalProofNumber, replacement: replacement ? proof(replacement) : null };
+      }
+      if (await tx.customerBalanceUse.findUnique({ where: { businessId_requestId: { businessId, requestId } } })) throw conflict();
+      const source = await tx.invoice.findFirst({
+        where: { ...scope(user), id: sourceInvoiceId, status: { not: 'draft' } }, select: invoiceSelect,
+      });
+      const original = source?.balanceUses.find(use => use.id === useId && use.businessId === businessId && use.currencyCode === source.currencyCode);
+      if (!source || !original) throw new NotFoundException('Riwayat saldo pelanggan tidak ditemukan.');
+      const applying = original.kind === 'apply';
+      if (!cancelling && (applying ? !targetInvoiceId || method !== undefined : !method || targetInvoiceId !== undefined)) {
+        throw new BadRequestException('Periksa tujuan pemakaian atau metode pengembalian.');
+      }
+      const amount = BigInt(input.amount ?? 0);
+      const date = original.date;
+      const oldId = original.targetPayment?.invoiceId;
+      if (!cancelling && original.amount === amount && (applying ? targetInvoiceId === oldId : method === original.method)) {
+        throw new BadRequestException('Tidak ada perubahan pada transaksi saldo.');
+      }
+      requireNoPendingPayment(source._count.paymentLinks);
+      await assertPeriodOpen(tx, businessId, date);
+      if (await tx.bankStatementEntry.findFirst({ where: { businessId, recordKind: 'customerRefund', recordId: useId } })) {
+        throw new ConflictException('Lepaskan pencocokan mutasi bank sebelum mengubah pengembalian saldo.');
+      }
+      // A later credit-note reversal can reopen the source. Removing a use
+      // settles its outstanding amount before freeing any customer credit.
+      const sourceBefore = getInvoiceBalance(source);
+      const otherUses = source.balanceUses.filter(use => use.id !== useId);
+      const restoredCredit = getInvoiceBalance({ ...source, balanceUses: otherUses }).overpaid;
+      if (amount > restoredCredit) throw new ConflictException('Nominal melebihi saldo yang dapat digunakan.');
+      const updatedSource = { ...source, balanceUses: cancelling ? otherUses : [...otherUses, { ...original, amount }] };
+      const sourceAfter = getInvoiceBalance(updatedSource);
+      // An increase must have been funded on the original day, independently of later uses.
+      if (amount > original.amount && earliestDate({ ...source, balanceUses: [] }) > jakartaDateKey(date)) {
+        throw new ConflictException('Periksa tanggal penerimaan saldo sebelum menambah nominal.');
+      }
+      const findTarget = (id: string) => tx.invoice.findFirst({
+        where: { ...scope(user), id, customerId: source.customerId, currencyCode: source.currencyCode, status: { not: 'draft' } },
+        select: invoiceSelect,
+      });
+      const old = oldId ? await findTarget(oldId) : null;
+      const oldPayment = old?.payments.find(p => p.id === original.targetPayment?.id);
+      if (applying && (!old || !oldPayment || oldPayment.amount !== convert(original.amount, source.currencyMinorUnit, old.currencyMinorUnit)
+        || oldPayment.currencyCode !== source.currencyCode || oldPayment.date.getTime() !== date.getTime())) throw conflict();
+      const oldBalance = old ? getInvoiceBalance(old) : null;
+      const oldBefore = oldBalance?.remaining ?? null;
+      const restored = old && oldPayment
+        ? getInvoiceBalance({ ...old, payments: old.payments.filter(p => p.id !== oldPayment.id) }) : null;
+      if (old && restored) {
+        requireNoPendingPayment(old._count.paymentLinks);
+        const refunds = await tx.salesReturn.aggregate({ where: { businessId, invoiceId: old.id, reversedAt: null }, _sum: { refundAmount: true } });
+        if (old.balanceUses.length || (refunds._sum.refundAmount ?? 0n) > restored.totalPaid) {
+          throw new ConflictException('Periksa penggunaan saldo atau pengembalian dana pada faktur tujuan terlebih dahulu.');
+        }
+      }
+      const same = !!oldId && targetInvoiceId === oldId;
+      const target = same ? old : targetInvoiceId && targetInvoiceId !== sourceInvoiceId ? await findTarget(targetInvoiceId) : null;
+      if (!cancelling && applying && (!target || (!same && target.status === 'paid'))) {
+        throw new NotFoundException('Faktur tujuan pelanggan tidak tersedia.');
+      }
+      if (target) {
+        requireNoPendingPayment(target._count.paymentLinks);
+        if (jakartaDateKey(date) < jakartaDateKey(target.issueDate)) throw new BadRequestException('Tanggal transaksi mendahului faktur tujuan.');
+      }
+      const targetAmount = target ? convert(amount, source.currencyMinorUnit, target.currencyMinorUnit) : 0n;
+      const before = target ? getInvoiceBalance(target).remaining : 0n;
+      const capacity = same ? restored!.remaining : before;
+      if (targetAmount > capacity) throw new ConflictException('Nominal melebihi sisa faktur tujuan.');
+      const preview = {
+        availableBefore: documentAmount(sourceBefore.overpaid), availableAfter: documentAmount(sourceAfter.overpaid),
+        ...(sourceBefore.remaining !== sourceAfter.remaining && {
+          sourceRemainingBefore: documentAmount(sourceBefore.remaining), sourceRemainingAfter: documentAmount(sourceAfter.remaining),
+        }),
+        oldTargetBefore: oldBefore === null ? null : documentAmount(oldBefore),
+        oldTargetAfter: restored ? documentAmount(same ? capacity - targetAmount : restored.remaining) : null,
+        ...(oldBalance?.overpaid && restored ? { oldTargetCreditBefore: documentAmount(oldBalance.overpaid),
+          oldTargetCreditAfter: documentAmount(restored.overpaid) } : {}),
+        oldTargetInvoiceNumber: old?.invoiceNumber ?? null, oldTargetMinorUnit: old?.currencyMinorUnit ?? null,
+        targetBefore: target ? documentAmount(before) : null, targetAfter: target ? documentAmount(capacity - targetAmount) : null,
+        targetInvoiceNumber: target?.invoiceNumber ?? null, targetMinorUnit: target?.currencyMinorUnit ?? null,
+      };
+      const reviewVersion = hash([selection, preview, source.customerId, source.customer.name, source.invoiceNumber,
+        source.currencyCode, source.currencyMinorUnit, source.balanceUses.map(u => u.id), original.requestId,
+        ...[source, old, target].map(invoice => invoice?.payments.map(p => p.id).sort())]);
+      if (!commit) return { ...preview, reviewVersion };
+      if (reviewVersion !== input.reviewVersion) throw conflict();
+
+      // Only active uses participate in reports. Archive the original proof without
+      // its bearer URL, and withdraw its payment and receipt in the same transaction.
+      await tx.customerBalanceUse.delete({ where: { id: useId, businessId, sourceInvoiceId } });
+      if (old && oldPayment) {
+        await this.payments.cancelInTransaction(tx, businessId, old.id, oldPayment.id, user, { reason });
+      }
+      const payment = target ? await this.payments.recordInTransaction(tx, businessId, target.id, {
+        method: 'other', amount: Number(targetAmount), date: date.toISOString(), note: 'Saldo pelanggan dari ' + source.invoiceNumber,
+      }, userId) : null;
+      const replacement = cancelling ? null : await tx.customerBalanceUse.create({
+        data: { businessId, sourceInvoiceId, requestId: randomUUID(), payloadHash, kind: original.kind, method, date,
+          reason, actorName: user.email, currencyCode: source.currencyCode, amount, targetPaymentId: payment?.id },
+        select: historySelect,
+      });
+      const status = statusAfterSettlementChange(updatedSource);
+      if (status !== source.status) {
+        await tx.invoice.update({ where: { id: sourceInvoiceId, businessId }, data: { status } });
+      }
+      await tx.customerBalanceReversal.create({ data: {
+        id: useId, businessId, sourceInvoiceId, requestId, payloadHash, originalRequestId: original.requestId,
+        originalProof: JSON.stringify({ ...proof(original), receiptPublicId: null }), replacementId: replacement?.id,
+        reason, actorName: user.email,
+      } });
+      await tx.auditLog.create({ data: { businessId, userId, action, resource: 'customer-balance', resourceId: useId,
+        changes: JSON.stringify({ sourceInvoiceId, originalProofNumber, oldPaymentId: oldPayment?.id,
+          replacementId: replacement?.id, oldAmount: Number(original.amount), amount: Number(amount),
+          targetInvoiceId, paymentId: payment?.id, currencyCode: source.currencyCode, method, reason }) } });
+      return { action, originalProofNumber, replacement: replacement ? proof(replacement) : null };
     });
   }
 
@@ -137,6 +295,9 @@ export class CustomerBalanceService {
     const payloadHash = hash([selection, input.reviewVersion]);
     return this.db.$transaction(async tx => {
       if (commit) {
+        if (await tx.customerBalanceReversal.findFirst({ where: { businessId, OR: [{ originalRequestId: requestId }, { requestId }] } })) {
+          throw new ConflictException('Transaksi ini sudah dikoreksi atau dibatalkan. Muat ulang riwayat.');
+        }
         const prior = await tx.customerBalanceUse.findUnique({
           where: { businessId_requestId: { businessId, requestId } }, select: { ...historySelect, payloadHash: true },
         });

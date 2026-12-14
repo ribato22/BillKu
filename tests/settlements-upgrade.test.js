@@ -83,6 +83,14 @@ test('upgrade from v1.17 preserves costs, documents and old return settlements w
     migrate('20261214140000_pending_gateway_payments');
     migrate('20261214150000_bank_allocations');
     migrate('20261214160000_customer_balance');
+    migrate('20261214170000_receipt_excess');
+    migrate('20261214180000_balance_reversals');
+    migrate('20261214190000_midtrans_recovery');
+    assert.equal(db.prepare('SELECT count(*) n FROM payment_links WHERE last_checked_at IS NOT NULL OR checkout_sandbox IS NOT NULL').get().n, 0);
+    assert.equal(db.prepare('SELECT count(*) n FROM customer_balance_reversals').get().n, 0);
+    for (const table of ['payments', 'cancelled_payments']) {
+      assert.equal(db.prepare('SELECT count(*) n FROM ' + table + ' WHERE receipt_excess_amount IS NOT NULL').get().n, 0);
+    }
     assert.equal(db.prepare('SELECT count(*) n FROM customer_balance_uses').get().n, 0);
     assert.equal(db.prepare('SELECT count(*) n FROM pending_gateway_payments').get().n, 0);
     assert.equal(db.prepare('SELECT count(*) n FROM bank_allocations').get().n, 0);

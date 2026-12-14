@@ -11,6 +11,7 @@ export interface ReceiptListItem {
 
 export interface PublicReceipt extends ReceiptListItem {
   pendingPosting?: boolean;
+  excessAmount?: MinorAmount;
   status?: "active";
   invoiceNumber: string;
   invoicePublicId: string | null;

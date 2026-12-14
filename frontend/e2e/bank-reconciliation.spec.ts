@@ -560,6 +560,51 @@ test("mobile bank records link supplier payments, supplier refunds and customer 
   expect((await api("GET", inv + "/returns")).history).toHaveLength(1);
 });
 
+test("mobile bank overpayment requires review and keeps a single receipt after a lost response", async ({ page, context, baseURL }) => {
+  await context.addCookies([{ name: "NEXT_LOCALE", value: "id", url: baseURL! }]);
+  await page.setViewportSize({ width: 390, height: 844 });
+  const { api, invoice } = await business(page);
+  const source = await invoice(1000000);
+  const reference = "BANK-SALDO";
+  const csv = "date,reference,description,amount,currency\n" + [date, reference, "Transfer masuk", 1400000, "IDR"].join(",");
+  await api("POST", base + "/import", { account: "Bank A", csv });
+  const [entry] = await api("GET", base);
+  await page.goto("/dashboard/payments/reconciliation");
+  const row = page.getByRole("region", { name: reference, exact: true });
+  await row.getByRole("button", { name: select }).click();
+  const dialog = page.getByRole("dialog");
+  const choose = () => dialog.getByRole("radio", { name: new RegExp(source.invoiceNumber) }).click();
+  await choose();
+  await expect(dialog.getByText("Tambahan saldo pelanggan")).toBeVisible();
+  for (const amount of [1400000, 1000000, 400000]) await expect(dialog).toContainText(formatRupiah(amount));
+  const confirm = dialog.getByRole("button", { name: "Konfirmasi pembayaran" });
+  const optIn = dialog.getByRole("checkbox", { name: /simpan kelebihan sebagai saldo/ });
+  await expect(confirm).toBeDisabled();
+  await optIn.check();
+  await dialog.getByRole("button", { name: "Ganti faktur" }).click();
+  await choose();
+  await expect(optIn).not.toBeChecked();
+  await expect(confirm).toBeDisabled();
+  await optIn.check();
+  await expect(confirm).toBeInViewport();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
+  const payments = "/invoices/" + source.id + "/payments";
+  expect(await api("GET", payments)).toHaveLength(0);
+  await page.route("**/api/v1" + base + "/" + entry.id + "/confirm", async route => {
+    const response = await route.fetch();
+    expect(response.ok()).toBe(true);
+    await response.dispose();
+    await route.abort("connectionreset");
+  }, { times: 1 });
+  await confirm.click();
+  await expect(dialog.getByRole("alert")).toBeVisible();
+  await confirm.click();
+  await expect(row.getByRole("link", { name: openReceipt })).toBeVisible();
+  expect(await api("GET", payments)).toHaveLength(1);
+  expect(await api("GET", payments + "/summary")).toMatchObject({ remaining: 0, overpaid: 400000 });
+  expect(await api("GET", "/customer-balances")).toMatchObject([{ invoiceId: source.id, available: 400000 }]);
+});
+
 test("the owner resolves equal amounts by explicitly selecting an installment and duplicate imports keep one receipt", async ({ page, browser, baseURL }) => {
   const { api, invoice } = await business(page);
   const first = await invoice(400000);

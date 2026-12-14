@@ -3,7 +3,7 @@
 import { Suspense, useEffect, useRef, useState } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
 import Link from "next/link";
-import { useTranslations } from "next-intl";
+import { useLocale, useTranslations } from "next-intl";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -73,6 +73,7 @@ function PaymentForm({ preselectedInvoiceId, currencyFilter, returnHref, onRecor
   preselectedInvoiceId: string; currencyFilter?: string; returnHref: string; onRecorded: (payment: RecordedPayment) => void;
 }) {
   const t = useTranslations("paymentNew");
+  const english = useLocale() === "en";
   const gateway = useTranslations("pendingGateway");
   const tc = useTranslations("common");
   const router = useRouter();
@@ -80,7 +81,9 @@ function PaymentForm({ preselectedInvoiceId, currencyFilter, returnHref, onRecor
   const [listError, setListError] = useState(false);
   const [reloadList, setReloadList] = useState(0);
   const [invoiceId, setInvoiceId] = useState(preselectedInvoiceId);
-  const [balance, setBalance] = useState<{ id: string; remaining: number; amount: string; pending?: boolean } | null>(null);
+  const [balance, setBalance] = useState<{
+    id: string; remaining: number; amount: string; pending?: boolean; saveExcess?: boolean; rechecking?: boolean;
+  } | null>(null);
   const [balanceError, setBalanceError] = useState(false);
   const [reloadBalance, setReloadBalance] = useState(0);
   const [saving, setSaving] = useState(false);
@@ -133,7 +136,12 @@ function PaymentForm({ preselectedInvoiceId, currencyFilter, returnHref, onRecor
         const { data } = await response.json();
         if (!Number.isSafeInteger(data?.remaining) || data.remaining < 0) throw new Error("Invalid balance");
         if (!controller.signal.aborted) {
-          setBalance({ id, remaining: data.remaining, amount: String(data.remaining / 10 ** digits), pending: data.pendingPosting === true });
+          // Keep the amount actually received on a conflict, but never carry consent to a new split.
+          setBalance(previous => ({
+            id, remaining: data.remaining, pending: data.pendingPosting === true,
+            amount: previous?.id === id && previous.rechecking && data.remaining > 0
+              ? previous.amount : String(data.remaining / 10 ** digits),
+          }));
         }
       } catch {
         if (!controller.signal.aborted) setBalanceError(true);
@@ -150,11 +158,13 @@ function PaymentForm({ preselectedInvoiceId, currencyFilter, returnHref, onRecor
   }
 
   const pending = selectedInvoice?.pendingPosting || (balance?.id === selectedId && balance?.pending);
-  const remainingBalance = !pending && balance?.id === selectedId ? balance?.remaining : undefined;
+  const remainingBalance = !pending && !balance?.rechecking && balance?.id === selectedId ? balance?.remaining : undefined;
   const amount = !pending && balance?.id === selectedId ? balance?.amount ?? "" : "";
   const amountNum = toMinorUnits(amount, digits);
-  const canSave = remainingBalance !== undefined && Number.isSafeInteger(amountNum)
-    && amountNum > 0 && amountNum <= remainingBalance && Boolean(paymentDate);
+  const excess = remainingBalance !== undefined && remainingBalance > 0 && amountNum > remainingBalance
+    ? amountNum - remainingBalance : 0;
+  const canSave = remainingBalance !== undefined && remainingBalance > 0 && Number.isSafeInteger(amountNum)
+    && amountNum > 0 && (!excess || balance?.saveExcess === true) && Boolean(paymentDate);
 
   async function handleSubmit() {
     if (!canSave || saving) return;
@@ -180,6 +190,7 @@ function PaymentForm({ preselectedInvoiceId, currencyFilter, returnHref, onRecor
         idempotencyKey,
         date: paymentDate,
         amount: amountNum,
+        ...(excess > 0 && { saveExcess: true, expectedRemaining: remainingBalance }),
         method: paymentMethod,
         note: notes || undefined,
       };
@@ -196,7 +207,7 @@ function PaymentForm({ preselectedInvoiceId, currencyFilter, returnHref, onRecor
         if (res.status === 400 || res.status === 409) {
           clearAttempt();
           setUnconfirmedInvoiceId("");
-          setBalance(null);
+          setBalance(excess && balance ? { ...balance, saveExcess: false, rechecking: true } : null);
           setReloadBalance((n) => n + 1);
         }
         const err = await res.json().catch(() => ({}));
@@ -312,11 +323,10 @@ function PaymentForm({ preselectedInvoiceId, currencyFilter, returnHref, onRecor
                     id="amount"
                     type="number"
                     min={10 ** -digits}
-                    max={remainingBalance === undefined ? undefined : remainingBalance / 10 ** digits}
                     step={10 ** -digits}
-                    disabled={remainingBalance === undefined || saving}
+                    disabled={!remainingBalance || saving}
                     value={amount}
-                    onChange={(e) => { if (balance) setBalance({ ...balance, amount: e.target.value }); }}
+                    onChange={(e) => { if (balance) setBalance({ ...balance, amount: e.target.value, saveExcess: false }); }}
                     className="pl-14"
                     placeholder="0"
                   />
@@ -333,9 +343,28 @@ function PaymentForm({ preselectedInvoiceId, currencyFilter, returnHref, onRecor
                     </Button>
                   </div>
                 )}
-                {remainingBalance !== undefined && amountNum > remainingBalance && (
+                {remainingBalance === 0 && <p role="status" className="text-sm">
+                  {english ? "This invoice is already settled." : "Faktur ini sudah lunas."}
+                </p>}
+                {balance && excess > 0 && (
+                  <div className="space-y-2 rounded-lg border border-primary/30 bg-primary/5 p-3 text-sm">
+                    <p aria-live="polite" className="wrap-anywhere">
+                      {english ? "The outstanding amount is " : "Sisa tagihan "}
+                      <strong className="tabular-nums">{money(amountNum - excess)}</strong>.
+                      {english ? " The overpayment is " : " Kelebihan pembayaran "}
+                      <strong className="tabular-nums">{money(excess)}</strong>.
+                    </p>
+                    <label className="flex min-h-11 cursor-pointer items-center gap-3 font-medium">
+                      <input type="checkbox" className="size-5 shrink-0 accent-primary"
+                        checked={balance.saveExcess === true} disabled={saving}
+                        onChange={e => setBalance({ ...balance, saveExcess: e.target.checked })} />
+                      <span className="wrap-anywhere">{english ? "Save the excess as customer credit" : "Simpan kelebihan sebagai saldo pelanggan"}</span>
+                    </label>
+                  </div>
+                )}
+                {amount && !Number.isSafeInteger(amountNum) && (
                   <p role="alert" className="text-sm text-destructive">
-                    {t("exceedsRemaining", { amount: money(remainingBalance) })}
+                    {t("enterValidAmount")}
                   </p>
                 )}
               </div>
@@ -389,7 +418,7 @@ function PaymentForm({ preselectedInvoiceId, currencyFilter, returnHref, onRecor
         </div>
 
         {/* Summary Sidebar */}
-        <div className="space-y-6">
+        <div className="min-w-0 space-y-6">
           {selectedInvoice ? (
             <Card>
               <CardHeader>
@@ -398,7 +427,7 @@ function PaymentForm({ preselectedInvoiceId, currencyFilter, returnHref, onRecor
                   {selectedInvoice.invoiceNumber}
                 </CardTitle>
               </CardHeader>
-              <CardContent className="space-y-4">
+              <CardContent className="space-y-4 wrap-anywhere tabular-nums [&>div]:flex-wrap [&>div]:gap-x-3">
                 <div className="flex justify-between">
                   <span className="text-muted-foreground">{t("totalBill")}</span>
                   <span className="font-medium">
@@ -414,9 +443,10 @@ function PaymentForm({ preselectedInvoiceId, currencyFilter, returnHref, onRecor
                 {amountNum > 0 && remainingBalance !== undefined && (
                   <>
                     <div className="border-t pt-4 flex justify-between">
-                      <span className="text-muted-foreground">{t("paymentAmount")}</span>
+                      <span className="text-muted-foreground">{excess > 0
+                        ? (english ? "Applied to this invoice" : "Untuk pelunasan faktur") : t("paymentAmount")}</span>
                       <span className="font-medium text-green-600">
-                        - {money(amountNum)}
+                        - {money(amountNum - excess)}
                       </span>
                     </div>
                     <div className="flex justify-between font-bold">
@@ -427,6 +457,10 @@ function PaymentForm({ preselectedInvoiceId, currencyFilter, returnHref, onRecor
                         )}
                       </span>
                     </div>
+                    {excess > 0 && <div className="flex justify-between border-t pt-4">
+                      <span>{english ? "Customer credit" : "Saldo pelanggan"}</span>
+                      <span className="font-medium text-primary">+ {money(excess)}</span>
+                    </div>}
                   </>
                 )}
 

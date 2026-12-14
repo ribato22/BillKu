@@ -16,6 +16,7 @@ type Mode = "unlink" | "relink" | "move";
 type Impact = {
   invoiceId: string; invoiceNumber: string; currencyCode: string; currencyMinorUnit: number;
   remainingBefore: number | string; remainingAfter: number | string;
+  excessBefore?: number | string; excessAfter?: number | string;
   receiptPublicId: string | null; receiptEffect: "keep" | "cancel" | "cancelled" | "create";
 };
 type Review = { source: Impact; target: Impact | null; reviewVersion: string };
@@ -32,6 +33,10 @@ function InvoiceImpact({ side, target, saved, receiptId }: {
     <dl className="space-y-1">
       <div className="flex flex-wrap justify-between gap-x-3"><dt>{t("before")}</dt><dd className="break-all tabular-nums">{money(side.remainingBefore, side, locale)}</dd></div>
       <div className="flex flex-wrap justify-between gap-x-3"><dt>{t("after")}</dt><dd className="break-all font-semibold tabular-nums">{money(side.remainingAfter, side, locale)}</dd></div>
+      {side.excessBefore != null && side.excessAfter != null && <div className="flex flex-wrap justify-between gap-x-3">
+        <dt>{locale === "id" ? "Saldo lebih faktur" : "Invoice credit"}</dt>
+        <dd className="break-all font-semibold tabular-nums">{money(side.excessBefore, side, locale)} → {money(side.excessAfter, side, locale)}</dd>
+      </div>}
     </dl>
     <p>{t((saved ? "resultReceipt." : "reviewReceipt.") + side.receiptEffect)}</p>
     {saved && receiptId && <CustomerDocumentLinks kind="receipt" publicId={receiptId} />}

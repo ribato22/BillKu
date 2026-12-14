@@ -180,6 +180,69 @@ describe('customer statements over HTTP', () => {
     expect((await (await request(path)).json()).data.groups).toEqual([]);
   });
 
+  it('keeps available customer balances separate, even after settlement, without exposing paid documents', async () => {
+    const account = await customer('Buyer with credit');
+    const url = await publish(account.id);
+    const read = async () => (await (await request(url)).json()).data.groups;
+    const pay = (invoice: { id: string; currencyCode: string }, amount: bigint) =>
+      db.payment.create({ data: { invoiceId: invoice.id, currencyCode: invoice.currencyCode, date, amount, method: 'transfer' } });
+    const source = await issue(account.id, 'EXTRA-PAID', 1000000n, 'IDR', 'paid');
+    const open = await issue(account.id, 'EXTRA-OPEN', 800000n);
+    await pay(source, 1400000n);
+    await db.invoice.update({ where: { id: source.id }, data: { accessRevokedAt: date } });
+    await pay(await issue(account.id, 'EXTRA-USD', 500n, 'USD', 'paid'), 501n);
+    await pay(await issue(account.id, 'EXTRA-OLD', 1n, 'USD', 'paid', businessId, 0), 90071992547411n);
+    await pay(await issue(account.id, 'EXTRA-DRAFT', 10n, 'IDR', 'draft'), 20n);
+    await pay(await issue(account.id, 'EXTRA-FOREIGN', 10n, 'IDR', 'paid', otherBusinessId), 20n);
+    await pay(await issue((await customer('Another buyer')).id, 'EXTRA-OTHER', 10n, 'IDR', 'paid'), 20n);
+    const initial = await read();
+    expect(initial[0]).toMatchObject({ currencyCode: 'IDR', remaining: 800000, available: 400000,
+      invoices: [{ invoiceNumber: open.invoiceNumber, remaining: 800000 }] });
+    expect(initial[1]).toEqual({ currencyCode: 'USD', currencyMinorUnit: 2,
+      remaining: 0, available: '9007199254741001', invoices: [] });
+    expect(initial).toHaveLength(2);
+    const use = { businessId, sourceInvoiceId: source.id, payloadHash: 'private', date,
+      actorName: 'Internal operator', reason: 'Private reason', currencyCode: 'IDR' };
+    await db.customerBalanceUse.create({ data: { ...use, requestId: 'use-test', kind: 'apply',
+      amount: 150000n, targetPaymentId: (await pay(open, 150000n)).id } });
+    const afterUse = await read();
+    expect(afterUse[0]).toMatchObject({ remaining: 650000, available: 250000 });
+    expect(JSON.stringify(afterUse)).not.toMatch(/EXTRA-PAID|EXTRA-USD|EXTRA-OLD|Internal operator|Private reason|actorName|requestId/);
+    await db.customerBalanceUse.create({ data: { ...use, requestId: 'refund-test', kind: 'refund', method: 'cash', amount: 250000n } });
+    const [afterRefund] = await read();
+    expect(afterRefund).not.toHaveProperty('available');
+    expect(afterRefund.remaining).toBe(650000);
+    await db.customerStatementLink.update({ where: { customerId: account.id }, data: { accessExpiresAt: new Date(0) } });
+    expect((await request(url)).status).toBe(404);
+  });
+
+  it('keeps a balance unavailable while a second payment waits for posting', async () => {
+    const account = await customer('Balance on hold');
+    const url = await publish(account.id);
+    const source = await issue(account.id, 'HELD-CREDIT', 800n, 'IDR', 'paid');
+    await db.payment.create({ data: { invoiceId: source.id, date, amount: 900n, method: 'cash', currencyCode: 'IDR' } });
+    const config = await db.paymentGatewayConfig.create({ data: { businessId, provider: 'MIDTRANS', serverKey: 'test' } });
+    try {
+      const link = await db.paymentLink.create({ data: {
+        invoiceId: source.id, configId: config.id, externalId: 'extra', amount: 200n, expiresAt: date, paidAt: date,
+        status: 'PAID', paymentUrl: 'https://example.test/pay',
+      } });
+      await db.pendingGatewayPayment.create({ data: {
+        linkId: link.id, externalId: 'extra', paidAt: date, amount: 200n, isSandbox: true,
+      } });
+      expect((await (await request(url)).json()).data.groups).toEqual([]);
+      await db.pendingGatewayPayment.update({ where: { linkId: link.id }, data: { processedAt: date } });
+      await db.payment.create({ data: { invoiceId: source.id, gatewayLinkId: link.id, date,
+        amount: 200n, method: 'qris', currencyCode: 'IDR' } });
+      expect((await (await request(url)).json()).data.groups).toMatchObject([
+        { currencyCode: 'IDR', remaining: 0, available: 300, invoices: [] },
+      ]);
+    } finally {
+      await db.paymentLink.deleteMany({ where: { configId: config.id } });
+      await db.paymentGatewayConfig.delete({ where: { id: config.id } });
+    }
+  });
+
   it('sums large balances exactly and normalizes historical precision within one currency', async () => {
     const account = await customer('Large');
     const url = await publish(account.id);

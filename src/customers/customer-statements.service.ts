@@ -14,7 +14,7 @@ function statementView(link: LinkAccess & { publicId: string }) {
 
 const statementInvoiceFields = {
   ...invoiceBalanceSelect, ...linkAccessSelect, publicId: true, invoiceNumber: true, issueDate: true, dueDate: true, currencyMinorUnit: true,
-  _count: { select: { paymentLinks: pendingCount } },
+  status: true, _count: { select: { paymentLinks: pendingCount } },
 } as const;
 type StatementInvoice = Prisma.InvoiceGetPayload<{ select: typeof statementInvoiceFields }>;
 
@@ -29,7 +29,9 @@ function currencyGroups(invoices: StatementInvoice[], businessId: string) {
     // Some historical invoices reference a customer owned by another business.
     if (invoice.businessId !== businessId) continue;
     const balance = getInvoiceBalance(invoice);
-    if (balance.remaining <= 0n) continue;
+    const open = invoice.status !== 'paid' && balance.remaining > 0n;
+    const available = balance.overpaid > 0n && invoice._count.paymentLinks === 0;
+    if (!open && !available) continue;
     const entries = byCurrency.get(invoice.currencyCode);
     if (entries) entries.push({ invoice, balance });
     else byCurrency.set(invoice.currencyCode, [{ invoice, balance }]);
@@ -38,8 +40,15 @@ function currencyGroups(invoices: StatementInvoice[], businessId: string) {
     // Keep all historical minor units significant if a currency's configured precision has changed.
     const currencyMinorUnit = entries.reduce((max, { invoice }) => Math.max(max, invoice.currencyMinorUnit), 0);
     let remaining = 0n;
-    const rows = entries.map(({ invoice, balance }) => {
+    let available = 0n;
+    const rows = entries.flatMap(({ invoice, balance }) => {
       const scale = 10n ** BigInt(currencyMinorUnit - invoice.currencyMinorUnit);
+      // A statement shares only the aggregate credit. Paid invoices and the
+      // history of refunds and allocations remain private.
+      if (balance.overpaid > 0n) {
+        available += balance.overpaid * scale;
+        return [];
+      }
       const pendingPosting = invoice._count.paymentLinks > 0;
       if (!pendingPosting) remaining += balance.remaining * scale;
       return {
@@ -50,7 +59,8 @@ function currencyGroups(invoices: StatementInvoice[], businessId: string) {
         totalCredited: jsonAmount(balance.totalCredited * scale), remaining: jsonAmount(balance.remaining * scale),
       };
     });
-    return { currencyCode, currencyMinorUnit, remaining: jsonAmount(remaining), invoices: rows };
+    return { currencyCode, currencyMinorUnit, remaining: jsonAmount(remaining),
+      ...(available > 0n && { available: jsonAmount(available) }), invoices: rows };
   });
 }
 
@@ -106,7 +116,7 @@ export class CustomerStatementsService {
       where: { publicId, customer: { deletedAt: null }, ...activeLinkWhere() },
       select: { customer: { select: {
         name: true, businessId: true, business: { select: { name: true } },
-        invoices: { where: { status: { in: ['sent', 'partial'] } }, select: statementInvoiceFields,
+        invoices: { where: { OR: [{ status: { in: ['sent', 'partial'] } }, { status: 'paid', payments: { some: {} } }] }, select: statementInvoiceFields,
           orderBy: [{ currencyCode: 'asc' }, { dueDate: 'asc' }, { invoiceNumber: 'asc' }, { id: 'asc' }] },
       } } },
     });

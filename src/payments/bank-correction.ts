@@ -84,9 +84,15 @@ async function preview(tx: Tx, row: EntryWithReceipt, input: CorrectionInput) {
   }
   const oldBalance = getInvoiceBalance(keep || !previous ? original : {
     ...original, payments: original.payments.filter(payment => payment.id !== previous.id),
-  }).remaining;
-  const source = side(original, oldBalance, !previous ? 'cancelled' : keep ? 'keep' : 'cancel',
-    previous ? visibleReceiptId(previous) : await reversedReceipt(tx, row));
+  });
+  const { overpaid } = getInvoiceBalance(original);
+  const source = {
+    ...side(original, oldBalance.remaining, !previous ? 'cancelled' : keep ? 'keep' : 'cancel',
+      previous ? visibleReceiptId(previous) : await reversedReceipt(tx, row)),
+    ...(overpaid !== oldBalance.overpaid && {
+      excessBefore: documentAmount(overpaid), excessAfter: documentAmount(oldBalance.overpaid),
+    }),
+  };
   if (!input.invoiceId) return { source, target: null };
   const destination = await invoiceFor(tx, row.businessId, input.invoiceId);
   const selected = choices(row, destination).find(choice => choice.paymentId === (input.paymentId ?? null));

@@ -13,7 +13,7 @@ import { CreditNotesService } from '../credit-notes/credit-notes.service';
 import { CustomerStatementsService } from '../customers/customer-statements.service';
 import { InvoiceNumberingService } from '../invoice-numbering/invoice-numbering.service';
 import { MidtransAdapter, PaymentAdapterFactory } from '../payment-gateway/adapters';
-import { PaymentGatewayController, WebhookController } from '../payment-gateway/payment-gateway.controller';
+import { PaymentGatewayController, PublicPaymentController, WebhookController } from '../payment-gateway/payment-gateway.controller';
 import { PaymentGatewayService } from '../payment-gateway/payment-gateway.service';
 import { BankReconciliationService } from '../payments/bank-reconciliation.service';
 import { PaymentsService } from '../payments/payments.service';
@@ -229,6 +229,88 @@ describe('closed sales periods', () => {
     const retry = () => gateway.retryPending(businessId, userId, linkId);
     return { gateway, signature, verify, evidence, receive, list, retry, linkId, configId: config.id };
   }
+
+  it('recovers a missed notification from the owner panel, validates public access and posts once despite a late webhook', async () => {
+    const id = await issue();
+    const { gateway, linkId, verify, evidence, receive } = await checkout(id);
+    const module = await Test.createTestingModule({
+      controllers: [PaymentGatewayController, PublicPaymentController],
+      providers: [JwtStrategy, { provide: PrismaService, useValue: db }, { provide: PaymentGatewayService, useValue: gateway }],
+    }).compile();
+    const app = module.createNestApplication();
+    await app.listen(0, '127.0.0.1');
+    try {
+      const base = await app.getUrl();
+      const jwt = new JwtService({ secret: getJwtSecret() });
+      const session = (sub: string, membershipId?: string) =>
+        jwt.sign({ sub, membershipId, businessId, sessionVersion: 0, type: 'access' });
+      const headers = { Authorization: 'Bearer ' + session(userId) };
+      const queue = base + '/payment-gateway/recovery';
+      const ownerCheck = queue + '/' + linkId + '/check';
+      const guestCheck = base + '/pay/' + linkId + '/check';
+      expect((await fetch(base + '/pay/' + randomUUID() + '/check', { method: 'POST' })).status).toBe(404);
+      const check = () => fetch(ownerCheck, { method: 'POST', headers });
+      expect((await fetch(queue)).status).toBe(401);
+      expect((await fetch(ownerCheck, { method: 'POST' })).status).toBe(401);
+      const member = await db.businessMember.create({ data: { business: { connect: { id: businessId } }, role: 'admin',
+        acceptedAt: new Date(), user: { create: { email: randomUUID() + '@example.test', passwordHash: 'test' } } } });
+      const staff = { Authorization: 'Bearer ' + session(member.userId, member.id) };
+      expect((await fetch(ownerCheck, { method: 'POST', headers: staff })).status).toBe(403);
+      expect((await fetch(queue, { headers: staff })).status).toBe(403);
+      await expect(gateway.checkSettlement(linkId, { type: 'owner', userId: randomUUID(), businessId })).rejects.toMatchObject({ status: 404 });
+      const response = await fetch(queue, { headers });
+      expect(response.headers.get('cache-control')).toContain('no-store');
+      const body = await response.json();
+      expect(body).toMatchObject({ data: [{ linkId, invoiceId: id, amount: 200, lastCheckedAt: null, isSandbox: true }] });
+      expect(JSON.stringify(body)).not.toMatch(/serverKey|fixture-key|webhookData|paymentUrl|externalId/);
+      await db.paymentLink.update({ where: { id: linkId }, data: { accessRevokedAt: new Date() } });
+      expect((await fetch(guestCheck, { method: 'POST' })).status).toBe(404);
+      await db.paymentLink.update({ where: { id: linkId }, data: { accessRevokedAt: null, accessExpiresAt: new Date(0) } });
+      expect((await fetch(guestCheck, { method: 'POST' })).status).toBe(404);
+      expect(verify).not.toHaveBeenCalled();
+      verify.mockResolvedValueOnce({ ...evidence, status: 'pending', paidAt: undefined });
+      expect(await (await check()).json()).toMatchObject({ data: { status: 'PENDING' } });
+      expect(await (await check()).json()).toMatchObject({ data: { status: 'WAIT' } });
+      expect(verify).toHaveBeenCalledTimes(1);
+      expect((await payments.getSummary(businessId, id)).paymentCount).toBe(0);
+      await db.paymentLink.update({ where: { id: linkId }, data: { accessExpiresAt: null, lastCheckedAt: null } });
+      const [owner, guest] = await Promise.all([check(), fetch(guestCheck, { method: 'POST' })]);
+      const results = await Promise.all([owner.json(), guest.json()]);
+      expect(results.map(r => r.data.status)).toContain('PAID');
+      expect(verify).toHaveBeenCalledTimes(2);
+      await receive();
+      expect(await (await fetch(queue, { headers })).json()).toEqual({ data: [] });
+      expect(await payments.getSummary(businessId, id)).toMatchObject({ totalPaid: 200, remaining: 0, paymentCount: 1 });
+      const stored = await db.payment.findFirstOrThrow({ where: { invoiceId: id } });
+      expect((await gateway.getPaymentLinkById(linkId)).receiptPublicId).toBe(stored.receiptPublicId);
+    } finally { await app.close(); }
+  });
+
+  it('ignores unverified redirect data, keeps recovered money in the closed-period queue and checks only one settlement', async () => {
+    const id = await issue();
+    const { gateway, linkId, verify, evidence, receive, retry } = await checkout(id);
+    const check = () => gateway.checkSettlement(linkId, { type: 'customer' });
+    const reset = () => db.paymentLink.update({ where: { id: linkId }, data: { lastCheckedAt: null } });
+    verify.mockResolvedValueOnce(null);
+    expect(await check()).toEqual({ status: 'UNAVAILABLE' });
+    for (const mismatch of [{ paidAmount: 1 }, { currency: 'USD' }, { externalId: 'unrelated' }]) {
+      await reset();
+      verify.mockResolvedValueOnce({ ...evidence, ...mismatch });
+      await expect(check()).rejects.toMatchObject({ status: 400 });
+    }
+    expect(await payments.getSummary(businessId, id)).toMatchObject({ totalPaid: 0, paymentCount: 0 });
+    await reset();
+    await close();
+    expect(await check()).toEqual({ status: 'PAID', pendingPosting: true });
+    await receive();
+    expect(await check()).toEqual({ status: 'PAID', pendingPosting: true });
+    expect(await payments.getSummary(businessId, id)).toMatchObject({ pendingPosting: true, paymentCount: 0 });
+    expect(await db.pendingGatewayPayment.count({ where: { linkId } })).toBe(1);
+    await close(null);
+    await retry();
+    await receive();
+    expect(await payments.getSummary(businessId, id)).toMatchObject({ remaining: 0, paymentCount: 1 });
+  });
 
   it('keeps one verified settlement outside the books until owner rechecks it, including retries and installments', async () => {
     const id = await issue();

@@ -32,6 +32,43 @@ const refresh = /perbarui rekap|refresh statement/i;
 const empty = /tidak ada tagihan terbuka|no open invoices/i;
 const unavailable = /rekap tidak tersedia|statement unavailable/i;
 
+test("mobile overpayment receipt keeps the original split and the statement keeps credit apart from open balances", async ({ page, browser, baseURL }) => {
+  const { send, invoice, pay } = await ownerApi(page);
+  const customer = await send("POST", "/customers", { name: "Pelanggan bersaldo" });
+  const source = await invoice(customer.id, 1000000);
+  const other = await invoice(customer.id, 500000);
+  await pay(source.id, 250000);
+  const payment = await send("POST", "/invoices/" + source.id + "/payments", {
+    date: "2026-12-02", method: "transfer", amount: 1150000, idempotencyKey: randomUUID(),
+    saveExcess: true, expectedRemaining: 750000,
+  });
+  const statement = await send("POST", "/customers/" + customer.id + "/statement-link");
+  const session = await browser.newContext({ baseURL, viewport: { width: 360, height: 740 }, serviceWorkers: "block" });
+  try {
+    await session.addCookies([{ name: "NEXT_LOCALE", value: "id", url: baseURL! }]);
+    const guest = await session.newPage();
+    await guest.goto("/r/" + payment.receiptPublicId);
+    await expect(guest.getByText(/1\.150\.000/)).toBeVisible();
+    await expect(guest.locator("dl > div", { hasText: "Untuk faktur ini" })).toContainText(/750\.000/);
+    await expect(guest.locator("dl > div", { hasText: "Masuk ke saldo" })).toContainText(/400\.000/);
+    await expect(guest.locator("body")).not.toContainText("Saldo tersedia");
+    expect(await guest.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(360);
+    await guest.goto("/s/" + statement.publicId);
+    const idr = guest.getByRole("region", { name: "IDR", exact: true });
+    await expect(idr.locator("header")).toContainText(/500\.000/);
+    await expect(idr.locator("dl", { hasText: "Saldo tersedia" })).toContainText(/400\.000/);
+    await expect(idr).toContainText("tidak otomatis mengurangi tagihan");
+    await expect(idr.getByRole("link", { name: source.invoiceNumber })).toHaveCount(0);
+    await expect(idr.getByRole("link", { name: other.invoiceNumber })).toBeVisible();
+    await pay(other.id, 500000);
+    await guest.getByRole("button", { name: refresh }).click();
+    await expect(idr.getByRole("listitem")).toHaveCount(0);
+    await expect(idr).toContainText(/400\.000/);
+    await expect(guest.getByText(empty)).toHaveCount(0);
+    expect(await guest.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(360);
+  } finally { await session.close(); }
+});
+
 test("a mobile statement excludes pending Midtrans invoices until posting restores the actual balance", async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   const token = "ab".repeat(16);
