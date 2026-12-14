@@ -15,6 +15,8 @@ interface MatchEvent {
   action: "match" | "move" | "relink" | "unlink" | "correct";
   sourceInvoiceNumber: string | null;
   targetInvoiceNumber: string | null;
+  sourceRecordLabel?: string | null;
+  targetRecordLabel?: string | null;
   sourceReceiptEffect: ReceiptEffect | null;
   targetReceiptEffect: ReceiptEffect | null;
   reason: string | null;
@@ -46,7 +48,7 @@ function HistoryContent({ entry }: { entry: BankEntry }) {
     <DialogHeader className="shrink-0 flex-row items-start justify-between gap-3 border-b px-4 py-3 text-left sm:px-6">
       <div className="min-w-0 space-y-1">
         <DialogTitle ref={title} tabIndex={-1} className="outline-none">{t("title")}</DialogTitle>
-        <DialogDescription className="break-words">{bank("transactionContext", {
+        <DialogDescription className="break-words">{bank(entry.direction === "outgoing" ? "outgoingContext" : "transactionContext", {
           amount: money(entry.amount, entry, locale), account: entry.account, reference: entry.reference,
         })}</DialogDescription>
       </div>
@@ -60,15 +62,21 @@ function HistoryContent({ entry }: { entry: BankEntry }) {
         : <ol aria-label={t("events")} className="space-y-4">
           {result.data.map(event => <li key={event.id} className="space-y-2 border-l-2 border-primary/35 pl-3">
             <div>
-              <h3 className="font-semibold">{t("action." + event.action)}</h3>
+              <h3 className="font-semibold">{t(event.sourceRecordLabel && event.action === "unlink" ? "recordUnlinked" : "action." + event.action)}</h3>
               <p className="break-words text-xs text-muted-foreground">
                 <time dateTime={event.createdAt}>{dates.format(new Date(event.createdAt))}</time> · {event.actorEmail}
               </p>
             </div>
             <dl className="grid gap-2 sm:grid-cols-2">
-              {(event.sourceInvoiceNumber || event.sourceReceiptEffect || ["move", "relink", "unlink"].includes(event.action)) &&
+              {event.sourceRecordLabel ? <div className="min-w-0">
+                <dt className="text-xs text-muted-foreground">{t("sourceRecord")}</dt>
+                <dd className="break-words font-medium">{event.sourceRecordLabel}</dd>
+              </div> : (event.sourceInvoiceNumber || event.sourceReceiptEffect || ["move", "relink", "unlink"].includes(event.action)) &&
                 <InvoiceChange label={t("source")} number={event.sourceInvoiceNumber} receipt={event.sourceReceiptEffect} />}
-              {(event.targetInvoiceNumber || event.targetReceiptEffect || ["match", "move", "relink"].includes(event.action)) &&
+              {event.targetRecordLabel ? <div className="min-w-0">
+                <dt className="text-xs text-muted-foreground">{t("targetRecord")}</dt>
+                <dd className="break-words font-medium">{event.targetRecordLabel}</dd>
+              </div> : (event.targetInvoiceNumber || event.targetReceiptEffect || ["match", "move", "relink"].includes(event.action)) &&
                 <InvoiceChange label={t("target")} number={event.targetInvoiceNumber} receipt={event.targetReceiptEffect} />}
               {event.reason && <div className="min-w-0 sm:col-span-2"><dt className="text-xs text-muted-foreground">{t("reason")}</dt>
                 <dd className="whitespace-pre-wrap break-words">{event.reason}</dd></div>}

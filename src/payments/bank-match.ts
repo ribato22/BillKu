@@ -1,5 +1,6 @@
 import { BankStatementEntry, Prisma } from '@prisma/client';
 import { createHash } from 'node:crypto';
+import { jakartaDay } from '../common/jakarta-calendar';
 import { getInvoiceBalance, invoiceBalanceSelect } from '../invoices/invoice-balance';
 import { documentAmount, receiptAccessSelect, receiptNumber, visibleReceiptId } from './payment-receipt';
 
@@ -35,7 +36,8 @@ export function rowView(row: EntryWithReceipt) {
     id: row.id, account: row.account, date: row.date.toISOString().slice(0, 10), reference: row.reference,
     description: row.description, amount: Number(row.amount), currencyCode: row.currencyCode, currencyMinorUnit: row.currencyMinorUnit,
     version: entryVersion(row), createdPayment: row.createdPayment,
-    status: row.paymentId ? 'matched' : row.invoiceId ? 'reversed' : 'unmatched',
+    direction: row.direction, recordKind: row.recordKind, recordId: row.recordId, recordLabel: row.recordLabel,
+    status: row.paymentId || row.recordId ? 'matched' : row.invoiceId ? 'reversed' : 'unmatched',
     invoiceId: row.invoiceId, invoiceNumber: row.invoiceNumber, receiptPublicId: visibleReceiptId(row.payment),
   };
 }
@@ -65,9 +67,9 @@ export function choices(row: BankStatementEntry, invoice: Invoice): Candidate[] 
   const common = { id: invoice.id, invoiceNumber: invoice.invoiceNumber, customerName: invoice.customer.name,
     remaining: documentAmount(remaining),
     currencyCode: invoice.currencyCode, currencyMinorUnit: invoice.currencyMinorUnit };
-  const start = row.date.getTime();
+  const day = jakartaDay(row.date);
   const existing = invoice.payments.filter(p => p.currencyCode === row.currencyCode && p.amount === amount &&
-    p.method === 'transfer' && !p.gatewayLinkId && !p.bankEntry && p.date.getTime() >= start && p.date.getTime() < start + 86400000);
+    p.method === 'transfer' && !p.gatewayLinkId && !p.bankEntry && jakartaDay(p.date) === day);
   if (existing.length) return existing.map(p => ({ ...common, kind: 'payment', reason: 'recorded',
     paymentId: p.id, receiptNumber: receiptNumber(p.receiptPublicId, p.originalReceiptNumber) }));
   if (invoice.status === 'paid' || amount > remaining || amount > BigInt(Number.MAX_SAFE_INTEGER)) return [];

@@ -18,7 +18,8 @@ function rounded(numerator: bigint, denominator: number) {
 type Change = {
   businessId: string;
   productId: string;
-  kind: 'purchase' | 'purchase_correction' | 'purchase_return' | 'purchase_replacement' | 'delivery' | 'delivery_correction' | 'return' | 'return_correction' | 'adjustment' | 'count' | 'sale' | 'edit' | 'cost';
+  kind: 'purchase' | 'purchase_correction' | 'purchase_return' | 'purchase_replacement' | 'purchase_replacement_correction' |
+    'delivery' | 'delivery_correction' | 'return' | 'return_correction' | 'adjustment' | 'count' | 'sale' | 'edit' | 'cost';
   delta: number;
   actorId?: string;
   sourceId?: string;
@@ -28,7 +29,7 @@ type Change = {
   currencyCode?: string;
   reverseSource?: string;
   // A defective replacement must reverse the value of its own receipt.
-  reverseReplacement?: boolean;
+  reverseReplacement?: { correctionIds: string[]; returnIds: string[] };
   previouslyReversed?: number;
   override?: { unitCost: bigint | null; unitCostCurrencyCode: string | null };
 };
@@ -62,7 +63,8 @@ export async function moveStock(tx: Tx, change: Change) {
   let unitCost = product.unitCost;
   let currencyCode = product.unitCostCurrencyCode;
   let value = previousValue;
-  if ((kind === 'purchase_return' || kind === 'purchase_replacement') && currencyCode && change.currencyCode !== currencyCode) {
+  const replacement = kind === 'purchase_replacement' || kind === 'purchase_replacement_correction';
+  if ((kind === 'purchase_return' || replacement) && currencyCode && change.currencyCode !== currencyCode) {
     throw new ConflictException('Mata uang retur pemasok berbeda dari persediaan.');
   }
   if (change.override) {
@@ -89,7 +91,7 @@ export async function moveStock(tx: Tx, change: Change) {
       const undoPurchase = kind === 'purchase_correction' || kind === 'purchase_return';
       const originKind = kind === 'purchase_return' && change.reverseReplacement
         ? 'purchase_replacement'
-        : undoPurchase ? 'purchase' : kind === 'purchase_replacement' ? 'purchase_return' : 'delivery';
+        : undoPurchase ? 'purchase' : replacement ? 'purchase_return' : 'delivery';
       const origin = await tx.stockMovement.findFirst({ where: {
         businessId, productId, sourceId: change.reverseSource, kind: originKind,
       } });
@@ -101,10 +103,31 @@ export async function moveStock(tx: Tx, change: Change) {
           !await tx.stockMovement.findFirst({ where: { businessId, productId, id: { gt: origin.id },
             OR: superseded }, select: { id: true } })) {
         const difference = BigInt(origin.stockValue) - BigInt(origin.previousValue ?? '0');
-        const original = difference < 0n ? -difference : difference;
+        let original = difference < 0n ? -difference : difference;
+        let originalQty = Math.abs(origin.delta);
+        let undone = change.previouslyReversed ?? 0;
+        // A corrected shipment can contain several differently rounded cost
+        // portions. Only reverse the value still assigned to this shipment.
+        if (change.reverseReplacement?.correctionIds.length) {
+          const { correctionIds, returnIds } = change.reverseReplacement;
+          const changes = await tx.stockMovement.findMany({
+            where: { businessId, productId, OR: [
+              { kind: 'purchase_replacement_correction', sourceId: { in: correctionIds } },
+              { kind: 'purchase_return', sourceId: { in: returnIds } },
+            ] },
+            select: { delta: true, previousValue: true, stockValue: true },
+          });
+          for (const movement of changes) {
+            original += BigInt(movement.stockValue ?? '0') - BigInt(movement.previousValue ?? '0');
+            originalQty += movement.delta;
+          }
+          if (originalQty < Math.abs(delta) || original < 0n || changes.length !== correctionIds.length + returnIds.length) {
+            throw new ConflictException('Riwayat biaya barang pengganti tidak sesuai. Periksa kartu stok.');
+          }
+          undone = 0;
+        }
         // Split reversals must return the exact same value as a single correction.
-        const undone = change.previouslyReversed ?? 0;
-        const portion = (n: number) => rounded(original * BigInt(n), Math.abs(origin.delta));
+        const portion = (n: number) => rounded(original * BigInt(n), originalQty);
         const reversed = portion(undone + Math.abs(delta)) - portion(undone);
         value = previousValue + (delta > 0 ? reversed : -reversed);
         if (value < 0n) throw new ConflictException('Koreksi melebihi nilai persediaan. Periksa transaksi sesudah penerimaan.');

@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.29.0] - 2026-12-14
+
+- Owners can correct or cancel a supplier refund or replacement receipt with a reason. Only the difference affects cash or stock. The outstanding claim, stock card and audit trail stay in sync.
+- Bank imports can include outgoing transfers. Match expenses, supplier payments and refunds, and customer refunds to existing records by direction, WIB day, currency and exact amount. Unlink a mistake with a reason before correcting a matched transaction.
+- Month-end closing archives Profit and Loss, Cash Flow and the full ledger by currency. Owners review missing costs, drafts and unmatched bank entries before closing. Only the latest close can be reopened, with a reason. Earlier snapshots remain available.
+- Back up and test a restore before upgrading. Three additive migrations after v1.26.0 leave existing businesses open and preserve incoming bank matches.
+
 ## [1.26.0] - 2026-12-14
 
 - Currency totals align the decimal precision of older and newer documents across the dashboard, receivables, payables, cash flow, balance sheet, ledger and Profit and Loss. Original document amounts stay unchanged.

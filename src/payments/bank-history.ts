@@ -44,6 +44,8 @@ export async function bankHistory(tx: Prisma.TransactionClient, businessId: stri
     return {
       ...event,
       action: isMatch ? 'match' : mode === 'move' || mode === 'unlink' || mode === 'relink' ? mode : 'correct',
+      ...(typeof details.sourceRecordLabel === 'string' && { sourceRecordLabel: details.sourceRecordLabel }),
+      ...(typeof details.recordLabel === 'string' && { targetRecordLabel: details.recordLabel }),
       sourceInvoiceNumber: isMatch ? null : numberFor(details.sourceInvoiceNumber, details.sourceInvoiceId),
       targetInvoiceNumber: numberFor(details.invoiceNumber, details.invoiceId),
       sourceReceiptEffect: !isMatch && (sourceReceiptEffect === 'cancel' || sourceReceiptEffect === 'cancelled' || sourceReceiptEffect === 'keep') ? sourceReceiptEffect : null,

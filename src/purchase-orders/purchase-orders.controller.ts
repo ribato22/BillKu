@@ -1,7 +1,7 @@
 import { Controller, Get, Post, Patch, Delete, Param, Body, Query, UseGuards, ParseIntPipe } from '@nestjs/common';
 import { PurchaseOrdersService } from './purchase-orders.service';
 import {
-  CorrectPurchaseReceiptDto, CorrectSupplierPaymentDto, CreatePurchaseOrderDto, PurchaseReturnDto,
+  CorrectPurchaseReceiptDto, CorrectReturnSettlementDto, CorrectSupplierPaymentDto, CreatePurchaseOrderDto, PurchaseReturnDto,
   ReceivePurchaseDto, SettlePurchaseReturnDto, SupplierPaymentDto, UpdatePurchaseOrderDto,
 } from './dto';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
@@ -96,5 +96,13 @@ export class PurchaseOrdersController {
     @Param('returnId') returnId: string, @Body() dto: SettlePurchaseReturnDto,
   ) {
     return { data: await this.service.settleReturn(user.businessId, id, returnId, dto) };
+  }
+
+  @Post(':id/returns/:returnId/settlements/:settlementId/corrections')
+  async correctReturnSettlement(
+    @CurrentUser() user: CurrentUserData, @Param('id') id: string, @Param('returnId') returnId: string,
+    @Param('settlementId') settlementId: string, @Body() dto: CorrectReturnSettlementDto,
+  ) {
+    return { data: await this.service.correctReturnSettlement(user.businessId, id, returnId, settlementId, dto) };
   }
 }

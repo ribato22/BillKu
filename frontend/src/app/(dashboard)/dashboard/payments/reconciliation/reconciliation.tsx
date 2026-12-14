@@ -21,12 +21,24 @@ export interface BankEntry extends Currency {
   reference: string;
   description: string;
   amount: number;
+  direction: "incoming" | "outgoing";
   status: "unmatched" | "matched" | "reversed";
   version: string;
   createdPayment: boolean;
   invoiceId: string | null;
   invoiceNumber: string | null;
   receiptPublicId: string | null;
+  recordKind: BankRecord["kind"] | null;
+  recordId: string | null;
+  recordLabel: string | null;
+}
+
+export interface BankRecord extends Currency {
+  id: string;
+  kind: "expense" | "supplierPayment" | "supplierRefund" | "customerRefund";
+  date: string;
+  label: string;
+  amount: number | string;
 }
 
 export interface Candidate extends Currency {

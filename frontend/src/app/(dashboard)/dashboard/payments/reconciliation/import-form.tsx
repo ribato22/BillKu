@@ -18,14 +18,16 @@ interface Mapping {
   dateFormat: "iso" | "dmy" | "mdy";
   numberFormat: "plain" | "id" | "en";
   defaultCurrency: string;
+  includeOutgoing?: boolean;
 }
 type Sheet = { csv: string; headers: string[]; mapping: Mapping };
 type Preview = { ready: number; duplicates: number; excluded: number; rows: {
   line: number; date: string; reference: string; description: string; referenceEditable: boolean; amount: number; currencyCode: string; currencyMinorUnit: number;
   status: "new" | "duplicate" | "outgoing" | "noReference" | "zero";
+  direction: "incoming" | "outgoing";
 }[] };
 type Imported = { imported: number; duplicates: number; excluded: number };
-const example = "date,reference,description,amount,currency\r\n2026-12-01,TRX-1042,INV-1042,250000,IDR\r\n";
+const example = "date,reference,description,amount,currency\r\n2026-12-01,TRX-1042,INV-1042,250000,IDR\r\n2026-12-02,TRX-1043,PO-1043,-100000,IDR\r\n";
 const selectStyle = "h-10 w-full min-w-0 rounded-md border bg-background px-2 text-sm";
 
 async function post<T>(action: string, body: object, signal?: AbortSignal): Promise<T> {
@@ -53,7 +55,8 @@ function storedMapping(key: string | null, sheet: Sheet): Mapping | null {
       if (name && !sheet.headers.includes(name)) return null;
       if (name) columns[field] = name;
     }
-    return { columns, mode: stored.mode, dateFormat: stored.dateFormat, numberFormat: stored.numberFormat, defaultCurrency: stored.defaultCurrency };
+    return { columns, mode: stored.mode, dateFormat: stored.dateFormat, numberFormat: stored.numberFormat,
+      defaultCurrency: stored.defaultCurrency, includeOutgoing: stored.includeOutgoing !== false };
   } catch { return null; }
 }
 
@@ -64,14 +67,15 @@ function MappingForm({ sheet, account, storageKey, busy, setBusy, onImported }: 
   const bank = useTranslations("bankReconciliation");
   const locale = useLocale();
   const [saved] = useState(() => storedMapping(storageKey, sheet));
-  const [mapping, setMapping] = useState<Mapping>(saved ?? sheet.mapping);
+  const [mapping, setMapping] = useState<Mapping>(saved ?? { ...sheet.mapping, includeOutgoing: true });
   const [preview, setPreview] = useState<Preview | null>(null);
   const [references, setReferences] = useState<Record<string, string>>({});
   const [needsReview, setNeedsReview] = useState(false);
   const [error, setError] = useState("");
   const lock = useRef(false);
   const selectedFields: Field[] = ["date", "reference", "description", ...(mapping.mode === "split" ? ["credit", "debit"] as const : ["amount", "direction"] as const), "currency"];
-  const canPreview = Boolean(mapping.columns.date && (mapping.mode === "split" ? mapping.columns.credit : mapping.columns.amount)
+  const canPreview = Boolean(mapping.columns.date && (mapping.mode === "split"
+    ? mapping.columns.credit || (mapping.includeOutgoing && mapping.columns.debit) : mapping.columns.amount)
     && (mapping.columns.currency || /^[A-Z]{3}$/.test(mapping.defaultCurrency)));
 
   function edit(next: Mapping) {
@@ -111,6 +115,11 @@ function MappingForm({ sheet, account, storageKey, busy, setBusy, onImported }: 
     <fieldset disabled={busy} className="space-y-3">
       <legend className="font-medium">{t("mapping")}</legend>
       <p className="text-sm text-muted-foreground">{t(saved ? "reused" : "remember")}</p>
+      <label className="flex min-h-11 cursor-pointer items-center gap-2 text-sm font-medium">
+        <input type="checkbox" className="size-5 shrink-0 accent-primary" checked={mapping.includeOutgoing}
+          onChange={e => edit({ ...mapping, includeOutgoing: e.target.checked })} />
+        {t("includeOutgoing")}
+      </label>
       <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
         <label className="space-y-1 text-sm">{t("mode")}<select className={selectStyle} value={mapping.mode}
           onChange={e => edit({ ...mapping, mode: e.target.value as Mapping["mode"] })}>
@@ -119,7 +128,7 @@ function MappingForm({ sheet, account, storageKey, busy, setBusy, onImported }: 
         {selectedFields.map(field => <label key={field} className="min-w-0 space-y-1 text-sm">{t("fields." + field)}
           <select className={selectStyle} value={mapping.columns[field] ?? ""}
             onChange={e => edit({ ...mapping, columns: { ...mapping.columns, [field]: e.target.value } })}>
-            <option value="">{t(["date", "credit", "amount"].includes(field) ? "choose" : "none")}</option>
+            <option value="">{t(["date", "amount"].includes(field) || (field === "credit" && !mapping.includeOutgoing) ? "choose" : "none")}</option>
             {sheet.headers.map(header => <option key={header} value={header}>{header}</option>)}
           </select>
         </label>)}
@@ -144,7 +153,9 @@ function MappingForm({ sheet, account, storageKey, busy, setBusy, onImported }: 
         className="grid gap-1 px-3 py-2 sm:grid-cols-[1fr_1fr_auto]">
         <span className="min-w-0 break-words"><time dateTime={row.date}>{row.date}</time>{row.reference && " · " + row.reference}
           {row.description && <span className="block text-muted-foreground">{row.description}</span>}</span>
-        <strong className="tabular-nums">{money(row.amount, row, locale)}</strong><span>{t("statuses." + row.status)}</span>
+        <strong className="break-words tabular-nums">{row.status !== "zero" &&
+          bank(row.direction === "outgoing" || row.status === "outgoing" ? "outgoing" : "incoming") + " · "}
+          {money(row.amount, row, locale)}</strong><span>{t("statuses." + row.status)}</span>
         {row.referenceEditable && <label className="space-y-1 sm:col-span-3">{t("manualReference", { line: row.line })}
           <Input maxLength={128} autoComplete="off" disabled={busy} value={references[row.line] ?? ""} onChange={e => {
             setReferences({ ...references, [row.line]: e.target.value }); setNeedsReview(true); setError("");

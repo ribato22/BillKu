@@ -3,6 +3,7 @@ import { Prisma, SalesReturn, SalesReturnItem } from '@prisma/client';
 import { randomBytes } from 'node:crypto';
 import { AuditService } from '../audit/audit.service';
 import { jakartaDateKey } from '../common/jakarta-calendar';
+import { assertPeriodOpen } from '../common/period-lock';
 import { activeLinkWhere, hasLinkAccess, linkAccessSelect } from '../customers/link-access';
 import { PrismaService } from '../prisma/prisma.service';
 import { moveStock } from '../products/stock-ledger';
@@ -72,8 +73,10 @@ export class SalesReturnsService {
           (refundAmount > 0n ? !refundMethods.includes(dto.refundMethod ?? '') : dto.refundMethod !== undefined)) {
         throw new BadRequestException('Konfirmasikan nominal dan metode dana yang sudah dikembalikan.');
       }
+      const createdAt = new Date();
+      await assertPeriodOpen(tx, businessId, createdAt);
       return history(await this.post(tx, state, plan, { actorId, requestId, payloadHash, reason,
-        refundMethod: dto.refundMethod, createdAt: new Date() }), state);
+        refundMethod: dto.refundMethod, createdAt }), state);
     });
   }
 
@@ -136,11 +139,13 @@ export class SalesReturnsService {
         return history(done, current);
       }
       const { prior, state, plan, changes, refundDelta } = await revisionPlan(tx, current, returnId, actorId, dto);
+      await requireUnmatched(tx, businessId, 'customerRefund', returnId);
       if (dto.confirmedRefundDelta !== Number(refundDelta) ||
           (refundDelta > 0n ? !refundMethods.includes(dto.refundMethod ?? '') : dto.refundMethod !== undefined)) {
         throw new BadRequestException('Konfirmasikan selisih dana yang benar-benar diselesaikan.');
       }
       const reversedAt = new Date();
+      await assertPeriodOpen(tx, businessId, reversedAt);
       if (prior.creditNoteId) await tx.creditNote.update({
         where: { id: prior.creditNoteId, businessId, invoiceId, status: 'applied' },
         data: { status: 'cancelled', cancelledAt: reversedAt },
@@ -185,3 +190,4 @@ export class SalesReturnsService {
       currencyCode: row.currencyCode, currencyMinorUnit: invoice.currencyMinorUnit };
   }
 }
+import { requireUnmatched } from '../payments/bank-record-lock';

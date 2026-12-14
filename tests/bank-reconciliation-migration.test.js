@@ -76,6 +76,8 @@ test("upgrading existing bank matches preserves the source, payments and custome
     const before = ledger();
     assert.match(before[0].receipt_public_id, /^[a-f0-9]{32}$/);
     run(correction);
+    run("20261214120000_bank_directions");
+    assert.equal(db.prepare("SELECT count(*) AS n FROM bank_statement_entries WHERE direction='incoming' AND record_id IS NULL").get().n, 3);
     assert.deepEqual(ledger(), before);
     assert.equal(db.prepare("SELECT count(*) AS n FROM bank_statement_entries WHERE match_version=0").get().n, 3);
     assert.deepEqual(db.prepare("PRAGMA foreign_key_check").all(), []);

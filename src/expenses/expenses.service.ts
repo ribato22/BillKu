@@ -1,9 +1,11 @@
 import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
 import { ExpenseCategory, Prisma } from '@prisma/client';
 import { createHash } from 'node:crypto';
+import { assertPeriodOpen } from '../common/period-lock';
 import { PrismaService } from '../prisma/prisma.service';
 import { CreateExpenseDto, UpdateExpenseDto } from './dto';
 import { documentAmount } from '../payments/payment-receipt';
+import { requireUnmatched } from '../payments/bank-record-lock';
 import { catalogCurrency } from '../reports/report-currency';
 import { reportDateRange } from '../reports/report-period';
 
@@ -48,8 +50,8 @@ export class ExpensesService {
     };
   }
 
-  async findOne(businessId: string, id: string) {
-    const expense = await this.prisma.expense.findFirst({
+  async findOne(businessId: string, id: string, tx: Prisma.TransactionClient = this.prisma) {
+    const expense = await tx.expense.findFirst({
       where: { id, businessId },
     });
     if (!expense) throw new NotFoundException('Expense not found');
@@ -66,8 +68,21 @@ export class ExpensesService {
       dto.categoryType, dto.description, dto.amount, currencyCode, date.toISOString(),
       dto.vendorName ?? null, dto.receiptUrl ?? null, dto.notes ?? null,
     ])).digest('hex');
+    const replay = async (tx: Prisma.TransactionClient) => {
+      if (!key) return null;
+      const request = await tx.expenseCreateRequest.findUnique({
+        where: { businessId_idempotencyKey: { businessId, idempotencyKey: key } }, include: { expense: true },
+      });
+      if (!request) return null;
+      if (request.payloadHash !== payloadHash) throw new ConflictException('Referensi ini sudah dipakai untuk pengeluaran yang berbeda.');
+      if (!request.expense) throw new ConflictException('Pengeluaran dari permintaan ini sudah dihapus.');
+      return request.expense;
+    };
     try {
       return await this.prisma.$transaction(async tx => {
+        const previous = await replay(tx);
+        if (previous) return previous;
+        await assertPeriodOpen(tx, businessId, date);
         const expense = await tx.expense.create({ data: {
           businessId, categoryType: dto.categoryType as ExpenseCategory, description: dto.description,
           amount: BigInt(dto.amount), date, vendorName: dto.vendorName, receiptUrl: dto.receiptUrl,
@@ -84,35 +99,37 @@ export class ExpensesService {
       });
     } catch (error) {
       if (!key || !(error instanceof Prisma.PrismaClientKnownRequestError) || error.code !== 'P2002') throw error;
-      const request = await this.prisma.expenseCreateRequest.findUnique({
-        where: { businessId_idempotencyKey: { businessId, idempotencyKey: key } }, include: { expense: true },
-      });
-      if (!request) throw error;
-      if (request.payloadHash !== payloadHash) throw new ConflictException('Referensi ini sudah dipakai untuk pengeluaran yang berbeda.');
-      if (!request.expense) throw new ConflictException('Pengeluaran dari permintaan ini sudah dihapus.');
-      return request.expense;
+      const previous = await replay(this.prisma);
+      if (!previous) throw error;
+      return previous;
     }
   }
 
   async update(businessId: string, id: string, dto: UpdateExpenseDto) {
-    await this.findOne(businessId, id);
-    return this.prisma.expense.update({
-      where: { id },
-      data: {
+    return this.prisma.$transaction(async tx => {
+      const expense = await this.findOne(businessId, id, tx);
+      const date = dto.date ? new Date(dto.date) : undefined;
+      await assertPeriodOpen(tx, businessId, expense.date, date);
+      await requireUnmatched(tx, businessId, 'expense', id);
+      return tx.expense.update({ where: { id }, data: {
         ...(dto.categoryType && { categoryType: dto.categoryType as 'operational' | 'material' | 'salary' | 'utilities' | 'marketing' | 'other' }),
         ...(dto.description && { description: dto.description }),
         ...(dto.amount !== undefined && { amount: BigInt(dto.amount) }),
-        ...(dto.date && { date: new Date(dto.date) }),
+        ...(date && { date }),
         ...(dto.vendorName !== undefined && { vendorName: dto.vendorName }),
         ...(dto.receiptUrl !== undefined && { receiptUrl: dto.receiptUrl }),
         ...(dto.notes !== undefined && { notes: dto.notes }),
-      },
+      } });
     });
   }
 
   async remove(businessId: string, id: string) {
-    await this.findOne(businessId, id);
-    return this.prisma.expense.delete({ where: { id } });
+    return this.prisma.$transaction(async tx => {
+      const expense = await this.findOne(businessId, id, tx);
+      await assertPeriodOpen(tx, businessId, expense.date);
+      await requireUnmatched(tx, businessId, 'expense', id);
+      return tx.expense.delete({ where: { id } });
+    });
   }
 
   /**

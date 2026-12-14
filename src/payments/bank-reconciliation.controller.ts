@@ -42,6 +42,17 @@ class CorrectionDto implements CorrectionInput {
   @IsOptional() @IsString() @MaxLength(64) reviewVersion?: string;
 }
 
+class LinkRecordDto {
+  @IsIn(['expense', 'supplierPayment', 'supplierRefund', 'customerRefund']) kind!: string;
+  @IsString() @IsNotEmpty() @MaxLength(128) id!: string;
+  @IsString() @IsNotEmpty() @MaxLength(80) expectedVersion!: string;
+}
+
+class UnlinkRecordDto {
+  @IsString() @IsNotEmpty() @MaxLength(80) expectedVersion!: string;
+  @IsString() @IsNotEmpty() @MaxLength(500) reason!: string;
+}
+
 @Controller('bank-reconciliation')
 @UseGuards(JwtAuthGuard)
 export class BankReconciliationController {
@@ -78,6 +89,23 @@ export class BankReconciliationController {
   history(@CurrentUser() user: CurrentUserData, @Param('id') id: string,
     @Query('page') page = '1', @Query('pageSize') size = '10') {
     return this.bank.history(user.businessId, id, Number(page), Number(size));
+  }
+
+  @Get(':id/records')
+  @Header('Cache-Control', 'private, no-store')
+  records(@CurrentUser() user: CurrentUserData, @Param('id') id: string, @Query('q') q = '',
+    @Query('page') page = '1', @Query('pageSize') size = '20') {
+    return this.bank.records(user.businessId, id, q, Number(page), Number(size));
+  }
+
+  @Post(':id/record')
+  async record(@CurrentUser() user: CurrentUserData, @Param('id') id: string, @Body() dto: LinkRecordDto) {
+    return { data: await this.bank.record(user, id, { kind: dto.kind, id: dto.id, expectedVersion: dto.expectedVersion }) };
+  }
+
+  @Post(':id/unlink-record')
+  async unlinkRecord(@CurrentUser() user: CurrentUserData, @Param('id') id: string, @Body() dto: UnlinkRecordDto) {
+    return { data: await this.bank.record(user, id, { reason: dto.reason, expectedVersion: dto.expectedVersion }) };
   }
 
   @Post(':id/confirm')

@@ -258,3 +258,15 @@ export class SettlePurchaseReturnDto {
   @IsInt() @Min(1) @Max(2147483647) qty?: number;
   @Transform(originalValue) @ValidateIf((_, value) => value !== undefined) @IsDefined() amount?: number | string;
 }
+
+export class CorrectReturnSettlementDto {
+  @Transform(originalValue) @IsUUID() requestId: string;
+  @Transform(originalValue) @Matches(/^[a-f0-9]{64}$/) expectedVersion: string;
+  @Transform(originalValue) @IsDateString({ strict: true }) @Matches(/^\d{4}-\d{2}-\d{2}$/) date: string;
+  @Transform(originalValue) @IsString() @Matches(/\S/) @MaxLength(300) reason: string;
+  @Transform(originalValue) @ValidateIf((_, value) => value !== undefined)
+  @IsInt() @Min(0) @Max(2147483647) actualQty?: number;
+  @Transform(originalValue) @ValidateIf((_, value) => value !== undefined)
+  @IsInt() @Min(0) @Max(2147483647) expectedReturnedQty?: number;
+  @Transform(originalValue) @ValidateIf((_, value) => value !== undefined) @IsDefined() actualAmount?: number | string;
+}

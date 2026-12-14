@@ -38,13 +38,21 @@ Setelah layanan siap, buka [pendaftaran di komputer ini](http://localhost:4001/r
 
 Anda bisa menjalankan pemasang lagi dari folder yang sama. Simpan `.env` beserta kunci sesi di tempat privat. Jika membawa volume dari BillKu v1.1.1, ikuti [prosedur peningkatan versi](https://github.com/ribato22/BillKu#upgrading-a-v111-sqlite-volume) lebih dahulu.
 
-## Image Docker v1.26.0
+## Image Docker v1.29.0
 
-Untuk memakai image siap pakai di server Linux AMD64, gunakan berkas Compose dari tag `v1.26.0`. Untuk **instalasi baru**, ambil tag dengan `git clone --branch v1.26.0 https://github.com/ribato22/BillKu.git`, masuk ke folder `BillKu`, lalu salin `.env.example` menjadi `.env`. Ganti `JWT_SECRET` di dalamnya dengan nilai acak privat, misalnya 32 byte yang dibuat oleh pengelola kata sandi. Untuk server dengan HTTPS, atur juga `FRONTEND_URL` dan `COOKIE_SECURE=true`.
+Untuk memakai image siap pakai di server Linux AMD64, gunakan berkas Compose dari tag `v1.29.0`. Untuk **instalasi baru**, ambil tag dengan `git clone --branch v1.29.0 https://github.com/ribato22/BillKu.git`, masuk ke folder `BillKu`, lalu salin `.env.example` menjadi `.env`. Ganti `JWT_SECRET` di dalamnya dengan nilai acak privat, misalnya 32 byte yang dibuat oleh pengelola kata sandi. Untuk server dengan HTTPS, atur juga `FRONTEND_URL` dan `COOKIE_SECURE=true`.
 
-Jika sudah menggunakan **v1.2.0 hingga v1.23.0**, [buat cadangan SQLite dan uji pemulihannya](pemulihan-cadangan.md) terlebih dahulu. Simpan salinan di luar volume aplikasi. Di folder instalasi yang sama, jalankan `git fetch origin tag v1.26.0` lalu `git switch --detach v1.26.0`. Pertahankan berkas `.env` dan volume. Jalankan kedua perintah Compose di bawah untuk memperbarui API dan web.
+Jika sudah menggunakan **v1.2.0 hingga v1.26.0**, [buat cadangan SQLite dan uji pemulihannya](pemulihan-cadangan.md) terlebih dahulu. Simpan salinan di luar volume aplikasi. Di folder instalasi yang sama, jalankan `git fetch origin tag v1.29.0` lalu `git switch --detach v1.29.0`. Pertahankan berkas `.env` dan volume. Jalankan kedua perintah Compose di bawah untuk memperbarui API dan web.
 
-Saat API dimulai, v1.26.0 menerapkan satu migrasi setelah v1.23.0. Migrasi `20261214100000_partial_supplier_settlements` menyimpan riwayat tiap penerimaan dari pemasok. Penyelesaian lama tetap tercatat tanpa membukukan ulang kas atau stok.
+Saat API dimulai, v1.29.0 menerapkan tiga migrasi setelah v1.26.0. Semua usaha mulai dengan periode terbuka.
+
+- Di detail pembelian, buka penerimaan dana atau barang pengganti. Pilih koreksi atau pembatalan, tinjau selisih, lalu masukkan alasan dan tanggal. Koreksi mengubah sisa klaim. Barang yang telah terpakai atau diretur ulang membatasi jumlah yang dapat ditarik kembali.
+- Di Rekonsiliasi Bank, sertakan uang keluar saat mengimpor mutasi. Pencocokan catatan memerlukan arah, tanggal WIB, mata uang dan nominal yang sama. Pembayaran pemasok, pengeluaran, serta pengembalian dana pemasok dan pelanggan harus sudah tercatat. Untuk memperbaiki pilihan, lepas tautan catatan dengan alasan lalu pilih catatan yang benar. Pencocokan ini tidak membuat transaksi kas baru.
+- Pemilik dapat membuka **Tutup buku** dari Laba Rugi atau Neraca. Tinjau HPP, draf dan mutasi yang belum cocok. Penutupan pertama mengunci transaksi hingga akhir bulan yang dipilih, termasuk bulan sebelumnya, untuk semua mata uang. Pilih bulan paling awal yang ingin diarsipkan, lalu tutup bulan berikutnya secara berurutan. Setiap arsip memuat Laba Rugi, Arus Kas dan Buku Besar untuk satu bulan WIB. Neraca tetap menunjukkan posisi saat ini. Pembayaran baru di bulan terbuka tetap dapat dicatat untuk faktur lama. Buka kembali bulan terakhir dengan alasan jika perlu mengubah periode tertutup. Arsip terdahulu tetap tersedia.
+
+Selesaikan sinkronisasi dari semua perangkat dan periksa pembayaran daring sebelum menutup bulan. Jika pemberitahuan pembayaran Midtrans datang terlambat dengan tanggal pembayaran yang sudah terkunci, API menolak pencatatan dengan status 409. Pemilik perlu membuka kembali periode yang terpengaruh, memproses ulang pemberitahuan dan memastikan pembayaran tercatat satu kali sebelum menutup kembali.
+
+Migrasi `20261214100000_partial_supplier_settlements` dari v1.26.0 menyimpan riwayat tiap penerimaan dari pemasok. Penyelesaian lama tetap tercatat tanpa membukukan ulang kas atau stok.
 
 - Buka detail pembelian dan pilih klaim. Masukkan nominal atau jumlah barang yang benar-benar diterima. Periksa sisa klaim setelah menyimpan. Untuk retur ulang barang pengganti yang rusak, pilih kiriman pengganti yang sesuai di riwayat. Jumlahnya dibatasi oleh barang yang diterima dari kiriman tersebut.
 - Untuk mengoreksi HPP yang diisi manual, buka detail faktur sebagai pemilik. Pilih koreksi pada riwayat HPP, masukkan angka yang benar, periksa dampak pada margin, dan tulis alasan. Perubahan menghitung ulang laba periode cicilan dan retur terkait. Biaya yang sudah tercatat saat faktur terbit tetap terkunci.
@@ -93,7 +101,7 @@ docker compose -f docker-compose.yaml -f compose.release.yaml pull api frontend
 docker compose -f docker-compose.yaml -f compose.release.yaml up -d --no-build --wait
 ```
 
-Buka `/register` di alamat web instalasi. Kedua image menggunakan tag `v1.26.0`. Web menghubungi layanan `api` di jaringan Compose pada port 4000.
+Buka `/register` di alamat web instalasi. Kedua image menggunakan tag `v1.29.0`. Web menghubungi layanan `api` di jaringan Compose pada port 4000.
 
 ## Upgrade dari v1.1.1 ke v1.2.0
 

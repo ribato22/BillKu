@@ -11,10 +11,12 @@ import ImportForm from "./import-form";
 import MatchDialog from "./match-dialog";
 import CorrectionDialog from "./correction-dialog";
 import MatchHistory from "./match-history";
+import RecordDialog from "./record-dialog";
 import { base, money, pageSize, Pagination, useLedgerPage, type BankEntry } from "./reconciliation";
 
 export default function ReconciliationPage() {
   const t = useTranslations("bankReconciliation");
+  const records = useTranslations("bankRecords");
   const correct = useTranslations("bankCorrection");
   const common = useTranslations("common");
   const payments = useTranslations("payments");
@@ -24,9 +26,17 @@ export default function ReconciliationPage() {
   const [revision, setRevision] = useState(0);
   const [entry, setEntry] = useState<BankEntry | null>(null);
   const [correction, setCorrection] = useState<BankEntry | null>(null);
+  const [record, setRecord] = useState<BankEntry | null>(null);
   const [notice, setNotice] = useState("");
   const result = useLedgerPage<BankEntry>(base + "?page=" + page + "&pageSize=" + pageSize + (onlyUnmatched ? "&status=unmatched" : ""), revision);
   const refresh = () => setRevision(v => v + 1);
+  function matched(message: string) {
+    setNotice(message);
+    setEntry(null);
+    setRecord(null);
+    if (onlyUnmatched && result?.data.length === 1 && page > 1) setPage(page - 1);
+    refresh();
+  }
   const dates = new Intl.DateTimeFormat(locale, { dateStyle: "medium", timeZone: "UTC" });
 
   return <div className="mx-auto w-full max-w-5xl space-y-6">
@@ -62,15 +72,25 @@ export default function ReconciliationPage() {
               </div>
               <p className="break-words text-sm text-muted-foreground">{row.account} · <time dateTime={row.date}>{dates.format(new Date(row.date))}</time></p>
               {row.description && <p className="break-words text-sm">{row.description}</p>}
+              {row.recordKind && <p className="break-words text-sm font-medium">
+                {records(row.recordKind)}{row.recordLabel && " · " + row.recordLabel}
+              </p>}
               {row.invoiceId && <Link className="break-words text-sm font-medium text-primary underline" href={"/dashboard/invoices/" + encodeURIComponent(row.invoiceId)}>{row.invoiceNumber ?? t("viewInvoice")}</Link>}
               <div><MatchHistory entry={row} /></div>
             </div>
             <div className="flex flex-wrap items-center justify-between gap-2 sm:flex-col sm:items-end">
-              <span className="font-semibold tabular-nums">{money(row.amount, row, locale)}</span>
-              {row.status === "unmatched" &&
-                <Button id={"bank-action-" + row.id} type="button" variant="outline" size="sm" onClick={() => { setNotice(""); setEntry(row); }}>{t("select")}</Button>}
+              <span className="flex flex-wrap items-center gap-x-2 font-semibold tabular-nums">
+                <span className="text-sm font-medium text-muted-foreground">{t(row.direction === "outgoing" ? "outgoing" : "incoming")}</span>
+                {money(row.amount, row, locale)}
+              </span>
+              {row.status === "unmatched" && row.direction !== "outgoing" &&
+                <Button id={"bank-action-" + row.id} type="button" variant="outline" className="min-h-11" onClick={() => { setNotice(""); setEntry(row); }}>{t("select")}</Button>}
+              {row.version && (row.status === "unmatched" || row.recordKind) &&
+                <Button type="button" variant="outline" className="min-h-11" onClick={() => { setNotice(""); setRecord(row); }}>
+                  {records(row.recordKind ? "unlink" : "select")}
+                </Button>}
               {row.receiptPublicId && row.status === "matched" && <CustomerDocumentLinks publicId={row.receiptPublicId} kind="receipt" />}
-              {row.status !== "unmatched" && row.version &&
+              {row.status !== "unmatched" && row.direction !== "outgoing" && !row.recordKind && row.version &&
                 <Button id={"bank-action-" + row.id} type="button" variant="outline" className="min-h-11" onClick={() => { setNotice(""); setCorrection(row); }}>{correct("title")}</Button>}
             </div>
           </section>)}
@@ -79,7 +99,10 @@ export default function ReconciliationPage() {
     </section>
     {entry && <MatchDialog key={entry.id} entry={entry} onClose={() => setEntry(null)} onRefresh={refresh}
       onStale={() => { setNotice(t("changed")); setEntry(null); refresh(); }}
-      onMatched={existing => { setNotice(t(existing ? "linked" : "posted")); setEntry(null); if (onlyUnmatched && result?.data.length === 1 && page > 1) setPage(page - 1); refresh(); }} />}
+      onMatched={existing => matched(t(existing ? "linked" : "posted"))} />}
+    {record && <RecordDialog entry={record} onClose={() => setRecord(null)}
+      onSaved={() => matched(records(record.recordKind ? "unlinked" : "linked"))}
+      onReload={() => { setRecord(null); setNotice(correct("checkLedger")); refresh(); }} />}
     {correction && <CorrectionDialog key={correction.id} entry={correction} onClose={() => setCorrection(null)}
       onSaved={() => { setNotice(correct("saved")); refresh(); }}
       onReload={() => { setCorrection(null); setNotice(correct("checkLedger")); refresh(); }} />}

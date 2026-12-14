@@ -6,11 +6,12 @@ import { jakartaDateKey } from '../common/jakarta-calendar';
 import { documentAmount } from '../payments/payment-receipt';
 import { currencyScale } from '../reports/report-currency';
 import {
-  CorrectPurchaseReceiptDto, CorrectSupplierPaymentDto, CreatePurchaseOrderDto, PurchaseOrderItemDto,
+  CorrectPurchaseReceiptDto, CorrectReturnSettlementDto, CorrectSupplierPaymentDto, CreatePurchaseOrderDto, PurchaseOrderItemDto,
   PurchaseReturnDto, ReceivePurchaseDto, SettlePurchaseReturnDto, SupplierPaymentDto, UpdatePurchaseOrderDto,
 } from './dto';
 import { assertStockExpectation, correctPurchase, receivePurchase } from './purchase-receipts';
-import { pendingReturn, recordPurchaseReturn, returnVersion, settlePurchaseReturn, settlementVersion } from './purchase-returns';
+import { pendingReturn, recordPurchaseReturn, returnVersion, settlePurchaseReturn, settlementState } from './purchase-returns';
+import { correctSettlement } from './settlement-correction';
 import { applyReceiptAmount, correctInstallment, paymentHistory, purchaseDay, recordInstallment, supplierPayments } from './supplier-payments';
 
 const listFields = {
@@ -28,7 +29,9 @@ const detailFields = {
     select: { ...listFields.returns.select, id: true, receiptItemId: true, total: true, creditAmount: true,
       reason: true, createdAt: true, actorName: true, settlementActorName: true, refundMethod: true, sourceSettlementId: true,
       settlements: { orderBy: [{ date: 'desc' }, { createdAt: 'desc' }, { id: 'desc' }],
-        select: { id: true, qty: true, amount: true, date: true, refundMethod: true, actorName: true } } },
+        select: { id: true, qty: true, amount: true, date: true, refundMethod: true, actorName: true,
+          corrections: { orderBy: { revision: 'desc' }, select: { id: true, previousQty: true, actualQty: true,
+            previousAmount: true, actualAmount: true, reason: true, date: true, actorName: true } } } } },
   },
   items: {
     ...listFields.items,
@@ -96,10 +99,13 @@ async function orderDetail(tx: Prisma.TransactionClient, businessId: string, id:
     const settlements = row.settlements.map(part => {
       const returnedQty = replacementReturns.get(part.id) ?? 0;
       return { ...part, amount: documentAmount(part.amount), returnedQty, returnableQty: part.qty - returnedQty,
-        returnVersion: returnVersion(order, line, returnedQty, part.id) };
+        cancelled: !part.qty && !part.amount, returnVersion: returnVersion(order, line, returnedQty, part.id, part.corrections.length),
+        corrections: part.corrections.map(change => ({
+          ...change, previousAmount: documentAmount(change.previousAmount), actualAmount: documentAmount(change.actualAmount),
+        })) };
     });
     return { ...row, receiptItemId: String(row.receiptItemId), itemId: line.itemId, description: descriptions.get(line.itemId),
-      settlementVersion: settlementVersion(row.id, pending), settlements,
+      ...settlementState(row, pending), settlements,
       remainingRefundAmount: documentAmount(pending.remainingRefundAmount), remainingReplacementQty: pending.remainingReplacementQty,
       total: documentAmount(row.total), refundAmount: documentAmount(row.refundAmount), creditAmount: documentAmount(row.creditAmount),
       status: row.settledAt ? 'settled' : 'pending' };
@@ -350,6 +356,13 @@ export class PurchaseOrdersService {
   async settleReturn(businessId: string, id: string, returnId: string, dto: SettlePurchaseReturnDto) {
     return this.prisma.$transaction(async tx => {
       await settlePurchaseReturn(tx, businessId, id, returnId, dto);
+      return orderDetail(tx, businessId, id);
+    });
+  }
+
+  async correctReturnSettlement(businessId: string, id: string, returnId: string, settlementId: string, dto: CorrectReturnSettlementDto) {
+    return this.prisma.$transaction(async tx => {
+      await correctSettlement(tx, businessId, id, returnId, settlementId, dto);
       return orderDetail(tx, businessId, id);
     });
   }

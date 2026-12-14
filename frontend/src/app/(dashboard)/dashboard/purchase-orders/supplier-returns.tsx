@@ -24,7 +24,7 @@ export function PendingReturns({ summary }: { summary: Summary }) {
 }
 
 export function ReturnHistory({ order, settle, returnReplacement, saving }: {
-  order: PurchaseDetail; settle: (entry: SupplierReturn) => void; saving: boolean;
+  order: PurchaseDetail; settle: (entry: SupplierReturn, part?: SupplierSettlement) => void; saving: boolean;
   returnReplacement: (line: ReceiptItem, source: SupplierSettlement) => void;
 }) {
   const t = useTranslations("purchaseOrders"), methods = useTranslations("paymentReceipt.methods");
@@ -56,15 +56,27 @@ export function ReturnHistory({ order, settle, returnReplacement, saving }: {
         </>}
         {parts.map(part => <article key={part.id} className="space-y-1 border-l-2 pl-3">
           <p className="font-medium tabular-nums">
-            {entry.mode === "refund" ? t("fundsReceived", { amount: orderMoney(order, part.amount) })
+            {part.cancelled ? t("settlementCancelled") : entry.mode === "refund" ? t("fundsReceived", { amount: orderMoney(order, part.amount) })
               : t("goodsReceived", { qty: part.qty })}
             {part.refundMethod && " · " + methods(part.refundMethod)}
           </p>
           <p className="text-xs text-muted-foreground">{dates.format(new Date(part.date))} · {part.actorName}</p>
+          {part.corrections?.map(change => <div key={change.id} className="rounded-md bg-muted p-2">
+            <p className="font-medium tabular-nums">{entry.mode === "refund"
+              ? t("correctedFunds", { before: orderMoney(order, change.previousAmount), after: orderMoney(order, change.actualAmount) })
+              : t("correctedGoods", { before: change.previousQty, after: change.actualQty })}</p>
+            <p>{change.reason}</p>
+            <p className="text-xs text-muted-foreground">{dates.format(new Date(change.date))} · {change.actorName}</p>
+          </div>)}
           {part.returnedQty > 0 && <p>{t("returnedUnits", { returned: part.returnedQty, available: part.returnableQty })}</p>}
-          {entry.mode === "replacement" && line && part.returnableQty > 0 && part.returnVersion &&
-            <Button className="min-h-11 max-w-full whitespace-normal" variant="outline" disabled={saving}
-              onClick={() => returnReplacement(line, part)}>{t("returnReplacement")}</Button>}
+          {!part.cancelled && <div className="flex flex-wrap gap-2 pt-1">
+            {entry.minimumSettlementDate && entry.settlementVersion &&
+              <Button className="min-h-11 max-w-full whitespace-normal" variant="outline" disabled={saving}
+                onClick={() => settle(entry, part)}>{t(entry.mode === "refund" ? "correctFunds" : "correctReplacement")}</Button>}
+            {entry.mode === "replacement" && line && part.returnableQty > 0 && part.returnVersion &&
+              <Button className="min-h-11 max-w-full whitespace-normal" variant="outline" disabled={saving}
+                onClick={() => returnReplacement(line, part)}>{t("returnReplacement")}</Button>}
+          </div>}
         </article>)}
         {entry.status === "pending" ? <>
           {!!parts.length && <p className="font-medium tabular-nums">{entry.mode === "refund"
@@ -86,7 +98,7 @@ export function ReturnHistory({ order, settle, returnReplacement, saving }: {
   </section>;
 }
 
-interface FormProps {
+export interface FormProps {
   order: PurchaseDetail;
   submit: SubmitOrder;
   saving: boolean;
@@ -94,8 +106,8 @@ interface FormProps {
   back: () => void;
 }
 
-function FormFrame({ order, saving, error, back, title, label, valid, confirm, children }: Omit<FormProps, "submit"> & {
-  title: string; label: string; valid: boolean; confirm: () => void; children: ReactNode;
+export function FormFrame({ order, saving, error, back, title, label, valid, confirm, children, destructive }: Omit<FormProps, "submit"> & {
+  title: string; label: string; valid: boolean; confirm: () => void; children: ReactNode; destructive?: boolean;
 }) {
   const t = useTranslations("purchaseOrders"), common = useTranslations("common");
   const { isOnline } = useSync();
@@ -110,7 +122,7 @@ function FormFrame({ order, saving, error, back, title, label, valid, confirm, c
       {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
       <DialogFooter className="grid grid-cols-[auto_1fr] sm:flex">
         <Button className="h-11" variant="outline" disabled={saving} onClick={back}>{common("back")}</Button>
-        <Button className="min-h-11 whitespace-normal" disabled={!valid || !isOnline || saving}
+        <Button className="min-h-11 whitespace-normal" variant={destructive ? "destructive" : "default"} disabled={!valid || !isOnline || saving}
           onClick={() => { if (navigator.onLine && valid && !saving) confirm(); }}>{saving ? common("loading") : label}</Button>
       </DialogFooter>
     </div>
@@ -193,7 +205,7 @@ export function SettleReturnForm({ entry, submit, ...props }: FormProps & { entr
   const [date, setDate] = useState(() => jakartaDay.format(new Date()));
   const [confirmed, setConfirmed] = useState(false);
   const latestReceipt = entry.settlements[0]?.date;
-  const minDay = jakartaDay.format(new Date(latestReceipt ?? entry.createdAt));
+  const minDay = entry.minimumSettlementDate ?? jakartaDay.format(new Date(latestReceipt ?? entry.createdAt));
   const today = jakartaDay.format(new Date());
   const validDay = date >= minDay && date <= today;
   const refund = entry.mode === "refund";

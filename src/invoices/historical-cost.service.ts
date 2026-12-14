@@ -2,6 +2,7 @@ import { BadRequestException, ConflictException, Injectable, NotFoundException }
 import { Prisma } from '@prisma/client';
 import { isUUID } from 'class-validator';
 import { AuditService } from '../audit/audit.service';
+import { assertPeriodOpen } from '../common/period-lock';
 import { documentAmount } from '../payments/payment-receipt';
 import { PrismaService } from '../prisma/prisma.service';
 import { cashProfit } from '../reports/cash-profit';
@@ -233,6 +234,10 @@ export class HistoricalCostService {
         }
         return data.result as ReturnType<typeof plan>['result'];
       }
+      // Costs are recognized on cash activity, including losses on returns.
+      // A historical invoice alone need not have affected a closed period.
+      await assertPeriodOpen(tx, businessId, ...invoice.payments.map(p => p.date),
+        ...invoice.salesReturns.flatMap(r => [r.createdAt, r.reversedAt]));
       const needsSnapshot = !invoice.costSnapshot;
       const { result, changes, returns } = plan(invoice, dto);
       if (needsSnapshot) await tx.invoiceCostSnapshot.create({ data: { invoiceId: id } });

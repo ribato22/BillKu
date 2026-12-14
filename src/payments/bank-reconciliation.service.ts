@@ -1,5 +1,6 @@
 import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
+import { jakartaDateRange, jakartaDay } from '../common/jakarta-calendar';
 import { PrismaService } from '../prisma/prisma.service';
 import { type BankMapping, minorAmount, parseBankCsv } from './bank-csv';
 import { choices, entryVersion, invoiceSelect, inInvoiceUnits, rank, rowView, withReceipt } from './bank-match';
@@ -7,6 +8,7 @@ import { correctBankEntry, CorrectionInput, matchAuditId } from './bank-correcti
 import type { CurrentUserData } from '../auth/decorators';
 import { PaymentsService } from './payments.service';
 import { bankHistory } from './bank-history';
+import { findRecords, linkRecord, type RecordSelection } from './bank-records';
 
 function pageOptions(page: number, pageSize: number) {
   if (!Number.isSafeInteger(page) || page < 1 || page > 1000000 || !Number.isInteger(pageSize) || pageSize < 1 || pageSize > 100) {
@@ -43,16 +45,16 @@ export class BankReconciliationService {
         const date = new Date(row.date + 'T00:00:00Z');
         const amount = row.excluded === 'zero' ? 0n : minorAmount(row.amount, digits, row.line);
         preview.push({ line: row.line, date: row.date, reference: row.reference, description: row.description,
-          referenceEditable: row.referenceEditable, amount: Number(amount),
+          referenceEditable: row.referenceEditable, amount: Number(amount), direction: row.direction,
           currencyCode: row.currency, currencyMinorUnit: digits, status: row.excluded ?? (known ? 'duplicate' : 'new') });
         if (row.excluded) continue;
         if (known) {
-          if (known.amount !== amount || known.currencyCode !== row.currency || new Date(known.date).getTime() !== date.getTime() || known.description !== row.description) {
+          if (known.direction !== row.direction || known.amount !== amount || known.currencyCode !== row.currency || new Date(known.date).getTime() !== date.getTime() || known.description !== row.description) {
             throw new ConflictException('Baris ' + row.line + ': referensi pada rekening ini sudah memiliki rincian berbeda.');
           }
           duplicates++;
         } else {
-          const record = { businessId, account, accountKey, date, reference: row.reference, description: row.description, amount, currencyCode: row.currency, currencyMinorUnit: digits };
+          const record = { businessId, account, accountKey, date, reference: row.reference, description: row.description, amount, direction: row.direction, currencyCode: row.currency, currencyMinorUnit: digits };
           seen.set(row.reference, record);
           pending.push(record);
         }
@@ -70,7 +72,7 @@ export class BankReconciliationService {
   async list(businessId: string, page: number, pageSize: number, status?: string) {
     const options = pageOptions(page, pageSize);
     if (status !== undefined && status !== 'unmatched') throw new BadRequestException('Filter status tidak sah.');
-    const pending = { businessId, invoiceId: null };
+    const pending = { businessId, invoiceId: null, recordId: null };
     const where = status === 'unmatched' ? pending : { businessId };
     const [rows, total, unmatched] = await this.prisma.$transaction([
       this.prisma.bankStatementEntry.findMany({ where, include: withReceipt, orderBy: [{ date: 'desc' }, { id: 'desc' }], ...options }),
@@ -92,12 +94,26 @@ export class BankReconciliationService {
     return { data, meta: { total, page, pageSize } };
   }
 
+  async records(businessId: string, id: string, query: string, page: number, pageSize: number) {
+    const { skip, take } = pageOptions(page, pageSize);
+    if (typeof query !== 'string' || query.length > 128) throw new BadRequestException('Kata pencarian terlalu panjang.');
+    const records = await this.prisma.$transaction(async tx => findRecords(tx, await this.entry(tx, businessId, id)));
+    const matches = records.filter(r => r.label.toLowerCase().includes(query.trim().toLowerCase()));
+    return { data: matches.slice(skip, skip + take), meta: { total: matches.length, page, pageSize } };
+  }
+
+  async record(user: CurrentUserData, id: string, input: RecordSelection) {
+    return this.prisma.$transaction(async tx =>
+      linkRecord(tx, await this.entry(tx, user.businessId, id), user.userId, input));
+  }
+
   async candidates(businessId: string, id: string, q: string, page: number, pageSize: number, correction?: string) {
     const { skip, take } = pageOptions(page, pageSize);
     if (typeof q !== 'string' || q.length > 128) throw new BadRequestException('Kata pencarian terlalu panjang.');
     const entry = await this.entry(this.prisma, businessId, id);
     if (correction !== undefined && correction !== 'move' && correction !== 'relink') throw new BadRequestException('Jenis koreksi tidak sah.');
-    if ((correction ? !entry.invoiceId : !!entry.invoiceId) || (correction === 'relink' && (entry.createdPayment || !entry.paymentId))) {
+    if (entry.direction !== 'incoming' || entry.recordId || (correction ? !entry.invoiceId : !!entry.invoiceId) ||
+        (correction === 'relink' && (entry.createdPayment || !entry.paymentId))) {
       return { data: [], meta: { total: 0, page, pageSize } };
     }
     const term = q.trim();
@@ -105,7 +121,7 @@ export class BankReconciliationService {
       where: { businessId, ...(entry.invoiceId && { id: { not: entry.invoiceId } }), customer: { businessId }, currencyCode: entry.currencyCode, AND: [
         { OR: [{ status: { in: ['sent', 'partial'] } }, { status: 'paid', payments: { some: {
           method: 'transfer', gatewayLinkId: null, bankEntry: null, currencyCode: entry.currencyCode,
-          date: { gte: entry.date, lt: new Date(entry.date.getTime() + 86400000) },
+          date: jakartaDateRange(jakartaDay(entry.date)),
         } } }] },
         ...(term ? [{ OR: [{ invoiceNumber: { contains: term } }, { customer: { name: { contains: term } } }] }] : []),
       ] }, select: invoiceSelect,
@@ -123,6 +139,7 @@ export class BankReconciliationService {
     }
     return this.prisma.$transaction(async tx => {
       const row = await this.entry(tx, businessId, id);
+      if (row.direction !== 'incoming' || row.recordId) throw new ConflictException('Mutasi ini tidak bisa membayar faktur.');
       if (row.invoiceId) {
         if (row.paymentId && row.invoiceId === invoiceId && (paymentId ? paymentId === row.paymentId : row.createdPayment)) return rowView(row);
         throw new ConflictException('Mutasi ini sudah diproses. Muat ulang daftar mutasi.');

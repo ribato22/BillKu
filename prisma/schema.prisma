@@ -131,6 +131,9 @@ model User {
 
 model Business {
   id                   String   @id @default(cuid())
+  closedThrough        String?  @map("closed_through")
+  closingRevision      Int      @default(0) @map("closing_revision")
+  monthlyClosures      MonthlyClosure[]
   userId               String   @unique @map("user_id")
   name                 String
   email                String?  @map("email")
@@ -444,6 +447,28 @@ model Payment {
   @@map("payments")
 }
 
+model MonthlyClosure {
+  id             String   @id @default(cuid())
+  businessId     String   @map("business_id")
+  revision       Int
+  requestId      String   @map("request_id")
+  payloadHash    String   @map("payload_hash")
+  month          String
+  action         String
+  previousMonth  String?  @map("previous_month")
+  closedThrough  String?  @map("closed_through")
+  snapshot       String?
+  reason         String?
+  actorId        String   @map("actor_id")
+  actorName      String   @map("actor_name")
+  createdAt      DateTime @default(now()) @map("created_at")
+  business       Business @relation(fields: [businessId], references: [id], onDelete: Cascade)
+
+  @@unique([businessId, requestId])
+  @@unique([businessId, revision])
+  @@map("monthly_closures")
+}
+
 // The matched invoice snapshot survives a payment reversal, preventing accidental rebooking.
 model BankStatementEntry {
   id                String   @id @default(cuid())
@@ -461,10 +486,15 @@ model BankStatementEntry {
   paymentId         String?  @unique @map("payment_id")
   createdPayment    Boolean  @default(false) @map("created_payment")
   matchVersion      Int      @default(0) @map("match_version")
+  direction         String   @default("incoming")
+  recordKind        String?  @map("record_kind")
+  recordId          String?  @map("record_id")
+  recordLabel       String?  @map("record_label")
   business          Business @relation(fields: [businessId], references: [id], onDelete: Cascade)
   payment           Payment? @relation(fields: [paymentId], references: [id], onDelete: SetNull)
 
   @@unique([businessId, accountKey, reference])
+  @@unique([businessId, recordKind, recordId])
   @@index([businessId, date, id])
   @@map("bank_statement_entries")
 }
@@ -1348,9 +1378,32 @@ model PurchaseReturnSettlement {
 
   purchaseReturn PurchaseReturn @relation("ReturnSettlements", fields: [purchaseReturnId], references: [id], onDelete: Cascade)
   replacementClaims PurchaseReturn[] @relation("ReplacementClaims")
+  corrections PurchaseReturnSettlementCorrection[]
 
   @@index([purchaseReturnId, date])
   @@map("purchase_return_settlements")
+}
+
+model PurchaseReturnSettlementCorrection {
+  id             String   @id @default(cuid())
+  settlementId   String   @map("settlement_id")
+  requestId      String   @unique @map("request_id")
+  payloadHash    String   @map("payload_hash")
+  revision       Int
+  previousQty    Int      @map("previous_qty")
+  actualQty      Int      @map("actual_qty")
+  previousAmount BigInt   @map("previous_amount")
+  actualAmount   BigInt   @map("actual_amount")
+  reason         String
+  date           DateTime
+  actorId        String   @map("actor_id")
+  actorName      String   @map("actor_name")
+  createdAt      DateTime @default(now()) @map("created_at")
+
+  settlement PurchaseReturnSettlement @relation(fields: [settlementId], references: [id], onDelete: Cascade)
+
+  @@unique([settlementId, revision])
+  @@map("purchase_return_settlement_corrections")
 }
 
 model SupplierPayment {

@@ -27,6 +27,7 @@ function readAttempt(storageKey: string): OrderAction | null {
     if (action.receiptItemId && !/^\d+$/.test(action.receiptItemId)) return null;
     if (action.payment && (!action.orderId || !action.body?.requestId || action.status || action.receiptItemId)) return null;
     if (action.paymentId !== undefined && (!action.payment || !/^[a-z0-9_-]+$/i.test(action.paymentId))) return null;
+    if (action.settlementId !== undefined && (!action.settleReturnId || !/^[a-z0-9_-]+$/i.test(action.settlementId))) return null;
     if (action.returnReceiptId !== undefined || action.settleReturnId !== undefined) {
       if (!action.orderId || !action.body?.requestId || action.payment || action.status || action.receiptItemId ||
         (action.returnReceiptId && action.settleReturnId) || !/^[a-z0-9_-]+$/i.test(action.returnReceiptId || action.settleReturnId || "")) return null;
@@ -145,7 +146,7 @@ function Purchases({ businessId, storageKey, payables }: { businessId: string; s
       if (action.orderId && !action.status && !action.payment) {
         void refreshProducts(true).catch(() => toast.warning(t("cachePending")));
       }
-      toast.success(t(action.returnReceiptId ? "returnSaved" : action.settleReturnId ? "settled" :
+      toast.success(t(action.returnReceiptId ? "returnSaved" : action.settlementId ? "settlementCorrected" : action.settleReturnId ? "settled" :
         action.paymentId ? "paymentCorrectionSaved" : action.payment ? "paymentSaved" : "saved"));
     } catch {
       setPending(action);

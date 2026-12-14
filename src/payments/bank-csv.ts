@@ -14,13 +14,14 @@ const aliases = {
 } as const;
 type Field = keyof typeof aliases;
 export interface BankMapping {
+  includeOutgoing?: boolean;
   columns: Partial<Record<Field, string>>;
   mode: 'signed' | 'split';
   dateFormat: 'iso' | 'dmy' | 'mdy';
   numberFormat: 'plain' | 'id' | 'en';
   defaultCurrency: string;
 }
-type BankRow = { date: string; reference: string; description: string; amount: string; currency: string;
+type BankRow = { date: string; reference: string; description: string; amount: string; currency: string; direction: 'incoming' | 'outgoing';
   line: number; referenceEditable: boolean; excluded?: 'outgoing' | 'zero' | 'noReference' };
 
 function fail(line: number, message: string): never {
@@ -43,7 +44,7 @@ export function inspectBankCsv(csv: string) {
     const matches = headers.filter(h => (aliases[field] as readonly string[]).includes(h.toLowerCase().replace(/[._]/g, ' ').replace(/\s+/g, ' ').trim()));
     if (matches.length === 1) columns[field] = matches[0];
   }
-  const mapping: BankMapping = { columns, mode: columns.credit ? 'split' : 'signed', dateFormat: 'iso', numberFormat: 'plain', defaultCurrency: 'IDR' };
+  const mapping: BankMapping = { columns, mode: columns.credit || (columns.debit && !columns.amount) ? 'split' : 'signed', dateFormat: 'iso', numberFormat: 'plain', defaultCurrency: 'IDR' };
   return { headers, mapping };
 }
 
@@ -56,9 +57,10 @@ function checkMapping(mapping: BankMapping, headers: string[]) {
   const cols = mapping.columns;
   const used: Field[] = ['date','reference','description','currency', ...(mapping.mode === 'split' ? ['credit','debit'] as const : ['amount','direction'] as const)];
   const names = used.map(f => cols[f]).filter(n => n !== undefined && n !== '');
-  if (!cols.date || (mapping.mode === 'split' ? !cols.credit : !cols.amount) ||
+  if ((mapping.includeOutgoing !== undefined && typeof mapping.includeOutgoing !== 'boolean') ||
+      !cols.date || (mapping.mode === 'split' ? !cols.credit && !(mapping.includeOutgoing && cols.debit) : !cols.amount) ||
       names.some(n => typeof n !== 'string' || !headers.includes(n)) || new Set(names).size !== names.length) {
-    throw new BadRequestException('Pilih kolom tanggal dan nominal masuk yang berbeda dan tersedia dalam CSV.');
+    throw new BadRequestException('Pilih kolom tanggal dan nominal yang berbeda dan tersedia dalam CSV.');
   }
 }
 
@@ -138,15 +140,16 @@ export function parseBankCsv(csv: string, options?: BankMapping, references: Rec
         }
       }
     }
-    const referenceEditable = !legacy && !isZero(amount) && !outgoing && !reference;
+    const skipDebit = outgoing && !mapping.includeOutgoing;
+    const referenceEditable = !legacy && !isZero(amount) && !skipDebit && !reference;
     if (Object.prototype.hasOwnProperty.call(references, String(line))) {
-      if (!referenceEditable) fail(line, 'referensi manual hanya untuk mutasi masuk tanpa referensi.');
+      if (!referenceEditable) fail(line, 'referensi manual hanya untuk mutasi yang diimpor tanpa referensi.');
       reference = references[String(line)].trim();
     }
-    const excluded = legacy ? undefined : isZero(amount) ? 'zero' : outgoing ? 'outgoing' : !reference ? 'noReference' : undefined;
+    const excluded = legacy ? undefined : isZero(amount) ? 'zero' : skipDebit ? 'outgoing' : !reference ? 'noReference' : undefined;
     // Banks commonly export ,00 even for IDR. Remove only insignificant decimals in mapped imports.
     if (!legacy && amount.includes('.')) amount = amount.replace(/0+$/,'').replace(/\.$/,'');
-    return { line, date, reference, description, amount, currency, excluded, referenceEditable };
+    return { line, date, reference, description, amount, currency, direction: outgoing ? 'outgoing' : 'incoming', excluded, referenceEditable };
   });
   const counts = new Map<string, number>();
   for (const row of result) if (!row.excluded) counts.set(row.reference, (counts.get(row.reference) ?? 0) + 1);

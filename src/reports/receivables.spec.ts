@@ -174,6 +174,39 @@ describe('receivables across reports', () => {
     return { id, service, claim, settle: () => service.settleReturn(businessId, id, claim.id, settlement) };
   }
 
+  it('reopens a supplier claim without booking a second expense or changing the original refund', async () => {
+    const { id, service, claim, settle } = await supplierReturn('refund');
+    const received = (await settle()).returns[0];
+    const correct = (entry: typeof received, actualAmount: number) => {
+      const dto = { requestId: crypto.randomUUID(), expectedVersion: entry.settlementVersion,
+        reason: 'Salah membaca nominal', date: jakartaDateKey(new Date(Date.now())), actualAmount };
+      return () => service.correctReturnSettlement(businessId, id, claim.id, entry.settlements[0].id, dto);
+    };
+    const reduce = correct(received, 20);
+    const changed = await reduce();
+    await reduce();
+    expect(await reports.getBalanceSheet(businessId)).toMatchObject({
+      assets: { cash: -380, inventory: 300, supplierRefundsDue: 80, total: 0 },
+      supplierPayments: 380, supplierRefunds: 20, liabilities: { supplierPayables: 0 }, equity: 0,
+    });
+    expect(await reports.getCashFlowStatement(businessId)).toMatchObject({
+      netCashFlow: -380, operatingActivities: { inflows: { supplierRefunds: 20 }, outflows: { supplierPayments: 400 } },
+    });
+    const increased = await correct(changed.returns[0], 60)();
+    expect((await reports.getGeneralLedger(businessId)).entries).toEqual(expect.arrayContaining([
+      expect.objectContaining({ type: 'SUPPLIER_REFUND', credit: 100, debit: 0 }),
+      expect.objectContaining({ type: 'SUPPLIER_REFUND_CORRECTION', credit: 0, debit: 80,
+        description: expect.stringContaining('Salah membaca nominal') }),
+      expect.objectContaining({ type: 'SUPPLIER_REFUND_CORRECTION', credit: 40, debit: 0 }),
+    ]));
+    await correct(increased.returns[0], 0)();
+    expect(await reports.getBalanceSheet(businessId)).toMatchObject({
+      assets: { cash: -400, supplierRefundsDue: 100, total: 0 }, supplierRefunds: 0,
+    });
+    expect((await reports.getGeneralLedger(businessId)).summary.balance).toBe(-400);
+    expect(await reports.getProfitLoss(businessId)).toMatchObject({ revenue: 0, totalExpenses: 0, netProfit: 0 });
+  });
+
   it('separates a supplier debt reduction from a pending claim and recognizes cash once on confirmation', async () => {
     const { id, settle } = await supplierReturn('refund');
     const balance = () => reports.getBalanceSheet(businessId);

@@ -108,4 +108,34 @@ describe('expense currency and reporting periods', () => {
     const saved = await expenses.create(businessId, data, userId);
     expect(await db.auditLog.count({ where: { resourceId: saved.id } })).toBe(1);
   });
+
+  it('checks the original and new expense month in WIB and allows exact replays through a closure', async () => {
+    const input = { description: 'Pengiriman', categoryType: 'operational', currencyCode: 'USD',
+      date: '2026-01-31T16:59:59.999Z', amount: 1500, idempotencyKey: randomUUID() };
+    const saved = await expenses.create(businessId, input, userId);
+    const next = '2026-01-31T17:00:00Z';
+    await db.business.update({ where: { id: businessId }, data: { closedThrough: '2026-01' } });
+    try {
+      expect(await expenses.create(businessId, input, userId)).toEqual(saved);
+      const blocked = { ...input, idempotencyKey: randomUUID() };
+      await expect(expenses.create(businessId, blocked, userId)).rejects.toMatchObject({ status: 409 });
+      await expect(expenses.create(businessId, { ...input, date: '2025-12-01', currencyCode: 'IDR',
+        idempotencyKey: undefined })).rejects.toMatchObject({ status: 409 });
+      await expect(expenses.update(businessId, saved.id, { date: next })).rejects.toMatchObject({ status: 409 });
+      await expect(expenses.update(businessId, saved.id, { amount: 10 })).rejects.toMatchObject({ status: 409 });
+      await expect(expenses.remove(businessId, saved.id)).rejects.toMatchObject({ status: 409 });
+      await expect(expenses.remove(otherBusinessId, saved.id)).rejects.toMatchObject({ status: 404 });
+      expect(await db.expenseCreateRequest.count({ where: { businessId, idempotencyKey: blocked.idempotencyKey } })).toBe(0);
+      expect(await db.auditLog.count({ where: { resourceId: saved.id } })).toBe(1);
+      const open = await expenses.create(businessId, { ...blocked, date: next });
+      await expect(expenses.update(businessId, open.id, { date: input.date })).rejects.toMatchObject({ status: 409 });
+      await expenses.update(businessId, open.id, { amount: 10 });
+      await expenses.remove(businessId, open.id);
+      expect(await expenses.findOne(businessId, saved.id)).toEqual(saved);
+      expect((await expenses.create(otherBusinessId, input)).businessId).toBe(otherBusinessId);
+    } finally {
+      await db.business.update({ where: { id: businessId }, data: { closedThrough: null } });
+    }
+    await expenses.remove(businessId, saved.id);
+  });
 });
