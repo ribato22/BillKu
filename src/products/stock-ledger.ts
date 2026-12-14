@@ -27,6 +27,8 @@ type Change = {
   price?: bigint;
   currencyCode?: string;
   reverseSource?: string;
+  // A defective replacement must reverse the value of its own receipt.
+  reverseReplacement?: boolean;
   previouslyReversed?: number;
   override?: { unitCost: bigint | null; unitCostCurrencyCode: string | null };
 };
@@ -85,9 +87,11 @@ export async function moveStock(tx: Tx, change: Change) {
       rounded(previousValue * BigInt(Math.abs(delta)), previousStock) : unitCost! * BigInt(currentStock);
     if (change.reverseSource && currentStock > 0) {
       const undoPurchase = kind === 'purchase_correction' || kind === 'purchase_return';
+      const originKind = kind === 'purchase_return' && change.reverseReplacement
+        ? 'purchase_replacement'
+        : undoPurchase ? 'purchase' : kind === 'purchase_replacement' ? 'purchase_return' : 'delivery';
       const origin = await tx.stockMovement.findFirst({ where: {
-        businessId, productId, sourceId: change.reverseSource,
-        kind: undoPurchase ? 'purchase' : kind === 'purchase_replacement' ? 'purchase_return' : 'delivery',
+        businessId, productId, sourceId: change.reverseSource, kind: originKind,
       } });
       // Returns and delivery corrections restore the original outflow even if
       // another shipment depleted the shelf. An explicit revaluation wins.

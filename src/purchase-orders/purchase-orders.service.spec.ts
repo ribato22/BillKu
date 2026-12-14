@@ -638,6 +638,134 @@ describe('purchase receipts', () => {
     expect(() => JSON.stringify(result)).not.toThrow();
   });
 
+  it('records each partial refund exactly once, holds the balance open and protects stale full-settlement requests', async () => {
+    const order = await service.create(businessId, { ...request(100), paymentTerms: 'cash' });
+    const received = await service.receiveStock(businessId, order.id);
+    const line = received.history[0].items[0];
+    const sent = await service.returnPurchase(businessId, order.id, Number(line.id), sendBack(line.returnVersion, 5));
+    const [claim] = sent.returns;
+    const submit = (body: SettlePurchaseReturnDto) => service.settleReturn(businessId, order.id, claim.id, body);
+    const one = { ...settle('transfer'), amount: '200', expectedVersion: claim.settlementVersion };
+    for (const amount of [0, -1, 1.2, NaN, Number.MAX_SAFE_INTEGER + 1, '1.0', '-1', '0002', '9223372036854775808']) {
+      await expect(submit({ ...one, amount })).rejects.toMatchObject({ status: 400 });
+    }
+    for (const invalid of [{ ...one, qty: 1 }, { ...settle('cash'), amount: 1 }, { ...one, amount: undefined }]) {
+      await expect(submit(invalid)).rejects.toMatchObject({ status: 400 });
+    }
+    const [partial, retry] = await Promise.all([submit(one), submit(one)]);
+    expect(retry).toEqual(partial);
+    expect(partial).toMatchObject({ paidAmount: 0, remainingAmount: 0, pendingRefundAmount: 300, netPaidAmount: 300,
+      returns: [{ refundAmount: 500, remainingRefundAmount: 300, status: 'pending', settledAt: null,
+        settlements: [{ amount: 200, qty: 0, returnableQty: 0, refundMethod: 'transfer' }] }] });
+    expect(await service.payables(businessId)).toMatchObject([{ pendingRefundAmount: 300, remainingAmount: 0 }]);
+    const part = partial.returns[0].settlements[0];
+    await expect(service.returnPurchase(businessId, order.id, Number(line.id),
+      { ...sendBack(part.returnVersion, 1), sourceSettlementId: part.id })).rejects.toMatchObject({ status: 404 });
+    await expect(submit({ ...one, amount: 250 })).rejects.toMatchObject({ status: 409 });
+    await expect(submit({ ...one, requestId: randomUUID() })).rejects.toMatchObject({ status: 409 });
+    await expect(submit(settle('cash'))).rejects.toMatchObject({ status: 409 });
+    const two = { ...settle('cash'), amount: 300, expectedVersion: partial.returns[0].settlementVersion };
+    await expect(submit({ ...two, amount: 301 })).rejects.toMatchObject({ status: 409 });
+    const competing = await Promise.allSettled([submit(two), submit({ ...two, requestId: randomUUID() })]);
+    expect(competing.map(result => result.status).sort()).toEqual(['fulfilled', 'rejected']);
+    const closed = await submit(one);
+    expect(closed).toMatchObject({ pendingRefundAmount: 0, netPaidAmount: 0,
+      returns: [{ status: 'settled', refundAmount: 500, remainingRefundAmount: 0 }] });
+    expect(closed.returns[0].settlements).toHaveLength(2);
+    expect(closed.payments.filter(row => row.kind === 'supplier_refund').map(row => row.amount).sort()).toEqual([-200, -300]);
+    expect(await service.payables(businessId)).toEqual([]);
+    expect(await db.auditLog.count({ where: { resourceId: order.id, action: 'settle-purchase-return' } })).toBe(2);
+    expect(await product()).toMatchObject({ currentStock: 1, stockValue: '40' });
+  });
+
+  it('keeps cash in exact minor units between partial payments, using the most recent WIB date as the lower bound', async () => {
+    const order = await service.create(businessId, {
+      ...request(), paymentTerms: 'cash', items: [{ description: 'Manual', unitPrice: Number.MAX_SAFE_INTEGER, qty: 2 }],
+    });
+    const invoice = await service.receiveStock(businessId, order.id);
+    const original = invoice.history[0].items[0];
+    const sent = await service.returnPurchase(businessId, order.id, Number(original.id), sendBack(original.returnVersion, 2));
+    const [claim] = sent.returns;
+    const submit = (body: SettlePurchaseReturnDto) => service.settleReturn(businessId, order.id, claim.id, body);
+    await db.purchaseReturn.update({ where: { id: claim.id }, data: { createdAt: new Date('2020-01-01T16:59:59Z') } });
+    const part = await submit({ ...settle('transfer'), amount: '9007199254740993', date: '2020-02-01', expectedVersion: claim.settlementVersion });
+    expect(part.returns[0].settlements[0]).toMatchObject({ date: new Date('2020-01-31T17:00:00Z'), amount: '9007199254740993' });
+    expect(part.pendingRefundAmount).toBe(9007199254740989);
+    const body = { ...settle('cash'), amount: part.pendingRefundAmount, expectedVersion: part.returns[0].settlementVersion };
+    await expect(submit({ ...body, date: '2020-01-31' })).rejects.toMatchObject({ status: 400 });
+    const done = await submit(body);
+    expect(done.netPaidAmount).toBe(0);
+    expect(() => JSON.stringify(done)).not.toThrow();
+  });
+
+  it('keeps replacement shipments distinct across repeated returns, receipts and physical stock corrections', async () => {
+    const order = await service.create(businessId, request(100));
+    const received = await service.receiveStock(businessId, order.id);
+    const line = received.history[0].items[0];
+    const send = (dto: PurchaseReturnDto) => service.returnPurchase(businessId, order.id, Number(line.id), dto);
+    const [claim] = (await send(sendBack(line.returnVersion, 4, 'replacement'))).returns;
+    const post = (dto: SettlePurchaseReturnDto) => service.settleReturn(businessId, order.id, claim.id, dto);
+    const part = { ...settle(), qty: 2, expectedVersion: claim.settlementVersion };
+    for (const invalid of [{ qty: 0 }, { qty: 1.2 }, { qty: -1 }, { amount: 2 }, { refundMethod: 'cash' }]) {
+      await expect(post({ ...part, ...invalid })).rejects.toMatchObject({ status: 400 });
+    }
+    await expect(post({ ...part, qty: 5 })).rejects.toMatchObject({ status: 409 });
+    const [partial, retry] = await Promise.all([post(part), post(part)]);
+    expect(retry).toEqual(partial);
+    expect(partial).toMatchObject({ pendingReplacementQty: 2, remainingAmount: 500,
+      returns: [{ status: 'pending', remainingReplacementQty: 2, settlements: [{ qty: 2, amount: 0, returnableQty: 2 }] }] });
+    expect(await product()).toMatchObject({ currentStock: 4, stockValue: '340' });
+    const source = partial.returns[0].settlements[0];
+    const second = { ...sendBack(source.returnVersion, 1, 'replacement'), sourceSettlementId: source.id };
+    await expect(send({ ...second, qty: 3 })).rejects.toMatchObject({ status: 409 });
+    await expect(send({ ...second, sourceSettlementId: undefined })).rejects.toMatchObject({ status: 409 });
+    const unrelated = await service.create(businessId, { ...request(), items: [{ qty: 1, description: 'Other', unitPrice: 100 }] });
+    const anotherLine = (await service.receiveStock(businessId, unrelated.id)).history[0].items[0];
+    await expect(service.returnPurchase(businessId, unrelated.id, Number(anotherLine.id), second)).rejects.toMatchObject({ status: 404 });
+    const [repeated, duplicate] = await Promise.all([send(second), send(second)]);
+    expect(duplicate).toEqual(repeated);
+    expect(repeated.pendingReplacementQty).toBe(3);
+    expect(repeated.history[0].items[0]).toMatchObject({ returnedQty: 4, returnableQty: 1 });
+    expect(repeated.returns.find(row => row.id === claim.id)?.settlements[0]).toMatchObject({ returnedQty: 1, returnableQty: 1 });
+    await expect(send({ ...second, requestId: randomUUID() })).rejects.toMatchObject({ status: 409 });
+    await expect(send({ ...second, sourceSettlementId: undefined })).rejects.toMatchObject({ status: 409 });
+    const child = repeated.returns.find(row => row.sourceSettlementId === source.id)!;
+    const exchanged = await service.settleReturn(businessId, order.id, child.id, { ...settle(), qty: 1, expectedVersion: child.settlementVersion });
+    const next = exchanged.returns.find(row => row.id === child.id)!.settlements[0];
+    const refunded = await send({ ...sendBack(next.returnVersion, 1), sourceSettlementId: next.id });
+    expect(refunded.remainingAmount).toBe(400);
+    expect(refunded.pendingReplacementQty).toBe(2);
+    await expect(post(settle())).rejects.toMatchObject({ status: 409 });
+    const finished = await post({ ...settle(), qty: 2, expectedVersion: partial.returns[0].settlementVersion });
+    expect(finished).toMatchObject({ pendingReplacementQty: 0, remainingAmount: 400, payments: [] });
+    expect(finished.returns.find(row => row.id === claim.id)?.settlements).toHaveLength(2);
+    expect(await product()).toMatchObject({ currentStock: 5, stockValue: '440' });
+    const adjusted = await service.correctReceipt(businessId, order.id, Number(line.id), correct(5, 4));
+    expect(adjusted.history[0].items[0]).toMatchObject({ actualQty: 4, returnedQty: 4, returnableQty: 0 });
+    expect(await product()).toMatchObject({ currentStock: 4, stockValue: '340' });
+    expect(await post(part)).toEqual(adjusted);
+  });
+
+  it('preserves the original retry and stock movement IDs on pre-upgrade replacement settlements', async () => {
+    const order = await service.create(businessId, request());
+    const line = (await service.receiveStock(businessId, order.id)).history[0].items[0];
+    const sent = await service.returnPurchase(businessId, order.id, Number(line.id), sendBack(line.returnVersion, 5, 'replacement'));
+    const [claim] = sent.returns;
+    const legacy = settle();
+    const post = (dto: SettlePurchaseReturnDto) => service.settleReturn(businessId, order.id, claim.id, dto);
+    const closed = await post(legacy);
+    await db.purchaseReturnSettlement.update({ where: { id: claim.id }, data: { payloadHash: null } });
+    expect(await post(legacy)).toEqual(closed);
+    await expect(post({ ...legacy, qty: 5, expectedVersion: claim.settlementVersion })).rejects.toMatchObject({ status: 409 });
+    const incoming = closed.returns[0].settlements[0];
+    expect(incoming).toMatchObject({ id: claim.id, qty: 5, returnableQty: 5 });
+    const again = await service.returnPurchase(businessId, order.id, Number(line.id),
+      { ...sendBack(incoming.returnVersion, 1), sourceSettlementId: incoming.id });
+    expect(again.remainingAmount).toBe(280);
+    expect(again.history[0].items[0].returnableQty).toBe(0);
+    expect(await product()).toMatchObject({ currentStock: 5, stockValue: '320' });
+  });
+
   it('validates return payloads and rolls back the supplier refund if the stock is no longer available', async () => {
     const order = await service.create(businessId, { ...request(), paymentTerms: 'cash' });
     const received = await service.receiveStock(businessId, order.id);
@@ -675,6 +803,22 @@ describe('purchase receipts', () => {
     expect(result).toMatchObject({ remainingAmount: 140, hasLegacyReceipts: true, payments: [], items: [{ receivedQty: 3 }] });
     const next = await service.receiveStock(businessId, order.id, receive(order.items[0].id, 2, 3));
     expect(next).toMatchObject({ remainingAmount: 280, receivedAmount: 280, status: 'received' });
+  });
+
+  it('combines old whole dollars and newer cents while keeping each supplier document payable in its own units', async () => {
+    await db.business.update({ where: { id: businessId }, data: { defaultCurrencyCode: 'USD' } });
+    for (const [digits, price] of [[0, 2], [2, 51]]) {
+      const order = await service.create(businessId, { ...request(), orderDate: '2020-01-01', dueDate: '2020-01-31',
+        currencyCode: 'USD', items: [{ description: 'Material', qty: 1, unitPrice: price }] });
+      await db.purchaseOrder.update({ where: { id: order.id }, data: { currencyMinorUnit: digits } });
+      await service.receiveStock(businessId, order.id);
+    }
+    const [summary] = await service.payables(businessId);
+    expect(summary).toMatchObject({ currencyMinorUnit: 2, remainingAmount: 251, overdueAmount: 251 });
+    const oldOrder = summary.orders.find(order => order.currencyMinorUnit === 0)!;
+    expect(oldOrder.remainingAmount).toBe(2);
+    await service.paySupplier(businessId, oldOrder.id, installment(1, 2));
+    expect(await service.payables(businessId)).toMatchObject([{ remainingAmount: 151, overdueAmount: 151 }]);
   });
 
   it('keeps currency totals separate and marks overdue only after the WIB due date', async () => {

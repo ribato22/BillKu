@@ -37,7 +37,7 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import { CurrencyPicker, type ReportCurrency } from "@/components/report-currency";
-import { formatMoney } from "@/lib/money";
+import { formatMoney, reportUnits, type MinorAmount } from "@/lib/money";
 import { authService } from "@/lib/auth";
 import { useAuth } from "@/components/auth-provider";
 import { calendarDaysPastDue, getInvoiceList, invoiceListHref, payableStatuses, reportJakartaDay, type InvoiceListItem } from "@/lib/invoice-list";
@@ -83,7 +83,7 @@ function InvoiceList({ currency, initialSearch, statusFilter, select }: {
   const owner = role === "owner";
   const tl = useTranslations("billingLedger");
   const [report, setReport] = useState<ReportCurrency & { today: number }>();
-  const formatCurrency = (value: number) => formatMoney(value, report?.currencyCode, report?.currencyMinorUnit);
+  const formatCurrency = (value: MinorAmount) => formatMoney(value, report?.currencyCode, report?.currencyMinorUnit);
   const t = useTranslations("invoices");
   const formatter = useFormatter();
   const formatDate = (date: string) => formatter.dateTime(new Date(date), { dateStyle: "long", timeZone: "UTC" });
@@ -96,9 +96,9 @@ function InvoiceList({ currency, initialSearch, statusFilter, select }: {
   const [searchQuery, setSearchQuery] = useState(initialSearch);
   const [stats, setStats] = useState({
     total: 0,
-    totalAmount: 0,
+    totalAmount: "0",
     paid: 0,
-    paidAmount: 0,
+    paidAmount: "0",
     unpaid: 0,
     unpaidAmount: 0,
     overdue: 0,
@@ -139,11 +139,14 @@ function InvoiceList({ currency, initialSearch, statusFilter, select }: {
         const allInvoices = rows.filter(row => row.currencyCode === receivables.currencyCode);
         setInvoices(allInvoices);
         const paidInvoices = allInvoices.filter(invoice => invoice.status === "paid");
+        const digits = receivables.currencyMinorUnit;
+        const sumTotals = (list: InvoiceListItem[]) => list.reduce((total, invoice) =>
+          total + reportUnits(invoice.total, invoice.currencyMinorUnit ?? digits, digits), BigInt(0)).toString();
         setStats({
           total: allInvoices.length,
-          totalAmount: allInvoices.reduce((sum, invoice) => sum + Number(invoice.total), 0),
+          totalAmount: sumTotals(allInvoices),
           paid: paidInvoices.length,
-          paidAmount: paidInvoices.reduce((sum, invoice) => sum + Number(invoice.total), 0),
+          paidAmount: sumTotals(paidInvoices),
           unpaid: receivables.invoiceCount,
           unpaidAmount: receivables.totalOutstanding,
           overdue: receivables.overdueCount,
@@ -340,11 +343,11 @@ function InvoiceList({ currency, initialSearch, statusFilter, select }: {
                         {formatDate(invoice.dueDate)}
                       </TableCell>
                       <TableCell className="hidden text-right font-medium tabular-nums @4xl:table-cell">
-                        {formatCurrency(Number(invoice.total))}
+                        {formatMoney(invoice.total, invoice.currencyCode, invoice.currencyMinorUnit)}
                       </TableCell>
                       <TableCell role="cell" className="col-start-2 row-span-2 row-start-1 min-w-0 p-0 text-right whitespace-normal @4xl:p-2">
                         <span aria-hidden className="block text-xs text-muted-foreground @4xl:hidden">{tl("remaining")}</span>
-                        <span className="break-words text-base font-semibold tabular-nums @4xl:text-sm">{formatCurrency(invoice.remaining)}</span>
+                        <span className="break-words text-base font-semibold tabular-nums @4xl:text-sm">{formatMoney(invoice.remaining, invoice.currencyCode, invoice.currencyMinorUnit)}</span>
                       </TableCell>
                       <TableCell role="cell" className="col-span-2 row-start-3 p-0 @4xl:p-2">
                         <div className="flex flex-wrap items-center gap-2 @4xl:flex-col @4xl:items-start @4xl:gap-1">

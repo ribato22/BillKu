@@ -4,17 +4,19 @@ import { Prisma, PurchaseOrderStatus } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { jakartaDateKey } from '../common/jakarta-calendar';
 import { documentAmount } from '../payments/payment-receipt';
+import { currencyScale } from '../reports/report-currency';
 import {
   CorrectPurchaseReceiptDto, CorrectSupplierPaymentDto, CreatePurchaseOrderDto, PurchaseOrderItemDto,
   PurchaseReturnDto, ReceivePurchaseDto, SettlePurchaseReturnDto, SupplierPaymentDto, UpdatePurchaseOrderDto,
 } from './dto';
 import { assertStockExpectation, correctPurchase, receivePurchase } from './purchase-receipts';
-import { recordPurchaseReturn, returnVersion, settlePurchaseReturn } from './purchase-returns';
+import { pendingReturn, recordPurchaseReturn, returnVersion, settlePurchaseReturn, settlementVersion } from './purchase-returns';
 import { applyReceiptAmount, correctInstallment, paymentHistory, purchaseDay, recordInstallment, supplierPayments } from './supplier-payments';
 
 const listFields = {
   items: { orderBy: { id: 'asc' } },
-  returns: { where: { settledAt: null }, select: { mode: true, qty: true, refundAmount: true, settledAt: true } },
+  returns: { where: { settledAt: null }, select: { mode: true, qty: true, refundAmount: true, settledAt: true,
+    settlements: { select: { qty: true, amount: true } } } },
   _count: { select: { receipts: true } },
 } satisfies Prisma.PurchaseOrderInclude;
 
@@ -24,7 +26,9 @@ const detailFields = {
   returns: {
     orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
     select: { ...listFields.returns.select, id: true, receiptItemId: true, total: true, creditAmount: true,
-      reason: true, createdAt: true, actorName: true, settlementActorName: true, refundMethod: true },
+      reason: true, createdAt: true, actorName: true, settlementActorName: true, refundMethod: true, sourceSettlementId: true,
+      settlements: { orderBy: [{ date: 'desc' }, { createdAt: 'desc' }, { id: 'desc' }],
+        select: { id: true, qty: true, amount: true, date: true, refundMethod: true, actorName: true } } },
   },
   items: {
     ...listFields.items,
@@ -43,13 +47,13 @@ const detailFields = {
 
 function orderSummary({ _count, returns, ...order }: Prisma.PurchaseOrderGetPayload<{ include: typeof listFields }>) {
   const remaining = order.receivedAmount - order.paidAmount;
-  const pending = returns.filter(row => !row.settledAt);
-  const refunds = pending.reduce((sum, row) => sum + row.refundAmount, 0n);
+  const pending = returns.filter(row => !row.settledAt).map(pendingReturn);
+  const refunds = pending.reduce((sum, row) => sum + row.remainingRefundAmount, 0n);
   return {
     ...order, subtotal: documentAmount(order.subtotal), taxAmount: documentAmount(order.taxAmount), total: documentAmount(order.total),
     receivedAmount: documentAmount(order.receivedAmount), paidAmount: documentAmount(order.paidAmount),
     netPaidAmount: documentAmount(order.paidAmount + refunds), pendingRefundAmount: documentAmount(refunds),
-    pendingReplacementQty: pending.reduce((sum, row) => row.mode === 'replacement' ? sum + row.qty : sum, 0),
+    pendingReplacementQty: pending.reduce((sum, row) => sum + row.remainingReplacementQty, 0),
     remainingAmount: documentAmount(remaining),
     overdue: remaining > 0n && !!order.dueDate && jakartaDateKey(order.dueDate) < jakartaDateKey(new Date(Date.now())),
     partial: order.status !== 'received' && order.items.some(item => item.receivedQty > 0),
@@ -76,12 +80,27 @@ async function orderDetail(tx: Prisma.TransactionClient, businessId: string, id:
     };
   });
   const descriptions = new Map(items.map(item => [item.id, item.description]));
-  const lines = new Map(receipts.flatMap(receipt => receipt.items).map(line => [line.id, line.itemId]));
+  const lines = new Map(receipts.flatMap(receipt => receipt.items).map(line => [line.id, line]));
   const quantities = new Map<number, number>();
+  const replacementReturns = new Map<string, number>();
+  for (const row of order.returns) {
+    if (row.sourceSettlementId) {
+      replacementReturns.set(row.sourceSettlementId, (replacementReturns.get(row.sourceSettlementId) ?? 0) + row.qty);
+    } else {
+      quantities.set(row.receiptItemId, (quantities.get(row.receiptItemId) ?? 0) + row.qty);
+    }
+  }
   const returns = order.returns.map(row => {
-    const itemId = lines.get(row.receiptItemId)!;
-    quantities.set(row.receiptItemId, (quantities.get(row.receiptItemId) ?? 0) + row.qty);
-    return { ...row, receiptItemId: String(row.receiptItemId), itemId, description: descriptions.get(itemId),
+    const line = lines.get(row.receiptItemId)!;
+    const pending = pendingReturn(row);
+    const settlements = row.settlements.map(part => {
+      const returnedQty = replacementReturns.get(part.id) ?? 0;
+      return { ...part, amount: documentAmount(part.amount), returnedQty, returnableQty: part.qty - returnedQty,
+        returnVersion: returnVersion(order, line, returnedQty, part.id) };
+    });
+    return { ...row, receiptItemId: String(row.receiptItemId), itemId: line.itemId, description: descriptions.get(line.itemId),
+      settlementVersion: settlementVersion(row.id, pending), settlements,
+      remainingRefundAmount: documentAmount(pending.remainingRefundAmount), remainingReplacementQty: pending.remainingReplacementQty,
       total: documentAmount(row.total), refundAmount: documentAmount(row.refundAmount), creditAmount: documentAmount(row.creditAmount),
       status: row.settledAt ? 'settled' : 'pending' };
   });
@@ -168,18 +187,24 @@ export class PurchaseOrdersService {
       currencyCode: string; currencyMinorUnit: number; remaining: bigint; overdue: bigint; orders: ReturnType<typeof orderSummary>[];
       pendingRefunds: bigint; pendingReplacementQty: number;
     }>();
+    const digits = new Map<string, number>();
+    for (const order of orders) {
+      digits.set(order.currencyCode, Math.max(digits.get(order.currencyCode) ?? 0, order.currencyMinorUnit));
+    }
     for (const order of orders) {
       const { currencyCode, currencyMinorUnit } = order;
+      const groupDigits = digits.get(currencyCode)!;
+      const scale = currencyScale(currencyMinorUnit, groupDigits);
       const group = groups.get(currencyCode) ?? {
-        currencyCode, currencyMinorUnit, remaining: 0n, overdue: 0n, orders: [] as ReturnType<typeof orderSummary>[],
+        currencyCode, currencyMinorUnit: groupDigits, remaining: 0n, overdue: 0n, orders: [] as ReturnType<typeof orderSummary>[],
         pendingRefunds: 0n, pendingReplacementQty: 0,
       };
       const summary = orderSummary(order);
       group.orders.push(summary);
-      group.remaining += order.receivedAmount - order.paidAmount;
-      group.pendingRefunds += BigInt(summary.pendingRefundAmount);
+      group.remaining += (order.receivedAmount - order.paidAmount) * scale;
+      group.pendingRefunds += BigInt(summary.pendingRefundAmount) * scale;
       group.pendingReplacementQty += summary.pendingReplacementQty;
-      if (summary.overdue) group.overdue += order.receivedAmount - order.paidAmount;
+      if (summary.overdue) group.overdue += (order.receivedAmount - order.paidAmount) * scale;
       groups.set(currencyCode, group);
     }
     return [...groups.values()].map(({ remaining, overdue, pendingRefunds, ...group }) => ({

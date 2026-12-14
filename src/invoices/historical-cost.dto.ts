@@ -1,6 +1,6 @@
 import { Transform, Type } from 'class-transformer';
-import { ArrayMaxSize, ArrayMinSize, IsArray, IsDateString, IsInt, IsOptional, IsString, IsUUID,
-  Length, Matches, Max, Min, ValidateNested } from 'class-validator';
+import { ArrayMaxSize, ArrayMinSize, IsArray, IsBoolean, IsDateString, IsInt, IsOptional, IsString, IsUUID,
+  Length, Matches, Max, Min, ValidateIf, ValidateNested } from 'class-validator';
 
 export class HistoricalCostQuery {
   @IsOptional() @Matches(/^[a-zA-Z]{3}$/) currencyCode?: string;
@@ -19,6 +19,7 @@ class HistoricalCostLine {
 }
 
 export class PreviewHistoricalCostDto {
+  @raw() @ValidateIf((_, value) => value !== undefined) @IsBoolean() correction?: boolean;
   @raw() @Matches(/^[a-f0-9]{64}$/) expectedVersion!: string;
   @IsArray() @ArrayMinSize(1) @ArrayMaxSize(250)
   @ValidateNested({ each: true }) @Type(() => HistoricalCostLine) items!: HistoricalCostLine[];

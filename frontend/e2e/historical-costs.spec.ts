@@ -82,6 +82,12 @@ test("a mobile owner completes historical invoice costs in steps with a partial 
   await expect(price).toHaveCount(0);
   await dialog.getByLabel(/Harga pokok per unit.*Bungkus/).fill("0");
   await dialog.getByLabel("Alasan pengisian").fill("Kemasan gratis dari pemasok");
+  await button("Koreksi HPP").click();
+  await expect(dialog.getByLabel(/Harga pokok baru per unit.*Teh/)).toHaveValue("");
+  await expect(dialog.getByLabel(/Harga pokok.*Bungkus/)).toHaveCount(0);
+  await expect(dialog.getByLabel("Alasan koreksi")).toHaveValue("");
+  await button("Lengkapi HPP").click();
+  await expect(dialog.getByLabel(/Harga pokok per unit.*Bungkus/)).toHaveValue("0");
   await review.click();
   await expect(save).toBeDisabled();
   await dialog.getByRole("checkbox", { name: /benar-benar tanpa biaya/ }).check();
@@ -118,6 +124,81 @@ test("a mobile owner completes historical invoice costs in steps with a partial 
     expect(publicInvoice.ok()).toBe(true);
     expect(await publicInvoice.text()).not.toMatch(/Nota rahasia|Kemasan gratis|unitCost|lineCost|historicalCost/);
   } finally { await guest.close(); }
+});
+
+test("an owner corrects only manual costs once, preserving an installment, stock and the original audit trail", async ({ page, context, baseURL }) => {
+  test.setTimeout(90_000);
+  await context.addCookies([{ name: "NEXT_LOCALE", value: "id", url: baseURL! }]);
+  const { issue, api } = await shop(page);
+  const product = await api("products", { name: "Kue", price: 5000, unitCost: 4000, trackStock: true, currentStock: 8 });
+  const { path } = await issue([
+    { productId: product.id, description: "Kue", qty: 1, unitPrice: 5000 },
+    { description: "Kopi", qty: 2, unitPrice: 10000 },
+  ]);
+  await api(path + "/payments", { date: "2026-01-12", amount: 12500, method: "cash" });
+  const costs = path + "/historical-costs";
+  const detail = await api(costs);
+  const { invoiceItemId } = detail.items.find((item: { description: string }) => item.description === "Kopi");
+  await api(costs, { requestId: randomUUID(), expectedVersion: detail.version, reason: "Catatan awal",
+    items: [{ invoiceItemId, unitCost: 6000 }] });
+  const report = "reports/profit-loss?from=2026-01-01&to=2026-01-31&currencyCode=IDR";
+  expect(await api(report)).toMatchObject({ costOfGoodsSold: 8000, grossProfit: 4500 });
+  await page.goto("/dashboard/" + path);
+  const margin = page.getByRole("region", { name: "Margin saat faktur terbit" });
+  await expect(margin).toContainText("36%");
+  await margin.getByRole("button", { name: "Riwayat HPP" }).click();
+  const dialog = page.getByRole("dialog");
+  const button = (name: string) => dialog.getByRole("button", { name, exact: true });
+  await button("Koreksi HPP").click();
+  const price = dialog.getByLabel(/Harga pokok baru per unit.*Kopi/);
+  await expect(dialog.getByLabel(/Harga pokok baru per unit.*Kue/)).toHaveCount(0);
+  await expect(dialog).toContainText(/HPP saat ini Rp\s*6\.000/);
+  await price.fill("6000");
+  await expect(dialog.getByRole("alert")).toContainText("Nilainya sama");
+  await price.fill("0");
+  const review = button("Pratinjau margin");
+  await expect(review).toBeDisabled();
+  await dialog.getByLabel("Alasan koreksi").fill("Harga per bungkus salah");
+  await review.click();
+  const save = button("Simpan koreksi");
+  await expect(save).toBeDisabled();
+  await expect(dialog.getByRole("checkbox", { name: /benar-benar tanpa biaya/ })).toBeVisible();
+  await button("Kembali").click();
+  await price.fill("4000");
+  await review.click();
+  await expect(dialog).toContainText("36%");
+  await expect(dialog).toContainText("52%");
+  await expect(dialog).toContainText(/Per unit Rp\s*6\.000 → Rp\s*4\.000/);
+  await expect(dialog).toContainText("cicilan dan retur");
+  await expect(save).toBeInViewport({ ratio: 1 });
+  expect(await dialog.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+  const endpoint = "**/api/v1/" + costs;
+  let original: unknown;
+  await page.route(endpoint, async route => {
+    original = route.request().postDataJSON();
+    const committed = await route.fetch();
+    expect(committed.ok()).toBe(true);
+    await committed.dispose();
+    await route.abort("connectionreset");
+  }, { times: 1 });
+  await save.click();
+  await expect(dialog).toContainText("Koreksi HPP manual");
+  expect(original).toMatchObject({ correction: true, items: [{ invoiceItemId, unitCost: 4000 }] });
+  await page.reload();
+  await page.getByRole("button", { name: "Periksa penyimpanan" }).click();
+  const retry = page.waitForRequest(endpoint);
+  await button("Periksa penyimpanan").click();
+  expect((await retry).postDataJSON()).toEqual(original);
+  await expect(dialog).toBeHidden();
+  await expect(margin).toContainText("52%");
+  await margin.getByRole("button", { name: "Riwayat HPP" }).click();
+  await expect(dialog.getByRole("article")).toHaveCount(2);
+  await expect(dialog.getByRole("article").first()).toContainText("Harga per bungkus salah");
+  await expect(dialog.getByRole("article").first()).toContainText(/Total Rp\s*12\.000 → Rp\s*8\.000/);
+  await expect(dialog.getByRole("article").last()).toContainText("Catatan awal");
+  expect(await api(report)).toMatchObject({ costOfGoodsSold: 6000, grossProfit: 6500 });
+  expect(await api(path)).toMatchObject({ total: 25000, remaining: 12500 });
+  expect(await api("products/" + product.id)).toMatchObject({ currentStock: 8, unitCost: 4000 });
 });
 
 test("USD costs preserve cents and a stale preview cannot overwrite another owner's tab", async ({ page, context, baseURL }) => {

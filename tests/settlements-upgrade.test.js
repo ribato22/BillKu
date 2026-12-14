@@ -4,7 +4,7 @@ const { DatabaseSync } = require('node:sqlite');
 const { readdirSync, readFileSync } = require('node:fs');
 const { join } = require('node:path');
 
-test('upgrade from v1.17 through v1.23 keeps installments, costs, customer links and active returns intact', () => {
+test('upgrade from v1.17 through v1.26 preserves costs, documents and old return settlements without replaying money or stock', () => {
   const dir = join(__dirname, '../prisma/migrations');
   const db = new DatabaseSync(':memory:');
   const migrate = name => db.exec(readFileSync(join(dir, name, 'migration.sql'), 'utf8'));
@@ -47,6 +47,33 @@ test('upgrade from v1.17 through v1.23 keeps installments, costs, customer links
     assert.deepEqual(oldReturn(), v120);
     assert.equal(db.prepare('SELECT count(*) n FROM sales_returns WHERE reversed_at IS NULL AND replacement_id IS NULL').get().n, 1);
     assert.equal(db.prepare('SELECT count(*) n FROM purchase_returns').get().n, 0);
+    db.exec(`INSERT INTO purchase_order_items(id,purchase_order_id,description,qty,unit_price,amount)
+        VALUES ('part','po','Material',5,100000,500000);
+      INSERT INTO purchase_receipts(id,purchase_order_id,actor_id,actor_name,billable)
+        VALUES ('intake','po','legacy-user','Owner',1);
+      INSERT INTO purchase_receipt_items(id,receipt_id,item_id,expected_received_qty,qty,actual_qty)
+        VALUES (1,'intake','part',0,5,5);`);
+    const claim = db.prepare(`INSERT INTO purchase_returns(id,purchase_order_id,receipt_item_id,request_id,payload_hash,mode,qty,total,
+       credit_amount,refund_amount,reason,actor_id,actor_name,settled_at,settlement_request_id,refund_method,settlement_actor_name)
+       VALUES (?,'po',1,?,'hash',?,?,?,?,?,'Broken','legacy-user','Owner',?,?,?,'Receiver')`);
+    claim.run('money','r1','refund',1,100000,30000,70000,1785000000000,'settle-1','transfer');
+    claim.run('goods','r2','replacement',2,200000,0,0,1785000000000,'settle-2',null);
+    claim.run('debt','r3','refund',1,100000,100000,0,1785000000000,null,null);
+    claim.run('open','r4','refund',1,100000,0,100000,null,null,null);
+    const counts = () => ['supplier_payments', 'stock_movements', 'purchase_returns']
+      .map(table => db.prepare('SELECT count(*) n FROM ' + table).get().n);
+    const v123 = counts();
+    migrate('20261214100000_partial_supplier_settlements');
+    assert.deepEqual(counts(), v123);
+    const settlements = db.prepare(`SELECT id, purchase_return_id, request_id, qty, amount, date, refund_method, actor_name,
+      payload_hash FROM purchase_return_settlements ORDER BY request_id`).all();
+    assert.deepEqual(settlements.map(row => Object.values(row)), [
+      ['money','money','settle-1',0,70000,1785000000000,'transfer','Receiver',null],
+      ['goods','goods','settle-2',2,0,1785000000000,null,'Receiver',null],
+    ]);
+    assert.equal(db.prepare('SELECT count(*) n FROM purchase_returns WHERE source_settlement_id IS NULL').get().n, 4);
+    assert.throws(() => db.exec("UPDATE purchase_returns SET source_settlement_id='missing' WHERE id='open'"), /FOREIGN KEY/);
+    assert.deepEqual(oldReturn(), v120);
     assert.deepEqual(snapshot(), before);
     assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), []);
     assert.equal(db.prepare('PRAGMA integrity_check').get().integrity_check, 'ok');

@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto';
 import { PrismaService } from '../prisma/prisma.service';
 import { CreateExpenseDto, UpdateExpenseDto } from './dto';
 import { documentAmount } from '../payments/payment-receipt';
-import { reportCurrency } from '../reports/report-currency';
+import { catalogCurrency } from '../reports/report-currency';
 import { reportDateRange } from '../reports/report-period';
 
 type Filters = { currencyCode?: string; categoryType?: string; from?: string; to?: string };
@@ -29,7 +29,7 @@ export class ExpensesService {
     if (!Number.isSafeInteger(skip) || !Number.isSafeInteger(page) || !Number.isSafeInteger(limit) || page < 1 || limit < 1) {
       throw new BadRequestException('Halaman pengeluaran tidak valid.');
     }
-    const currencyCode = params.currencyCode === undefined ? undefined : (await reportCurrency(this.prisma, businessId, params.currencyCode)).currencyCode;
+    const currencyCode = params.currencyCode === undefined ? undefined : (await catalogCurrency(this.prisma, businessId, params.currencyCode)).currencyCode;
     const where = expenseWhere(businessId, { ...params, currencyCode });
 
     const [expenses, total] = await Promise.all([
@@ -58,7 +58,7 @@ export class ExpensesService {
 
   async create(businessId: string, dto: CreateExpenseDto, recordedBy?: string) {
     // Existing API clients submit rupiah when no currency is specified.
-    const { currencyCode } = await reportCurrency(this.prisma, businessId, dto.currencyCode ?? 'IDR');
+    const { currencyCode } = await catalogCurrency(this.prisma, businessId, dto.currencyCode ?? 'IDR');
     const date = new Date(dto.date);
     const key = dto.idempotencyKey?.toLowerCase();
     // An edit to the saved row must not change the identity of the original request.
@@ -119,7 +119,7 @@ export class ExpensesService {
    * Get summary by category for a date range
    */
   async getSummary(businessId: string, from?: string, to?: string, requested?: string, categoryType?: string) {
-    const scope = await reportCurrency(this.prisma, businessId, requested);
+    const scope = await catalogCurrency(this.prisma, businessId, requested);
     const where = expenseWhere(businessId, { currencyCode: scope.currencyCode, categoryType, from, to });
     const expenses = await this.prisma.expense.groupBy({
       by: ['categoryType'],

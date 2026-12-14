@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.26.0] - 2026-12-14
+
+- Currency totals align the decimal precision of older and newer documents across the dashboard, receivables, payables, cash flow, balance sheet, ledger and Profit and Loss. Original document amounts stay unchanged.
+- Owners can correct a manually entered historical unit cost. Each correction requires a reason and retains the previous amount. Invoice margins, installments and return costs are recalculated. Costs captured on issue stay locked.
+- Each supplier refund or replacement shipment reduces the pending claim by the amount or quantity actually received. Damaged replacements can be returned against their own delivery. Retrying a saved receipt cannot duplicate money or stock.
+- Verify a SQLite backup before upgrading from v1.23.0. One migration carries completed claims forward without posting stock or cash movements again.
+
 ## [1.23.0] - 2026-12-14
 
 - Owners can enter missing historical unit costs in invoice currency, preview the margin and record the source. Profit and Loss recalculates costs across installments and returns. Existing costs remain locked.

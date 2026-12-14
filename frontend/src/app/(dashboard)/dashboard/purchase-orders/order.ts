@@ -76,6 +76,18 @@ type SupplierEntry = Installment | (PaymentEntry & { kind: "cash" | "correction"
   revision: number;
 });
 
+export interface SupplierSettlement {
+  id: string;
+  qty: number;
+  amount: MinorAmount;
+  date: string;
+  refundMethod: string | null;
+  actorName: string;
+  returnedQty: number;
+  returnableQty: number;
+  returnVersion: string;
+}
+
 export interface SupplierReturn {
   id: string;
   receiptItemId: string;
@@ -86,6 +98,11 @@ export interface SupplierReturn {
   total: MinorAmount;
   creditAmount: MinorAmount;
   refundAmount: MinorAmount;
+  sourceSettlementId: string | null;
+  remainingRefundAmount: MinorAmount;
+  remainingReplacementQty: number;
+  settlementVersion: string;
+  settlements: SupplierSettlement[];
   createdAt: string;
   reason: string;
   actorName: string;

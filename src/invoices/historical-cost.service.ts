@@ -5,7 +5,7 @@ import { AuditService } from '../audit/audit.service';
 import { documentAmount } from '../payments/payment-receipt';
 import { PrismaService } from '../prisma/prisma.service';
 import { cashProfit } from '../reports/cash-profit';
-import { reportCurrency } from '../reports/report-currency';
+import { catalogCurrency } from '../reports/report-currency';
 import { reportDateRange, reportEndExclusive, returnActivity } from '../reports/report-period';
 import { HistoricalCostQuery, PreviewHistoricalCostDto, SaveHistoricalCostDto } from './historical-cost.dto';
 import { costAt, CostedInvoice, historicalCostResource, invoiceMarginFigures, issuedCostSelect, issuedLineCost,
@@ -39,7 +39,25 @@ async function load(tx: Prisma.TransactionClient, businessId: string, id: string
       invoice.salesReturns.some(row => row.businessId !== businessId || row.currencyCode !== invoice.currencyCode)) {
     throw new ConflictException('Periksa riwayat biaya dan retur faktur ini.');
   }
-  return invoice;
+  // The original fill event is the evidence that a line was entered by hand.
+  // This also covers entries made in v1.23, before corrections were supported.
+  const logs = await tx.auditLog.findMany({
+    where: { businessId, resource: historicalCostResource, resourceId: id },
+    select: { id: true, createdAt: true, user: { select: { email: true } }, changes: true },
+    orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+  });
+  const manual = new Set<string>();
+  const history = logs.map(log => {
+    const { reason, items, currencyCode, currencyMinorUnit, correction } = JSON.parse(log.changes!);
+    if (!correction && currencyCode === invoice.currencyCode && currencyMinorUnit === invoice.currencyMinorUnit &&
+        log.id.startsWith('historical-cost:' + businessId + ':')) {
+      for (const item of items) manual.add(item.invoiceItemId);
+    }
+    return { createdAt: log.createdAt, actorName: log.user.email, reason, items, correction: correction === true };
+  });
+  // Include the audit trail so an A → B → A correction invalidates an old preview.
+  const version = digest(logs.length ? [invoice, logs.map(row => row.id)] : invoice);
+  return { ...invoice, history, version, manual };
 }
 
 type Invoice = Awaited<ReturnType<typeof load>>;
@@ -61,16 +79,23 @@ function figures(invoice: Invoice) {
   };
 }
 
-// Only a missing snapshot or a mismatched currency can be supplied by hand.
-// Preserve complete rows, including explicit zero and weighted line amounts.
+// A first entry can only fill an unknown or mismatched cost.
 function editable(invoice: Invoice, item: Invoice['items'][number]) {
   const cost = item.issuedCost;
   return !cost || cost.currencyCode !== invoice.currencyCode || (cost.unitCost === null && cost.lineCost === null);
 }
 
+function correctable(invoice: Invoice, item: Invoice['items'][number]) {
+  return invoice.manual.has(item.id) && !editable(invoice, item) &&
+    item.issuedCost?.unitCost != null && issuedLineCost(invoice, item) !== null;
+}
+
 // Work on a fresh query result. Only save() persists the plan, in one transaction.
 function plan(invoice: Invoice, dto: PreviewHistoricalCostDto) {
-  if (digest(invoice) !== dto.expectedVersion) throw new ConflictException('Faktur berubah. Muat ulang sebelum mengisi HPP.');
+  if (invoice.version !== dto.expectedVersion) throw new ConflictException('Faktur berubah. Muat ulang sebelum mengisi HPP.');
+  if (dto.correction !== undefined && typeof dto.correction !== 'boolean') {
+    throw new BadRequestException('Periksa pilihan koreksi HPP.');
+  }
   if (!Array.isArray(dto.items) || !dto.items.length || dto.items.length > 250 ||
       new Set(dto.items.map(row => row?.invoiceItemId)).size !== dto.items.length) {
     throw new BadRequestException('Isi 1 sampai 250 baris HPP tanpa duplikasi.');
@@ -82,7 +107,12 @@ function plan(invoice: Invoice, dto: PreviewHistoricalCostDto) {
     if (!item || !Number.isSafeInteger(row.unitCost) || row.unitCost < 0 || !item.qty.gt(0)) {
       throw new BadRequestException('Periksa baris dan nominal HPP.');
     }
-    if (!editable(invoice, item)) throw new ConflictException('HPP yang sudah lengkap tidak dapat diubah.');
+    if (dto.correction) {
+      if (!correctable(invoice, item)) throw new ConflictException('Hanya HPP yang diisi manual yang dapat dikoreksi.');
+      if (item.issuedCost!.unitCost === BigInt(row.unitCost)) throw new BadRequestException('Masukkan harga pokok yang berbeda.');
+    } else if (!editable(invoice, item)) {
+      throw new ConflictException('HPP sudah terisi. Muat ulang untuk meninjau harga pokok.');
+    }
     const previous = item.issuedCost;
     const lineCost = lineAmount(item.qty, row.unitCost);
     item.issuedCost = {
@@ -126,7 +156,7 @@ export class HistoricalCostService {
 
   async list(businessId: string, actorId: string, options: HistoricalCostQuery = {}) {
     const { page = 1, limit = 30, from, to } = options;
-    const { currencyCode } = await reportCurrency(this.db, businessId, options.currencyCode);
+    const { currencyCode } = await catalogCurrency(this.db, businessId, options.currencyCode);
     const date = reportDateRange(from, to);
     const throughEnd = { ...date, gte: undefined };
     const endExclusive = reportEndExclusive(date);
@@ -162,32 +192,26 @@ export class HistoricalCostService {
   async detail(businessId: string, id: string, actorId: string) {
     return this.db.$transaction(async tx => {
       const invoice = await load(tx, businessId, id, actorId);
-      const logs = await tx.auditLog.findMany({
-        where: { businessId, resource: historicalCostResource, resourceId: id },
-        select: { createdAt: true, user: { select: { email: true } }, changes: true }, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
-      });
       const before = figures(invoice);
       return {
-        ...summary(invoice, before.missingCostCount), version: digest(invoice), before,
+        ...summary(invoice, before.missingCostCount), version: invoice.version, before,
         items: invoice.items.map(item => {
           const lineCost = issuedLineCost(invoice, item);
           return {
             invoiceItemId: item.id, description: item.description, qty: item.qty.toNumber(),
             unit: item.product?.businessId === businessId ? item.product.unit : null, unitPrice: documentAmount(item.unitPrice),
-            missing: editable(invoice, item), lineCost: lineCost === null ? null : documentAmount(lineCost),
+            missing: editable(invoice, item), correctable: correctable(invoice, item),
+            lineCost: lineCost === null ? null : documentAmount(lineCost),
             unitCost: lineCost !== null && item.issuedCost?.unitCost != null ? documentAmount(item.issuedCost.unitCost) : null,
           };
         }),
-        history: logs.map(log => {
-          const { reason, items } = JSON.parse(log.changes!);
-          return { createdAt: log.createdAt, actorName: log.user.email, reason, items };
-        }),
+        history: invoice.history,
       };
     });
   }
 
   async preview(businessId: string, id: string, actorId: string, dto: PreviewHistoricalCostDto) {
-    return plan(await load(this.db, businessId, id, actorId), dto).result;
+    return this.db.$transaction(async tx => plan(await load(tx, businessId, id, actorId), dto).result);
   }
 
   async save(businessId: string, id: string, actorId: string, dto: SaveHistoricalCostDto) {
@@ -196,7 +220,8 @@ export class HistoricalCostService {
       throw new BadRequestException('Periksa referensi dan alasan pengisian HPP.');
     }
     const request = 'historical-cost:' + businessId + ':' + dto.requestId.toLowerCase();
-    const payloadHash = digest([actorId, id, dto.expectedVersion, reason, dto.items]);
+    // Retain the request hash of older clients retrying a first entry.
+    const payloadHash = digest([actorId, id, dto.expectedVersion, reason, dto.items, ...(dto.correction ? ['correction'] : [])]);
     return this.db.$transaction(async tx => {
       const invoice = await load(tx, businessId, id, actorId);
       const previous = await tx.auditLog.findUnique({ where: { id: request } });
@@ -222,8 +247,8 @@ export class HistoricalCostService {
         await tx.salesReturnItem.update({ where: { id: row.id }, data: { costAmount: row.costAmount } });
       }
       await this.audit.log({
-        id: request, businessId, userId: actorId, action: 'update', resource: historicalCostResource, resourceId: id,
-        changes: { payloadHash, reason, invoiceNumber: invoice.invoiceNumber, currencyCode: invoice.currencyCode,
+        id: request, businessId, userId: actorId, action: dto.correction ? 'correct' : 'update', resource: historicalCostResource, resourceId: id,
+        changes: { payloadHash, reason, correction: !!dto.correction, invoiceNumber: invoice.invoiceNumber, currencyCode: invoice.currencyCode,
           currencyMinorUnit: invoice.currencyMinorUnit, items: changes, result },
       }, tx);
       return result;

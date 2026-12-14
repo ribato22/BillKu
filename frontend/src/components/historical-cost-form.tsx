@@ -32,16 +32,20 @@ export interface CostDetail {
   returnCount: number;
   items: {
     invoiceItemId: string; description: string; qty: number; unit: string | null; unitPrice: MinorAmount;
-    missing: boolean; unitCost: MinorAmount | null; lineCost: MinorAmount | null;
+    missing: boolean; correctable?: boolean; unitCost: MinorAmount | null; lineCost: MinorAmount | null;
   }[];
   history: {
-    createdAt: string; actorName: string; reason: string;
-    items: { invoiceItemId: string; description: string; unitCost: MinorAmount; lineCost: MinorAmount }[];
+    createdAt: string; actorName: string; reason: string; correction?: boolean;
+    items: {
+      invoiceItemId: string; description: string; unitCost: MinorAmount; lineCost: MinorAmount;
+      previous?: { currencyCode: string; unitCost: string | null; lineCost: string | null } | null;
+    }[];
   }[];
 }
 
 export interface CostSubmission {
   expectedVersion: string;
+  correction?: boolean;
   items: { invoiceItemId: string; unitCost: number }[];
   requestId: string;
   reason: string;
@@ -56,24 +60,33 @@ export function HistoricalCostForm({ detail, path, online, saving, fromList, sav
   const quantities = new Intl.NumberFormat(locale, { maximumFractionDigits: 6 });
   const dates = new Intl.DateTimeFormat(locale, { dateStyle: "medium", timeStyle: "short", timeZone: "Asia/Jakarta" });
   const [values, setValues] = useState<Record<string, string>>({});
-  const [reason, setReason] = useState("");
+  const [mode, setMode] = useState<"fill" | "correct">("fill");
+  const [reasons, setReasons] = useState({ fill: "", correct: "" });
+  const correction = mode === "correct";
+  const reason = reasons[mode];
   const [checking, setChecking] = useState(false);
   const [error, setError] = useState("");
   const [preview, setPreview] = useState<Preview>();
   const [zeroConfirmed, setZeroConfirmed] = useState(false);
   const digits = detail.currencyMinorUnit;
   const money = (value: MinorAmount) => formatMoney(value, detail.currencyCode, digits);
-  const missing = detail.items.filter(line => line.missing).map(line => {
+  const hasMissing = detail.items.some(line => line.missing);
+  const canCorrect = detail.items.some(line => line.correctable);
+  const lines = detail.items.filter(line => correction ? line.correctable : line.missing).map(line => {
     const raw = values[line.invoiceItemId]?.trim();
     const unitCost = raw ? toMinorUnits(raw.replace(",", "."), digits) : null;
-    return { ...line, unitCost, invalid: unitCost !== null && !Number.isSafeInteger(unitCost) };
+    const unchanged = correction && unitCost !== null && String(unitCost) === String(line.unitCost);
+    return { ...line, previous: line.unitCost, unitCost, unchanged,
+      invalid: unchanged || (unitCost !== null && !Number.isSafeInteger(unitCost)) };
   });
   // Blank fields remain unknown. Only a number supplied explicitly can set zero cost.
-  const items = missing.flatMap(({ invoiceItemId, unitCost }) => unitCost === null ? [] : [{ invoiceItemId, unitCost }]);
+  const items = lines.flatMap(({ invoiceItemId, unitCost }) => unitCost === null ? [] : [{ invoiceItemId, unitCost }]);
   const includesZero = items.some(item => item.unitCost === 0);
   const busy = checking || saving;
-  const valid = !!reason.trim() && items.length > 0 && items.length <= 250 && !missing.some(line => line.invalid);
-  const request = { expectedVersion: detail.version, items };
+  const valid = !!reason.trim() && items.length > 0 && items.length <= 250 && !lines.some(line => line.invalid);
+  const request = { expectedVersion: detail.version, items, ...(correction && { correction: true }) };
+  const unitLabel = t(correction ? "newUnitCost" : "unitCost", { code: detail.currencyCode });
+  const reasonLabel = t(correction ? "correctionReason" : "reason");
 
   async function check() {
     if (!valid || !navigator.onLine || busy) return;
@@ -100,12 +113,14 @@ export function HistoricalCostForm({ detail, path, online, saving, fromList, sav
         <MarginReview preview={preview} money={money} />
         <p className="text-sm text-muted-foreground">{t("impact")}</p>
         <ul className="space-y-2">
-          {missing.map(line => line.unitCost !== null && <li key={line.invoiceItemId} className="flex flex-wrap justify-between gap-x-3">
+          {lines.map(line => line.unitCost !== null && <li key={line.invoiceItemId} className="flex flex-wrap justify-between gap-x-3">
             <span className="min-w-0 break-words">{line.description}</span>
-            <strong className="break-all tabular-nums">{quantities.format(line.qty)} × {money(line.unitCost)}</strong>
+            <strong className="break-all tabular-nums">{correction && line.previous !== null
+              ? t("unitChange", { before: money(line.previous), after: money(line.unitCost) })
+              : quantities.format(line.qty) + " × " + money(line.unitCost)}</strong>
           </li>)}
         </ul>
-        <p className="break-words">{t("reason")} · {reason.trim()}</p>
+        <p className="break-words">{reasonLabel} · {reason.trim()}</p>
         {includesZero && <label className="flex min-h-11 cursor-pointer items-start gap-2 rounded-lg border p-3 font-medium">
           <input type="checkbox" className="size-5 shrink-0 accent-primary" checked={zeroConfirmed} disabled={busy}
             onChange={event => setZeroConfirmed(event.target.checked)} />
@@ -113,35 +128,53 @@ export function HistoricalCostForm({ detail, path, online, saving, fromList, sav
         </label>}
       </> : <>
         {!detail.items.length && <p>{t("noLines")}</p>}
-        {missing.length > 0 && <>
-          <p>{t("instructions")}</p>
-          {missing.map(line => <div key={line.invoiceItemId} className="space-y-1 rounded-lg border p-3">
+        {canCorrect && <div className="grid grid-cols-2 gap-1 rounded-lg bg-muted p-1">
+          {(["fill", "correct"] as const).map(option => <Button key={option} type="button"
+            aria-pressed={mode === option} disabled={busy} variant={mode === option ? "outline" : "ghost"}
+            className="h-auto min-h-11 whitespace-normal px-2" onClick={() => { setMode(option); setError(""); }}>
+            {t(option === "correct" ? "correct" : hasMissing ? "complete" : "history")}
+          </Button>)}
+        </div>}
+        {lines.length > 0 && <>
+          <p>{t(correction ? "correctionHint" : "instructions")}</p>
+          {lines.map(line => <div key={line.invoiceItemId} className="space-y-1 rounded-lg border p-3">
             <p className="break-words font-medium">{line.description}</p>
             <p className="break-words text-muted-foreground">
               {quantities.format(line.qty)} {line.unit} · {t("salePrice", { amount: money(line.unitPrice) })}
             </p>
-            <label className="grid gap-1 pt-1">{t("unitCost", { code: detail.currencyCode })}
+            {correction && line.previous !== null && <p className="break-words tabular-nums">
+              {t("currentUnitCost", { price: money(line.previous) })}
+            </p>}
+            <label className="grid gap-1 pt-1">{unitLabel}
               <Input className="h-11" inputMode={digits ? "decimal" : "numeric"} aria-invalid={line.invalid}
-                aria-label={t("unitCost", { code: detail.currencyCode }) + " · " + line.description}
+                aria-label={unitLabel + " · " + line.description}
                 disabled={busy} value={values[line.invoiceItemId] ?? ""}
                 onChange={event => setValues({ ...values, [line.invoiceItemId]: event.target.value })} />
             </label>
-            {line.invalid && <p role="alert" className="text-destructive">{t("invalid", { digits })}</p>}
+            {line.invalid && <p role="alert" className="text-destructive">{line.unchanged ? t("unchanged") : t("invalid", { digits })}</p>}
           </div>)}
           {items.length > 250 && <p role="alert" className="text-destructive">{t("limit")}</p>}
-          <label className="grid gap-1">{t("reason")}
-            <Textarea maxLength={300} required value={reason} placeholder={t("reasonExample")} disabled={busy}
-              onChange={event => setReason(event.target.value)} />
+          <label className="grid gap-1">{reasonLabel}
+            <Textarea maxLength={300} required value={reason} placeholder={t(correction ? "correctionExample" : "reasonExample")} disabled={busy}
+              onChange={event => setReasons({ ...reasons, [mode]: event.target.value })} />
           </label>
         </>}
         {detail.history.length > 0 && <section aria-label={t("history")} className="space-y-3">
           <h3 className="font-semibold">{t("history")}</h3>
           {detail.history.map((event, index) => <article key={index} className="space-y-2 border-l-2 pl-3 break-words">
+            {event.correction && <strong>{t("correction")}</strong>}
             <p className="text-xs text-muted-foreground">{dates.format(new Date(event.createdAt))} WIB · {event.actorName}</p>
             <p>{event.reason}</p>
             {event.items.map(item => <div key={item.invoiceItemId}>
               <p className="font-medium">{item.description}</p>
-              <p className="text-muted-foreground">{t("recordedCost", { price: money(item.unitCost), total: money(item.lineCost) })}</p>
+              {event.correction && item.previous?.unitCost != null && item.previous.currencyCode === detail.currencyCode
+                ? <p className="text-muted-foreground tabular-nums">
+                  {t("unitChange", { before: money(item.previous.unitCost), after: money(item.unitCost) })}
+                  {item.previous.lineCost != null && <span className="block">
+                    {t("totalChange", { before: money(item.previous.lineCost), after: money(item.lineCost) })}
+                  </span>}
+                </p>
+                : <p className="text-muted-foreground">{t("recordedCost", { price: money(item.unitCost), total: money(item.lineCost) })}</p>}
             </div>)}
           </article>)}
         </section>}
@@ -152,9 +185,9 @@ export function HistoricalCostForm({ detail, path, online, saving, fromList, sav
       <Button variant="outline" className="h-11" disabled={busy} onClick={() => preview ? setPreview(undefined) : back()}>
         {common(preview || fromList ? "back" : "close")}
       </Button>
-      {missing.length > 0 && (preview ? <Button className="h-11" disabled={!online || busy || (includesZero && !zeroConfirmed)}
+      {lines.length > 0 && (preview ? <Button className="h-11" disabled={!online || busy || (includesZero && !zeroConfirmed)}
         onClick={() => save({ ...request, requestId: generateId(), reason: reason.trim() })}>
-        {saving ? common("loading") : t("save")}
+        {saving ? common("loading") : t(correction ? "saveCorrection" : "save")}
       </Button> : <Button className="h-11" disabled={!online || busy || !valid} onClick={check}>
         {checking ? common("loading") : t("preview")}
       </Button>)}

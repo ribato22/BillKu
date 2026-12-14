@@ -77,6 +77,70 @@ test("dashboard and receivables actions keep rupiah and dollar invoices separate
   await expect(invoiceLink(rupiah)).toHaveCount(0);
 });
 
+test("mobile USD reports preserve historical invoice precision through reminders and payment entry", async ({ page, context, baseURL }) => {
+  test.setTimeout(90_000);
+  await context.addCookies([{ name: "NEXT_LOCALE", value: "id", url: baseURL! }]);
+  await page.setViewportSize({ width: 390, height: 844 });
+  const ledger = await createLedger(page);
+  const legacy = await ledger.invoice(700, 40, "USD");
+  const recent = await ledger.invoice(250, 40, "USD");
+  // Only this page sees the pre-migration document. Catalog, reports and other users stay untouched.
+  const payments = "/api/v1/invoices/" + legacy.id + "/payments";
+  await page.route(url => ["/api/v1/invoices", "/api/v1/reports/recent-invoices"].includes(url.pathname), async route => {
+    const response = await route.fetch();
+    const json = await response.json();
+    const row = json.data.find((invoice: Invoice) => invoice.id === legacy.id);
+    if (row) Object.assign(row, { currencyMinorUnit: 0, total: 7, remaining: 7 });
+    await route.fulfill({ response, json });
+  });
+  await page.route("**/api/v1/reports/chart-data?**", async route => {
+    const response = await route.fetch();
+    const json = await response.json();
+    json.data.currencyMinorUnit = 3;
+    json.data.topDebtors[0].total = "9500";
+    await route.fulfill({ response, json });
+  });
+  await page.route("**/api/v1/receivables/aging?**", async route => {
+    const response = await route.fetch();
+    const json = await response.json();
+    for (const group of json.data.groups) {
+      for (const invoice of group.invoices) if (invoice.id === legacy.id) invoice.invoiceCurrencyMinorUnit = 0;
+    }
+    await route.fulfill({ response, json });
+  });
+  await page.route("**/api/v1/whatsapp/invoices/" + legacy.id + "/reminder-preview", route =>
+    route.fulfill({ json: { data: { remaining: 7, message: "Tagihan " + legacy.invoiceNumber } } }));
+  await page.route("**" + payments + "/summary", route => route.fulfill({ json: { data: { remaining: 7 } } }));
+  // Capture the write but never post historical units to the real two-digit test ledger.
+  await page.route("**" + payments, route => route.fulfill({ status: 409, json: { message: "Saldo berubah" } }));
+
+  await page.goto("/dashboard?currencyCode=USD");
+  await expect(page.locator("dl").filter({ hasText: "Piutang belum lunas" })).toContainText(/US\$\s*9,50/);
+  await expect(page.getByRole("link", { name: new RegExp(legacy.invoiceNumber) })).toContainText(/US\$\s*7/);
+  await expect(page.getByRole("listitem").filter({ hasText: "Toko Lestari" }).filter({ hasText: /9,500/ })).toHaveCount(1);
+  await page.getByRole("link", { name: /faktur melewati jatuh tempo/i }).click();
+  const legacyRow = page.getByRole("row").filter({ hasText: legacy.invoiceNumber });
+  await expect(page.locator("dl > div").filter({ hasText: "Semua faktur" })).toContainText(/US\$\s*9,50/);
+  await expect(legacyRow).toContainText(/US\$\s*7/);
+  await expect(page.getByRole("row").filter({ hasText: recent.invoiceNumber })).toContainText(/US\$\s*2,50/);
+  await legacyRow.getByRole("link", { name: /catat pembayaran/i }).click();
+  await expect(page.locator("#amount")).toHaveValue("7");
+
+  await page.goto("/dashboard/receivables?currencyCode=USD&aging=days31_plus");
+  const item = page.getByRole("region", { name: groupName }).getByRole("listitem").filter({ hasText: legacy.invoiceNumber });
+  await expect(item).toContainText(/US\$\s*7,00/);
+  await item.getByRole("button", { name: /pratinjau pengingat/i }).click();
+  const dialog = page.getByRole("dialog");
+  await expect(dialog).toContainText(/US\$\s*7/);
+  await dialog.getByRole("button", { name: /^(close|tutup)$/i }).first().click();
+  await item.getByRole("link", { name: /catat cicilan/i }).click();
+  await expect(page.locator("#amount")).toHaveValue("7");
+  await expect(page.locator("#amount")).toHaveAttribute("step", "1");
+  const write = page.waitForRequest(req => req.method() === "POST" && req.url().endsWith(payments));
+  await page.getByRole("button", { name: /simpan pembayaran/i }).click();
+  expect((await write).postDataJSON().amount).toBe(7);
+});
+
 test("on mobile an owner previews an overdue reminder, retries one installment and returns to the correct aging group", async ({ page, context, browser, baseURL }) => {
   test.setTimeout(120_000);
   await context.addCookies([{ name: "NEXT_LOCALE", value: "id", url: baseURL! }]);

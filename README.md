@@ -46,9 +46,10 @@ The public pilot stores business records on BillKu's server. It runs on Railway 
 - Cash and credit purchases with partial deliveries, supplier installments and outstanding balances by currency
 - Audited supplier installment corrections and cancellations
 - Partial and full sales returns with optional restocking, credit notes, manual refund records and customer receipts
-- Owners can complete missing historical invoice costs with a margin preview and an audit trail
+- Reports reconcile legacy invoices and purchases with different decimal precision in the same currency
+- Owners can complete missing historical costs and correct only manual entries with a margin preview and audit history
 - Sales return corrections and cancellations retain customer proof and reconcile stock, credits and confirmed refunds
-- Purchase returns reduce payables and track pending supplier refunds or replacements until receipt
+- Purchase returns reduce payables and support partial refunds, deliveries in stages and returns of defective replacements
 - Stock cards with physical counts, delivery corrections and moving weighted average costs
 - Customer link management for invoices, receipts, statements, quotations and BillKu checkout pages
 - Sales orders
@@ -277,7 +278,7 @@ Use a generated `JWT_SECRET` unique to the installation and keep it stable acros
 
 The API includes a command for online SQLite snapshots, checksum verification and recovery into an empty volume. The operator guide covers Railway and Docker Compose. [Panduan cadangan dan pemulihan](docs/pemulihan-cadangan.md)
 
-To use the v1.23.0 API and web images, combine `docker-compose.yaml` with `compose.release.yaml`. The override pins both services to the release and retains the installation's volumes, ports and environment. Verify a SQLite backup before upgrading. Two migrations after v1.20.0 add sales return revisions and purchase returns. [Install or upgrade using the release images](docs/instalasi-mandiri.md#image-docker-v1230)
+To use the v1.26.0 API and web images, combine `docker-compose.yaml` with `compose.release.yaml`. The override pins both services to the release and retains the installation's volumes, ports and environment. Verify a SQLite backup before upgrading. One migration after v1.23.0 preserves completed supplier claims and supports partial settlements. [Install or upgrade using the release images](docs/instalasi-mandiri.md#image-docker-v1260)
 
 #### Upgrading a v1.1.1 SQLite volume
 

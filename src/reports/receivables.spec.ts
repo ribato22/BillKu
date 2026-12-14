@@ -166,10 +166,12 @@ describe('receivables across reports', () => {
     const submit = () => service.returnPurchase(businessId, id, Number(line.id), request);
     const result = await submit();
     await submit();
+    const claim = result.returns[0];
     const settlement = {
-      requestId: crypto.randomUUID(), date: jakartaDateKey(new Date()), refundMethod: credit ? 'transfer' : undefined,
+      requestId: crypto.randomUUID(), date: jakartaDateKey(new Date(Date.now())), expectedVersion: claim.settlementVersion,
+      ...(credit ? { refundMethod: 'transfer', amount: 100 } : { qty: 4 }),
     };
-    return { id, settle: () => service.settleReturn(businessId, id, result.returns[0].id, settlement) };
+    return { id, service, claim, settle: () => service.settleReturn(businessId, id, claim.id, settlement) };
   }
 
   it('separates a supplier debt reduction from a pending claim and recognizes cash once on confirmation', async () => {
@@ -228,6 +230,80 @@ describe('receivables across reports', () => {
       netCashFlow: -500, operatingActivities: { inflows: { total: 0 }, outflows: { transactionCount: 1, supplierPayments: 500 } },
     });
     expect((await reports.getGeneralLedger(businessId)).entries).toMatchObject([{ type: 'SUPPLIER_PAYMENT', debit: 500 }]);
+  });
+
+  it('recognizes partial supplier refunds on their own WIB dates without double counting unsettled balances', async () => {
+    const now = jest.spyOn(Date, 'now').mockReturnValue(Date.parse('2026-01-31T16:59:59.999Z'));
+    try {
+      const { service, id, claim } = await supplierReturn('refund');
+      const detailed = await createInvoice('HISTORICAL-DIGITS', 'paid', 0, 0);
+      await db.invoice.update({ where: { id: detailed.id }, data: { currencyMinorUnit: 2 } });
+      const part = {
+        date: '2026-01-31', amount: 35, requestId: crypto.randomUUID(),
+        expectedVersion: claim.settlementVersion, refundMethod: 'cash',
+      };
+      const order = await service.settleReturn(businessId, id, claim.id, part);
+      await service.settleReturn(businessId, id, claim.id, part);
+      expect(await reports.getBalanceSheet(businessId)).toMatchObject({
+        currencyMinorUnit: 2, supplierPayments: 36500, supplierRefunds: 3500, liabilities: { supplierPayables: 0 },
+        assets: { cash: -36500, supplierRefundsDue: 6500, inventory: 30000, total: 0 }, equity: 0,
+      });
+      now.mockReturnValue(Date.parse('2026-01-31T17:00:00Z'));
+      const rest = {
+        date: '2026-02-01', amount: '65', requestId: crypto.randomUUID(),
+        expectedVersion: order.returns[0].settlementVersion, refundMethod: 'transfer',
+      };
+      await service.settleReturn(businessId, id, claim.id, rest);
+      await service.settleReturn(businessId, id, claim.id, part);
+      expect(await reports.getBalanceSheet(businessId)).toMatchObject({
+        assets: { cash: -30000, supplierRefundsDue: 0, inventory: 30000, total: 0 }, supplierRefunds: 10000,
+      });
+      expect(await reports.getCashFlowStatement(businessId)).toMatchObject({
+        netCashFlow: -30000, monthlyBreakdown: [
+          { month: '2026-01', inflow: 3500, outflow: 40000 }, { month: '2026-02', inflow: 6500, outflow: 0 },
+        ],
+      });
+      const feb = { from: '2026-02-01', to: '2026-02-28' };
+      expect((await reports.getGeneralLedger(businessId, feb)).entries).toMatchObject([
+        { type: 'SUPPLIER_REFUND', date: '2026-01-31T17:00:00.000Z', credit: 6500, debit: 0 },
+      ]);
+      expect((await reports.getCashFlowStatement(businessId, feb)).operatingActivities.inflows).toMatchObject({
+        supplierRefunds: 6500, total: 6500, transactionCount: 1,
+      });
+      expect((await reports.getDashboard(businessId)).revenue).toMatchObject({ total: 0, thisMonth: 0 });
+      expect((await reports.getProfitLoss(businessId)).netProfit).toBe(0);
+    } finally { now.mockRestore(); }
+  });
+
+  it('keeps only remaining replacement quantities as assets and treats returned replacements as new claims', async () => {
+    const { id, service, claim } = await supplierReturn('replacement');
+    const date = jakartaDateKey(new Date());
+    const part = { date, qty: 1, requestId: crypto.randomUUID(), expectedVersion: claim.settlementVersion };
+    const partial = await service.settleReturn(businessId, id, claim.id, part);
+    await service.settleReturn(businessId, id, claim.id, part);
+    expect(await reports.getBalanceSheet(businessId)).toMatchObject({
+      assets: { cash: -500, inventory: 350, supplierReplacementsDue: 150, supplierRefundsDue: 0, total: 0 },
+    });
+    const receipt = partial.returns[0].settlements[0];
+    const again = await service.returnPurchase(businessId, id, Number(claim.receiptItemId), {
+      requestId: crypto.randomUUID(), expectedVersion: receipt.returnVersion, sourceSettlementId: receipt.id,
+      qty: 1, mode: 'refund', reason: 'Barang pengganti rusak',
+    });
+    expect(await reports.getBalanceSheet(businessId)).toMatchObject({
+      assets: { cash: -500, inventory: 300, supplierReplacementsDue: 150, supplierRefundsDue: 50, total: 0 },
+    });
+    const refund = again.returns.find(row => row.mode === 'refund')!;
+    const refunded = await service.settleReturn(businessId, id, refund.id, {
+      requestId: crypto.randomUUID(), expectedVersion: refund.settlementVersion, amount: 50, refundMethod: 'transfer', date,
+    });
+    const pending = refunded.returns.find(row => row.id === claim.id)!;
+    await service.settleReturn(businessId, id, claim.id, {
+      requestId: crypto.randomUUID(), expectedVersion: pending.settlementVersion, qty: 3, date,
+    });
+    expect(await reports.getBalanceSheet(businessId)).toMatchObject({
+      assets: { cash: -450, inventory: 450, supplierReplacementsDue: 0, supplierRefundsDue: 0, total: 0 }, equity: 0,
+    });
+    expect(await reports.getCashFlowStatement(businessId)).toMatchObject({ netCashFlow: -450 });
   });
 
   it('uses recorded acquisition costs for stocked units and identifies incomplete valuations', async () => {
@@ -376,6 +452,10 @@ describe('receivables across reports', () => {
     expect((await receivables.getSummary(businessId)).topDebtors).toMatchObject([
       { customerId: other.id, remainingAmountExact: '9007199254740995' }, { customerId, remainingAmountExact: '9007199254740993' },
     ]);
+    expect((await reports.getChartData(businessId)).topDebtors).toMatchObject([
+      { id: other.id, total: '9007199254740995' }, { id: customerId, total: '9007199254740993' },
+    ]);
+    expect((await reports.getAgingReport(businessId)).summary.days1_30).toBe('18014398509481988');
   });
 
   it('keeps foreign currency, noncash credits and unsupported paid flags out of rupiah receipts', async () => {
@@ -659,6 +739,113 @@ describe('receivables across reports', () => {
     expect(await reports.getProfitLoss(businessId, { currencyCode: 'USD' })).toMatchObject({
       currencyMinorUnit: 2, revenue: 251, invoiceCount: 2, missingInvoiceCount: 2, totalExpenses: 0,
     });
+    const now = jest.spyOn(Date, 'now').mockReturnValue(date.getTime());
+    try {
+      expect((await reports.getDashboard(businessId, 'USD')).revenue).toMatchObject({ total: 251, thisMonth: 251 });
+      expect((await reports.getChartData(businessId, 1, 'USD')).monthlyRevenue).toMatchObject([{ revenue: 251 }]);
+    } finally { now.mockRestore(); }
+    expect(await reports.getRevenueReport(businessId, { currencyCode: 'USD' })).toMatchObject({
+      summary: { total: 251 }, invoices: expect.arrayContaining([expect.objectContaining({
+        invoiceNumber: 'USD-OLD', total: 200, invoiceTotal: 200,
+      })]),
+    });
+    expect((await reports.getBalanceSheet(businessId, 'USD')).assets.cash).toBe(251);
+    expect((await reports.getCashFlowStatement(businessId, { currencyCode: 'USD' })).netCashFlow).toBe(251);
+    expect((await reports.getGeneralLedger(businessId, { currencyCode: 'USD' })).summary).toMatchObject({
+      totalDebit: 251, totalCredit: 251, balance: 0,
+    });
+    expect(await reports.getRecentInvoices(businessId, 5, 'USD')).toEqual(expect.arrayContaining([
+      expect.objectContaining({ invoiceNumber: 'USD-OLD', total: 200, currencyMinorUnit: 2 }),
+    ]));
+    expect((await reports.exportInvoicesCSV(businessId)).csv).toContain(`"${huge}","IDR","0","${huge}"`);
+  });
+
+  it('normalizes open USD balances once and keeps the original precision for invoice previews', async () => {
+    const old = await createInvoice('OPEN-OLD', 'partial', 10, 4);
+    const cents = await createInvoice('OPEN-CENTS', 'sent', 51, 4);
+    const other = await db.customer.create({ data: { businessId, name: 'Other' } });
+    const competitor = await createInvoice('OPEN-OTHER', 'sent', 620, 4, undefined, { businessId, customerId: other.id });
+    await db.invoice.updateMany({ where: { id: { in: [cents.id, competitor.id] } }, data: { currencyCode: 'USD', currencyMinorUnit: 2 } });
+    await db.invoice.update({ where: { id: old.id }, data: {
+      currencyCode: 'USD', currencyMinorUnit: 0,
+      payments: { create: { date: old.issueDate, amount: 3, method: 'cash', currencyCode: 'USD' } },
+    } });
+    await db.creditNote.create({ data: {
+      businessId, customerId, invoiceId: old.id, creditNoteNumber: 'USD-CREDIT', currencyCode: 'USD',
+      issueDate: old.issueDate, status: 'applied', total: 1, appliedAt: old.issueDate, appliedAmount: 1,
+    } });
+    expect(await receivables.getSummary(businessId, 'USD')).toMatchObject({
+      currencyMinorUnit: 2, totalOutstanding: 1271, totalOverdue: 1271, invoiceCount: 3,
+      topDebtors: [{ customerId, remainingAmount: 651 }, { customerId: other.id, remainingAmount: 620 }],
+    });
+    const groups = (await receivables.getAging(businessId, 'USD', true)).groups!;
+    expect(groups[1]).toMatchObject({ count: 3, totalAmount: 1271 });
+    expect(groups[1].invoices.find(row => row.id === old.id)).toMatchObject({ remaining: 600, invoiceCurrencyMinorUnit: 0 });
+    expect(groups[1].invoices.find(row => row.id === cents.id)).not.toHaveProperty('invoiceCurrencyMinorUnit');
+    const aging = await reports.getAgingReport(businessId, 'USD');
+    expect(aging.summary.days1_30).toBe(1271);
+    expect(aging.aging.days1_30.find(row => row.id === old.id)).toMatchObject({ total: 1000, remaining: 600 });
+    expect((await reports.getDashboard(businessId, 'USD')).revenue).toMatchObject({ total: 300, outstanding: 1271 });
+    expect((await reports.getChartData(businessId, 1, 'USD')).topDebtors).toMatchObject([
+      { id: customerId, total: 651 }, { id: other.id, total: 620 },
+    ]);
+    expect((await reports.getGeneralLedger(businessId, { currencyCode: 'USD' })).summary).toMatchObject({
+      totalDebit: 1671, totalCredit: 400, balance: -1271,
+    });
+    expect((await reports.getBalanceSheet(businessId, 'USD')).assets).toMatchObject({ cash: 300, receivables: 1271 });
+    expect((await reports.exportInvoicesCSV(businessId, { currencyCode: 'USD' })).csv).toContain('"10","USD","0","3","1","6"');
+  });
+
+  it('keeps report precision stable across periods for customer and supplier claims, stock and catalog expenses', async () => {
+    await returnedSale(880, 5, true, true);
+    const { settle } = await supplierReturn('refund');
+    const date = new Date('2025-03-02');
+    await db.invoice.create({ data: {
+      businessId, customerId, invoiceNumber: 'PRECISE', publicId: 'PRECISE', issueDate: date, dueDate: date,
+      currencyCode: 'IDR', currencyMinorUnit: 2, total: 51, status: 'paid',
+      payments: { create: { amount: 51, currencyCode: 'IDR', date, method: 'cash' } },
+    } });
+    await db.expense.create({ data: { businessId, description: 'Expense', categoryType: 'other', amount: 1, date } });
+    expect(await reports.getBalanceSheet(businessId)).toMatchObject({
+      currencyMinorUnit: 2, assets: { cash: 14951, inventory: 60000, supplierRefundsDue: 10000 },
+      customerRefunds: 33000, supplierPayments: 40000, liabilities: { taxCollected: 5000, expenses: 100 },
+    });
+    await settle();
+    expect(await reports.getBalanceSheet(businessId)).toMatchObject({
+      currencyMinorUnit: 2, assets: { cash: 24951, inventory: 60000, supplierRefundsDue: 0, total: 84951 },
+      supplierRefunds: 10000, supplierPayments: 30000, equity: 79951,
+    });
+    expect(await reports.getCashFlowStatement(businessId)).toMatchObject({
+      currencyMinorUnit: 2, netCashFlow: 24951, operatingActivities: {
+        inflows: { total: 98051, supplierRefunds: 10000 },
+        outflows: { total: 73100, supplierPayments: 40000, customerRefunds: 33000 },
+      },
+    });
+    expect(await reports.getProfitLoss(businessId)).toMatchObject({
+      currencyMinorUnit: 2, revenue: 50051, taxCollected: 5000, costOfGoodsSold: 30000, totalExpenses: 100, netProfit: 19951,
+    });
+    const feb = { from: '2025-02-01', to: '2025-02-28' };
+    expect(await reports.getProfitLoss(businessId, feb)).toMatchObject({
+      currencyMinorUnit: 2, revenue: -30000, taxCollected: -3000, costOfGoodsSold: -18000, returns: 55000, customerRefunds: 33000,
+    });
+    expect(await reports.getRevenueReport(businessId, { startDate: feb.from, endDate: feb.to })).toMatchObject({
+      currencyMinorUnit: 2, summary: { total: -33000 }, invoices: [{ customerRefunds: 33000, invoiceTotal: 110000 }],
+    });
+    expect((await reports.getGeneralLedger(businessId)).entries).toEqual(expect.arrayContaining([
+      expect.objectContaining({ type: 'CUSTOMER_REFUND', debit: 33000 }),
+      expect.objectContaining({ type: 'SALES_RETURN', credit: 33000 }),
+      expect.objectContaining({ type: 'CREDIT_NOTE', credit: 22000 }),
+      expect.objectContaining({ type: 'SUPPLIER_PAYMENT', debit: 40000 }),
+      expect.objectContaining({ type: 'SUPPLIER_REFUND', credit: 10000 }),
+      expect.objectContaining({ type: 'EXPENSE', debit: 100 }),
+    ]));
+    const now = jest.spyOn(Date, 'now').mockReturnValue(date.getTime());
+    try {
+      expect((await reports.getDashboard(businessId)).revenue).toMatchObject({ total: 55051, thisMonth: 51 });
+      expect((await reports.getChartData(businessId, 3)).monthlyRevenue).toMatchObject([
+        { revenue: 88000 }, { revenue: -33000 }, { revenue: 51 },
+      ]);
+    } finally { now.mockRestore(); }
   });
 
   it('uses midnight WIB for dashboard, charts, calendar filters and cash movements across New Year', async () => {

@@ -96,7 +96,8 @@ export async function correctPurchase(
   }
   const line = await tx.purchaseReceiptItem.findFirst({
     where: { id: receiptItemId, receipt: { purchaseOrder: { id, businessId } }, item: { purchaseOrderId: id } },
-    include: { item: true, returns: { select: { qty: true } }, receipt: { include: { purchaseOrder: { include: { business: owner } } } } },
+    include: { item: true, returns: { where: { sourceSettlementId: null }, select: { qty: true } },
+      receipt: { include: { purchaseOrder: { include: { business: owner } } } } },
   });
   if (!line) throw new NotFoundException('Penerimaan tidak ditemukan.');
   const order = line.receipt.purchaseOrder;
