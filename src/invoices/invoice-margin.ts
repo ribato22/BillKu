@@ -4,6 +4,70 @@ import { lineAmount } from './line-amount';
 
 const CostDecimal = Prisma.Decimal.clone({ precision: 40 });
 
+export const issuedCostSelect = {
+  id: true, currencyCode: true, currencyMinorUnit: true, total: true, taxAmount: true,
+  costSnapshot: { select: { invoiceId: true } },
+  items: { select: { id: true, qty: true, issuedCost: { select: {
+    invoiceId: true, unitCost: true, lineCost: true, currencyCode: true,
+  } } } },
+} as const;
+
+export const returnCostSelect = {
+  currencyCode: true, createdAt: true, total: true, refundAmount: true,
+  items: { select: { invoiceItemId: true, restock: true, deliveryItemId: true, costAmount: true } },
+} as const;
+
+export type CostedInvoice = Prisma.InvoiceGetPayload<{ select: typeof issuedCostSelect }> & {
+  salesReturns: Prisma.SalesReturnGetPayload<{ select: typeof returnCostSelect }>[];
+};
+
+// Use the same issued quantities, rounding and return costs in the invoice
+// margin and in every cash-basis report. Never read a later catalog price.
+export function costAt(invoice: CostedInvoice, before?: Date) {
+  let returned = 0n, refunded = 0n, returnCount = 0;
+  const reductions = new Map<string, { amount: bigint; loss: bigint; unknown: boolean }>();
+  for (const row of invoice.salesReturns) {
+    if (row.currencyCode !== invoice.currencyCode || (before && row.createdAt >= before)) continue;
+    returned += row.total;
+    refunded += row.refundAmount;
+    returnCount++;
+    for (const item of row.items) {
+      const cost = reductions.get(item.invoiceItemId) ?? { amount: 0n, loss: 0n, unknown: false };
+      if (item.costAmount == null || !/^\d+$/.test(item.costAmount)) cost.unknown = true;
+      else {
+        const amount = BigInt(item.costAmount);
+        cost.amount += amount;
+        // Goods already delivered and written off are an immediate loss.
+        if (item.deliveryItemId && !item.restock) cost.loss += amount;
+      }
+      reductions.set(item.invoiceItemId, cost);
+    }
+  }
+  let saleCost = 0n, loss = 0n, missing = 0;
+  for (const { id, qty, issuedCost: cost } of invoice.items) {
+    const reduction = reductions.get(id);
+    if (!invoice.costSnapshot || !cost || cost.invoiceId !== invoice.id || cost.currencyCode !== invoice.currencyCode ||
+        reduction?.unknown || (cost.lineCost !== null ? !/^\d+$/.test(cost.lineCost) : cost.unitCost === null || cost.unitCost < 0n)) {
+      missing++;
+      continue;
+    }
+    const original = cost.lineCost !== null ? BigInt(cost.lineCost) : lineAmount(qty, cost.unitCost!);
+    const deducted = reduction?.amount ?? 0n;
+    if (deducted > original) {
+      missing++;
+      continue;
+    }
+    saleCost += original - deducted;
+    loss += reduction?.loss ?? 0n;
+  }
+  const total = invoice.total > returned ? invoice.total - returned : 0n;
+  return { total, refunded, returned, returnCount, saleCost, loss, missing, incomplete: missing > 0 || !invoice.items.length };
+}
+
+export function saleTax(invoice: { total: bigint; taxAmount: bigint }, gross: bigint) {
+  return invoice.total > 0n && gross > 0n ? gross * invoice.taxAmount / invoice.total : 0n;
+}
+
 // Must run inside the same transaction that first changes the draft to an issued status.
 export async function captureIssuedCosts(tx: Prisma.TransactionClient, id: string, businessId: string, previous: InvoiceStatus) {
   if (previous !== 'draft') return;
@@ -29,35 +93,28 @@ export async function readInvoiceMargin(db: Prisma.TransactionClient, id: string
   const invoice = await db.invoice.findFirst({
     where: { id, businessId, business: { userId }, customer: { businessId } },
     select: {
-      status: true, currencyCode: true, currencyMinorUnit: true, subtotal: true, discountAmount: true,
-      costSnapshot: { select: { invoiceId: true } },
-      items: { select: { qty: true, issuedCost: { select: { invoiceId: true, unitCost: true, lineCost: true, currencyCode: true } } } },
+      status: true, subtotal: true, discountAmount: true, ...issuedCostSelect,
+      salesReturns: { where: { businessId }, select: returnCostSelect },
     },
   });
   if (!invoice) throw new NotFoundException('Invoice not found');
 
-  const netSales = invoice.subtotal - invoice.discountAmount;
+  const cost = costAt(invoice);
+  const netSales = cost.returnCount ? cost.total - saleTax(invoice, cost.total) : invoice.subtotal - invoice.discountAmount;
   const reportedSales = Number(netSales);
   const itemCount = invoice.items.length;
   const base = {
     currencyCode: invoice.currencyCode, currencyMinorUnit: invoice.currencyMinorUnit,
     netSales: Number.isSafeInteger(reportedSales) ? reportedSales : null,
     itemCount, missingCostCount: itemCount, totalCost: null, grossProfit: null, marginPercent: null,
+    ...(cost.returnCount > 0 && { returnCount: cost.returnCount }),
   };
   if (invoice.status === 'draft') return { ...base, status: 'draft' };
   if (!invoice.costSnapshot) return { ...base, status: 'historical' };
 
-  let totalCost = 0n;
-  let missingCostCount = 0;
-  for (const { qty, issuedCost } of invoice.items) {
-    if (!issuedCost || issuedCost.invoiceId !== id || issuedCost.unitCost === null || issuedCost.unitCost < 0n ||
-        issuedCost.currencyCode !== invoice.currencyCode) {
-      missingCostCount++;
-    } else {
-      totalCost += issuedCost.lineCost != null ? BigInt(issuedCost.lineCost) : lineAmount(qty, issuedCost.unitCost);
-    }
-  }
-  if (missingCostCount) return { ...base, missingCostCount, status: 'incomplete' };
+  const totalCost = cost.saleCost + cost.loss;
+  const missingCostCount = cost.missing;
+  if (cost.incomplete) return { ...base, missingCostCount, status: 'incomplete' };
   const grossProfit = netSales - totalCost;
   if (![totalCost, grossProfit, netSales].every(n => Number.isSafeInteger(Number(n)))) {
     return { ...base, missingCostCount, status: 'out_of_range' };

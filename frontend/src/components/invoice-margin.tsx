@@ -16,6 +16,7 @@ interface InvoiceMargin {
   grossProfit: number | null;
   marginPercent: number | null;
   missingCostCount: number;
+  returnCount?: number;
 }
 
 export function InvoiceMarginCard({ invoiceId }: { invoiceId: string }) {
@@ -47,8 +48,8 @@ export function InvoiceMarginCard({ invoiceId }: { invoiceId: string }) {
   return <section aria-labelledby="invoice-margin-title" className="print:hidden">
     <Card className="gap-4 p-4 sm:p-6">
       <div>
-        <h2 id="invoice-margin-title" className="font-semibold">{t("title")}</h2>
-        <p className="mt-1 text-sm text-muted-foreground">{t("basis")}</p>
+        <h2 id="invoice-margin-title" className="font-semibold">{t(margin?.returnCount ? "returnTitle" : "title")}</h2>
+        <p className="mt-1 text-sm text-muted-foreground">{t(margin?.returnCount ? "returnBasis" : "basis")}</p>
       </div>
       {failed ? <div className="space-y-2">
         <p role="alert" className="text-sm">{t("loadError")}</p>

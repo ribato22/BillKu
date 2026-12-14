@@ -24,6 +24,10 @@ interface CustomerInvoice {
   items: { description: string; qty: number; unitPrice: MinorAmount; total: MinorAmount }[];
   paymentLinkId: string | null;
   receipts?: ReceiptListItem[];
+  salesReturns?: {
+    publicId: string | null; returnNumber: string; createdAt: string;
+    total: MinorAmount; creditAmount: MinorAmount; refundAmount: MinorAmount;
+  }[];
 }
 
 export default function CustomerInvoicePage({ params }: { params: Promise<{ publicId: string }> }) {
@@ -70,6 +74,7 @@ function BankTransferDetails({ transfer, primary }: { transfer: NonNullable<Cust
 function PublicInvoice({ publicId }: { publicId: string }) {
   const t = useTranslations("customerInvoice");
   const receipts = useTranslations("paymentReceipt");
+  const returns = useTranslations("publicReturn");
   const p = useTranslations("payLink");
   const statuses = useTranslations("invoices");
   const ledger = useTranslations("billingLedger");
@@ -88,7 +93,15 @@ function PublicInvoice({ publicId }: { publicId: string }) {
   if (BigInt(invoice.discountAmount) > BigInt(0)) amounts.push([t("discount"), "-" + invoice.discountAmount]);
   if (BigInt(invoice.taxAmount) > BigInt(0)) amounts.push([t("tax"), invoice.taxAmount]);
   amounts.push([p("total"), invoice.total], [t("cash"), invoice.totalPaid]);
-  if (BigInt(invoice.totalCredited) > BigInt(0)) amounts.push([t("credit"), invoice.totalCredited]);
+  const proofs = invoice.salesReturns ?? [];
+  if (BigInt(invoice.totalCredited) > BigInt(0)) {
+    const hasReturnCredit = proofs.some(row => BigInt(row.creditAmount) > BigInt(0));
+    amounts.push([hasReturnCredit ? returns("creditIncluded") : t("credit"), invoice.totalCredited]);
+  }
+  const refunded = proofs.reduce((sum, row) => sum + BigInt(row.refundAmount), BigInt(0));
+  if (refunded > BigInt(0)) {
+    amounts.push([returns("refund"), refunded.toString()], [returns("netPaid"), (BigInt(invoice.totalPaid) - refunded).toString()]);
+  }
 
   return <CustomerDocument>
       <header className="space-y-2 border-b pb-5">
@@ -121,8 +134,8 @@ function PublicInvoice({ publicId }: { publicId: string }) {
         </div>
         {invoice.bankTransfer && <BankTransferDetails transfer={invoice.bankTransfer} primary={!invoice.paymentLinkId} />}
         <dl className="space-y-2 border-y py-4 text-sm">
-          {amounts.map(([label, value]) => <div key={label} className="flex justify-between gap-3">
-            <dt>{label}</dt><dd className="text-right tabular-nums">{money(value)}</dd>
+          {amounts.map(([label, value]) => <div key={label} className="flex flex-wrap justify-between gap-x-3">
+            <dt>{label}</dt><dd className="break-words text-right tabular-nums">{money(value)}</dd>
           </div>)}
         </dl>
       </section>
@@ -160,6 +173,29 @@ function PublicInvoice({ publicId }: { publicId: string }) {
               </span>
               <span className="font-medium tabular-nums">{money(receipt.amount)}</span>
             </Link>
+          </li>)}
+        </ul>
+      </section>}
+      {!!proofs.length && <section aria-labelledby="invoice-returns">
+        <h2 id="invoice-returns" className="font-semibold">{returns("list")}</h2>
+        <ul className="mt-2 divide-y border-y text-sm">
+          {proofs.map(row => <li key={row.returnNumber} className="space-y-1 py-3">
+            <div className="flex flex-wrap items-center justify-between gap-x-3">
+              {row.publicId ? <Link href={"/retur/" + encodeURIComponent(row.publicId)} prefetch={false}
+                className="inline-flex min-h-11 min-w-0 items-center break-all font-medium text-primary underline underline-offset-4 focus-visible:outline-2 focus-visible:outline-primary">
+                <span className="sr-only">{returns("open")} </span>{row.returnNumber}
+              </Link> : <span className="break-all font-medium">{row.returnNumber}</span>}
+              <span className="break-words font-semibold tabular-nums">{money(row.total)}</span>
+            </div>
+            <p className="text-muted-foreground">{receiptDate(row.createdAt, locale)}</p>
+            <dl className="space-y-1 pt-1">
+              <div className="flex flex-wrap justify-between gap-x-3">
+                <dt>{returns("credit")}</dt><dd className="break-words tabular-nums">{money(row.creditAmount)}</dd>
+              </div>
+              <div className="flex flex-wrap justify-between gap-x-3">
+                <dt>{returns("refund")}</dt><dd className="break-words tabular-nums">{money(row.refundAmount)}</dd>
+              </div>
+            </dl>
           </li>)}
         </ul>
       </section>}

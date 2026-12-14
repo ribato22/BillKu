@@ -8,6 +8,9 @@ import { ReportsService } from './reports.service';
 import { AuditService } from '../audit/audit.service';
 import { ProductsService } from '../products/products.service';
 import { PurchaseOrdersService } from '../purchase-orders/purchase-orders.service';
+import { captureIssuedCosts, readInvoiceMargin } from '../invoices/invoice-margin';
+import { SalesReturnsService } from '../invoices/sales-returns.service';
+import { DeliveryNotesService } from '../delivery-notes/delivery-notes.service';
 
 describe('receivables across reports', () => {
   const day = 86_400_000;
@@ -83,7 +86,9 @@ describe('receivables across reports', () => {
     await pay();
     expect(await balance()).toMatchObject({ assets: { cash: -200000, inventory: 500000 }, liabilities: { supplierPayables: 300000, total: 300000 }, equity: 0 });
     expect(await reports.getBalanceSheet(businessId, 'USD')).toMatchObject({ assets: { cash: 0 }, liabilities: { supplierPayables: 0 } });
-    expect((await reports.getProfitLoss(businessId)).totalExpenses).toBe(0);
+    expect(await reports.getProfitLoss(businessId)).toMatchObject({
+      totalExpenses: 0, costOfGoodsSold: 0, grossProfit: 0, netProfit: 0,
+    });
     await db.supplierPayment.updateMany({ where: { purchaseOrderId: po.id }, data: { date: new Date('2025-01-31T17:00:00Z') } });
     const feb = { from: '2025-02-01', to: '2025-02-28' };
     expect(await reports.getCashFlowStatement(businessId, { to: '2025-01-31' })).toMatchObject({ netCashFlow: 0 });
@@ -101,6 +106,45 @@ describe('receivables across reports', () => {
     } finally {
       await db.business.update({ where: { id: businessId }, data: { defaultCurrencyCode: 'IDR' } });
     }
+  });
+
+  it('shows signed supplier corrections once on their own WIB dates without altering profit or inventory', async () => {
+    const purchases = new PurchaseOrdersService(db);
+    const item = await db.product.create({ data: { businessId, name: 'Buku', trackStock: true, price: 600 } });
+    const order = await purchases.create(businessId, {
+      vendorName: 'Toko', orderDate: '2025-01-01', paymentTerms: 'credit', dueDate: '2025-02-20',
+      items: [{ productId: item.id, description: item.name, qty: 1, unitPrice: 300 }],
+    });
+    await purchases.receiveStock(businessId, order.id);
+    const original = await purchases.paySupplier(businessId, order.id, {
+      requestId: crypto.randomUUID(), date: '2025-01-31', amount: 300, expectedRemainingAmount: 300,
+    });
+    for (const [expectedRevision, expectedRemainingAmount, actualAmount, date] of [
+      [0, 0, 200, '2025-02-01'], [1, 100, 250, '2025-02-02'], [2, 50, 0, '2025-02-03'],
+    ] as const) {
+      const dto = { expectedRevision, expectedRemainingAmount, actualAmount, date, reason: 'Salah catat', requestId: crypto.randomUUID() };
+      const correct = () => purchases.correctSupplierPayment(businessId, order.id, original.payments[0].id, dto);
+      await correct();
+      await correct();
+    }
+    const feb = { from: '2025-02-01', to: '2025-02-28' };
+    const ledger = await reports.getGeneralLedger(businessId, feb);
+    expect(ledger.entries).toMatchObject([
+      { type: 'SUPPLIER_REVERSAL', debit: 0, credit: 250, description: expect.stringContaining('Salah catat') },
+      { type: 'SUPPLIER_CORRECTION', debit: 50, credit: 0, description: expect.stringContaining('Koreksi') },
+      { type: 'SUPPLIER_CORRECTION', debit: 0, credit: 100, date: '2025-01-31T17:00:00.000Z' },
+    ]);
+    expect(ledger.summary).toMatchObject({ totalDebit: 50, totalCredit: 350, balance: 300 });
+    expect(await reports.getCashFlowStatement(businessId, feb)).toMatchObject({
+      netCashFlow: 300, operatingActivities: { inflows: { total: 0 }, outflows: { transactionCount: 3, supplierPayments: -300 } },
+    });
+    expect(await reports.getCashFlowStatement(businessId)).toMatchObject({
+      netCashFlow: 0, monthlyBreakdown: [{ month: '2025-01', outflow: 300 }, { month: '2025-02', outflow: -300 }],
+    });
+    expect(await reports.getBalanceSheet(businessId)).toMatchObject({
+      assets: { cash: 0, inventory: 300 }, liabilities: { supplierPayables: 300 },
+    });
+    expect(await reports.getProfitLoss(businessId)).toMatchObject({ totalExpenses: 0, costOfGoodsSold: 0, netProfit: 0 });
   });
 
   it('uses recorded acquisition costs for stocked units and identifies incomplete valuations', async () => {
@@ -316,6 +360,193 @@ describe('receivables across reports', () => {
     expect((await reports.getGeneralLedger(businessId, january)).entries).toEqual([
       expect.objectContaining({ type: 'PAYMENT', credit: 400_000 }), expect.objectContaining({ type: 'INVOICE', debit: 1_000_000 }),
     ]);
+  });
+
+  it('allocates frozen weighted and fractional costs with cash receipts across WIB cutoffs', async () => {
+    const invoice = await createInvoice('CASH-COST', 'paid', 330, 0);
+    const first = new Date('2025-01-31T16:59:59.999Z');
+    const second = new Date('2025-01-31T17:00:00Z');
+    const product = await db.product.create({ data: {
+      businessId, name: 'Barang', trackStock: true, currentStock: 3, unitCost: 33, unitCostCurrencyCode: 'IDR', stockValue: '100',
+    } });
+    const service = await db.product.create({ data: {
+      businessId, name: 'Jasa', unitCost: 5, unitCostCurrencyCode: 'IDR',
+    } });
+    await db.invoice.update({ where: { id: invoice.id }, data: {
+      subtotal: 350, discountAmount: 50, taxAmount: 30,
+      items: { create: [
+        { productId: product.id, qty: 3, description: product.name, unitPrice: 100, total: 300 },
+        { productId: service.id, qty: 1.5, description: service.name, unitPrice: 33, total: 50 },
+      ] },
+      payments: { create: [
+        { currencyCode: 'IDR', date: first, amount: 100, method: 'cash' },
+        { currencyCode: 'IDR', date: second, amount: 230, method: 'transfer' },
+        { currencyCode: 'IDR', date: new Date('2025-03-01'), amount: 20, method: 'transfer' },
+      ] },
+    } });
+    await captureIssuedCosts(db, invoice.id, businessId, 'draft');
+    await db.product.updateMany({ where: { businessId }, data: { unitCost: 900, stockValue: null } });
+    await db.expense.create({ data: { businessId, date: second, categoryType: 'operational', amount: 20, description: 'Kurir' } });
+    expect(await reports.getProfitLoss(businessId, { to: '2025-01-31' })).toMatchObject({
+      revenue: 91, taxCollected: 9, costOfGoodsSold: 32, grossProfit: 59, netProfit: 59, grossMarginPercent: 64.84,
+    });
+    expect(await reports.getProfitLoss(businessId, { from: '2025-02-01', to: '2025-02-28' })).toMatchObject({
+      revenue: 209, taxCollected: 21, costOfGoodsSold: 76, grossProfit: 133, totalExpenses: 20, netProfit: 113,
+    });
+    expect(await reports.getProfitLoss(businessId, { from: '2025-03-01' })).toMatchObject({
+      revenue: 0, taxCollected: 0, costOfGoodsSold: 0, grossMarginPercent: null, netMarginPercent: null,
+    });
+    expect(await reports.getProfitLoss(businessId)).toMatchObject({
+      revenue: 300, taxCollected: 30, costOfGoodsSold: 108, grossProfit: 192, totalExpenses: 20, netProfit: 172,
+      grossMarginPercent: 64, netMarginPercent: 57.33, missingCostCount: 0, missingInvoiceCount: 0,
+    });
+  });
+
+  async function returnedSale(paid: number, qty: number, shipped: boolean, restock: boolean) {
+    const { userId } = await db.business.findUniqueOrThrow({ where: { id: businessId } });
+    const first = new Date('2025-01-31T16:59:59.999Z');
+    const second = new Date('2025-01-31T17:00:00Z');
+    const product = await db.product.create({ data: {
+      businessId, name: 'Barang', price: 100, trackStock: true, currentStock: 10,
+      unitCost: 60, unitCostCurrencyCode: 'IDR', stockValue: '600',
+    } });
+    const { id } = await createInvoice('RET', paid === 1100 ? 'paid' : paid ? 'partial' : 'sent', 1100, 0);
+    const invoice = await db.invoice.update({ where: { id }, data: {
+      subtotal: 1000, taxAmount: 100, issueDate: first,
+      items: { create: { productId: product.id, qty: 10, description: product.name, unitPrice: 100, total: 1000 } },
+      payments: paid ? { create: { currencyCode: 'IDR', date: first, amount: paid, method: 'cash' } } : undefined,
+    }, include: { items: true } });
+    await captureIssuedCosts(db, id, businessId, 'draft');
+    const invoiceItemId = invoice.items[0].id;
+    const audit = new AuditService(db);
+    if (shipped) {
+      const service = new DeliveryNotesService(db, audit);
+      const note = await service.create(businessId, {
+        invoiceId: id, recipient: 'Pelanggan', deliveryDate: '2025-01-31',
+        items: [{ invoiceItemId, description: product.name, qty: 10 }],
+      });
+      await service.confirm(businessId, note.id, userId, {});
+    }
+    const service = new SalesReturnsService(db, audit);
+    const { version } = await service.list(businessId, id, userId);
+    const refund = Math.max(0, qty * 110 - (1100 - paid));
+    const request = {
+      expectedVersion: version, items: [{ invoiceItemId, qty, restock }],
+      requestId: crypto.randomUUID(), reason: 'Retur', confirmedRefundAmount: refund, refundMethod: refund ? 'transfer' : undefined,
+    };
+    await service.create(businessId, id, userId, request);
+    await service.create(businessId, id, userId, request);
+    await db.salesReturn.updateMany({ where: { invoiceId: id }, data: { createdAt: second } });
+    await db.creditNote.updateMany({ where: { invoiceId: id }, data: { issueDate: second, appliedAt: second } });
+    return readInvoiceMargin(db, id, businessId, userId);
+  }
+
+  it('posts a mixed credit and refund once in the return month without rewriting the previous WIB period', async () => {
+    expect(await returnedSale(880, 5, true, true)).toMatchObject({
+      returnCount: 1, netSales: 500, totalCost: 300, grossProfit: 200, marginPercent: 40,
+    });
+    const feb = { from: '2025-02-01', to: '2025-02-28' };
+    expect(await reports.getProfitLoss(businessId, { to: '2025-01-31' })).toMatchObject({
+      returns: 0, customerRefunds: 0, revenue: 800, taxCollected: 80, costOfGoodsSold: 480, grossProfit: 320,
+    });
+    expect(await reports.getProfitLoss(businessId, feb)).toMatchObject({
+      returns: 550, customerRefunds: 330, revenue: -300, taxCollected: -30, costOfGoodsSold: -180, grossProfit: -120,
+    });
+    expect(await reports.getProfitLoss(businessId)).toMatchObject({
+      revenue: 500, taxCollected: 50, costOfGoodsSold: 300, grossProfit: 200, netProfit: 200, missingInvoiceCount: 0,
+    });
+    expect(await reports.getBalanceSheet(businessId)).toMatchObject({
+      assets: { cash: 550, receivables: 0, inventory: 300 }, tax: { collected: 50 }, customerRefunds: 330,
+    });
+    expect(await reports.getCashFlowStatement(businessId, feb)).toMatchObject({
+      netCashFlow: -330, operatingActivities: { outflows: { customerRefunds: 330, transactionCount: 1 } },
+    });
+    expect(await reports.getCashFlowStatement(businessId)).toMatchObject({
+      netCashFlow: 550, monthlyBreakdown: [{ month: '2025-01', inflow: 880 }, { month: '2025-02', outflow: 330 }],
+    });
+    expect(await reports.getRevenueReport(businessId, { startDate: feb.from, endDate: feb.to })).toMatchObject({
+      summary: { count: 1, total: -330 }, invoices: [{ total: -330, customerRefunds: 330 }],
+    });
+    const now = jest.spyOn(Date, 'now').mockReturnValue(new Date('2025-02-10').getTime());
+    try {
+      expect((await reports.getDashboard(businessId)).revenue).toMatchObject({ total: 550, thisMonth: -330, outstanding: 0 });
+      expect((await reports.getChartData(businessId, 2)).monthlyRevenue).toMatchObject([{ revenue: 880 }, { revenue: -330 }]);
+    } finally { now.mockRestore(); }
+    expect((await reports.getGeneralLedger(businessId, feb)).entries).toEqual(expect.arrayContaining([
+      expect.objectContaining({ type: 'CREDIT_NOTE', credit: 220 }),
+      expect.objectContaining({ type: 'SALES_RETURN', credit: 330 }),
+      expect.objectContaining({ type: 'CUSTOMER_REFUND', debit: 330 }),
+    ]));
+    expect((await reports.getGeneralLedger(businessId)).summary).toMatchObject({
+      totalDebit: 1430, totalCredit: 1430, balance: 0, transactionCount: 5,
+    });
+    expect(await reports.getProfitLoss(businessId, { currencyCode: 'USD' })).toMatchObject({ customerRefunds: 0, returns: 0 });
+  });
+
+  it.each([
+    { shipped: true, paid: 1100, loss: 600 },
+    { shipped: true, paid: 0, loss: 600 },
+    { shipped: false, paid: 0, loss: 0 },
+  ])('recognizes damaged goods losses only for shipped items (shipped=$shipped, paid=$paid)', async ({ shipped, paid, loss }) => {
+    expect(await returnedSale(paid, 10, shipped, false)).toMatchObject({
+      netSales: 0, totalCost: loss, grossProfit: -loss || 0, marginPercent: null,
+    });
+    expect(await reports.getProfitLoss(businessId)).toMatchObject({
+      returns: 1100, customerRefunds: paid, revenue: 0, taxCollected: 0, costOfGoodsSold: loss, netProfit: -loss || 0,
+    });
+    expect(await reports.getCashFlowStatement(businessId)).toMatchObject({ netCashFlow: 0 });
+  });
+
+  it('counts unknown lines and legacy invoices separately without losing known or zero costs', async () => {
+    const current = await createInvoice('PARTIAL-COST', 'paid', 100, 0, 100);
+    for (const [name, unitCost, currency] of [
+      ['Known', 250, 'IDR'], ['Free', 0, 'IDR'], ['Unknown', null, null], ['Foreign', 200, 'USD'],
+    ] as const) {
+      const product = await db.product.create({ data: { businessId, name, unitCost, unitCostCurrencyCode: currency } });
+      await db.invoiceItem.create({ data: { invoiceId: current.id, productId: product.id, qty: 1, unitPrice: 25, description: name } });
+    }
+    await captureIssuedCosts(db, current.id, businessId, 'draft');
+    const legacy = await createInvoice('OLD-COST', 'paid', 50, 0, 50);
+    await db.invoiceItem.create({ data: { invoiceId: legacy.id, description: 'No snapshot', unitPrice: 50 } });
+    await createInvoice('NO-LINES', 'paid', 50, 0, 50);
+    await createInvoice('UNPAID', 'sent', 50, 0);
+    await createInvoice('DRAFT-CASH', 'draft', 50, 0, 50);
+    expect(await reports.getProfitLoss(businessId)).toMatchObject({
+      invoiceCount: 3, missingCostCount: 3, missingInvoiceCount: 3, revenue: 200, costOfGoodsSold: 250,
+      grossProfit: -50, grossMarginPercent: -25, netProfit: -50, netMarginPercent: -25,
+    });
+  });
+
+  it('keeps minor units exact for large balances and historical currency precision', async () => {
+    const date = new Date('2025-01-01');
+    const huge = 9007199254740993n;
+    const invoice = await createInvoice('LARGE-COST', 'paid', 1, 0);
+    await db.invoice.update({ where: { id: invoice.id }, data: {
+      total: huge, payments: { create: { date, amount: huge, method: 'cash', currencyCode: 'IDR' } },
+    } });
+    const item = await db.invoiceItem.create({ data: { invoiceId: invoice.id, description: 'Large', unitPrice: huge } });
+    await db.invoiceCostSnapshot.create({ data: { invoiceId: invoice.id, items: { create: {
+      itemId: item.id, unitCost: huge, currencyCode: 'IDR',
+    } } } });
+    await db.expense.create({ data: { businessId, description: 'Beban', amount: huge, date, categoryType: 'other' } });
+    for (const [number, precision, amount] of [['USD-OLD', 0, 2], ['USD-CENTS', 2, 51]] as const) {
+      await db.invoice.create({ data: {
+        businessId, customerId, invoiceNumber: number, publicId: number, currencyCode: 'USD', currencyMinorUnit: precision,
+        issueDate: date, dueDate: date, status: 'paid', total: amount,
+        payments: { create: { date, amount, method: 'cash', currencyCode: 'USD' } },
+      } });
+    }
+    expect(await reports.getProfitLoss(businessId)).toMatchObject({
+      revenue: String(huge), costOfGoodsSold: String(huge), grossProfit: 0,
+      totalExpenses: String(huge), expenseBreakdown: [{ category: 'other', amount: String(huge) }],
+      netProfit: String(-huge), grossMarginPercent: 0, netMarginPercent: -100,
+    });
+    expect((await reports.getGeneralLedger(businessId)).summary).toMatchObject({
+      totalDebit: String(huge * 2n), totalCredit: String(huge), balance: String(-huge),
+    });
+    expect(await reports.getProfitLoss(businessId, { currencyCode: 'USD' })).toMatchObject({
+      currencyMinorUnit: 2, revenue: 251, invoiceCount: 2, missingInvoiceCount: 2, totalExpenses: 0,
+    });
   });
 
   it('uses midnight WIB for dashboard, charts, calendar filters and cash movements across New Year', async () => {

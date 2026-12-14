@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.20.0] - 2026-12-14
+
+- Profit and Loss now uses the costs stored when invoices were issued. It recognises cost in proportion to collections, shows gross and net margins, and flags incomplete costs. Paying a supplier affects cash flow separately.
+- Owners can correct or cancel an installment on a credit purchase. The original payment, dated adjustment, reason and actor stay in the history. Replaying a saved request leaves cash and payables unchanged.
+- Owners can return individual quantities or entire invoices. The preview separates the credit against the open balance from money already refunded to the customer. BillKu records confirmed refunds without initiating a transfer. Only eligible delivered goods marked for restocking go back into inventory.
+- Customers can open a return receipt without signing in. Owners can rotate, expire and revoke its link. Linked credits and refunded amounts are protected against conflicting reversals.
+- Verify a SQLite backup before upgrading from v1.17.0. Two migrations add installment revisions and return records. Existing invoice costs, stock balances, payments and document links are preserved.
+
 ## [1.17.0] - 2026-12-14
 
 - Cash purchases record a payment on receipt. Credit purchases create supplier balances as goods arrive. Owners can record installments and review amounts due in each currency. The balance sheet, cash flow and ledger include supplier payments.

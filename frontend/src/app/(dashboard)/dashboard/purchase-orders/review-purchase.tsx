@@ -7,8 +7,9 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { generateId } from "@/lib/id";
-import { orderMoney, receiptCost, type PurchaseDetail, type ReceiptItem, type SubmitOrder } from "./order";
+import { orderMoney, receiptCost, type Installment, type PurchaseDetail, type ReceiptItem, type SubmitOrder } from "./order";
 import { SupplierLedger, SupplierPayment } from "./supplier-payment";
+import { CorrectInstallment } from "./correct-installment";
 
 export function ReviewPurchase({ order, submit, close, saving, error }: {
   order: PurchaseDetail; submit: SubmitOrder; close: () => void; saving: boolean; error: string;
@@ -20,6 +21,7 @@ export function ReviewPurchase({ order, submit, close, saving, error }: {
   const [mode, setMode] = useState<"review" | "receive" | "correct" | "cancel" | "pay">("review");
   const [quantities, setQuantities] = useState<Record<string, string>>({});
   const [correction, setCorrection] = useState<ReceiptItem & { billable: boolean }>();
+  const [installment, setInstallment] = useState<Installment>();
   const [actual, setActual] = useState("");
   const [reason, setReason] = useState("");
   const canReceive = order.status === "draft" || order.status === "sent";
@@ -53,6 +55,8 @@ export function ReviewPurchase({ order, submit, close, saving, error }: {
 
   if (mode === "pay") return <SupplierPayment order={order} submit={submit} saving={saving}
     error={error} back={() => setMode("review")} />;
+  if (installment) return <CorrectInstallment order={order} payment={installment} submit={submit} saving={saving}
+    error={error} back={() => setInstallment(undefined)} />;
 
   return <>
     <DialogHeader className="border-b px-5 py-4 pr-10 text-left">
@@ -69,7 +73,7 @@ export function ReviewPurchase({ order, submit, close, saving, error }: {
           <p className="break-all text-lg font-semibold tabular-nums">{orderMoney(order, order.total)}</p>
         </div>
         {order.notes && <p className="break-words">{order.notes}</p>}
-        <SupplierLedger order={order} />
+        <SupplierLedger order={order} correct={setInstallment} saving={saving} />
         <ul className="divide-y rounded-lg border">
           {order.items.map(item => <li key={item.id} className="space-y-1 p-3">
             <p className="break-words font-medium">{item.description}</p>

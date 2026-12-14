@@ -11,6 +11,7 @@ import { formatMoney, toMinorUnits } from "@/lib/money";
 interface CreditNote {
   id: string;
   creditNoteNumber: string;
+  salesReturn?: { returnNumber: string } | null;
   reason: string;
   status: string;
   total: number;
@@ -83,7 +84,7 @@ export function InvoiceCreditNotes({ invoiceId, customerId, currencyCode, digits
         </div>
         {!readOnly && ["draft", "issued"].includes(note.status) && available >= Number(note.total) && <Button disabled={busy} variant="outline"
           onClick={() => save(`/credit-notes/${note.id}/apply/${invoiceId}`, "POST")}>{t("apply")}</Button>}
-        {!readOnly && note.status === "applied" && <Button disabled={busy} variant="outline" onClick={() => {
+        {!readOnly && !note.salesReturn && note.status === "applied" && <Button disabled={busy} variant="outline" onClick={() => {
           if (window.confirm(t("reverseConfirm"))) void save(`/credit-notes/${note.id}`, "PATCH", { status: "cancelled" });
         }}>{t("reverse")}</Button>}
       </div>)}

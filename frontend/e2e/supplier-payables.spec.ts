@@ -159,6 +159,7 @@ test("cash deliveries and corrections update payments automatically and legacy r
   await expect(dialog.getByRole("status")).toContainText(/Pembayaran tunai berkurang .*12\.000/);
   await action("Simpan koreksi").click();
   await expect(dialog).toContainText("Koreksi tunai");
+  await expect(action("Koreksi cicilan")).toHaveCount(0);
   await action("Tutup").click();
   const path = "purchase-orders/" + order.id;
   const stored = await api("GET", path);
@@ -177,4 +178,102 @@ test("cash deliveries and corrections update payments automatically and legacy r
   await action("Tutup").click();
   await page.getByRole("link", { name: "Utang pemasok" }).click();
   await expect(page.getByRole("heading", { name: /Tidak ada utang pemasok/ })).toBeVisible();
+});
+
+test("a settled supplier installment can be corrected once after a lost response, then cancelled with an audit trail", async ({ page }) => {
+  const { api, unpaid } = await shop(page);
+  await api("PATCH", "business", { defaultCurrencyCode: "USD" });
+  const order = await unpaid("Kebun Asri", 1250);
+  const path = "purchase-orders/" + order.id;
+  const settled = await api("POST", path + "/payments", { requestId: randomUUID(), date: "2020-01-31",
+    note: "Transfer asli", amount: 1250, expectedRemainingAmount: 1250 });
+  const paymentId = settled.payments[0].id;
+  const corrections = path + "/payments/" + paymentId + "/corrections";
+  const endpoint = "**/api/v1/" + corrections;
+  await page.goto("/dashboard/purchase-orders");
+  await page.getByRole("button", { name: /Kebun Asri/ }).click();
+  const dialog = page.getByRole("dialog");
+  const action = (name: string) => dialog.getByRole("button", { name, exact: true });
+  const balance = dialog.locator("dl > div").filter({ hasText: "Sisa utang" }).locator("dd");
+  await expect(balance).toContainText(/US\$\s?0,00/);
+  await action("Koreksi cicilan").click();
+  const amount = dialog.getByLabel("Nominal yang benar (USD)");
+  const day = dialog.getByLabel("Tanggal koreksi (WIB)");
+  const reason = dialog.getByLabel("Alasan koreksi");
+  const save = action("Simpan koreksi");
+  await amount.fill("12,51");
+  await expect(dialog.getByRole("alert")).toContainText("12,50");
+  await amount.fill("12,50");
+  await expect(dialog.getByRole("alert")).toContainText("masih sama");
+  await amount.fill("0");
+  await expect(save).toBeDisabled();
+  await amount.fill("8,25");
+  await expect(dialog.getByRole("status")).toContainText("4,25");
+  await day.fill("2020-01-30");
+  await expect(dialog.getByRole("alert")).toContainText("31 Jan 2020");
+  await day.fill("2020-02-01");
+  await reason.fill("   ");
+  await expect(save).toBeDisabled();
+  await reason.fill("Salah nominal transfer");
+  await expect(save).toBeInViewport({ ratio: 1 });
+  let original: unknown;
+  await page.route(endpoint, async route => {
+    original = route.request().postDataJSON();
+    const committed = await route.fetch();
+    expect(committed.ok()).toBe(true);
+    await committed.dispose();
+    await route.abort("connectionreset");
+  }, { times: 1 });
+  await save.click();
+  await expect(action("Periksa penyimpanan")).toBeVisible();
+  await page.reload();
+  const retry = page.waitForRequest(endpoint);
+  await action("Periksa penyimpanan").click();
+  expect((await retry).postDataJSON()).toEqual(original);
+  await expect(balance).toContainText("4,25");
+  await expect(dialog.getByText("Salah nominal transfer")).toHaveCount(1);
+  await expect(dialog).toContainText(/Revisi 1 dari .*12,50 menjadi .*8,25/);
+  await expect(dialog).toContainText("1 Feb 2020");
+  await expect(dialog).toContainText("Transfer asli");
+  await expect(action("Koreksi cicilan")).toHaveCount(1);
+
+  // Another browser updates the installment while this dialog is still open.
+  await action("Koreksi cicilan").click();
+  await amount.fill("10");
+  await reason.fill("Ubah dari data lama");
+  await api("POST", corrections, { requestId: randomUUID(), expectedRevision: 1, expectedRemainingAmount: 425,
+    actualAmount: 1000, date: "2020-02-02", reason: "Verifikasi bank" });
+  const stale = page.waitForResponse(endpoint);
+  await save.click();
+  expect((await stale).status()).toBe(409);
+  await expect(dialog).toContainText("Verifikasi bank");
+  await expect(balance).toContainText("2,50");
+  await action("Koreksi cicilan").click();
+  await dialog.getByRole("radio", { name: "Batalkan cicilan" }).check();
+  const cancel = action("Batalkan cicilan");
+  await expect(cancel).toBeDisabled();
+  await expect(dialog.getByRole("status")).toContainText("12,50");
+  await reason.fill("Pembayaran dikembalikan");
+  await day.fill("2020-02-01");
+  await expect(cancel).toBeDisabled();
+  await day.fill("2020-02-03");
+  await cancel.click();
+  await expect(dialog).toContainText("Pembatalan cicilan");
+  await expect(dialog).toContainText(/Revisi 3 dari .*10,00 menjadi .*0,00/);
+  await expect(dialog).toContainText("Pembayaran dikembalikan");
+  await expect(action("Koreksi cicilan")).toHaveCount(0);
+  await expect(action("Catat pembayaran")).toBeVisible();
+  await expect(balance).toContainText("12,50");
+  expect(await dialog.evaluate(element => element.scrollWidth <= element.clientWidth)).toBe(true);
+  await action("Tutup").click();
+  await page.getByRole("link", { name: "Utang pemasok" }).click();
+  await expect(page.getByRole("region", { name: "USD" })).toContainText("12,50");
+  const stored = await api("GET", path);
+  expect(stored).toMatchObject({ receivedAmount: 1250, paidAmount: 0, remainingAmount: 1250 });
+  expect(stored.payments).toMatchObject([
+    { kind: "installment_cancellation", revision: 3, amount: -1000, correctsPaymentId: paymentId },
+    { kind: "installment_correction", revision: 2, amount: 175, correctsPaymentId: paymentId },
+    { kind: "installment_correction", revision: 1, amount: -425, correctsPaymentId: paymentId },
+    { id: paymentId, kind: "installment", amount: 1250, actualAmount: 0, revision: 3 },
+  ]);
 });

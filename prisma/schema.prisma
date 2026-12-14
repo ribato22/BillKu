@@ -363,6 +363,7 @@ model Invoice {
   paymentLinks      PaymentLink[]
   deliveryNotes     DeliveryNote[]
   creditNotes       CreditNote[]
+  salesReturns      SalesReturn[]
   recurringOccurrence RecurringInvoiceOccurrence?
 
   @@unique([businessId, invoiceNumber])
@@ -385,6 +386,7 @@ model InvoiceItem {
   product     Product? @relation(fields: [productId], references: [id])
   issuedCost  InvoiceItemCost?
   deliveryItems DeliveryNoteItem[]
+  returnItems SalesReturnItem[]
 
   @@index([invoiceId])
   @@map("invoice_items")
@@ -911,6 +913,7 @@ model DeliveryNoteItem {
   deliveryNote DeliveryNote @relation(fields: [deliveryNoteId], references: [id], onDelete: Cascade)
   invoiceItem  InvoiceItem? @relation(fields: [invoiceItemId], references: [id], onDelete: SetNull)
   corrections DeliveryCorrection[]
+  returnItems SalesReturnItem[]
 
   @@index([invoiceItemId])
   @@map("delivery_note_items")
@@ -1103,6 +1106,7 @@ model CreditNote {
   customer Customer         @relation(fields: [customerId], references: [id])
   invoice  Invoice?         @relation(fields: [invoiceId], references: [id])
   items    CreditNoteItem[]
+  salesReturn SalesReturn?
 
   @@unique([businessId, creditNoteNumber])
   @@map("credit_notes")
@@ -1121,6 +1125,59 @@ model CreditNoteItem {
   product    Product?   @relation(fields: [productId], references: [id])
 
   @@map("credit_note_items")
+}
+
+model SalesReturn {
+  id              String    @id @default(cuid())
+  requestId       String    @unique @map("request_id")
+  payloadHash     String    @map("payload_hash")
+  businessId      String    @map("business_id")
+  invoiceId       String    @map("invoice_id")
+  returnNumber    String    @map("return_number")
+  publicId        String    @unique @map("public_id")
+  accessRevokedAt DateTime? @map("access_revoked_at")
+  accessExpiresAt DateTime? @map("access_expires_at")
+  creditNoteId    String?   @unique @map("credit_note_id")
+  currencyCode    String    @map("currency_code")
+  total           BigInt
+  creditAmount    BigInt    @map("credit_amount")
+  refundAmount    BigInt    @map("refund_amount")
+  remainingAfter  BigInt    @map("remaining_after")
+  refundMethod    String?   @map("refund_method")
+  actorId         String    @map("actor_id")
+  reason          String
+  createdAt       DateTime  @default(now()) @map("created_at")
+
+  invoice    Invoice           @relation(fields: [invoiceId], references: [id], onDelete: Cascade)
+  creditNote CreditNote?       @relation(fields: [creditNoteId], references: [id], onDelete: SetNull)
+  items      SalesReturnItem[]
+
+  @@unique([businessId, returnNumber])
+  @@index([invoiceId, createdAt])
+  @@index([businessId, createdAt])
+  @@map("sales_returns")
+}
+
+model SalesReturnItem {
+  id             String   @id @default(cuid())
+  salesReturnId  String   @map("sales_return_id")
+  invoiceItemId  String   @map("invoice_item_id")
+  deliveryItemId String?  @map("delivery_item_id")
+  stockProductId String?  @map("stock_product_id")
+  description    String
+  qty            Decimal
+  amount         BigInt
+  costAmount     String?  @map("cost_amount")
+  restock        Boolean
+
+  salesReturn  SalesReturn       @relation(fields: [salesReturnId], references: [id], onDelete: Cascade)
+  invoiceItem  InvoiceItem       @relation(fields: [invoiceItemId], references: [id], onDelete: Cascade)
+  deliveryItem DeliveryNoteItem? @relation(fields: [deliveryItemId], references: [id], onDelete: SetNull)
+
+  @@index([salesReturnId])
+  @@index([invoiceItemId])
+  @@index([deliveryItemId])
+  @@map("sales_return_items")
 }
 
 // ==========================================
@@ -1241,13 +1298,18 @@ model SupplierPayment {
   kind            String
   amount          BigInt
   expectedRemainingAmount BigInt? @map("expected_remaining_amount")
+  correctsPaymentId String?     @map("corrects_payment_id")
+  revision        Int?
   date            DateTime
   note            String?
   actorId         String        @map("actor_id")
   actorName       String        @map("actor_name")
   createdAt       DateTime      @default(now()) @map("created_at")
   purchaseOrder   PurchaseOrder @relation(fields: [purchaseOrderId], references: [id], onDelete: Cascade)
+  originalPayment SupplierPayment? @relation("SupplierPaymentCorrections", fields: [correctsPaymentId], references: [id], onDelete: Cascade)
+  corrections     SupplierPayment[] @relation("SupplierPaymentCorrections")
 
+  @@unique([correctsPaymentId, revision])
   @@index([purchaseOrderId, date])
   @@map("supplier_payments")
 }

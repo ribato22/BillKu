@@ -205,6 +205,10 @@ export class PaymentsService {
     }
     const { idempotencyKey, gatewayLinkId, ...original } = payment;
     if (gatewayLinkId) throw new BadRequestException('Penerimaan yang telah dikonfirmasi oleh penyedia pembayaran tidak dapat dibatalkan.');
+    const refunds = await tx.salesReturn.aggregate({ where: { businessId, invoiceId }, _sum: { refundAmount: true } });
+    if ((refunds._sum.refundAmount ?? 0n) > getInvoiceBalance(invoice).totalPaid - payment.amount) {
+      throw new ConflictException('Pembayaran ini sudah dipakai untuk pengembalian dana pelanggan.');
+    }
     if (invoice.status === 'paid' && getInvoiceBalance(invoice).remaining > 0n) {
       throw new BadRequestException('Rekonsiliasi tagihan lama ini sebelum mengubah pembayaran.');
     }

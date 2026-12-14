@@ -37,6 +37,7 @@ export class DeliveryNotesService {
       where: { id: invoiceId, businessId, customer: { businessId } },
       select: { status: true, customer: { select: { name: true, address: true } }, items: {
         orderBy: { id: 'asc' }, select: { id: true, description: true, qty: true,
+          returnItems: { where: { deliveryItemId: null }, select: { qty: true } },
           product: { select: { id: true, businessId: true, name: true, unit: true, trackStock: true, currentStock: true } },
           deliveryItems: { where: { deliveryNote: { businessId, invoiceId, confirmedAt: { not: null }, ...(excludeNote && { id: { not: excludeNote } }) } },
             select: { qty: true, corrections: { take: 1, orderBy: { actualQty: 'asc' }, select: { actualQty: true } } } },
@@ -47,7 +48,9 @@ export class DeliveryNotesService {
     return { status: invoice.status, customer: invoice.customer, items: invoice.items.map(item => {
       if (item.product && item.product.businessId !== businessId) throw new ConflictException('Produk pada faktur tidak tersedia.');
       const delivered = item.deliveryItems.reduce((sum, delivery) => sum.plus(delivery.corrections[0]?.actualQty ?? delivery.qty), new Prisma.Decimal(0));
-      return { id: item.id, description: item.description, ordered: item.qty.toString(), delivered: delivered.toString(), remaining: item.qty.minus(delivered).toString(),
+      // Delivered returns have already consumed their shipment capacity.
+      const cancelled = item.returnItems.reduce((sum, row) => sum.plus(row.qty), new Prisma.Decimal(0));
+      return { id: item.id, description: item.description, ordered: item.qty.toString(), delivered: delivered.toString(), remaining: item.qty.minus(delivered).minus(cancelled).toString(),
         product: item.product && { id: item.product.id, name: item.product.name, unit: item.product.unit,
           trackStock: item.product.trackStock, currentStock: item.product.currentStock } };
     }) };
@@ -126,7 +129,8 @@ export class DeliveryNotesService {
       const where = { id, ...owned(businessId) };
       const item = await tx.deliveryNoteItem.findFirst({
         where: { id: itemId, deliveryNote: where },
-        include: { deliveryNote: { select: { confirmedAt: true, noteNumber: true } }, corrections: itemDetails.include.corrections },
+        include: { deliveryNote: { select: { confirmedAt: true, noteNumber: true } }, corrections: itemDetails.include.corrections,
+          returnItems: { select: { qty: true, restock: true } } },
       });
       if (!item) throw new NotFoundException('Baris surat jalan tidak ditemukan.');
       if (!item.deliveryNote.confirmedAt) throw new ConflictException('Penyerahan belum dikonfirmasi.');
@@ -141,6 +145,8 @@ export class DeliveryNotesService {
       const previousQty = item.corrections[0]?.actualQty ?? item.qty;
       if (!previousQty.eq(dto.expectedQty)) throw new ConflictException('Jumlah sudah berubah. Muat ulang surat jalan.');
       const actualQty = new Prisma.Decimal(dto.actualQty);
+      const returned = item.returnItems.reduce((sum, row) => sum.plus(row.qty), new Prisma.Decimal(0));
+      if (actualQty.lt(returned)) throw new ConflictException('Jumlah aktual tidak boleh kurang dari jumlah yang sudah diretur.');
       let stockRestored = 0;
       if (item.stockDeducted > 0) {
         if (!actualQty.isInteger()) throw new BadRequestException('Produk dengan stok terlacak harus dikoreksi dalam satuan bulat.');
@@ -148,7 +154,8 @@ export class DeliveryNotesService {
         if (!item.stockProductId) throw new ConflictException('Stok produk asal tidak dapat dikembalikan. Periksa katalog.');
         await moveStock(tx, { businessId, productId: item.stockProductId, delta: stockRestored,
           kind: 'delivery_correction', sourceId: dto.requestId, reverseSource: item.id,
-          previouslyReversed: item.stockDeducted - previousQty.toNumber(),
+          previouslyReversed: item.stockDeducted - previousQty.toNumber() +
+            item.returnItems.reduce((sum, row) => sum + (row.restock ? row.qty.toNumber() : 0), 0),
           reference: item.deliveryNote.noteNumber, actorId, reason });
       }
       const actor = await tx.user.findUniqueOrThrow({ where: { id: actorId }, select: { email: true } });

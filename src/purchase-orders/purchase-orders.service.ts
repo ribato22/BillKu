@@ -5,10 +5,11 @@ import { PrismaService } from '../prisma/prisma.service';
 import { jakartaDateKey } from '../common/jakarta-calendar';
 import { documentAmount } from '../payments/payment-receipt';
 import {
-  CorrectPurchaseReceiptDto, CreatePurchaseOrderDto, PurchaseOrderItemDto, ReceivePurchaseDto, SupplierPaymentDto, UpdatePurchaseOrderDto,
+  CorrectPurchaseReceiptDto, CorrectSupplierPaymentDto, CreatePurchaseOrderDto, PurchaseOrderItemDto,
+  ReceivePurchaseDto, SupplierPaymentDto, UpdatePurchaseOrderDto,
 } from './dto';
 import { assertStockExpectation, correctPurchase, receivePurchase } from './purchase-receipts';
-import { applyReceiptAmount, purchaseDay, recordInstallment } from './supplier-payments';
+import { applyReceiptAmount, correctInstallment, paymentHistory, purchaseDay, recordInstallment, supplierPayments } from './supplier-payments';
 
 const listFields = {
   items: { orderBy: { id: 'asc' } },
@@ -17,10 +18,7 @@ const listFields = {
 
 const detailFields = {
   ...listFields,
-  payments: {
-    orderBy: [{ date: 'desc' }, { createdAt: 'desc' }, { id: 'desc' }],
-    select: { id: true, amount: true, kind: true, date: true, note: true, actorName: true },
-  },
+  payments: supplierPayments,
   items: {
     ...listFields.items,
     include: { product: { select: {
@@ -77,7 +75,7 @@ async function orderDetail(tx: Prisma.TransactionClient, businessId: string, id:
       })),
     })),
   }));
-  return { ...summary, items, history, payments: payments.map(payment => ({ ...payment, amount: documentAmount(payment.amount) })) };
+  return { ...summary, items, history, payments: paymentHistory(payments) };
 }
 
 function orderItems(lines: PurchaseOrderItemDto[]) {
@@ -273,6 +271,13 @@ export class PurchaseOrdersService {
   async paySupplier(businessId: string, id: string, dto: SupplierPaymentDto) {
     return this.prisma.$transaction(async tx => {
       await recordInstallment(tx, businessId, id, dto);
+      return orderDetail(tx, businessId, id);
+    });
+  }
+
+  async correctSupplierPayment(businessId: string, id: string, paymentId: string, dto: CorrectSupplierPaymentDto) {
+    return this.prisma.$transaction(async tx => {
+      await correctInstallment(tx, businessId, id, paymentId, dto);
       return orderDetail(tx, businessId, id);
     });
   }

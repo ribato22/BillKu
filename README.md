@@ -44,6 +44,8 @@ The public pilot stores business records on BillKu's server. It runs on Railway 
 - Customer links retry temporary loading failures while the server wakes up
 - Quotations with customer approval, revocable links and conversion to invoices
 - Cash and credit purchases with partial deliveries, supplier installments and outstanding balances by currency
+- Audited supplier installment corrections and cancellations
+- Partial and full sales returns with optional restocking, credit notes, manual refund records and customer receipts
 - Stock cards with physical counts, delivery corrections and moving weighted average costs
 - Customer link management for invoices, receipts, statements, quotations and BillKu checkout pages
 - Sales orders
@@ -55,7 +57,7 @@ The public pilot stores business records on BillKu's server. It runs on Railway 
 
 ### 📊 Financial Reporting
 - Real-time dashboard with KPI widgets
-- Profit & Loss statement
+- Cash-basis Profit & Loss with historical cost of goods sold, gross and net margins and incomplete cost warnings
 - Balance sheet
 - Cash flow statement
 - General ledger
@@ -272,7 +274,7 @@ Use a generated `JWT_SECRET` unique to the installation and keep it stable acros
 
 The API includes a command for online SQLite snapshots, checksum verification and recovery into an empty volume. The operator guide covers Railway and Docker Compose. [Panduan cadangan dan pemulihan](docs/pemulihan-cadangan.md)
 
-To use the v1.17.0 API and web images, combine `docker-compose.yaml` with `compose.release.yaml`. The override pins both services to the release and retains the installation's volumes, ports and environment. Verify a SQLite backup before upgrading. Three migrations add supplier payments, stock movements and customer access controls. [Install or upgrade using the release images](docs/instalasi-mandiri.md#image-docker-v1170)
+To use the v1.20.0 API and web images, combine `docker-compose.yaml` with `compose.release.yaml`. The override pins both services to the release and retains the installation's volumes, ports and environment. Verify a SQLite backup before upgrading. Two migrations after v1.17.0 add supplier payment corrections and sales returns. [Install or upgrade using the release images](docs/instalasi-mandiri.md#image-docker-v1200)
 
 #### Upgrading a v1.1.1 SQLite volume
 

@@ -2,218 +2,178 @@
 
 import { useEffect, useState } from "react";
 import { useLocale, useTranslations } from "next-intl";
+import { AlertTriangle, Loader2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/components/ui/card";
-import { Separator } from "@/components/ui/separator";
-import { Loader2, TrendingUp, TrendingDown, DollarSign } from "lucide-react";
-import { toast } from "sonner";
 import { CurrencyPicker, type ReportCurrency } from "@/components/report-currency";
-import { formatMoney } from "@/lib/money";
+import { formatMoney, type MinorAmount } from "@/lib/money";
 import { authService } from "@/lib/auth";
 import { defaultReportPeriod } from "@/lib/jakarta-date";
 
 interface ProfitLossData extends ReportCurrency {
-  revenue: number;
-  totalExpenses: number;
-  netProfit: number;
-  expenseBreakdown: { category: string; amount: number }[];
+  revenue: MinorAmount;
+  costOfGoodsSold: MinorAmount;
+  grossProfit: MinorAmount;
+  grossMarginPercent: number | null;
+  totalExpenses: MinorAmount;
+  netProfit: MinorAmount;
+  netMarginPercent: number | null;
+  expenseBreakdown: { category: string; amount: MinorAmount }[];
   invoiceCount: number;
-  taxCollected: number;
+  missingCostCount: number;
+  missingInvoiceCount: number;
+  taxCollected: MinorAmount;
+  customerRefunds: MinorAmount;
+  returns: MinorAmount;
   period: { from: string | null; to: string | null };
 }
 
 export default function ProfitLossPage() {
-  const [currency, setCurrency] = useState("");
-  return <Report key={currency} currency={currency} setCurrency={setCurrency} />;
-}
-
-function Report({ currency, setCurrency }: { currency: string; setCurrency: (code: string) => void }) {
-  const tl = useTranslations("billingLedger");
-  const t = useTranslations("reports.profitLoss");
-  const locale = useLocale();
-  const [data, setData] = useState<ProfitLossData | null>(null);
-  const [loading, setLoading] = useState(true);
+  const t = useTranslations("reports.profitLoss"), common = useTranslations("common");
   const [range, setRange] = useState(() => defaultReportPeriod(new Date()));
-  const { from: dateFrom, to: dateTo } = range;
+  const [query, setQuery] = useState({ ...range, currencyCode: "" });
+  const [data, setData] = useState<ProfitLossData | null>(null);
+  const [state, setState] = useState<"loading" | "failed" | "ready">("loading");
+  const invalidRange = !!range.from && !!range.to && range.from > range.to;
 
-  const CATEGORY_LABELS: Record<string, string> = {
-    operational: t("operationalExpenses"),
-    material: "Material",
-    salary: t("salaryExpenses"),
-    utilities: "Utilitas",
-    marketing: "Marketing",
-    other: t("otherExpenses"),
-  };
+  function load(next: typeof query) {
+    setState("loading");
+    setQuery(next);
+  }
 
   useEffect(() => {
-    loadReport();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-
-  async function loadReport() {
-    try {
-      setLoading(true);
+    const controller = new AbortController();
+    async function read() {
       const params = new URLSearchParams();
-      if (currency) params.set("currencyCode", currency);
-      if (dateFrom) params.set("from", dateFrom);
-      if (dateTo) params.set("to", dateTo);
-
-      const res = await authService.fetchWithAuth(`/reports/profit-loss?${params.toString()}`);
-      if (!res.ok) throw new Error(t("loadError"));
-      const json = await res.json();
-      setData(json.data || null);
-    } catch (error) {
-      console.error(error);
-      toast.error(t("loadError"));
-    } finally {
-      setLoading(false);
+      for (const [key, value] of Object.entries(query)) if (value) params.set(key, value);
+      const response = await authService.fetchWithAuth(`/reports/profit-loss?${params}`, {
+        cache: "no-store", signal: controller.signal,
+      });
+      if (!response.ok) throw new Error();
+      const result = (await response.json()).data as ProfitLossData;
+      if (result?.costOfGoodsSold == null || result.grossProfit == null ||
+        (query.currencyCode && result.currencyCode !== query.currencyCode)) throw new Error();
+      if (!controller.signal.aborted) {
+        setData(result);
+        setState("ready");
+      }
     }
-  }
+    read().catch(() => { if (!controller.signal.aborted) setState("failed"); });
+    return () => controller.abort();
+  }, [query]);
 
-  function formatCurrency(amount: number) {
-    return formatMoney(amount, data?.currencyCode, data?.currencyMinorUnit);
-  }
-
-  if (loading) {
-    return (
-      <div className="flex items-center justify-center py-12">
-        <Loader2 className="h-6 w-6 animate-spin text-muted-foreground" />
-      </div>
-    );
-  }
-
-  return (
-    <div className="space-y-6">
-      <div>
-        <h1 className="text-2xl font-bold tracking-tight">{t("title")}</h1>
-          {data && <CurrencyPicker value={data.currencyCode} options={data.availableCurrencies} onChange={setCurrency} />}
-        <p className="text-muted-foreground">{tl("cashBasis")}</p>
-      </div>
-
-      <Card>
-        <CardContent className="pt-6">
-          <div className="flex flex-wrap items-end gap-4">
-            <div className="space-y-2">
-              <Label htmlFor="report-from">{t("startDate")}</Label>
-              <Input id="report-from" type="date" value={dateFrom} onChange={(e) => setRange({ ...range, from: e.target.value })} />
-            </div>
-            <div className="space-y-2">
-              <Label htmlFor="report-to">{t("endDate")}</Label>
-              <Input id="report-to" type="date" value={dateTo} onChange={(e) => setRange({ ...range, to: e.target.value })} />
-            </div>
-            <Button onClick={loadReport}>{t("generateReport")}</Button>
-          </div>
-        </CardContent>
-      </Card>
-
-      {data && (
-        <>
-          <div className="grid gap-4 sm:grid-cols-3">
-            <Card>
-              <CardHeader className="flex flex-row items-center justify-between pb-2">
-                <CardTitle className="text-sm font-medium text-muted-foreground">{t("revenue")}</CardTitle>
-                <TrendingUp className="h-4 w-4 text-green-500" />
-              </CardHeader>
-              <CardContent>
-                <div className="text-2xl font-bold text-green-600">{formatCurrency(data.revenue)}</div>
-                <p className="text-xs text-muted-foreground mt-1">{data.invoiceCount} invoice</p>
-              </CardContent>
-            </Card>
-            <Card>
-              <CardHeader className="flex flex-row items-center justify-between pb-2">
-                <CardTitle className="text-sm font-medium text-muted-foreground">{t("expenses")}</CardTitle>
-                <TrendingDown className="h-4 w-4 text-red-500" />
-              </CardHeader>
-              <CardContent>
-                <div className="text-2xl font-bold text-red-600">{formatCurrency(data.totalExpenses)}</div>
-              </CardContent>
-            </Card>
-            <Card className={data.netProfit >= 0 ? "border-green-200 bg-green-50/50" : "border-red-200 bg-red-50/50"}>
-              <CardHeader className="flex flex-row items-center justify-between pb-2">
-                <CardTitle className="text-sm font-medium text-muted-foreground">{t("netProfit")}</CardTitle>
-                <DollarSign className={`h-4 w-4 ${data.netProfit >= 0 ? "text-green-500" : "text-red-500"}`} />
-              </CardHeader>
-              <CardContent>
-                <div className={`text-2xl font-bold ${data.netProfit >= 0 ? "text-green-600" : "text-red-600"}`}>
-                  {formatCurrency(data.netProfit)}
-                </div>
-              </CardContent>
-            </Card>
-          </div>
-
-          <Card>
-            <CardHeader>
-              <CardTitle>{t("description")}</CardTitle>
-              <CardDescription>
-                {t("period")}: {data.period.from ? new Date(data.period.from).toLocaleDateString(locale, { timeZone: "Asia/Jakarta" }) : "—"} –{" "}
-                {data.period.to ? new Date(data.period.to).toLocaleDateString(locale, { timeZone: "Asia/Jakarta" }) : "—"} (WIB)
-              </CardDescription>
-            </CardHeader>
-            <CardContent>
-              <div className="space-y-4">
-                <div>
-                  <h3 className="text-sm font-semibold text-green-700 uppercase tracking-wider mb-2">{t("revenue")}</h3>
-                  <div className="flex justify-between py-2 border-b">
-                    <span>{t("salesIncome")} ({data.invoiceCount} invoice)</span>
-                    <span className="font-medium text-green-600">{formatCurrency(data.revenue)}</span>
-                  </div>
-                  <div className="flex justify-between py-2 font-semibold">
-                    <span>{t("totalRevenue")}</span>
-                    <span className="text-green-600">{formatCurrency(data.revenue)}</span>
-                  </div>
-                </div>
-
-                <Separator />
-
-                <div>
-                  <h3 className="text-sm font-semibold text-red-700 uppercase tracking-wider mb-2">{t("expenses")}</h3>
-                  {(data.expenseBreakdown || []).length > 0 ? (
-                    <>
-                      {data.expenseBreakdown.map((cat) => (
-                        <div key={cat.category} className="flex justify-between py-2 border-b">
-                          <span>{CATEGORY_LABELS[cat.category] || cat.category}</span>
-                          <span className="font-medium text-red-600">{formatCurrency(cat.amount)}</span>
-                        </div>
-                      ))}
-                    </>
-                  ) : (
-                    <p className="text-sm text-muted-foreground py-2">{t("noData")}</p>
-                  )}
-                  <div className="flex justify-between py-2 font-semibold">
-                    <span>{t("totalExpenses")}</span>
-                    <span className="text-red-600">{formatCurrency(data.totalExpenses)}</span>
-                  </div>
-                </div>
-
-                <Separator />
-
-                {data.taxCollected > 0 && (
-                  <>
-                    <div>
-                      <h3 className="text-sm font-semibold text-amber-700 uppercase tracking-wider mb-2">Tax</h3>
-                      <div className="flex justify-between py-2 border-b">
-                        <span>VAT / PPN</span>
-                        <span className="font-medium text-amber-600">{formatCurrency(data.taxCollected)}</span>
-                      </div>
-                    </div>
-
-                    <Separator />
-                  </>
-                )}
-
-                <div className={`flex justify-between py-3 text-lg font-bold rounded-lg px-3 ${
-                  data.netProfit >= 0 ? "bg-green-50 text-green-700" : "bg-red-50 text-red-700"
-                }`}>
-                  <span>{t("netProfit").toUpperCase()}</span>
-                  <span>{formatCurrency(data.netProfit)}</span>
-                </div>
-              </div>
-            </CardContent>
-          </Card>
-        </>
-      )}
+  return <div className="space-y-5">
+    <div className="flex flex-wrap items-center justify-between gap-3">
+      <h1 className="text-2xl font-bold tracking-tight sm:text-3xl">{t("title")}</h1>
+      {data && <CurrencyPicker value={query.currencyCode || data.currencyCode} options={data.availableCurrencies}
+        onChange={currencyCode => load({ ...query, currencyCode })} />}
     </div>
-  );
+    <form className="grid grid-cols-2 items-end gap-3 sm:grid-cols-[1fr_1fr_auto]" onSubmit={event => {
+      event.preventDefault();
+      if (!invalidRange) load({ ...query, ...range });
+    }}>
+      <div className="min-w-0 space-y-2">
+        <Label htmlFor="report-from">{t("startDate")}</Label>
+        <Input className="h-11" id="report-from" type="date" value={range.from}
+          onChange={e => setRange({ ...range, from: e.target.value })} />
+      </div>
+      <div className="min-w-0 space-y-2">
+        <Label htmlFor="report-to">{t("endDate")}</Label>
+        <Input className="h-11" id="report-to" type="date" value={range.to}
+          onChange={e => setRange({ ...range, to: e.target.value })} />
+      </div>
+      <Button className="col-span-2 h-11 sm:col-span-1" disabled={invalidRange || state === "loading"}>
+        {t("generateReport")}
+      </Button>
+      {invalidRange && <p className="col-span-full text-sm text-destructive" role="alert">{t("invalidRange")}</p>}
+    </form>
+    {state === "loading" && <p className="flex items-center justify-center gap-2 py-12 text-muted-foreground" role="status">
+      <Loader2 className="size-5 motion-safe:animate-spin" aria-hidden />{t("generating")}
+    </p>}
+    {state === "failed" && <div role="alert" className="space-y-3">
+      <p>{t("loadError")}</p>
+      <Button variant="outline" onClick={() => load({ ...query })}>{common("tryAgain")}</Button>
+    </div>}
+    {state === "ready" && data && <Report data={data} />}
+  </div>;
+}
+
+function Report({ data }: { data: ProfitLossData }) {
+  const t = useTranslations("reports.profitLoss"), expenses = useTranslations("expenses");
+  const ledger = useTranslations("billingLedger");
+  const locale = useLocale();
+  const provisional = data.missingInvoiceCount > 0;
+  const hasReturns = BigInt(data.returns ?? 0) > 0 || BigInt(data.customerRefunds ?? 0) > 0;
+  const money = (value: MinorAmount) => formatMoney(value, data.currencyCode, data.currencyMinorUnit);
+  const date = (value: string | null) => value ? new Date(value).toLocaleDateString(locale, { timeZone: "Asia/Jakarta" }) : "—";
+  const percent = new Intl.NumberFormat(locale, { maximumFractionDigits: 2 });
+  const margin = (value: number | null) => value == null ? "—" : percent.format(value) + "%";
+  const categoryNames: Record<string, string> = {
+    operational: expenses("categoryOperational"), material: expenses("categoryMaterial"), salary: expenses("categorySalary"),
+    utilities: expenses("categoryUtilities"), marketing: expenses("categoryMarketing"), other: expenses("categoryOther"),
+  };
+  const gross = t(provisional ? "provisionalGross" : "grossProfit");
+  const net = t(provisional ? "provisionalNet" : "netProfit");
+  const totals = [
+    { label: gross, amount: data.grossProfit, marginLabel: t("grossMargin"), margin: data.grossMarginPercent },
+    { label: net, amount: data.netProfit, marginLabel: t("netMargin"), margin: data.netMarginPercent },
+  ];
+
+  return <>
+    {provisional && <div role="status" className="flex gap-3 rounded-xl border border-amber-300 bg-amber-50 p-4 text-sm text-amber-950 dark:border-amber-800 dark:bg-amber-950 dark:text-amber-100">
+      <AlertTriangle aria-hidden className="size-5 shrink-0" />
+      <div className="space-y-1">
+        <p className="font-semibold">{t("provisional")}</p>
+        <p>{t("missingCosts", { lines: data.missingCostCount, invoices: data.missingInvoiceCount })}</p>
+      </div>
+    </div>}
+    <div className="grid gap-3 sm:grid-cols-2">
+      {totals.map(total => <section key={total.label} aria-label={total.label}
+        className="min-w-0 space-y-2 rounded-xl border bg-card p-4 shadow-sm">
+        <h2 className="text-sm font-medium text-muted-foreground">{total.label}</h2>
+        <p className={`break-all text-2xl font-semibold tracking-tight tabular-nums ${BigInt(total.amount) < 0 ? "text-destructive" : ""}`}>
+          {money(total.amount)}
+        </p>
+        <p className="text-sm text-muted-foreground">{total.marginLabel} <span className="font-medium tabular-nums text-foreground">
+          {margin(total.margin)}
+        </span></p>
+      </section>)}
+    </div>
+    {data.grossMarginPercent == null && <p className="text-sm text-muted-foreground">{t("noMargin")}</p>}
+    <Card className="gap-4 py-4 sm:py-6">
+      <CardHeader className="px-4 sm:px-6">
+        <CardTitle>{t("breakdown")} · {data.currencyCode}</CardTitle>
+        <CardDescription>
+          {t("period")}: {date(data.period.from)} – {date(data.period.to)} (WIB)
+        </CardDescription>
+      </CardHeader>
+      <CardContent className="space-y-4 px-4 sm:px-6">
+        <dl className="space-y-3 text-sm">
+          <ReportLine name={t("revenue")} value={money(data.revenue)} />
+          <ReportLine name={t(provisional ? "knownCosts" : "costOfGoodsSold")} value={money(data.costOfGoodsSold)} />
+          <ReportLine name={gross} value={money(data.grossProfit)} total />
+          {data.expenseBreakdown.map(item => <ReportLine key={item.category}
+            name={categoryNames[item.category] ?? item.category} value={money(item.amount)} />)}
+          <ReportLine name={t("totalExpenses")} value={money(data.totalExpenses)} />
+          <ReportLine name={net} value={money(data.netProfit)} total />
+        </dl>
+        <div className="space-y-2 rounded-lg bg-muted/60 p-3 text-sm text-muted-foreground">
+          <p>{t("invoiceCount", { count: data.invoiceCount })} · {t("taxCollected", { amount: money(data.taxCollected) })}</p>
+          {hasReturns && <p className="break-words">{t("returns", {
+            total: money(data.returns), refunds: money(data.customerRefunds),
+          })}</p>}
+          <p>{hasReturns ? t("returnBasis") : ledger("cashBasis")} {t("costBasis")}</p>
+        </div>
+      </CardContent>
+    </Card>
+  </>;
+}
+
+function ReportLine({ name, value, total }: { name: string; value: string; total?: boolean }) {
+  return <div className={`flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1 ${total ? "border-t pt-3 font-semibold" : ""}`}>
+    <dt className="min-w-0 break-words">{name}</dt>
+    <dd className="min-w-0 break-all text-right tabular-nums">{value}</dd>
+  </div>;
 }

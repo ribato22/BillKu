@@ -1,0 +1,150 @@
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { join, resolve } from 'node:path';
+import { randomUUID } from 'node:crypto';
+import { plainToInstance } from 'class-transformer';
+import { validate } from 'class-validator';
+import { AuditService } from '../audit/audit.service';
+import { CreditNotesService } from '../credit-notes/credit-notes.service';
+import { DeliveryNotesService } from '../delivery-notes/delivery-notes.service';
+import { PaymentsService } from '../payments/payments.service';
+import { PrismaService } from '../prisma/prisma.service';
+import { CreateSalesReturnDto } from './dto/sales-return.dto';
+import { captureIssuedCosts } from './invoice-margin';
+import { SalesReturnsService } from './sales-returns.service';
+
+describe('sales return settlement', () => {
+  let dir: string, db: PrismaService, returns: SalesReturnsService, deliveries: DeliveryNotesService, payments: PaymentsService;
+  let b: string, actor: string, invoiceId: string, itemId: string, productId: string;
+  beforeAll(async () => {
+    dir = mkdtempSync(resolve('node_modules', 'billku-return-'));
+    const datasourceUrl = 'file:' + join(dir, 'test.db').replaceAll('\\', '/');
+    execFileSync(process.execPath, [require.resolve('prisma/build/index.js'), 'migrate', 'deploy'], {
+      env: { ...process.env, DATABASE_URL: datasourceUrl }, stdio: 'pipe',
+    });
+    db = new PrismaService({ datasourceUrl });
+    const audit = new AuditService(db);
+    returns = new SalesReturnsService(db, audit);
+    deliveries = new DeliveryNotesService(db, audit);
+    payments = new PaymentsService(db);
+    await db.currency.create({ data: { code: 'IDR', name: 'Rupiah', symbol: 'Rp', minorUnit: 0, symbolPosition: 'prefix' } });
+  }, 30000);
+  afterAll(async () => { if (db) await db.$disconnect(); if (dir) rmSync(dir, { recursive: true, force: true }); });
+  beforeEach(async () => {
+    const business = await db.business.create({ data: { name: 'Seller', user: { create: {
+      email: randomUUID() + '@example.test', passwordHash: 'test' } } } });
+    b = business.id;
+    actor = business.userId;
+    const customer = await db.customer.create({ data: { businessId: b, name: 'Buyer' } });
+    const product = await db.product.create({ data: { businessId: b, price: 100, name: 'Goods', trackStock: true,
+      currentStock: 3, unitCost: 33, stockValue: '100', unitCostCurrencyCode: 'IDR' } });
+    productId = product.id;
+    const invoice = await db.invoice.create({ data: { businessId: b, customerId: customer.id, invoiceNumber: 'INV',
+      publicId: randomUUID(), issueDate: new Date(), dueDate: new Date(), status: 'sent', currencyCode: 'IDR',
+      currencyMinorUnit: 0, subtotal: 300, discountAmount: 10, taxAmount: 32, total: 322,
+      items: { create: { productId, description: 'Goods', qty: 3, unitPrice: 100, total: 300 } },
+    }, include: { items: true } });
+    invoiceId = invoice.id;
+    itemId = invoice.items[0].id;
+    await db.$transaction(tx => captureIssuedCosts(tx, invoice.id, b, 'draft'));
+  });
+  const list = () => returns.list(b, invoiceId, actor);
+  const stock = () => db.product.findUniqueOrThrow({ where: { id: productId } });
+  const pay = (amount: number) => payments.create(b, invoiceId, { method: 'cash', amount, date: new Date().toISOString() });
+  const request = async (qty: number, restock: boolean, refund = 0) => ({
+    expectedVersion: (await list()).version, items: [{ invoiceItemId: itemId, qty, restock }],
+    reason: 'Owner only', requestId: randomUUID(), confirmedRefundAmount: refund, refundMethod: refund ? 'transfer' : undefined,
+  });
+  const commit = (dto: CreateSalesReturnDto) => returns.create(b, invoiceId, actor, dto);
+  const deliver = async (qty: number) => {
+    const note = await deliveries.create(b, { invoiceId, recipient: 'Buyer', deliveryDate: '2026-01-01',
+      items: [{ invoiceItemId: itemId, description: 'Goods', qty }] });
+    return deliveries.confirm(b, note.id, actor, {});
+  };
+
+  it('allocates rounded totals, credit and cash exactly once across three partial returns', async () => {
+    const shipment = await deliver(3);
+    const payment = await pay(200);
+    const first = await request(1, true);
+    expect(await returns.preview(b, invoiceId, actor, first)).toMatchObject({ creditAmount: 107, refundAmount: 0, remainingAfter: 15 });
+    const [saved, duplicate] = await Promise.all([commit(first), commit(first)]);
+    expect(saved).toEqual(duplicate);
+    await expect(commit({ ...first, reason: 'Different' })).rejects.toThrow('digunakan');
+    await expect(commit({ ...first, requestId: randomUUID() })).rejects.toThrow('berubah');
+    const mixed = await request(1, true, 93);
+    await expect(commit({ ...mixed, confirmedRefundAmount: 92 })).rejects.toThrow('Konfirmasikan');
+    await expect(commit({ ...mixed, refundMethod: undefined })).rejects.toThrow('Konfirmasikan');
+    expect(await commit(mixed)).toMatchObject({ total: 108, creditAmount: 15, refundAmount: 93, remainingAfter: 0 });
+    await expect(deliveries.correctItem(b, shipment.id, shipment.items[0].id, actor, { requestId: randomUUID(),
+      expectedQty: 3, actualQty: 1, reason: 'Untrue correction' })).rejects.toThrow('diretur');
+    expect(await commit(await request(1, true, 107))).toMatchObject({ creditAmount: 0, refundAmount: 107 });
+    expect(await commit(first)).toEqual(saved);
+    await expect(commit(await request(1, false))).rejects.toThrow('melebihi');
+    expect(await stock()).toMatchObject({ currentStock: 3, stockValue: '100' });
+    expect(await db.stockMovement.count({ where: { businessId: b, kind: 'return' } })).toBe(3);
+    const costs = await db.salesReturnItem.findMany({ where: { invoiceItemId: itemId }, orderBy: { id: 'asc' } });
+    expect(costs.map(row => row.costAmount)).toEqual(['33', '34', '33']);
+    const credits = await db.creditNote.findMany({ where: { invoiceId } });
+    expect(credits).toHaveLength(2);
+    await expect(new CreditNotesService(db).update(b, credits[0].id, { status: 'cancelled' })).rejects.toThrow('retur');
+    await expect(payments.cancel(b, invoiceId, payment.id, { userId: actor, email: 'owner@example.test' }, null)).rejects.toThrow('pengembalian');
+    expect(await db.auditLog.count({ where: { businessId: b, resource: 'sales-return' } })).toBe(3);
+  });
+
+  it('keeps damaged goods out of stock, blocks overdelivery and counts corrected stock only once', async () => {
+    const shipment = await deliver(3);
+    await commit(await request(1, true));
+    await deliveries.correctItem(b, shipment.id, shipment.items[0].id, actor,
+      { requestId: randomUUID(), expectedQty: 3, actualQty: 2, reason: 'Recount' });
+    expect(await list()).toMatchObject({ items: [{ availableQty: 2, restockableQty: 1 }] });
+    await expect(commit(await request(2, true))).rejects.toThrow('melebihi');
+    await commit(await request(2, false));
+    expect(await stock()).toMatchObject({ currentStock: 2, stockValue: '67' });
+    expect((await deliveries.invoiceLines(b, invoiceId)).items[0].remaining).toBe('0');
+    await expect(deliver(1)).rejects.toThrow('melebihi');
+    expect((await list()).remaining).toBe(0);
+  });
+
+  it('blocks stale prices and foreign access, omits private data and respects independent link lifetimes', async () => {
+    const stale = await request(1, false);
+    await pay(322);
+    await expect(commit(stale)).rejects.toThrow('berubah');
+    await expect(returns.list(b, invoiceId, 'staff')).rejects.toThrow('ditemukan');
+    await expect(returns.list('other', invoiceId, actor)).rejects.toThrow('ditemukan');
+    await expect(commit(await request(1, true, 107))).rejects.toThrow('melebihi');
+    const saved = await commit(await request(3, false, 322));
+    const id = saved.publicId!;
+    const proof = await returns.publicProof(id);
+    expect(proof).toMatchObject({ refundAmount: 322, invoiceNumber: 'INV', customerName: 'Buyer' });
+    expect(JSON.stringify(proof)).not.toMatch(/Owner only|costAmount|actorId|requestId|stockProductId|invoiceItemId|payloadHash/);
+    await db.invoice.update({ where: { id: invoiceId }, data: { accessRevokedAt: new Date() } });
+    expect((await returns.publicProof(id)).invoicePublicId).toBeNull();
+    await db.salesReturn.update({ where: { publicId: id }, data: { accessExpiresAt: new Date(0) } });
+    await expect(returns.publicProof(id)).rejects.toThrow('tersedia');
+    expect((await list()).history[0].publicId).toBeNull();
+  });
+
+  it('rejects malformed fields and duplicate lines, and rolls back all records if restocking fails', async () => {
+    await deliver(1);
+    const dto = await request(1, true);
+    const invalid = plainToInstance(CreateSalesReturnDto, { ...dto, items: [{ ...dto.items[0], restock: 'false' }] },
+      { enableImplicitConversion: true });
+    expect((await validate(invalid)).length).toBeGreaterThan(0);
+    await expect(commit({ ...dto, items: [...dto.items, ...dto.items] })).rejects.toThrow('duplikasi');
+    await expect(commit(await request(0.5, false))).rejects.toThrow('bulat');
+    await db.product.update({ where: { id: productId }, data: { currentStock: 2147483647 } });
+    await expect(commit(dto)).rejects.toThrow('kapasitas');
+    expect((await list()).history).toHaveLength(0);
+    expect(await db.creditNote.count({ where: { invoiceId } })).toBe(0);
+  });
+
+  it('splits one return across two deliveries and blocks overlapping submissions', async () => {
+    await deliver(2);
+    await deliver(1);
+    const dto = await request(3, true);
+    const attempts = await Promise.allSettled([commit(dto), commit({ ...dto, requestId: randomUUID() })]);
+    expect(attempts.map(r => r.status).sort()).toEqual(['fulfilled', 'rejected']);
+    expect((await list()).history[0].items).toHaveLength(2);
+    expect(await stock()).toMatchObject({ currentStock: 3, stockValue: '100' });
+  });
+});
