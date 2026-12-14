@@ -1,6 +1,7 @@
 "use client";
 
 import { Suspense, useCallback, useEffect, useState } from "react";
+import Link from "next/link";
 import { liveQuery } from "dexie";
 import { useSearchParams } from "next/navigation";
 import { MissingProductCosts } from "./missing-product-costs";
@@ -156,7 +157,7 @@ function ProductCatalog() {
     }
     const { unitCost: costInput, currentStock, ...fields } = formData;
     const unitCost = costInput === "" ? null : toMinorUnits(costInput.replace(",", "."), currency.minorUnit);
-    if (unitCost !== null && !Number.isSafeInteger(unitCost)) {
+    if (costEdited && unitCost !== null && !Number.isSafeInteger(unitCost)) {
       toast.error(t("invalidUnitCost", { currency: currency.code }));
       return;
     }
@@ -164,7 +165,6 @@ function ProductCatalog() {
     try {
       const productData = {
         ...fields,
-        ...(!editingProduct || currentStock !== (editingProduct.currentStock ?? 0) ? { currentStock } : {}),
         price,
         ...(role === "owner" && costEdited ? { unitCost, unitCostCurrencyCode: currency.code } : {}),
         lowStockAlert: formData.lowStockAlert ? Number(formData.lowStockAlert) : null,
@@ -174,7 +174,7 @@ function ProductCatalog() {
         await productService.update(editingProduct.id!, productData);
         toast.success(t("updateSuccess"));
       } else {
-        await productService.create(productData);
+        await productService.create({ ...productData, currentStock });
         toast.success(t("addSuccess"));
       }
       setIsDialogOpen(false);
@@ -340,13 +340,15 @@ function ProductCatalog() {
               {formData.trackStock && (
                 <div className="grid grid-cols-2 gap-4">
                   <div className="space-y-2">
-                    <Label htmlFor="currentStock">{t("initialStock")}</Label>
+                    <Label htmlFor="currentStock">{t(editingProduct ? "currentStock" : "initialStock")}</Label>
                     <Input
                       id="currentStock"
                       type="number"
+                      readOnly={!!editingProduct}
+                      aria-describedby={editingProduct ? "stockCountHint" : undefined}
                       placeholder="0"
                       value={formData.currentStock}
-                      onChange={(e) =>
+                      onChange={editingProduct ? undefined : (e) =>
                         setFormData({
                           ...formData,
                           currentStock: Number(e.target.value),
@@ -369,6 +371,13 @@ function ProductCatalog() {
                       }
                     />
                   </div>
+                  {editingProduct && <p id="stockCountHint" className="col-span-2 text-sm text-muted-foreground">
+                    {role === "owner" ? <>{t("stockCountHint")}{" "}
+                      <Link className="font-medium text-primary underline underline-offset-4" href="/dashboard/stock">
+                        {t("goToStock")}
+                      </Link>
+                    </> : t("ownerStockCount")}
+                  </p>}
                 </div>
               )}
             </div>

@@ -1,3 +1,4 @@
+import { moveStock } from '../products/stock-ledger';
 import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
@@ -103,11 +104,8 @@ export class DeliveryNotesService {
         if (line.product?.trackStock) {
           if (!item.qty.isInteger() || item.qty.gt(2_147_483_647)) throw new BadRequestException('Produk dengan stok terlacak harus dikirim dalam satuan bulat.');
           stockDeducted = item.qty.toNumber();
-          const updated = await tx.product.updateMany({
-            where: { id: line.product.id, businessId, trackStock: true, currentStock: { gte: stockDeducted } },
-            data: { currentStock: { decrement: stockDeducted } },
-          });
-          if (!updated.count) throw new ConflictException('Stok tidak mencukupi untuk penyerahan ini.');
+          await moveStock(tx, { businessId, productId: line.product.id, delta: -stockDeducted,
+            kind: 'delivery', sourceId: item.id, reference: note.noteNumber, actorId: userId });
         }
         await tx.deliveryNoteItem.update({ where: { id: item.id },
           data: { invoiceItemId: line.id, stockProductId: stockDeducted ? line.product!.id : null, stockDeducted } });
@@ -128,7 +126,7 @@ export class DeliveryNotesService {
       const where = { id, ...owned(businessId) };
       const item = await tx.deliveryNoteItem.findFirst({
         where: { id: itemId, deliveryNote: where },
-        include: { deliveryNote: { select: { confirmedAt: true } }, corrections: itemDetails.include.corrections },
+        include: { deliveryNote: { select: { confirmedAt: true, noteNumber: true } }, corrections: itemDetails.include.corrections },
       });
       if (!item) throw new NotFoundException('Baris surat jalan tidak ditemukan.');
       if (!item.deliveryNote.confirmedAt) throw new ConflictException('Penyerahan belum dikonfirmasi.');
@@ -147,11 +145,11 @@ export class DeliveryNotesService {
       if (item.stockDeducted > 0) {
         if (!actualQty.isInteger()) throw new BadRequestException('Produk dengan stok terlacak harus dikoreksi dalam satuan bulat.');
         stockRestored = previousQty.minus(actualQty).toNumber();
-        const updated = item.stockProductId && await tx.product.updateMany({
-          where: { id: item.stockProductId, businessId, currentStock: { lte: 2_147_483_647 - stockRestored } },
-          data: { currentStock: { increment: stockRestored } },
-        });
-        if (!updated || !updated.count) throw new ConflictException('Stok produk asal tidak dapat dikembalikan. Periksa katalog.');
+        if (!item.stockProductId) throw new ConflictException('Stok produk asal tidak dapat dikembalikan. Periksa katalog.');
+        await moveStock(tx, { businessId, productId: item.stockProductId, delta: stockRestored,
+          kind: 'delivery_correction', sourceId: dto.requestId, reverseSource: item.id,
+          previouslyReversed: item.stockDeducted - previousQty.toNumber(),
+          reference: item.deliveryNote.noteNumber, actorId, reason });
       }
       const actor = await tx.user.findUniqueOrThrow({ where: { id: actorId }, select: { email: true } });
       await tx.deliveryCorrection.create({ data: {

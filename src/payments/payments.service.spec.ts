@@ -296,4 +296,69 @@ describe('invoice payments', () => {
     }
     expect(await payments.getSummary(businessId, id)).toMatchObject({ totalPaid: 0, remaining: 1000000, paymentCount: 0 });
   });
+
+  it('omits closed checkout and receipt links while counting both installments and masking retries', async () => {
+    const id = await draft();
+    const dto = { date, amount: 250000, method: 'transfer' as const, idempotencyKey: randomUUID() };
+    const first = await payments.create(businessId, id, dto);
+    const second = await transfer(id, 100000);
+    const invoice = await invoices.findOne(businessId, id);
+    const guest = () => invoices.findByPublicId(invoice.publicId);
+    const config = await db.paymentGatewayConfig.upsert({
+      where: { businessId_provider: { businessId, provider: 'MIDTRANS' } }, update: {},
+      create: { businessId, provider: 'MIDTRANS', serverKey: 'fixture' },
+    });
+    const checkout = await db.paymentLink.create({ data: {
+      configId: config.id, invoiceId: id, amount: 650000, paymentUrl: 'https://example.test/pay',
+      expiresAt: new Date(Date.now() + 86400000),
+    } });
+    expect((await guest()).paymentLinkId).toBe(checkout.id);
+    for (const data of [{ accessExpiresAt: new Date(0) }, { accessExpiresAt: null, accessRevokedAt: new Date() }]) {
+      await db.paymentLink.update({ where: { id: checkout.id }, data });
+      await db.payment.update({ where: { id: first.id }, data });
+      await expect(payments.findPublicReceipt(first.receiptPublicId)).rejects.toMatchObject({ status: 404 });
+      expect(await guest()).toMatchObject({
+        totalPaid: 350000, remaining: 650000, paymentLinkId: null, receipts: [{ publicId: second.receiptPublicId }],
+      });
+      const masked = { receiptPublicId: null, receiptNumber: first.receiptNumber };
+      expect(await payments.create(businessId, id, dto)).toMatchObject(masked);
+      expect((await payments.findByInvoice(businessId, id)).find(p => p.id === first.id)).toMatchObject(masked);
+      expect((await payments.findAll(businessId)).find(p => p.id === first.id)).toMatchObject(masked);
+      expect(JSON.stringify(await invoices.findOne(businessId, id))).not.toContain(first.receiptPublicId);
+    }
+    await payments.cancel(businessId, id, first.id, actor, { reason: 'Koreksi' });
+    await expect(payments.findPublicReceipt(first.receiptPublicId)).rejects.toMatchObject({ status: 404 });
+    expect((await payments.findAll(businessId, true)).find(p => p.id === first.id)).toMatchObject({
+      receiptPublicId: null, receiptNumber: first.receiptNumber, status: 'cancelled',
+    });
+  });
+
+  it('keeps a rotated receipt number through cancellation and hides the parent link independently', async () => {
+    const id = await draft();
+    const paid = await transfer(id, 250000);
+    const invoice = await invoices.findOne(businessId, id);
+    const newId = randomUUID().replace(/-/g, '');
+    await db.payment.update({ where: { id: paid.id }, data: {
+      originalReceiptNumber: paid.receiptNumber, receiptPublicId: newId,
+    } });
+    await expect(payments.findPublicReceipt(paid.receiptPublicId)).rejects.toMatchObject({ status: 404 });
+    expect((await invoices.findByPublicId(invoice.publicId)).receipts).toMatchObject([{
+      publicId: newId, receiptNumber: paid.receiptNumber,
+    }]);
+    for (const data of [{ accessExpiresAt: new Date(0) }, { accessExpiresAt: null, accessRevokedAt: new Date() }]) {
+      await db.invoice.update({ where: { id }, data });
+      await expect(invoices.findByPublicId(invoice.publicId)).rejects.toMatchObject({ status: 404 });
+      expect((await invoices.findOne(businessId, id)).publicId).toBeNull();
+      expect((await invoices.findOneForExport(businessId, id)).publicId).toBeNull();
+      expect(await payments.findPublicReceipt(newId)).toMatchObject({
+        invoicePublicId: null, receiptNumber: paid.receiptNumber, currentRemaining: 750000,
+      });
+    }
+    await payments.cancel(businessId, id, paid.id, actor, null);
+    expect(await payments.findPublicReceipt(newId)).toMatchObject({
+      invoicePublicId: null, receiptNumber: paid.receiptNumber, status: 'cancelled', currentRemaining: 1000000,
+    });
+    await db.cancelledPayment.update({ where: { id: paid.id }, data: { accessExpiresAt: new Date(0) } });
+    await expect(payments.findPublicReceipt(newId)).rejects.toMatchObject({ status: 404 });
+  });
 });

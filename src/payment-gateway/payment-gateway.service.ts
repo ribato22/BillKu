@@ -22,6 +22,7 @@ import { getInvoiceBalance, invoiceBalanceRelations } from '../invoices/invoice-
 import { captureIssuedCosts } from '../invoices/invoice-margin';
 import { receiptPartiesSelect, receiptSnapshot } from '../payments/payment-receipt';
 import { checkoutReturnUrl } from '../invoices/public-invoice-url';
+import { hasLinkAccess, linkAccessSelect } from '../customers/link-access';
 
 @Injectable()
 export class PaymentGatewayService {
@@ -129,7 +130,7 @@ export class PaymentGatewayService {
       orderBy: { createdAt: 'desc' },
     });
     const current = activeLinks.find(
-      (link) => link.configId === config.id && link.amount === remaining && link.expiresAt > new Date(),
+      (link) => link.configId === config.id && link.amount === remaining && link.expiresAt > new Date() && hasLinkAccess(link),
     );
     for (const link of activeLinks) {
       if (link.id !== current?.id) await this.cancelActiveLink(link);
@@ -226,7 +227,7 @@ export class PaymentGatewayService {
 
     const { remaining } = getInvoiceBalance(invoice);
     if (remaining === 0n || invoice.status === 'paid' || invoice.currencyCode !== 'IDR') return null;
-    return invoice.paymentLinks.find((link) => link.amount === remaining) ?? null;
+    return invoice.paymentLinks.find((link) => link.amount === remaining && hasLinkAccess(link)) ?? null;
   }
 
   // Public method for customer payment page
@@ -234,7 +235,7 @@ export class PaymentGatewayService {
     const link = await this.prisma.paymentLink.findFirst({
       where: { id: linkId },
       include: {
-        receipt: { select: { receiptPublicId: true, invoiceId: true, amount: true, currencyCode: true } },
+        receipt: { select: { ...linkAccessSelect, receiptPublicId: true, invoiceId: true, amount: true, currencyCode: true } },
         invoice: {
           include: {
             customer: { select: { name: true, businessId: true } },
@@ -254,7 +255,7 @@ export class PaymentGatewayService {
       },
     });
 
-    if (!link || link.invoice.customer.businessId !== link.invoice.businessId || link.config.businessId !== link.invoice.businessId) {
+    if (!link || !hasLinkAccess(link) || link.invoice.customer.businessId !== link.invoice.businessId || link.config.businessId !== link.invoice.businessId) {
       throw new NotFoundException('Payment link not found');
     }
 
@@ -274,7 +275,8 @@ export class PaymentGatewayService {
     }
     const issuedPaidLink = status === 'PAID' && link.invoice.status !== 'draft';
     const receipt = link.receipt;
-    const receiptPublicId = issuedPaidLink && link.paidAt && receipt &&
+    const invoiceAccessible = link.invoice.status !== 'draft' && hasLinkAccess(link.invoice);
+    const receiptPublicId = issuedPaidLink && link.paidAt && receipt && hasLinkAccess(receipt) &&
       receipt.invoiceId === link.invoiceId && receipt.currencyCode === link.invoice.currencyCode &&
       receipt.amount === link.amount && receipt.amount > 0n ? receipt.receiptPublicId : null;
     return {
@@ -282,12 +284,13 @@ export class PaymentGatewayService {
       paymentUrl: status === 'ACTIVE' ? link.paymentUrl : null,
       amount: link.amount.toString(),
       status,
-      expiresAt: link.expiresAt,
+      expiresAt: link.accessExpiresAt && link.accessExpiresAt < link.expiresAt ? link.accessExpiresAt : link.expiresAt,
       paidAt: link.paidAt,
       provider: link.config.provider,
       isSandbox: link.config.isSandbox,
       invoice: {
-        publicId: issuedPaidLink ? link.invoice.publicId : null,
+        accessible: invoiceAccessible,
+        publicId: issuedPaidLink && invoiceAccessible ? link.invoice.publicId : null,
         invoiceNumber: link.invoice.invoiceNumber,
         issueDate: link.invoice.issueDate,
         dueDate: link.invoice.dueDate,

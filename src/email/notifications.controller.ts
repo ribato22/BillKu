@@ -40,6 +40,7 @@ export class NotificationsController {
     if (!to || (override && override.trim().toLowerCase() !== to.toLowerCase())) throw new BadRequestException('Gunakan alamat email pelanggan yang tercatat pada faktur.');
     const days = reminderDay(new Date()) - reminderDay(invoice.dueDate);
     if (reminder && (invoice.status === 'paid' || invoice.remaining <= 0n || days < 1)) throw new BadRequestException('Pengingat memerlukan sisa tagihan yang sudah lewat jatuh tempo.');
+    if (!invoice.publicId) throw new BadRequestException('Tautan faktur tidak aktif. Perbarui tautan sebelum mengirim email.');
     const invoiceUrl = publicInvoiceUrl(invoice.publicId);
     if (!invoiceUrl) throw new ServiceUnavailableException('Alamat web publik BillKu belum dikonfigurasi.');
     const smtp = this.email.billingConfig(invoice.business);

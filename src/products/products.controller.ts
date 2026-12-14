@@ -12,14 +12,14 @@ import {
   ForbiddenException,
 } from '@nestjs/common';
 import { ProductsService } from './products.service';
-import { CreateProductDto, UpdateProductDto, AdjustStockDto } from './dto';
+import { CreateProductDto, UpdateProductDto, AdjustStockDto, StockCountDto } from './dto';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { CurrentUser, CurrentUserData } from '../auth/decorators';
 import { AuditService } from '../audit/audit.service';
 
-function catalogView<T extends { unitCost: number | null; unitCostCurrencyCode: string | null }>(user: CurrentUserData, product: T) {
+function catalogView<T extends { unitCost: number | null; unitCostCurrencyCode: string | null; stockValue: string | null }>(user: CurrentUserData, product: T) {
   if (user.role === 'owner') return product;
-  const { unitCost, unitCostCurrencyCode, ...sellingDetails } = product;
+  const { unitCost, unitCostCurrencyCode, stockValue, ...sellingDetails } = product;
   return sellingDetails;
 }
 
@@ -111,7 +111,7 @@ export class ProductsController {
     @Body() dto: UpdateProductDto,
   ) {
     checkCostEdit(user, dto);
-    const product = await this.productsService.update(user.businessId, id, dto);
+    const product = await this.productsService.update(user.businessId, id, dto, user.userId);
     await this.auditService.log({
       businessId: user.businessId,
       userId: user.userId,
@@ -133,21 +133,18 @@ export class ProductsController {
     @Param('id') id: string,
     @Body() dto: AdjustStockDto,
   ) {
-    const data = await this.productsService.adjustStock(
-      user.businessId,
-      id,
-      dto.adjustment,
-      dto.reason,
-    );
-    await this.auditService.log({
-      businessId: user.businessId,
-      userId: user.userId,
-      action: 'adjust-stock',
-      resource: 'product',
-      resourceId: id,
-      changes: { adjustment: dto.adjustment, reason: dto.reason },
-    });
-    return { data };
+    return { data: await this.productsService.changeStock(user.businessId, id, user.userId, dto) };
+  }
+
+  @Post(':id/stock-count')
+  async count(@CurrentUser() user: CurrentUserData, @Param('id') id: string, @Body() dto: StockCountDto) {
+    return { data: await this.productsService.changeStock(user.businessId, id, user.userId, dto) };
+  }
+
+  @Get(':id/stock-card')
+  async card(@CurrentUser() user: CurrentUserData, @Param('id') id: string,
+    @Query('page') page = '1', @Query('limit') limit = '30') {
+    return { data: await this.productsService.stockCard(user.businessId, id, Number(page), Number(limit)) };
   }
 
   /**

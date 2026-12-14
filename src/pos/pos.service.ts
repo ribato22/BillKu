@@ -1,5 +1,9 @@
-import { Injectable, NotFoundException, BadRequestException } from '@nestjs/common';
+import { Injectable, NotFoundException, BadRequestException, ConflictException } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
+import { jakartaDateKey } from '../common/jakarta-calendar';
+import { documentAmount } from '../payments/payment-receipt';
+import { moveStock } from '../products/stock-ledger';
+import { minorAmount, prepareSale, SaleInput, saleView } from './sale';
 
 @Injectable()
 export class PosService {
@@ -8,77 +12,64 @@ export class PosService {
   // ======================== SESSIONS ========================
 
   async openSession(businessId: string, dto: { cashierId: string; cashierName: string; openingCash?: number }) {
-    // Check no active session for this cashier
-    const active = await this.prisma.pOSSession.findFirst({
-      where: { businessId, cashierId: dto.cashierId, closedAt: null },
-    });
-    if (active) throw new BadRequestException('Cashier already has an active session. Close it first.');
-
-    return this.prisma.pOSSession.create({
-      data: {
-        businessId,
-        cashierId: dto.cashierId,
-        cashierName: dto.cashierName,
-        openingCash: dto.openingCash ? BigInt(dto.openingCash) : BigInt(0),
-      },
+    if (typeof dto.cashierId !== 'string' || !dto.cashierId || typeof dto.cashierName !== 'string' || !dto.cashierName.trim()) {
+      throw new BadRequestException('Identitas kasir tidak valid.');
+    }
+    const openingCash = minorAmount(dto.openingCash ?? 0);
+    return this.prisma.$transaction(async tx => {
+      const owner = await tx.business.findFirst({ where: { id: businessId, userId: dto.cashierId }, select: { id: true } });
+      if (!owner) throw new BadRequestException('Kasir tidak terdaftar di usaha ini.');
+      const active = await tx.pOSSession.findFirst({ where: { businessId, cashierId: dto.cashierId, closedAt: null } });
+      if (active) throw new BadRequestException('Tutup sesi kasir sebelumnya terlebih dahulu.');
+      return tx.pOSSession.create({ data: {
+        businessId, cashierId: dto.cashierId, cashierName: dto.cashierName.trim(), openingCash,
+      } });
     });
   }
 
   async closeSession(businessId: string, sessionId: string, closingCash?: number) {
-    const session = await this.prisma.pOSSession.findFirst({
-      where: { id: sessionId, businessId },
-      include: { transactions: true },
+    const cash = closingCash === undefined ? null : minorAmount(closingCash);
+    return this.prisma.$transaction(async tx => {
+      const session = await tx.pOSSession.findFirst({
+        where: { id: sessionId, businessId },
+        include: { transactions: { where: { businessId }, select: { total: true, paymentMethod: true } } },
+      });
+      if (!session) throw new NotFoundException('Session not found');
+      if (session.closedAt) throw new BadRequestException('Session already closed');
+      const totalSales = session.transactions.reduce((sum, sale) => sum + sale.total, 0n);
+      const cashSales = session.transactions.reduce((sum, sale) => sum + (sale.paymentMethod === 'cash' ? sale.total : 0n), 0n);
+      const updated = await tx.pOSSession.update({
+        where: { id: sessionId, businessId },
+        data: { closedAt: new Date(), closingCash: cash, totalSales, totalTx: session.transactions.length },
+      });
+      return {
+        ...updated, openingCash: documentAmount(session.openingCash), closingCash: closingCash ?? null,
+        totalSales: documentAmount(totalSales),
+        difference: cash === null ? null : documentAmount(cash - session.openingCash - cashSales),
+      };
     });
-    if (!session) throw new NotFoundException('Session not found');
-    if (session.closedAt) throw new BadRequestException('Session already closed');
-
-    const totalSales = session.transactions.reduce((s, t) => s + Number(t.total), 0);
-    const totalTx = session.transactions.length;
-
-    const updated = await this.prisma.pOSSession.update({
-      where: { id: sessionId },
-      data: {
-        closedAt: new Date(),
-        closingCash: closingCash !== undefined ? BigInt(closingCash) : null,
-        totalSales: BigInt(totalSales),
-        totalTx,
-      },
-    });
-
-    return {
-      ...updated,
-      openingCash: Number(updated.openingCash),
-      closingCash: updated.closingCash ? Number(updated.closingCash) : null,
-      totalSales: Number(updated.totalSales),
-      difference: closingCash !== undefined ? closingCash - (Number(session.openingCash) + totalSales) : null,
-    };
   }
 
   async getActiveSession(businessId: string, cashierId: string) {
     const session = await this.prisma.pOSSession.findFirst({
       where: { businessId, cashierId, closedAt: null },
-      include: { transactions: { include: { items: true }, orderBy: { createdAt: 'desc' } } },
+      include: { transactions: { where: { businessId }, include: { items: true }, orderBy: { createdAt: 'desc' } } },
     });
     if (!session) throw new NotFoundException('No active session');
     return {
       ...session,
       openingCash: Number(session.openingCash),
       totalSales: Number(session.totalSales),
-      transactions: session.transactions.map((t) => ({
-        ...t,
-        subtotal: Number(t.subtotal),
-        taxAmount: Number(t.taxAmount),
-        discount: Number(t.discount),
-        total: Number(t.total),
-        cashReceived: t.cashReceived ? Number(t.cashReceived) : null,
-        changeAmount: t.changeAmount ? Number(t.changeAmount) : null,
-        items: t.items.map((i) => ({ ...i, unitPrice: Number(i.unitPrice), discount: Number(i.discount), amount: Number(i.amount) })),
-      })),
+      transactions: session.transactions.map(saleView),
     };
   }
 
   async getSessions(businessId: string, query: { page?: number; limit?: number } = {}) {
     const { page = 1, limit = 20 } = query;
+    if (!Number.isSafeInteger(page) || !Number.isSafeInteger(limit) || page < 1 || limit < 1 ||
+        limit > 100 || (page - 1) * limit > 2147483647) {
+      throw new BadRequestException('Halaman sesi kasir tidak valid.');
+    }
     const [data, total] = await Promise.all([
       this.prisma.pOSSession.findMany({
         where: { businessId },
@@ -94,8 +85,8 @@ export class PosService {
       data: data.map((s) => ({
         ...s,
         openingCash: Number(s.openingCash),
-        closingCash: s.closingCash ? Number(s.closingCash) : null,
-        totalSales: Number(s.totalSales),
+        closingCash: s.closingCash === null ? null : documentAmount(s.closingCash),
+        totalSales: documentAmount(s.totalSales),
       })),
       pagination: { page, limit, total, totalPages: Math.ceil(total / limit) },
     };
@@ -103,77 +94,52 @@ export class PosService {
 
   // ======================== TRANSACTIONS ========================
 
-  async createTransaction(businessId: string, sessionId: string, dto: any) {
-    const session = await this.prisma.pOSSession.findFirst({ where: { id: sessionId, businessId, closedAt: null } });
-    if (!session) throw new BadRequestException('Session not found or already closed');
+  async createTransaction(businessId: string, sessionId: string, dto: SaleInput) {
+    const { data, items, payloadHash } = prepareSale(sessionId, dto);
+    const request = 'pos:' + businessId + ':' + dto.requestId.toLowerCase();
+    return this.prisma.$transaction(async tx => {
+      // A connection may drop just before the cashier closes the session.
+      const prior = await tx.auditLog.findUnique({ where: { id: request } });
+      if (prior) {
+        if (prior.businessId !== businessId || JSON.parse(prior.changes || '{}').payloadHash !== payloadHash) {
+          throw new ConflictException('Referensi ini sudah digunakan untuk penjualan lain.');
+        }
+        const existing = await tx.pOSTransaction.findFirst({
+          where: { id: prior.resourceId, businessId, sessionId }, include: { items: true },
+        });
+        if (!existing) throw new ConflictException('Transaksi kasir sebelumnya tidak ditemukan.');
+        return saleView(existing);
+      }
+      const session = await tx.pOSSession.findFirst({
+        where: { id: sessionId, businessId, closedAt: null }, include: { business: { select: { userId: true } } },
+      });
+      if (!session || session.cashierId !== session.business.userId) throw new BadRequestException('Sesi kasir tidak aktif.');
+      const productIds = [...new Set(items.flatMap(item => item.productId ? [item.productId] : []))];
+      const products = await tx.product.findMany({
+        where: { businessId, id: { in: productIds } }, select: { id: true, trackStock: true },
+      });
+      if (products.length !== productIds.length) throw new BadRequestException('Produk tidak tersedia di usaha ini.');
+      const tracked = new Set(products.filter(product => product.trackStock).map(product => product.id));
 
-    // Generate receipt number
-    const now = new Date();
-    const prefix = `RCP-${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, '0')}${String(now.getDate()).padStart(2, '0')}`;
-    const count = await this.prisma.pOSTransaction.count({ where: { businessId, receiptNumber: { startsWith: prefix } } });
-    const receiptNumber = `${prefix}-${String(count + 1).padStart(4, '0')}`;
-
-    // Calculate items
-    const items = (dto.items || []).map((item: any) => {
-      const qty = item.qty || 1;
-      const unitPrice = BigInt(item.unitPrice || 0);
-      const discount = BigInt(item.discount || 0);
-      const amount = BigInt(qty) * unitPrice - discount;
-      return { productId: item.productId || null, productName: item.productName, qty, unitPrice, discount, amount };
-    });
-
-    const subtotal = items.reduce((sum: bigint, i: any) => sum + i.amount, BigInt(0));
-    const taxPct = dto.taxPercent || 0;
-    const taxAmount = taxPct > 0 ? (subtotal * BigInt(taxPct)) / BigInt(100) : BigInt(0);
-    const discountTotal = BigInt(dto.discount || 0);
-    const total = subtotal + taxAmount - discountTotal;
-
-    const cashReceived = dto.cashReceived ? BigInt(dto.cashReceived) : null;
-    const changeAmount = cashReceived ? cashReceived - total : null;
-
-    const tx = await this.prisma.pOSTransaction.create({
-      data: {
-        businessId,
-        sessionId,
-        receiptNumber,
-        customerName: dto.customerName || null,
-        paymentMethod: dto.paymentMethod || 'cash',
-        subtotal,
-        taxAmount,
-        discount: discountTotal,
-        total,
-        cashReceived,
-        changeAmount,
-        items: { create: items },
-      },
-      include: { items: true },
-    });
-
-    // Auto-deduct stock
-    for (const item of items) {
-      if (item.productId) {
-        await this.prisma.product.updateMany({
-          where: { id: item.productId, businessId, trackStock: true },
-          data: { currentStock: { decrement: item.qty } },
+      const prefix = 'RCP-' + jakartaDateKey(new Date()).replace(/-/g, '') + '-';
+      const count = await tx.pOSTransaction.count({ where: { businessId, receiptNumber: { startsWith: prefix } } });
+      const receiptNumber = prefix + String(count + 1).padStart(4, '0');
+      const sale = await tx.pOSTransaction.create({
+        data: { ...data, businessId, receiptNumber, items: { create: items } }, include: { items: true },
+      });
+      for (const item of sale.items) {
+        if (!item.productId || !tracked.has(item.productId)) continue;
+        await moveStock(tx, {
+          businessId, productId: item.productId, delta: -item.qty, kind: 'sale',
+          sourceId: item.id, reference: receiptNumber, actorId: session.cashierId,
         });
       }
-    }
-
-    return {
-      ...tx,
-      subtotal: Number(tx.subtotal),
-      taxAmount: Number(tx.taxAmount),
-      discount: Number(tx.discount),
-      total: Number(tx.total),
-      cashReceived: tx.cashReceived ? Number(tx.cashReceived) : null,
-      changeAmount: tx.changeAmount ? Number(tx.changeAmount) : null,
-      items: tx.items.map((i) => ({
-        ...i,
-        unitPrice: Number(i.unitPrice),
-        discount: Number(i.discount),
-        amount: Number(i.amount),
-      })),
-    };
+      await tx.auditLog.create({ data: {
+        id: request, businessId, userId: session.cashierId, action: 'create', resource: 'pos-transaction',
+        resourceId: sale.id, changes: JSON.stringify({ receiptNumber, payloadHash }),
+      } });
+      return saleView(sale);
+    });
   }
 
   async getTransactions(businessId: string, sessionId: string) {
@@ -183,25 +149,18 @@ export class PosService {
       orderBy: { createdAt: 'desc' },
     });
 
-    return txs.map((tx) => ({
-      ...tx,
-      subtotal: Number(tx.subtotal),
-      taxAmount: Number(tx.taxAmount),
-      discount: Number(tx.discount),
-      total: Number(tx.total),
-      cashReceived: tx.cashReceived ? Number(tx.cashReceived) : null,
-      changeAmount: tx.changeAmount ? Number(tx.changeAmount) : null,
-      items: tx.items.map((i) => ({ ...i, unitPrice: Number(i.unitPrice), discount: Number(i.discount), amount: Number(i.amount) })),
-    }));
+    return txs.map(saleView);
   }
 
   async searchProducts(businessId: string, q: string) {
-    return this.prisma.product.findMany({
+    const products = await this.prisma.product.findMany({
       where: {
         businessId,
         name: { contains: q },
       },
+      select: { id: true, name: true, price: true, unit: true, trackStock: true, currentStock: true, lowStockAlert: true },
       take: 20,
     });
+    return products.map(product => ({ ...product, price: documentAmount(product.price) }));
   }
 }

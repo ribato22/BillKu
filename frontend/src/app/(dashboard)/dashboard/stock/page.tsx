@@ -4,12 +4,8 @@ import { useEffect, useState } from "react";
 import Link from "next/link";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { Label } from "@/components/ui/label";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
-import {
-  Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter,
-} from "@/components/ui/dialog";
 import {
   Table, TableBody, TableCell, TableHead, TableHeader, TableRow,
 } from "@/components/ui/table";
@@ -18,19 +14,21 @@ import {
 } from "@/components/ui/select";
 import {
   Package, AlertTriangle, Loader2, TrendingUp, TrendingDown,
-  Search, ArrowDownToLine, ArrowUpFromLine, BarChart3, Boxes,
+  Search, ArrowDownToLine, ArrowUpFromLine, BarChart3, Boxes, ClipboardList,
 } from "lucide-react";
-import { toast } from "sonner";
-import { authService } from "@/lib/auth";
 import { useAuth } from "@/components/auth-provider";
 import { getBusinessCurrency, type InvoiceCurrency } from "@/components/use-business-currency";
 import { getServerProducts, type ServerProduct as Product } from "@/lib/db/remote-cache";
 import { formatMinor } from "@/lib/money";
 import { useLocale, useTranslations } from "next-intl";
+import { StockDialog, readPendingChange, type StockPanel } from "./stock-dialog";
 
-function stockCost(product: Product, currency: string) {
+function stockCost(product: Product & { stockValue?: number | string | null }, currency: string) {
   if (product.currentStock <= 0) return BigInt(0);
-  if (product.unitCost == null || product.unitCostCurrencyCode !== currency) return null;
+  if (product.unitCostCurrencyCode !== currency) return null;
+  // Weighted-average unit prices are rounded for display. Preserve the exact ledger value.
+  if (product.stockValue != null) return BigInt(product.stockValue);
+  if (product.unitCost == null) return null;
   return BigInt(product.currentStock) * BigInt(product.unitCost);
 }
 
@@ -108,12 +106,13 @@ function StockBar({ product }: { product: Product }) {
 }
 
 export default function StockManagementPage() {
-  const { business, role } = useAuth();
-  if (!business || !role) return null;
-  return <StockInventory key={business.id + role} businessId={business.id} owner={role === "owner"} />;
+  const { business, user, role } = useAuth();
+  if (!business || !role || !user) return null;
+  const storageKey = `stock:${business.id}:${user.id}`;
+  return <StockInventory key={storageKey + role} businessId={business.id} owner={role === "owner"} storageKey={storageKey} />;
 }
 
-function StockInventory({ businessId, owner }: { businessId: string; owner: boolean }) {
+function StockInventory({ businessId, owner, storageKey }: { businessId: string; owner: boolean; storageKey: string }) {
   const t = useTranslations('stock');
   const tc = useTranslations('common');
   const locale = useLocale();
@@ -121,11 +120,8 @@ function StockInventory({ businessId, owner }: { businessId: string; owner: bool
   const [currency, setCurrency] = useState<InvoiceCurrency | null>(null);
   const [revision, setRevision] = useState(0);
   const [loading, setLoading] = useState(true);
-  const [showAdjust, setShowAdjust] = useState(false);
-  const [adjustTarget, setAdjustTarget] = useState<Product | null>(null);
-  const [adjustAmount, setAdjustAmount] = useState("");
-  const [adjustReason, setAdjustReason] = useState("");
-  const [adjustType, setAdjustType] = useState<"in" | "out">("in");
+  const [pending, setPending] = useState(() => owner ? readPendingChange(storageKey) : null);
+  const [panel, setPanel] = useState<StockPanel | null>(() => pending ? { target: pending.target, mode: "retry" } : null);
   const [filter, setFilter] = useState("all");
   const [search, setSearch] = useState("");
 
@@ -147,53 +143,6 @@ function StockInventory({ businessId, owner }: { businessId: string; owner: bool
       .finally(() => { if (!controller.signal.aborted) setLoading(false); });
     return () => controller.abort();
   }, [businessId, revision]);
-
-  async function handleAdjust() {
-    if (!adjustTarget || !adjustAmount) return;
-    const rawAmount = Math.abs(parseInt(adjustAmount));
-    if (isNaN(rawAmount) || rawAmount === 0) {
-      toast.error(t('qtyRequired'));
-      return;
-    }
-    const adjustment = adjustType === "out" ? -rawAmount : rawAmount;
-
-    if (adjustType === "out" && rawAmount > adjustTarget.currentStock) {
-      toast.error(t('insufficientStock', { available: `${adjustTarget.currentStock} ${adjustTarget.unit}` }));
-      return;
-    }
-
-    try {
-      const res = await authService.fetchWithAuth(`/products/${adjustTarget.id}/adjust-stock`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ adjustment, reason: adjustReason || undefined }),
-      });
-      if (!res.ok) {
-        const err = await res.json();
-        throw new Error(err.message || "Failed");
-      }
-      toast.success(
-        adjustType === "in"
-          ? t('stockInSuccess', { amount: rawAmount, unit: adjustTarget.unit, product: adjustTarget.name })
-          : t('stockOutSuccess', { amount: rawAmount, unit: adjustTarget.unit, product: adjustTarget.name })
-      );
-      setShowAdjust(false);
-      setAdjustTarget(null);
-      setAdjustAmount("");
-      setAdjustReason("");
-      refresh();
-    } catch (error) {
-      toast.error(error instanceof Error ? error.message : t('adjustError'));
-    }
-  }
-
-  function openAdjust(product: Product, direction: "in" | "out") {
-    setAdjustTarget(product);
-    setAdjustType(direction);
-    setAdjustAmount("");
-    setAdjustReason("");
-    setShowAdjust(true);
-  }
 
   // Filtered + searched products
   const filteredProducts = products.filter((p) => {
@@ -251,7 +200,8 @@ function StockInventory({ businessId, owner }: { businessId: string; owner: bool
       </div>
 
       {/* Summary Cards */}
-      <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-3">
+      {pending && <Button className="min-h-11" onClick={() => setPanel({ target: pending.target, mode: "retry" })}>{t("retry")}</Button>}
+      <div className="grid grid-cols-2 gap-3 xl:grid-cols-3 [&>*]:min-w-0 [&_[data-slot=card-content]]:px-4 [&_[data-slot=card-header]]:px-4 [&_[data-slot=card-content]]:break-words">
         <Card>
           <CardHeader className="flex flex-row items-center justify-between pb-2">
             <CardTitle className="text-sm font-medium text-muted-foreground">{t('totalTracked')}</CardTitle>
@@ -263,7 +213,7 @@ function StockInventory({ businessId, owner }: { businessId: string; owner: bool
           </CardContent>
         </Card>
 
-        {owner && <Card>
+        {owner && <Card className="col-span-2 sm:col-span-1 max-sm:-order-1">
           <CardHeader className="pb-2">
             <CardTitle className="text-sm font-medium text-muted-foreground">{t(missingCosts ? 'knownStockCost' : 'stockCost')}</CardTitle>
           </CardHeader>
@@ -352,13 +302,14 @@ function StockInventory({ businessId, owner }: { businessId: string; owner: bool
           <Input
             placeholder={t('searchPlaceholder')}
             className="pl-10"
+            aria-label={t("searchPlaceholder")}
             value={search}
             onChange={(e) => setSearch(e.target.value)}
           />
         </div>
         <Select value={filter} onValueChange={setFilter}>
           <SelectTrigger className="w-[180px]">
-            <SelectValue placeholder="Filter" />
+            <SelectValue placeholder={t("filterAll")} />
           </SelectTrigger>
           <SelectContent>
             <SelectItem value="all">{t('filterAll')}</SelectItem>
@@ -387,8 +338,8 @@ function StockInventory({ businessId, owner }: { businessId: string; owner: bool
               </p>
             </div>
           ) : (
-            <Table>
-              <TableHeader>
+            <Table className="max-lg:block">
+              <TableHeader className="max-lg:sr-only">
                 <TableRow>
                   <TableHead>{t('productColumn')}</TableHead>
                   <TableHead>{t('stockLevelColumn')}</TableHead>
@@ -397,10 +348,10 @@ function StockInventory({ businessId, owner }: { businessId: string; owner: bool
                   {owner && <TableHead className="text-right">{t('stockCost')}</TableHead>}
                   <TableHead className="text-right">{t('potentialSales')}</TableHead>
                   <TableHead>{t('statusColumn')}</TableHead>
-                  <TableHead className="text-right">{t('actionsColumn')}</TableHead>
+                  {owner && <TableHead className="text-right">{t('actionsColumn')}</TableHead>}
                 </TableRow>
               </TableHeader>
-              <TableBody>
+              <TableBody className="max-lg:block">
                 {filteredProducts.map((product) => {
                   const level = getStockLevel(product);
                   const config = getStockLevelConfig(level);
@@ -408,8 +359,8 @@ function StockInventory({ businessId, owner }: { businessId: string; owner: bool
                   const cost = owner ? stockCost(product, currency.code) : null;
 
                   return (
-                    <TableRow key={product.id} className={level === "critical" ? "bg-red-50/50 dark:bg-red-950/10" : level === "low" ? "bg-orange-50/30 dark:bg-orange-950/10" : ""}>
-                      <TableCell>
+                    <TableRow key={product.id} className={`max-lg:grid max-lg:grid-cols-2 max-lg:items-center max-lg:gap-2 max-lg:p-4 max-lg:[&>td]:p-0 max-lg:[&>td]:whitespace-normal max-lg:[&>td]:break-words ${level === "critical" ? "bg-red-50/50 dark:bg-red-950/10" : level === "low" ? "bg-orange-50/30 dark:bg-orange-950/10" : ""}`}>
+                      <TableCell className="max-lg:col-span-2">
                         <div>
                           <span className="font-medium">{product.name}</span>
                           {product.sku && (
@@ -417,35 +368,44 @@ function StockInventory({ businessId, owner }: { businessId: string; owner: bool
                           )}
                         </div>
                       </TableCell>
-                      <TableCell className="w-40">
+                      <TableCell className="w-40 max-lg:hidden">
                         <StockBar product={product} />
                       </TableCell>
-                      <TableCell className="text-right">
+                      <TableCell className="text-right max-lg:text-left">
                         <span className={`font-mono font-bold text-lg ${config.color}`}>
                           {product.currentStock}
                         </span>
                         <span className="text-muted-foreground text-xs ml-1">{product.unit}</span>
                       </TableCell>
-                      <TableCell className="text-right text-muted-foreground">
+                      <TableCell className="text-right text-muted-foreground max-lg:hidden">
                         {product.lowStockAlert !== null ? `${product.lowStockAlert} ${product.unit}` : "—"}
                       </TableCell>
-                      {owner && <TableCell className="text-right tabular-nums">{cost === null
+                      {owner && <TableCell className="text-right tabular-nums max-lg:text-left">
+                        <span className="block text-xs text-muted-foreground lg:hidden">{t("stockCost")}</span>
+                        {cost === null
                         ? <span className="text-muted-foreground">{t('costUnavailable', { currency: currency.code })}</span>
                         : money(cost)}</TableCell>}
-                      <TableCell className="text-right tabular-nums">{money(potentialSales(product))}</TableCell>
-                      <TableCell>
+                      <TableCell className="text-right tabular-nums">
+                        <span className="block text-xs text-muted-foreground lg:hidden">{t("potentialSales")}</span>
+                        {money(potentialSales(product))}
+                      </TableCell>
+                      <TableCell className="max-lg:col-start-2 max-lg:row-start-2 max-lg:text-right">
                         <Badge className={`${config.bg} ${config.color} ${config.border} border gap-1`} variant="outline">
                           <StatusIcon className="h-3 w-3" />
                           {t(config.labelKey)}
                         </Badge>
                       </TableCell>
-                      <TableCell className="text-right">
-                        <div className="flex gap-1 justify-end">
+                      {owner && <TableCell className="text-right max-lg:col-span-2">
+                        <div className="flex flex-wrap justify-end gap-1 max-lg:mt-2 max-lg:[&>button]:min-h-11 max-lg:[&>button]:grow">
+                          <Button variant="secondary" size="sm" disabled={!!pending} onClick={() => setPanel({ target: product, mode: "card" })}>
+                            <ClipboardList />{t("card")}
+                          </Button>
                           <Button
                             variant="outline"
                             size="sm"
                             className="text-green-600 hover:text-green-700 hover:bg-green-50 border-green-200"
-                            onClick={() => openAdjust(product, "in")}
+                            disabled={!!pending}
+                            onClick={() => setPanel({ target: product, mode: "in" })}
                           >
                             <ArrowDownToLine className="h-3.5 w-3.5 mr-1" /> {t('inButton')}
                           </Button>
@@ -453,13 +413,13 @@ function StockInventory({ businessId, owner }: { businessId: string; owner: bool
                             variant="outline"
                             size="sm"
                             className="text-red-600 hover:text-red-700 hover:bg-red-50 border-red-200"
-                            onClick={() => openAdjust(product, "out")}
-                            disabled={product.currentStock <= 0}
+                            onClick={() => setPanel({ target: product, mode: "out" })}
+                            disabled={!!pending || product.currentStock <= 0}
                           >
                             <ArrowUpFromLine className="h-3.5 w-3.5 mr-1" /> {t('outButton')}
                           </Button>
                         </div>
-                      </TableCell>
+                      </TableCell>}
                     </TableRow>
                   );
                 })}
@@ -469,79 +429,8 @@ function StockInventory({ businessId, owner }: { businessId: string; owner: bool
         </CardContent>
       </Card>
 
-      {/* Adjust Stock Dialog */}
-      <Dialog open={showAdjust} onOpenChange={setShowAdjust}>
-        <DialogContent className="sm:max-w-md">
-          <DialogHeader>
-            <DialogTitle className="flex items-center gap-2">
-              {adjustType === "in" ? (
-                <><ArrowDownToLine className="h-5 w-5 text-green-600" /> {t('stockIn')}</>
-              ) : (
-                <><ArrowUpFromLine className="h-5 w-5 text-red-600" /> {t('stockOut')}</>
-              )}
-            </DialogTitle>
-          </DialogHeader>
-          <div className="space-y-4">
-            {/* Product info */}
-            <div className="p-3 rounded-lg bg-muted/50">
-              <div className="font-medium">{adjustTarget?.name}</div>
-              <div className="text-sm text-muted-foreground mt-1">
-                {t('currentStock')}: <span className="font-bold text-foreground">{adjustTarget?.currentStock} {adjustTarget?.unit}</span>
-              </div>
-            </div>
-
-            <div className="space-y-2">
-              <Label>{t('qtyLabel')} ({adjustTarget?.unit})</Label>
-              <Input
-                type="number"
-                min="1"
-                value={adjustAmount}
-                onChange={(e) => setAdjustAmount(e.target.value)}
-                placeholder={t('enterQty', { unit: adjustTarget?.unit || '' })}
-                autoFocus
-              />
-            </div>
-
-            <div className="space-y-2">
-              <Label>{t('notesLabel')}</Label>
-              <Input
-                value={adjustReason}
-                onChange={(e) => setAdjustReason(e.target.value)}
-                placeholder={adjustType === "in" ? t('reasonPlaceholderIn') : t('reasonPlaceholderOut')}
-              />
-            </div>
-
-            {/* Preview */}
-            {adjustAmount && adjustTarget && parseInt(adjustAmount) > 0 && (
-              <div className={`p-3 rounded-lg text-sm font-medium ${adjustType === "in" ? "bg-green-50 dark:bg-green-950/30 text-green-700 dark:text-green-300" : "bg-red-50 dark:bg-red-950/30 text-red-700 dark:text-red-300"}`}>
-                <div className="flex items-center justify-between">
-                  <span>{t('change')}:</span>
-                  <span>{adjustType === "in" ? "+" : "-"}{Math.abs(parseInt(adjustAmount))} {adjustTarget.unit}</span>
-                </div>
-                <div className="flex items-center justify-between mt-1 pt-1 border-t border-current/10">
-                  <span>{t('newStock')}:</span>
-                  <span className="font-bold">
-                    {adjustType === "in"
-                      ? adjustTarget.currentStock + Math.abs(parseInt(adjustAmount))
-                      : adjustTarget.currentStock - Math.abs(parseInt(adjustAmount))
-                    } {adjustTarget.unit}
-                  </span>
-                </div>
-              </div>
-            )}
-          </div>
-          <DialogFooter>
-            <Button variant="outline" onClick={() => setShowAdjust(false)}>{tc('cancel')}</Button>
-            <Button
-              onClick={handleAdjust}
-              className={adjustType === "in" ? "bg-green-600 hover:bg-green-700" : "bg-red-600 hover:bg-red-700"}
-              disabled={!adjustAmount || parseInt(adjustAmount) <= 0}
-            >
-              {adjustType === "in" ? t('addStock') : t('reduceStock')}
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+      {owner && panel && <StockDialog panel={panel} setPanel={setPanel} pending={pending} setPending={setPending}
+        storageKey={storageKey} refresh={() => setRevision(value => value + 1)} currency={currency} />}
     </div>
   );
 }

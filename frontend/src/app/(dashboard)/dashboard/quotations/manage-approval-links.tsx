@@ -14,6 +14,7 @@ export interface ApprovalLinkSummary {
   contentVersion: number;
   generation: number;
   revokedAt: string | null;
+  accessExpiresAt: string | null;
   firstOpenedAt: string | null;
   lastOpenedAt: string | null;
   decision: "accepted" | "rejected" | null;
@@ -134,7 +135,7 @@ export function ManageApprovalLinks({ quotation, onClose }: Props) {
                     onClick={confirm}>{t(pending.action === "revoke" ? "confirmRevoke" : "confirmRegenerate")}</Button>
                 </div>
               </div> : !pending && <>
-                {current && !link.revokedAt && <ShareApproval id={quotation.id} version={link.contentVersion} onConflict={conflict} />}
+                {current && !link.revokedAt && link.state !== "expired" && <ShareApproval id={quotation.id} version={link.contentVersion} onConflict={conflict} />}
                 <div className="flex flex-wrap justify-between gap-2">
                   {current && <Button className="min-h-11" variant="outline" onClick={() => setPending({ action: "regenerate", link })}>
                     <RefreshCw aria-hidden="true" />{t("regenerate")}

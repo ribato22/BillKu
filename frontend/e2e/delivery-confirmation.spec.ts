@@ -79,6 +79,8 @@ test("mobile handover deducts stock once and a stale catalog edit keeps the rema
   await catalog.goto("/dashboard/products");
   await catalog.getByRole("row").filter({ hasText: "Kain Kirim" }).getByRole("button", { name: /^edit$/i }).click();
   await expect(catalog.locator("#currentStock")).toHaveValue("5");
+  await expect(catalog.locator("#currentStock")).not.toBeEditable();
+  await expect(catalog.getByRole("dialog").getByRole("link", { name: "Buka Stok" })).toHaveAttribute("href", "/dashboard/stock");
 
   await page.goto("/dashboard/delivery-notes");
   await page.getByRole("button", { name: "Buat Surat Jalan" }).first().click();
@@ -101,8 +103,16 @@ test("mobile handover deducts stock once and a stale catalog edit keeps the rema
   await page.getByRole("button", { name: "Lihat penyerahan" }).click();
   await expect(page.getByRole("dialog")).toContainText("Stok keluar: 2");
   await create("invoices/" + invoice.id + "/payments", { amount: 60000, date: "2027-02-03", method: "cash" });
+  await context.setOffline(true);
   await catalog.locator("#name").fill("Kain selesai dikirim");
   await catalog.getByRole("dialog").getByRole("button", { name: /simpan/i }).click();
+  await expect(catalog.getByRole("dialog")).toHaveCount(0);
+  const edit = context.waitForEvent("request", req => req.method() === "PATCH" && req.url().endsWith("/products/" + product.id));
+  await context.setOffline(false);
+  const payload = (await edit).postDataJSON();
+  expect(payload).not.toHaveProperty("currentStock");
+  expect(payload).not.toHaveProperty("unitCost");
+  expect(payload).not.toHaveProperty("unitCostCurrencyCode");
   await expect.poll(async () => (await (await page.request.get("/api/v1/products/" + product.id, { headers })).json()).data.name,
     { timeout: 45000 }).toBe("Kain selesai dikirim");
   expect(await getStock()).toBe(3);

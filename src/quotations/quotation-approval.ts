@@ -2,6 +2,7 @@ import { ConflictException, NotFoundException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { randomBytes } from 'node:crypto';
 import { jakartaDateKey } from '../common/jakarta-calendar';
+import { hasLinkAccess } from '../customers/link-access';
 import { PrismaService } from '../prisma/prisma.service';
 import type { QuotationExport } from './quotations.service';
 
@@ -24,10 +25,14 @@ export async function publishSnapshot(db: Prisma.TransactionClient, quote: Quota
     where: { quotationId_contentVersion: { quotationId: quote.id, contentVersion: quote.contentVersion } },
     update: {}, create: {
       publicId: randomBytes(32).toString('base64url'), quotationId: quote.id, contentVersion: quote.contentVersion,
+      sharedCustomerId: quote.customerId,
       snapshot: JSON.stringify(snapshotOf(quote)), decision, decidedAt: decision === 'accepted' ? quote.acceptedAt : null,
-    }, select: { publicId: true, revokedAt: true },
+    }, select: { publicId: true, revokedAt: true, accessExpiresAt: true },
   });
   if (link.revokedAt) throw new ConflictException('Tautan telah dicabut. Buat tautan baru sebelum membagikan penawaran.');
+  if (!hasLinkAccess({ accessRevokedAt: null, accessExpiresAt: link.accessExpiresAt })) {
+    throw new ConflictException('Tautan kedaluwarsa. Buat tautan baru sebelum membagikan penawaran.');
+  }
   return { publicId: link.publicId };
 }
 
@@ -35,12 +40,14 @@ const quotationState = {
   select: { status: true, contentVersion: true, acceptedAt: true, nextRevision: { select: { id: true } } },
 } as const;
 
-async function loadLink(db: Prisma.TransactionClient, publicId: string) {
+async function loadLink(db: Prisma.TransactionClient, publicId: string, now: Date) {
   if (!/^[\w-]{43}$/.test(publicId)) throw new NotFoundException('Tautan penawaran tidak ditemukan.');
   const link = await db.quotationApprovalLink.findUnique({
     where: { publicId }, include: { quotation: quotationState },
   });
-  if (!link || link.revokedAt) throw new NotFoundException('Tautan penawaran tidak ditemukan.');
+  if (!link || !hasLinkAccess({ accessRevokedAt: link.revokedAt, accessExpiresAt: link.accessExpiresAt }, now)) {
+    throw new NotFoundException('Tautan penawaran tidak ditemukan.');
+  }
   return link;
 }
 
@@ -56,13 +63,13 @@ function publicView(link: Awaited<ReturnType<typeof loadLink>>, now: Date) {
 }
 
 export async function readPublicQuotation(db: PrismaService, publicId: string, now = new Date()) {
-  return publicView(await loadLink(db, publicId), now);
+  return publicView(await loadLink(db, publicId, now), now);
 }
 
 // Reading a URL (e.g. a messaging app preview) does not count as opening the document.
 export async function recordQuotationOpen(db: PrismaService, publicId: string, now = new Date()) {
   return db.$transaction(async tx => {
-    const link = await loadLink(tx, publicId);
+    const link = await loadLink(tx, publicId, now);
     await tx.quotationApprovalLink.update({
       where: { publicId },
       data: {
@@ -85,16 +92,17 @@ export async function listQuotationLinks(db: PrismaService, businessId: string, 
     const view = publicView(link, now);
     return {
       contentVersion: link.contentVersion, generation: link.generation, createdAt: link.createdAt,
-      revokedAt: link.revokedAt, firstOpenedAt: link.firstOpenedAt, lastOpenedAt: link.lastOpenedAt,
+      revokedAt: link.revokedAt, accessExpiresAt: link.accessExpiresAt, firstOpenedAt: link.firstOpenedAt, lastOpenedAt: link.lastOpenedAt,
       decision: view.decision, decisionSource: link.decisionSource, decidedAt: view.decidedAt,
-      archived: view.state === 'archived', state: link.revokedAt ? 'revoked' : view.state,
+      archived: view.state === 'archived', state: link.revokedAt ? 'revoked'
+        : link.accessExpiresAt && link.accessExpiresAt <= now ? 'expired' : view.state,
     };
   });
 }
 
 export async function decidePublicQuotation(db: PrismaService, publicId: string, decision: 'accepted' | 'rejected', now = new Date()) {
   return db.$transaction(async tx => {
-    const link = await loadLink(tx, publicId);
+    const link = await loadLink(tx, publicId, now);
     const view = publicView(link, now);
     if (link.decision === decision) return view;
     if (view.state !== 'open') throw new ConflictException('Penawaran ini sudah ditutup. Muat ulang untuk melihat statusnya.');
@@ -104,6 +112,6 @@ export async function decidePublicQuotation(db: PrismaService, publicId: string,
     });
     if (updated.count !== 1) throw new ConflictException('Versi penawaran telah berubah.');
     await tx.quotationApprovalLink.update({ where: { publicId }, data: { decision, decidedAt: now, decisionSource: 'customer_link' } });
-    return publicView(await loadLink(tx, publicId), now);
+    return publicView(await loadLink(tx, publicId, now), now);
   });
 }

@@ -1,12 +1,17 @@
 import { createHash, randomBytes } from 'node:crypto';
+import { hasLinkAccess, LinkAccess, linkAccessSelect } from '../customers/link-access';
 
 export function documentAmount(value: bigint) {
   return value >= BigInt(Number.MIN_SAFE_INTEGER) && value <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(value) : value.toString();
 }
 
+export const receiptAccessSelect = {
+  receiptPublicId: true, originalReceiptNumber: true, ...linkAccessSelect,
+} as const;
+
 export const paymentViewSelect = {
   id: true, invoiceId: true, amount: true, currencyCode: true, method: true,
-  date: true, note: true, gatewayLinkId: true, createdAt: true, receiptPublicId: true,
+  date: true, note: true, gatewayLinkId: true, createdAt: true, ...receiptAccessSelect,
 } as const;
 
 export const receiptPartiesSelect = {
@@ -14,9 +19,23 @@ export const receiptPartiesSelect = {
   customer: { select: { name: true, businessId: true } },
 } as const;
 
-export function receiptNumber(publicId: string) {
+export function receiptNumber(publicId: string, originalReceiptNumber?: string | null) {
   // A merchant can quote the document number without disclosing its bearer link.
-  return 'KWT-' + createHash('sha256').update(publicId).digest('hex').slice(0, 16).toUpperCase();
+  return originalReceiptNumber ?? 'KWT-' + createHash('sha256').update(publicId).digest('hex').slice(0, 16).toUpperCase();
+}
+
+type ReceiptAccess = LinkAccess & { receiptPublicId: string; originalReceiptNumber: string | null };
+
+export function visibleReceiptId(payment?: (LinkAccess & { receiptPublicId: string }) | null) {
+  return payment && hasLinkAccess(payment) ? payment.receiptPublicId : null;
+}
+
+export function paymentView<T extends ReceiptAccess>(payment: T) {
+  const { receiptPublicId, originalReceiptNumber, accessRevokedAt, accessExpiresAt, ...fields } = payment;
+  return {
+    ...fields, receiptPublicId: visibleReceiptId(payment),
+    receiptNumber: receiptNumber(receiptPublicId, originalReceiptNumber),
+  };
 }
 
 export function receiptSnapshot(

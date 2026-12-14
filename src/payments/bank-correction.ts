@@ -4,7 +4,7 @@ import { CurrentUserData } from '../auth/decorators';
 import { getInvoiceBalance } from '../invoices/invoice-balance';
 import { choices, digest, EntryWithReceipt, entryVersion, Invoice, invoiceSelect, inInvoiceUnits, rowView, withReceipt } from './bank-match';
 import { PaymentsService } from './payments.service';
-import { documentAmount } from './payment-receipt';
+import { documentAmount, receiptAccessSelect, visibleReceiptId } from './payment-receipt';
 
 export type CorrectionMode = 'unlink' | 'relink' | 'move';
 export interface CorrectionInput {
@@ -54,8 +54,8 @@ async function reversedReceipt(tx: Tx, row: EntryWithReceipt) {
   const paymentId: unknown = record?.changes ? JSON.parse(record.changes).paymentId : null;
   if (typeof paymentId !== 'string') return null;
   const archived = await tx.cancelledPayment.findFirst({ where: { id: paymentId, invoiceId: row.invoiceId!,
-    invoice: { businessId: row.businessId } }, select: { receiptPublicId: true } });
-  return archived?.receiptPublicId ?? null;
+    invoice: { businessId: row.businessId } }, select: receiptAccessSelect });
+  return visibleReceiptId(archived);
 }
 
 async function preview(tx: Tx, row: EntryWithReceipt, input: CorrectionInput) {
@@ -77,7 +77,7 @@ async function preview(tx: Tx, row: EntryWithReceipt, input: CorrectionInput) {
     ...original, payments: original.payments.filter(payment => payment.id !== previous.id),
   }).remaining;
   const source = side(original, oldBalance, !previous ? 'cancelled' : keep ? 'keep' : 'cancel',
-    previous?.receiptPublicId ?? await reversedReceipt(tx, row));
+    previous ? visibleReceiptId(previous) : await reversedReceipt(tx, row));
   if (!input.invoiceId) return { source, target: null };
   const destination = await invoiceFor(tx, row.businessId, input.invoiceId);
   const selected = choices(row, destination).find(choice => choice.paymentId === (input.paymentId ?? null));
@@ -85,7 +85,7 @@ async function preview(tx: Tx, row: EntryWithReceipt, input: CorrectionInput) {
   const existing = destination.payments.find(payment => payment.id === selected.paymentId);
   const remaining = getInvoiceBalance(destination).remaining;
   const target = side(destination, existing ? remaining : remaining - inInvoiceUnits(row, destination)!,
-    existing ? 'keep' : 'create', existing?.receiptPublicId ?? null);
+    existing ? 'keep' : 'create', visibleReceiptId(existing));
   return { source, target };
 }
 

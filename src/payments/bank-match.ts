@@ -1,7 +1,7 @@
 import { BankStatementEntry, Prisma } from '@prisma/client';
 import { createHash } from 'node:crypto';
 import { getInvoiceBalance, invoiceBalanceSelect } from '../invoices/invoice-balance';
-import { documentAmount, receiptNumber } from './payment-receipt';
+import { documentAmount, receiptAccessSelect, receiptNumber, visibleReceiptId } from './payment-receipt';
 
 export function digest(values: unknown) {
   return createHash('sha256').update(JSON.stringify(values)).digest('hex');
@@ -11,13 +11,13 @@ export function entryVersion(row: BankStatementEntry) {
   return row.matchVersion + '.' + digest([row.id, row.invoiceId, row.paymentId, row.createdPayment]);
 }
 
-export const withReceipt = { payment: { select: { receiptPublicId: true } } } as const;
+export const withReceipt = { payment: { select: receiptAccessSelect } } as const;
 export type EntryWithReceipt = Prisma.BankStatementEntryGetPayload<{ include: typeof withReceipt }>;
 export const invoiceSelect = {
   ...invoiceBalanceSelect, id: true, invoiceNumber: true, status: true, currencyMinorUnit: true,
   customer: { select: { name: true } },
   payments: { select: {
-    id: true, amount: true, currencyCode: true, date: true, method: true, gatewayLinkId: true, receiptPublicId: true,
+    id: true, amount: true, currencyCode: true, date: true, method: true, gatewayLinkId: true, ...receiptAccessSelect,
     bankEntry: { select: { id: true } },
   } },
 } as const;
@@ -36,7 +36,7 @@ export function rowView(row: EntryWithReceipt) {
     description: row.description, amount: Number(row.amount), currencyCode: row.currencyCode, currencyMinorUnit: row.currencyMinorUnit,
     version: entryVersion(row), createdPayment: row.createdPayment,
     status: row.paymentId ? 'matched' : row.invoiceId ? 'reversed' : 'unmatched',
-    invoiceId: row.invoiceId, invoiceNumber: row.invoiceNumber, receiptPublicId: row.payment?.receiptPublicId ?? null,
+    invoiceId: row.invoiceId, invoiceNumber: row.invoiceNumber, receiptPublicId: visibleReceiptId(row.payment),
   };
 }
 
@@ -69,7 +69,7 @@ export function choices(row: BankStatementEntry, invoice: Invoice): Candidate[] 
   const existing = invoice.payments.filter(p => p.currencyCode === row.currencyCode && p.amount === amount &&
     p.method === 'transfer' && !p.gatewayLinkId && !p.bankEntry && p.date.getTime() >= start && p.date.getTime() < start + 86400000);
   if (existing.length) return existing.map(p => ({ ...common, kind: 'payment', reason: 'recorded',
-    paymentId: p.id, receiptNumber: receiptNumber(p.receiptPublicId) }));
+    paymentId: p.id, receiptNumber: receiptNumber(p.receiptPublicId, p.originalReceiptNumber) }));
   if (invoice.status === 'paid' || amount > remaining || amount > BigInt(Number.MAX_SAFE_INTEGER)) return [];
   const reason = hasInvoiceNumber(row, invoice.invoiceNumber) ? 'reference' : remaining === amount ? 'amount' : 'manual';
   return [{ ...common, kind: 'invoice', reason, paymentId: null, receiptNumber: null }];

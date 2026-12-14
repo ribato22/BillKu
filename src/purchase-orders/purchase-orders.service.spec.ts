@@ -6,8 +6,11 @@ import { ValidationPipe } from '@nestjs/common';
 import { AuditService } from '../audit/audit.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { ProductsService } from '../products/products.service';
+import { StockCountDto } from '../products/dto';
+import { moveStock } from '../products/stock-ledger';
+import { captureIssuedCosts, readInvoiceMargin } from '../invoices/invoice-margin';
 import { PurchaseOrdersService } from './purchase-orders.service';
-import { CorrectPurchaseReceiptDto, ReceivePurchaseDto } from './dto';
+import { CorrectPurchaseReceiptDto, ReceivePurchaseDto, SupplierPaymentDto } from './dto';
 
 describe('purchase receipts', () => {
   let dir: string, db: PrismaService, service: PurchaseOrdersService;
@@ -24,6 +27,9 @@ describe('purchase receipts', () => {
   });
   const correct = (expectedQty: number, actualQty: number) => ({
     requestId: randomUUID(), expectedQty, actualQty, reason: 'Koreksi hasil hitung',
+  });
+  const installment = (amount: number, expectedRemainingAmount: number | string) => ({
+    requestId: randomUUID(), amount, expectedRemainingAmount,
   });
   const product = () => db.product.findUniqueOrThrow({ where: { id: productId } });
   const products = () => new ProductsService(db, new AuditService(db));
@@ -64,7 +70,7 @@ describe('purchase receipts', () => {
     const [a, b] = await Promise.all([save(), save()]);
     expect(a.history).toEqual(b.history);
     expect(a).toMatchObject({ status: 'sent', partial: true, items: [{ receivedQty: 3, remainingQty: 2 }] });
-    expect(await product()).toMatchObject({ currentStock: 4, unitCost: 70n, unitCostCurrencyCode: 'IDR' });
+    expect(await product()).toMatchObject({ currentStock: 4, unitCost: 63n, stockValue: '250', unitCostCurrencyCode: 'IDR' });
     await expect(service.receiveStock(businessId, order.id, { ...receive(itemId, 2), requestId: partial.requestId })).rejects.toMatchObject({ status: 409 });
     await expect(service.receiveStock(businessId, order.id, receive(itemId, 2))).rejects.toMatchObject({ status: 409 });
     await expect(service.receiveStock(businessId, order.id, receive(itemId, 3, 3))).rejects.toMatchObject({ status: 409 });
@@ -90,15 +96,72 @@ describe('purchase receipts', () => {
     expect(await db.auditLog.count({ where: { resourceId: order.id, action: 'receive' } })).toBe(3);
   });
 
+  it('removes the original cost even if the first intake was into empty unpriced stock', async () => {
+    await db.product.update({ where: { id: productId }, data: { currentStock: 0, unitCost: null, unitCostCurrencyCode: null } });
+    const first = await service.create(businessId, request(50));
+    const intake = await service.receiveStock(businessId, first.id, receive(first.items[0].id, 5));
+    const second = await service.create(businessId, request(70));
+    await service.receiveStock(businessId, second.id, receive(second.items[0].id, 5));
+    expect(await product()).toMatchObject({ currentStock: 10, unitCost: 60n, stockValue: '600' });
+    await service.correctReceipt(businessId, first.id, Number(intake.history[0].items[0].id), correct(5, 0));
+    expect(await product()).toMatchObject({ currentStock: 5, unitCost: 70n, stockValue: '350' });
+    await expect(products().stockCard((await newBusiness()).id, productId)).rejects.toMatchObject({ status: 404 });
+  });
+
+  it('preserves the exact carrying value through split delivery reversals and freezes the invoice line cost', async () => {
+    const owner = (await db.business.findUniqueOrThrow({ where: { id: businessId } })).userId;
+    const order = await service.create(businessId, request(41));
+    await service.receiveStock(businessId, order.id, receive(order.items[0].id, 3));
+    expect(await product()).toMatchObject({ currentStock: 4, unitCost: 41n, stockValue: '163' });
+    const customer = await db.customer.create({ data: { name: 'Customer', businessId } });
+    const invoice = await db.invoice.create({ data: {
+      businessId, customerId: customer.id, invoiceNumber: 'INV-AVG', publicId: randomUUID(),
+      issueDate: new Date(), dueDate: new Date(), status: 'sent', currencyCode: 'IDR', currencyMinorUnit: 0, subtotal: 400, total: 400,
+      items: { create: [{ productId, description: 'Buku', qty: 4, unitPrice: 100, total: 400 }] },
+    } });
+    await db.$transaction(tx => captureIssuedCosts(tx, invoice.id, businessId, 'draft'));
+    const sourceId = randomUUID();
+    await db.$transaction(tx => moveStock(tx, { businessId, productId, kind: 'delivery', delta: -3, sourceId }));
+    for (let i = 0; i < 3; i++) {
+      await db.$transaction(tx => moveStock(tx, { businessId, productId, kind: 'delivery_correction', delta: 1,
+        reverseSource: sourceId, previouslyReversed: i, sourceId: randomUUID() }));
+    }
+    expect(await product()).toMatchObject({ currentStock: 4, stockValue: '163' });
+    await products().update(businessId, productId, { unitCost: 90 }, owner);
+    expect((await product()).stockValue).toBe('360');
+    expect(await readInvoiceMargin(db, invoice.id, businessId, owner)).toMatchObject({ totalCost: 163, grossProfit: 237 });
+  });
+
+  it('records each physical count once, validates actual quantities and blocks stale or negative changes', async () => {
+    const actor = (await db.business.findUniqueOrThrow({ where: { id: businessId } })).userId;
+    const count = { requestId: randomUUID(), actualStock: 4, expectedStock: 1, reason: 'Count' };
+    const pipe = new ValidationPipe({ transform: true, transformOptions: { enableImplicitConversion: true } });
+    for (const actualStock of [null, true, '0', -1, 0.5]) {
+      await expect(pipe.transform({ ...count, actualStock }, { type: 'body', metatype: StockCountDto })).rejects.toMatchObject({ status: 400 });
+    }
+    const stock = products();
+    const save = () => stock.changeStock(businessId, productId, actor, count);
+    await Promise.all([save(), save()]);
+    await expect(stock.update(businessId, productId, { currentStock: 1, name: 'Stale edit' }, actor)).rejects.toMatchObject({ status: 409 });
+    expect(await product()).toMatchObject({ name: 'Buku', currentStock: 4 });
+    await expect(stock.changeStock(businessId, productId, actor, { ...count, actualStock: 3 })).rejects.toMatchObject({ status: 409 });
+    await expect(stock.changeStock(businessId, productId, actor, { ...count, requestId: randomUUID() })).rejects.toMatchObject({ status: 409 });
+    await expect(stock.changeStock(businessId, productId, actor, { adjustment: -5 })).rejects.toMatchObject({ status: 409 });
+    expect((await stock.stockCard(businessId, productId)).entries).toMatchObject([
+      { kind: 'count', previousStock: 1, delta: 3, currentStock: 4, stockValue: '160' },
+    ]);
+  });
+
   it('handles two stale devices and an already consumed delivery without partial writes', async () => {
     const order = await service.create(businessId, request());
     const attempt = () => service.receiveStock(businessId, order.id, receive(order.items[0].id, 2));
     const outcomes = await Promise.allSettled([attempt(), attempt()]);
     expect(outcomes.map(result => result.status).sort()).toEqual(['fulfilled', 'rejected']);
     const receipt = (await service.findOne(businessId, order.id)).history[0];
-    await db.product.update({ where: { id: productId }, data: { currentStock: 1 } });
+    await products().changeStock(businessId, productId, (await db.business.findUniqueOrThrow({ where: { id: businessId } })).userId,
+      { adjustment: -2, requestId: randomUUID() });
     await expect(service.correctReceipt(businessId, order.id, Number(receipt.items[0].id), correct(2, 0))).rejects.toMatchObject({ status: 409 });
-    expect(await product()).toMatchObject({ currentStock: 1, unitCost: 70n });
+    expect(await product()).toMatchObject({ currentStock: 1, unitCost: 60n });
     expect((await service.findOne(businessId, order.id)).history[0].items[0]).toMatchObject({ actualQty: 2, corrections: [] });
   });
 
@@ -111,11 +174,11 @@ describe('purchase receipts', () => {
     const reverseFirst = await add(70);
     const reverseSecond = await add(80);
     await reverseFirst();
-    expect((await product()).unitCost).toBe(80n);
+    expect(await product()).toMatchObject({ unitCost: 73n, stockValue: '440' });
     await reverseSecond();
     expect(await product()).toMatchObject({ currentStock: 1, unitCost: 40n });
     const reverseThird = await add(0);
-    await db.product.update({ where: { id: productId }, data: { unitCost: 62, trackStock: false } });
+    await products().update(businessId, productId, { unitCost: 62, trackStock: false });
     await reverseThird();
     expect(await product()).toMatchObject({ currentStock: 1, unitCost: 62n });
   });
@@ -159,6 +222,8 @@ describe('purchase receipts', () => {
     await db.business.update({ where: { id: businessId }, data: { defaultCurrencyCode: 'USD' } });
     await expect(service.create(businessId, request())).rejects.toMatchObject({ status: 409 });
     const order = await service.create(businessId, { ...request(1250), currencyCode: 'USD' });
+    await expect(service.receiveStock(businessId, order.id)).rejects.toMatchObject({ status: 409 });
+    await products().update(businessId, productId, { unitCost: 1250, unitCostCurrencyCode: 'USD' });
     const full = await service.receiveStock(businessId, order.id);
     await service.receiveStock(businessId, order.id);
     expect(full).toMatchObject({ total: 6250, currencyMinorUnit: 2, status: 'received' });
@@ -168,7 +233,7 @@ describe('purchase receipts', () => {
     await expect(service.update(businessId, order.id, { items: request().items })).rejects.toMatchObject({ status: 409 });
     await service.correctReceipt(businessId, order.id, Number(full.history[0].items[0].id), correct(5, 0));
     await service.receiveStock(businessId, order.id);
-    expect(await product()).toMatchObject({ currentStock: 1, unitCost: 40n, unitCostCurrencyCode: 'IDR' });
+    expect(await product()).toMatchObject({ currentStock: 1, unitCost: 1250n, unitCostCurrencyCode: 'USD' });
   });
 
   it('keeps legacy received records closed and rejects receipt by generic status changes', async () => {
@@ -270,5 +335,130 @@ describe('purchase receipts', () => {
     await service.receiveStock(businessId, order.id, untracked);
     expect((await product()).currentStock).toBe(1);
     await expect(remove()).resolves.toEqual({ success: true });
+  });
+
+  it('recognizes credit only on receipt and prevents concurrent or replayed overpayment across businesses', async () => {
+    const payload = { ...request(50_000), orderDate: '2020-01-01', dueDate: '2020-01-31' };
+    const order = await service.create(businessId, payload);
+    expect(order).toMatchObject({ paymentTerms: 'credit', remainingAmount: 0, overdue: false, payments: [] });
+    await expect(service.create(businessId, { ...payload, dueDate: '2020-01-30' })).rejects.toMatchObject({ status: 409 });
+    expect(await service.payables(businessId)).toEqual([]);
+    const pay = (body: SupplierPaymentDto) => service.paySupplier(businessId, order.id, body);
+    await expect(pay(installment(5, 5))).rejects.toMatchObject({ status: 409 });
+    const partial = await service.receiveStock(businessId, order.id, receive(order.items[0].id, 3));
+    expect(partial).toMatchObject({ total: 250_000, receivedAmount: 150_000, paidAmount: 0, remainingAmount: 150_000, overdue: true });
+    const body = { ...installment(50_000, 150_000), date: '2020-01-22', note: 'Pertama' };
+    const other = (await newBusiness()).id;
+    await expect(service.paySupplier(other, order.id, body)).rejects.toMatchObject({ status: 404 });
+    expect(await service.payables(other)).toEqual([]);
+    const [first, replay] = await Promise.all([pay(body), pay(body)]);
+    expect(first.payments).toEqual(replay.payments);
+    expect(first).toMatchObject({ paidAmount: 50_000, remainingAmount: 100_000, payments: [{
+      kind: 'installment', amount: 50_000, date: new Date('2020-01-21T17:00:00Z'), note: 'Pertama',
+    }] });
+    await expect(pay({ ...body, amount: 50_001 })).rejects.toMatchObject({ status: 409 });
+    await expect(pay(installment(100_001, 100_000))).rejects.toMatchObject({ status: 409 });
+    const competing = await Promise.allSettled([pay(installment(80_000, 100_000)), pay(installment(80_000, 100_000))]);
+    expect(competing.map(result => result.status).sort()).toEqual(['fulfilled', 'rejected']);
+    expect(await service.payables(businessId)).toMatchObject([{
+      currencyCode: 'IDR', remainingAmount: 20_000, overdueAmount: 20_000, orders: [{ id: order.id }],
+    }]);
+    const receiptId = Number(partial.history[0].items[0].id);
+    await expect(service.correctReceipt(businessId, order.id, receiptId, correct(3, 2))).rejects.toMatchObject({ status: 409 });
+    expect((await product()).currentStock).toBe(4);
+    expect((await service.findOne(businessId, order.id)).history[0].items[0]).toMatchObject({ actualQty: 3, corrections: [] });
+    const full = await service.receiveStock(businessId, order.id, receive(order.items[0].id, 2, 3));
+    expect(full).toMatchObject({ remainingAmount: 120_000, receivedAmount: 250_000, paidAmount: 130_000 });
+    const amended = await service.correctReceipt(businessId, order.id, receiptId, correct(3, 2));
+    expect(amended).toMatchObject({ remainingAmount: 70_000, receivedAmount: 200_000, paidAmount: 130_000 });
+    await pay(installment(70_000, 70_000));
+    expect(await service.payables(businessId)).toEqual([]);
+    expect((await pay(body)).payments).toHaveLength(3);
+    expect(await db.auditLog.count({ where: { resourceId: order.id, action: 'pay-supplier' } })).toBe(3);
+    expect(await db.expense.count({ where: { businessId } })).toBe(0);
+  });
+
+  it('pays each delivery once for cash, including untracked lines and signed correction history', async () => {
+    const payload = request();
+    const order = await service.create(businessId, {
+      ...payload, paymentTerms: 'cash', orderDate: '2020-01-01',
+      items: [...payload.items, { description: 'Ongkir', unitPrice: 25, qty: 1 }],
+    });
+    const tracked = order.items.find(item => item.productId === productId)!;
+    const charge = order.items.find(item => !item.productId)!;
+    const first = receive(tracked.id, 2);
+    first.items.push({ itemId: charge.id, qty: 1, expectedReceivedQty: 0 });
+    const save = () => service.receiveStock(businessId, order.id, first);
+    const [partial] = await Promise.all([save(), save()]);
+    expect(partial).toMatchObject({ paidAmount: 165, receivedAmount: 165, remainingAmount: 0, payments: [{ amount: 165, kind: 'cash' }] });
+    const line = partial.history[0].items.find(item => item.itemId === tracked.id)!;
+    await service.receiveStock(businessId, order.id, receive(tracked.id, 3, 2));
+    const change = correct(2, 1);
+    const amend = () => service.correctReceipt(businessId, order.id, Number(line.id), change);
+    await Promise.all([amend(), amend()]);
+    const detail = await save();
+    expect(detail).toMatchObject({ paidAmount: 305, receivedAmount: 305, remainingAmount: 0 });
+    expect(detail.payments.map(p => p.amount).sort((a, b) => Number(a) - Number(b))).toEqual([-70, 165, 210]);
+    expect(detail.payments.find(p => p.kind === 'correction')).toMatchObject({ note: change.reason });
+    expect(await service.payables(businessId)).toEqual([]);
+    await expect(service.paySupplier(businessId, order.id, installment(1, 1))).rejects.toMatchObject({ status: 409 });
+    expect(await db.expense.count({ where: { businessId } })).toBe(0);
+    expect(() => JSON.stringify(detail)).not.toThrow();
+  });
+
+  it('excludes pre-migration receipt amounts and corrections but adds subsequent deliveries on the same PO', async () => {
+    const order = await service.create(businessId, request());
+    const old = receive(order.items[0].id, 3);
+    const first = await service.receiveStock(businessId, order.id, old);
+    await db.purchaseOrder.update({ where: { id: order.id }, data: {
+      hasLegacyReceipts: true, receivedAmount: 0, receipts: { updateMany: { where: {}, data: { billable: false } } },
+    } });
+    expect(await service.receiveStock(businessId, order.id, old)).toMatchObject({ remainingAmount: 0, history: [{ billable: false }] });
+    await service.receiveStock(businessId, order.id, receive(order.items[0].id, 2, 3));
+    const result = await service.correctReceipt(businessId, order.id, Number(first.history[0].items[0].id), correct(3, 1));
+    expect(result).toMatchObject({ remainingAmount: 140, hasLegacyReceipts: true, payments: [], items: [{ receivedQty: 3 }] });
+    const next = await service.receiveStock(businessId, order.id, receive(order.items[0].id, 2, 3));
+    expect(next).toMatchObject({ remainingAmount: 280, receivedAmount: 280, status: 'received' });
+  });
+
+  it('keeps currency totals separate and marks overdue only after the WIB due date', async () => {
+    const idr = await service.create(businessId, { ...request(), orderDate: '2020-01-01', dueDate: '2020-01-31' });
+    await service.receiveStock(businessId, idr.id);
+    await db.business.update({ where: { id: businessId }, data: { defaultCurrencyCode: 'USD' } });
+    const usd = await service.create(businessId, { ...request(225), orderDate: '2020-01-01', currencyCode: 'USD',
+      items: [{ description: 'Packing', qty: 5, unitPrice: 225 }] });
+    await service.receiveStock(businessId, usd.id);
+    const clock = jest.spyOn(Date, 'now').mockReturnValue(Date.parse('2020-01-31T16:59:59.999Z'));
+    try {
+      expect(await service.payables(businessId)).toMatchObject([
+        { currencyCode: 'IDR', remainingAmount: 350, overdueAmount: 0 },
+        { currencyCode: 'USD', currencyMinorUnit: 2, remainingAmount: 1125, overdueAmount: 0 },
+      ]);
+      clock.mockReturnValue(Date.parse('2020-01-31T17:00:00Z'));
+      expect(await service.payables(businessId)).toMatchObject([
+        { currencyCode: 'IDR', remainingAmount: 350, overdueAmount: 350 },
+        { currencyCode: 'USD', remainingAmount: 1125, overdueAmount: 0 },
+      ]);
+    } finally { clock.mockRestore(); }
+  });
+
+  it('validates terms, payment dates and large balances without rounding', async () => {
+    const payload = { ...request(Number.MAX_SAFE_INTEGER), orderDate: '2020-01-01' };
+    await expect(service.create(businessId, { ...payload, paymentTerms: 'cash', dueDate: '2020-02-01' })).rejects.toMatchObject({ status: 400 });
+    await expect(service.create(businessId, { ...payload, dueDate: '2019-12-31' })).rejects.toMatchObject({ status: 400 });
+    const order = await service.create(businessId, payload);
+    const full = await service.receiveStock(businessId, order.id);
+    expect(full.remainingAmount).toBe('45035996273704955');
+    const pay = (body: SupplierPaymentDto) => service.paySupplier(businessId, order.id, body);
+    for (const date of ['2019-12-31', '2020-02-30', '2999-01-01']) {
+      await expect(pay({ ...installment(1, full.remainingAmount), date })).rejects.toMatchObject({ status: 400 });
+    }
+    for (const amount of [0, -1, 0.1, Number.MAX_SAFE_INTEGER + 1]) {
+      await expect(pay(installment(amount, full.remainingAmount))).rejects.toMatchObject({ status: 400 });
+    }
+    for (const invalid of ['0xA', '0.1', '033', Number(full.remainingAmount)]) {
+      await expect(pay(installment(1, invalid))).rejects.toMatchObject({ status: 400 });
+    }
+    expect(await pay(installment(1, full.remainingAmount))).toMatchObject({ remainingAmount: '45035996273704954', paidAmount: 1 });
   });
 });

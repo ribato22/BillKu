@@ -1,4 +1,4 @@
-import { Controller, Delete, Get, Header, Param, Post, UseGuards } from '@nestjs/common';
+import { Body, Controller, Delete, Get, Header, Param, Post, UseGuards } from '@nestjs/common';
 import { CurrentUser, CurrentUserData, Public } from '../auth/decorators';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { CustomerStatementsService } from './customer-statements.service';
@@ -9,6 +9,7 @@ export class CustomerStatementLinksController {
   constructor(private readonly statements: CustomerStatementsService) {}
 
   @Get()
+  @Header('Cache-Control', 'private, no-store')
   async find(@CurrentUser() user: CurrentUserData, @Param('id') id: string) {
     return { data: await this.statements.getLink(user.businessId, id) };
   }
@@ -19,8 +20,8 @@ export class CustomerStatementLinksController {
   }
 
   @Delete()
-  async revoke(@CurrentUser() user: CurrentUserData, @Param('id') id: string) {
-    return { data: await this.statements.revoke(user.businessId, id, user.userId) };
+  async revoke(@CurrentUser() user: CurrentUserData, @Param('id') id: string, @Body('expectedPublicId') expected?: string) {
+    return { data: await this.statements.revoke(user.businessId, id, user.userId, expected) };
   }
 }
 

@@ -53,7 +53,7 @@ test("a reconnect while the first cost acknowledgement is in flight updates the 
   } finally {
     acknowledge();
   }
-  const inventory = page.locator('[data-slot="card"]').filter({ hasText: /jumlah stok dikalikan|quantity on hand multiplied/i });
+  const inventory = page.locator('[data-slot="card"]').filter({ hasText: /Nilai persediaan memakai rata-rata tertimbang|Inventory value uses the weighted average cost/i });
   await expect(inventory).toContainText(/18[.,]000/, { timeout: 8000 });
   await expect(costs).toHaveCount(0);
   const report = await page.request.get("/api/v1/reports/balance-sheet", { headers });
@@ -122,10 +122,10 @@ test("catalog costs sync after an offline edit and distinguish unknown, zero and
   await expect(warning).toContainText(/1 produk|1 product/i);
   await expect(page.getByText(/subtotal aset terhitung|known assets subtotal/i)).toBeVisible();
   await expect(page.getByText(/ekuitas sementara|provisional equity/i).first()).toBeVisible();
-  await expect(page.locator('[data-slot="card"]').filter({ hasText: /jumlah stok dikalikan|quantity on hand multiplied/i })).toContainText(/21[.,]75/);
+  await expect(page.locator('[data-slot="card"]').filter({ hasText: /Nilai persediaan memakai rata-rata tertimbang|Inventory value uses the weighted average cost/i })).toContainText(/21[.,]75/);
   await checkReport(2175, 1);
   await page.getByRole("combobox").selectOption("EUR");
-  await expect(page.getByText(/persediaan dicatat dalam USD|inventory is recorded in USD/i)).toBeVisible();
+  await expect(page.getByText(/belum ada stok dengan harga perolehan|no stock has a recorded cost/i)).toBeVisible();
   await expect(warning).toHaveCount(0);
   await page.getByRole("combobox").selectOption("USD");
   await page.getByRole("link", { name: /lengkapi harga perolehan|update costs/i }).click();
@@ -135,7 +135,7 @@ test("catalog costs sync after an offline edit and distinguish unknown, zero and
   await oldStock.getByRole("button", { name: /^(simpan|save)$/i }).click();
   await expect.poll(() => storedProduct("Stok lama")).toMatchObject({ unitCost: 0, unitCostCurrencyCode: "USD" });
   await page.getByRole("link", { name: /kembali ke neraca|back to balance sheet/i }).click();
-  await expect(page.getByText(/jumlah stok dikalikan|quantity on hand multiplied/i)).toBeVisible();
+  await expect(page.getByText(/Nilai persediaan memakai rata-rata tertimbang|Inventory value uses the weighted average cost/i)).toBeVisible();
   await expect(warning).toHaveCount(0);
   await checkReport(2175, 0);
   await page.goto(catalog);
@@ -232,7 +232,7 @@ test("the balance sheet links to exactly the stocked products needing a cost and
   await expect(page.getByText(/menunggu sinkronisasi|waiting to sync/i)).toBeVisible();
   await context.setOffline(false);
   await page.getByRole("link", { name: /kembali ke neraca|back to balance sheet/i }).click();
-  const inventoryCard = page.locator('[data-slot="card"]').filter({ hasText: /jumlah stok dikalikan|quantity on hand multiplied/i });
+  const inventoryCard = page.locator('[data-slot="card"]').filter({ hasText: /Nilai persediaan memakai rata-rata tertimbang|Inventory value uses the weighted average cost/i });
   await expect(inventoryCard).toContainText(/18[.,]000/);
   await expect(page.getByRole("link", { name: /lengkapi harga perolehan|update costs/i })).toHaveCount(0);
 });

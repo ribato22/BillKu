@@ -268,7 +268,8 @@ describe('bank reconciliation over HTTP', () => {
     return { view: result.body.data, request: { ...input, reason: 'Alokasi bank salah', reviewVersion: result.body.data.reviewVersion } };
   }
 
-  async function receipt(publicId: string) {
+  async function receipt(publicId: string | null) {
+    expect(publicId).toEqual(expect.any(String));
     const response = await fetch(origin + '/receipts/public/' + publicId);
     expect(response.status).toBe(200);
     return (await response.json()).data;
@@ -507,5 +508,26 @@ describe('bank reconciliation over HTTP', () => {
     expect(await db.auditLog.count({ where: { resourceId: entry.id, action: 'correct' } })).toBe(1);
     expect(await receipt(match.receiptPublicId)).toMatchObject({ status: 'cancelled', currentRemaining: '9007199254741001' });
     expect(await publicInvoice()).toMatchObject({ remaining: '9007199254741001', receipts: [] });
+  });
+
+  it('keeps the original receipt number when matching and omits a revoked link on both sides of a correction', async () => {
+    const source = await invoice('ACCESS-ORIGIN', 400n, 'paid');
+    const target = await invoice('ACCESS-DEST', 400n);
+    const payment = await db.payment.create({ data: {
+      invoiceId: source.id, method: 'transfer', date, amount: 400n, currencyCode: 'IDR',
+      originalReceiptNumber: 'KWT-A1B2C3D4E5F6A7B8', accessRevokedAt: new Date(),
+    } });
+    await importRows(['2026-12-02,REVOKED-ACCESS,Transfer,400,IDR']);
+    const path = '/' + (await getRow('REVOKED-ACCESS')).id;
+    expect((await call(path + '/candidates?q=ACCESS-ORIGIN')).body.data).toMatchObject([
+      { paymentId: payment.id, receiptNumber: payment.originalReceiptNumber },
+    ]);
+    const match = (await call(path + '/confirm', 'POST', { invoiceId: source.id, paymentId: payment.id })).body.data;
+    expect(match.receiptPublicId).toBeNull();
+    const { view, request } = await review(path, { mode: 'move', invoiceId: target.id, expectedVersion: match.version });
+    expect(view.source.receiptPublicId).toBeNull();
+    const adjusted = (await call(path + '/correction', 'POST', request)).body.data;
+    expect(await receipt(adjusted.receiptPublicId)).toMatchObject({ amount: 400 });
+    expect((await fetch(origin + '/receipts/public/' + payment.receiptPublicId)).status).toBe(404);
   });
 });

@@ -8,8 +8,8 @@ function customerUrl(path: string, origin?: string): string | undefined {
   return new URL(path, url.origin).href;
 }
 
-export function publicInvoiceUrl(publicId: string, origin = process.env.FRONTEND_URL) {
-  if (!/^[\w-]+$/.test(publicId)) return undefined;
+export function publicInvoiceUrl(publicId: string | null, origin = process.env.FRONTEND_URL) {
+  if (!publicId || !/^[\w-]+$/.test(publicId)) return undefined;
   return customerUrl('/i/' + publicId, origin);
 }
 

@@ -1,6 +1,6 @@
 import {
   ArrayMaxSize, ArrayNotEmpty, IsArray, IsDateString, IsIn, IsInt, IsNotEmpty, IsOptional,
-  IsString, IsUUID, Max, MaxLength, Min, ValidateIf, ValidateNested,
+  IsDefined, IsString, IsUUID, Matches, Max, MaxLength, Min, ValidateIf, ValidateNested,
 } from 'class-validator';
 import { Transform, Type } from 'class-transformer';
 
@@ -66,6 +66,15 @@ export class CreatePurchaseOrderDto {
   @IsOptional()
   @IsDateString({ strict: true })
   expectedDate?: string;
+
+  @IsOptional()
+  @IsIn(['credit', 'cash'])
+  paymentTerms?: 'credit' | 'cash';
+
+  @IsOptional()
+  @IsDateString({ strict: true })
+  @Matches(/^\d{4}-\d{2}-\d{2}$/)
+  dueDate?: string;
 
   @IsOptional()
   @IsString()
@@ -163,4 +172,31 @@ export class CorrectPurchaseReceiptDto {
   @IsString()
   @MaxLength(500)
   reason: string;
+}
+
+export class SupplierPaymentDto {
+  @IsUUID()
+  requestId: string;
+
+  @Transform(originalValue)
+  @IsInt()
+  @Min(1)
+  @Max(Number.MAX_SAFE_INTEGER)
+  amount: number;
+
+  // Orders larger than Number.MAX_SAFE_INTEGER are serialized as digit strings.
+  @Transform(originalValue)
+  @IsDefined()
+  expectedRemainingAmount: number | string;
+
+  @IsOptional()
+  @IsDateString({ strict: true })
+  @Matches(/^\d{4}-\d{2}-\d{2}$/)
+  date?: string;
+
+  @IsOptional()
+  @Transform(originalValue)
+  @IsString()
+  @MaxLength(300)
+  note?: string;
 }

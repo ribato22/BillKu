@@ -8,7 +8,8 @@ import { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { CancelPaymentDto, CreatePaymentDto } from './dto';
 import { getInvoiceBalance, invoiceBalanceSelect, statusAfterSettlementChange } from '../invoices/invoice-balance';
-import { documentAmount, paymentViewSelect, receiptNumber, receiptPartiesSelect, receiptSnapshot } from './payment-receipt';
+import { documentAmount, paymentView, paymentViewSelect, receiptAccessSelect, receiptNumber, receiptPartiesSelect, receiptSnapshot } from './payment-receipt';
+import { hasLinkAccess, linkAccessSelect } from '../customers/link-access';
 import type { CurrentUserData } from '../auth/decorators';
 import { captureIssuedCosts } from '../invoices/invoice-margin';
 
@@ -21,14 +22,15 @@ const historyInvoiceSelect = {
 export class PaymentsService {
   constructor(private prisma: PrismaService) {}
 
-  async findPublicReceipt(publicId: string) {
+  async findPublicReceipt(publicId: string | null) {
     const missing = () => new NotFoundException('Kuitansi tidak tersedia.');
-    if (!/^[a-f0-9]{32}$/.test(publicId)) throw missing();
+    if (!publicId || !/^[a-f0-9]{32}$/.test(publicId)) throw missing();
     const where = { receiptPublicId: publicId };
     const select = {
+      ...linkAccessSelect, originalReceiptNumber: true,
       amount: true, currencyCode: true, receiptInvoiceNumber: true, receiptBusinessName: true, receiptCustomerName: true,
       invoice: { select: {
-        ...invoiceBalanceSelect, ...receiptPartiesSelect, publicId: true, invoiceNumber: true,
+        ...invoiceBalanceSelect, ...receiptPartiesSelect, ...linkAccessSelect, publicId: true, invoiceNumber: true,
         currencyMinorUnit: true, status: true,
       } },
     } as const;
@@ -36,12 +38,13 @@ export class PaymentsService {
       ...select, date: true, method: true, receiptRemainingAfter: true, receiptInvoiceTotal: true,
     } });
     const payment = active ?? await this.prisma.cancelledPayment.findUnique({ where, select: { ...select, cancelledAt: true } });
-    if (!payment || payment.amount <= 0n) throw missing();
+    if (!payment || payment.amount <= 0n || !hasLinkAccess(payment)) throw missing();
     const invoice = payment.invoice;
     if (invoice.status === 'draft' || invoice.businessId !== invoice.customer.businessId ||
         invoice.currencyCode !== payment.currencyCode) throw missing();
     const document = {
-      publicId, receiptNumber: receiptNumber(publicId), invoicePublicId: invoice.publicId,
+      publicId, receiptNumber: receiptNumber(publicId, payment.originalReceiptNumber),
+      invoicePublicId: hasLinkAccess(invoice) ? invoice.publicId : null,
       invoiceNumber: payment.receiptInvoiceNumber ?? invoice.invoiceNumber,
       businessName: payment.receiptBusinessName ?? invoice.business.name,
       customerName: payment.receiptCustomerName ?? invoice.customer.name,
@@ -69,15 +72,15 @@ export class PaymentsService {
       activeQuery,
       this.prisma.cancelledPayment.findMany({ where, select: {
         id: true, invoiceId: true, amount: true, currencyCode: true, method: true, date: true, note: true, createdAt: true,
-        receiptPublicId: true, cancelledAt: true, cancelledBy: true, cancellationReason: true, invoice,
+        ...receiptAccessSelect, cancelledAt: true, cancelledBy: true, cancellationReason: true, invoice,
       } }),
     ]) : [await activeQuery, []];
     const active = payments.map(p => ({
-      ...p, status: 'active', amount: Number(p.amount), invoice: { ...p.invoice, total: Number(p.invoice.total) },
+      ...paymentView(p), status: 'active', amount: Number(p.amount), invoice: { ...p.invoice, total: Number(p.invoice.total) },
     }));
     if (!cancellations.length) return active;
     const cancelled = cancellations.map(p => ({
-      ...p, status: 'cancelled', gatewayLinkId: null, amount: Number(p.amount), invoice: { ...p.invoice, total: Number(p.invoice.total) },
+      ...paymentView(p), status: 'cancelled', gatewayLinkId: null, amount: Number(p.amount), invoice: { ...p.invoice, total: Number(p.invoice.total) },
     }));
     return [...active, ...cancelled].sort((a, b) =>
       b.date.getTime() - a.date.getTime() || b.createdAt.getTime() - a.createdAt.getTime() || b.id.localeCompare(a.id));
@@ -103,7 +106,7 @@ export class PaymentsService {
     });
 
     return payments.map((p) => ({
-      ...p,
+      ...paymentView(p),
       amount: Number(p.amount),
       ...(p.amount > BigInt(Number.MAX_SAFE_INTEGER) && { amountExact: p.amount.toString() }),
     }));
@@ -136,7 +139,7 @@ export class PaymentsService {
             existing.date.getTime() !== date.getTime() || existing.note !== (data.note ?? null)) {
           throw new ConflictException('Referensi pembayaran sudah dipakai untuk data pembayaran lain.');
         }
-        return { ...existing, amount: Number(existing.amount) };
+        return { ...paymentView(existing), amount: Number(existing.amount) };
       }
       if (await tx.reversedPaymentRequest.findUnique({ where })) {
         throw new ConflictException('Pembayaran dengan referensi ini sudah dibatalkan.');
@@ -167,7 +170,7 @@ export class PaymentsService {
         changes: JSON.stringify({ invoiceId, amount: data.amount, method: data.method }),
       } });
     }
-    return { ...payment, amount: Number(payment.amount) };
+    return { ...paymentView(payment), amount: Number(payment.amount) };
   }
 
   /**

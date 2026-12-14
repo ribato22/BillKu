@@ -9,13 +9,18 @@ export async function captureIssuedCosts(tx: Prisma.TransactionClient, id: strin
   if (previous !== 'draft') return;
   const items = await tx.invoiceItem.findMany({
     where: { invoiceId: id, invoice: { businessId } },
-    select: { id: true, product: { select: { businessId: true, unitCost: true, unitCostCurrencyCode: true } } },
+    select: { id: true, qty: true, product: { select: {
+      businessId: true, unitCost: true, unitCostCurrencyCode: true, currentStock: true, stockValue: true, trackStock: true,
+    } } },
   });
   await tx.invoiceCostSnapshot.create({ data: {
     invoiceId: id,
-    items: { create: items.map(({ id: itemId, product }) => {
+    items: { create: items.map(({ id: itemId, qty, product }) => {
       const ownProduct = product?.businessId === businessId ? product : null;
-      return { itemId, unitCost: ownProduct?.unitCost ?? null, currencyCode: ownProduct?.unitCostCurrencyCode ?? null };
+      const lineCost = ownProduct?.trackStock && ownProduct.stockValue !== null && ownProduct.currentStock > 0
+        ? new CostDecimal(ownProduct.stockValue).times(qty).div(ownProduct.currentStock).toFixed(0, Prisma.Decimal.ROUND_HALF_UP)
+        : null;
+      return { itemId, lineCost, unitCost: ownProduct?.unitCost ?? null, currencyCode: ownProduct?.unitCostCurrencyCode ?? null };
     }) },
   } });
 }
@@ -26,7 +31,7 @@ export async function readInvoiceMargin(db: Prisma.TransactionClient, id: string
     select: {
       status: true, currencyCode: true, currencyMinorUnit: true, subtotal: true, discountAmount: true,
       costSnapshot: { select: { invoiceId: true } },
-      items: { select: { qty: true, issuedCost: { select: { invoiceId: true, unitCost: true, currencyCode: true } } } },
+      items: { select: { qty: true, issuedCost: { select: { invoiceId: true, unitCost: true, lineCost: true, currencyCode: true } } } },
     },
   });
   if (!invoice) throw new NotFoundException('Invoice not found');
@@ -49,7 +54,7 @@ export async function readInvoiceMargin(db: Prisma.TransactionClient, id: string
         issuedCost.currencyCode !== invoice.currencyCode) {
       missingCostCount++;
     } else {
-      totalCost += lineAmount(qty, issuedCost.unitCost);
+      totalCost += issuedCost.lineCost != null ? BigInt(issuedCost.lineCost) : lineAmount(qty, issuedCost.unitCost);
     }
   }
   if (missingCostCount) return { ...base, missingCostCount, status: 'incomplete' };

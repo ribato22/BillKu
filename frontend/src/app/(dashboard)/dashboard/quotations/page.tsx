@@ -155,7 +155,8 @@ export default function QuotationsPage() {
   const [sendingQuotation, setSendingQuotation] = useState<Quotation | null>(null);
   const [managingLinks, setManagingLinks] = useState<Quotation | null>(null);
   const latestLink = sendingQuotation?.approvalLinks?.[0];
-  const linkRevoked = latestLink?.revokedAt && latestLink.contentVersion === sendingQuotation?.contentVersion;
+  const linkInactive = latestLink && latestLink.contentVersion === sendingQuotation?.contentVersion &&
+    (latestLink.revokedAt || (latestLink.accessExpiresAt && Date.parse(latestLink.accessExpiresAt) <= Date.now()));
   const [formData, setFormData] = useState({
     currencyCode: "IDR",
     customerId: "",
@@ -945,8 +946,8 @@ export default function QuotationsPage() {
               </div>
 
               {/* Send Methods */}
-              {linkRevoked ? <div className="grid gap-3">
-                <p className="text-sm text-muted-foreground">{approval("revokedHint")}</p>
+              {linkInactive ? <div className="grid gap-3">
+                <p className="text-sm text-muted-foreground">{approval(latestLink.revokedAt ? "revokedHint" : "linkStatus.expired")}</p>
                 <Button type="button" onClick={() => { setSendDialogOpen(false); setManagingLinks(sendingQuotation); }}>
                   {approval("manage")}
                 </Button>

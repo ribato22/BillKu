@@ -5,9 +5,10 @@ import { PrismaService } from '../prisma/prisma.service';
 import { jakartaDateKey } from '../common/jakarta-calendar';
 import { documentAmount } from '../payments/payment-receipt';
 import {
-  CorrectPurchaseReceiptDto, CreatePurchaseOrderDto, PurchaseOrderItemDto, ReceivePurchaseDto, UpdatePurchaseOrderDto,
+  CorrectPurchaseReceiptDto, CreatePurchaseOrderDto, PurchaseOrderItemDto, ReceivePurchaseDto, SupplierPaymentDto, UpdatePurchaseOrderDto,
 } from './dto';
 import { assertStockExpectation, correctPurchase, receivePurchase } from './purchase-receipts';
+import { applyReceiptAmount, purchaseDay, recordInstallment } from './supplier-payments';
 
 const listFields = {
   items: { orderBy: { id: 'asc' } },
@@ -16,11 +17,15 @@ const listFields = {
 
 const detailFields = {
   ...listFields,
+  payments: {
+    orderBy: [{ date: 'desc' }, { createdAt: 'desc' }, { id: 'desc' }],
+    select: { id: true, amount: true, kind: true, date: true, note: true, actorName: true },
+  },
   items: {
     ...listFields.items,
     include: { product: { select: {
       id: true, businessId: true, name: true, unit: true, price: true, trackStock: true,
-      currentStock: true, unitCost: true, unitCostCurrencyCode: true,
+      currentStock: true, unitCost: true, unitCostCurrencyCode: true, stockValue: true,
     } } },
   },
   receipts: {
@@ -32,8 +37,12 @@ const detailFields = {
 } satisfies Prisma.PurchaseOrderInclude;
 
 function orderSummary({ _count, ...order }: Prisma.PurchaseOrderGetPayload<{ include: typeof listFields }>) {
+  const remaining = order.receivedAmount - order.paidAmount;
   return {
     ...order, subtotal: documentAmount(order.subtotal), taxAmount: documentAmount(order.taxAmount), total: documentAmount(order.total),
+    receivedAmount: documentAmount(order.receivedAmount), paidAmount: documentAmount(order.paidAmount),
+    remainingAmount: documentAmount(remaining),
+    overdue: remaining > 0n && !!order.dueDate && jakartaDateKey(order.dueDate) < jakartaDateKey(new Date(Date.now())),
     partial: order.status !== 'received' && order.items.some(item => item.receivedQty > 0),
     legacyReceived: order.status === 'received' && !_count.receipts,
     items: order.items.map(item => ({
@@ -46,7 +55,7 @@ function orderSummary({ _count, ...order }: Prisma.PurchaseOrderGetPayload<{ inc
 async function orderDetail(tx: Prisma.TransactionClient, businessId: string, id: string) {
   const order = await tx.purchaseOrder.findFirst({ where: { id, businessId }, include: detailFields });
   if (!order) throw new NotFoundException('Pesanan pembelian tidak ditemukan.');
-  const { receipts, ...base } = order;
+  const { receipts, payments, ...base } = order;
   const summary = orderSummary(base);
   const items = summary.items.map((item, index) => {
     const product = order.items[index].product;
@@ -59,7 +68,7 @@ async function orderDetail(tx: Prisma.TransactionClient, businessId: string, id:
   });
   const descriptions = new Map(items.map(item => [item.id, item.description]));
   const history = receipts.map(receipt => ({
-    id: receipt.id, createdAt: receipt.createdAt, actorName: receipt.actorName,
+    id: receipt.id, createdAt: receipt.createdAt, actorName: receipt.actorName, billable: receipt.billable,
     items: receipt.items.map(line => ({
       id: String(line.id), itemId: line.itemId, description: descriptions.get(line.itemId), qty: line.qty,
       actualQty: line.actualQty, stockDelta: line.stockProductId ? line.qty : 0,
@@ -68,7 +77,7 @@ async function orderDetail(tx: Prisma.TransactionClient, businessId: string, id:
       })),
     })),
   }));
-  return { ...summary, items, history };
+  return { ...summary, items, history, payments: payments.map(payment => ({ ...payment, amount: documentAmount(payment.amount) })) };
 }
 
 function orderItems(lines: PurchaseOrderItemDto[]) {
@@ -123,19 +132,52 @@ export class PurchaseOrdersService {
     return orderDetail(this.prisma, businessId, id);
   }
 
+  async payables(businessId: string) {
+    const orders = await this.prisma.purchaseOrder.findMany({
+      where: { businessId, receivedAmount: { gt: this.prisma.purchaseOrder.fields.paidAmount } },
+      orderBy: [{ currencyCode: 'asc' }, { dueDate: { sort: 'asc', nulls: 'last' } }, { id: 'asc' }],
+      include: listFields,
+    });
+    const groups = new Map<string, {
+      currencyCode: string; currencyMinorUnit: number; remaining: bigint; overdue: bigint; orders: ReturnType<typeof orderSummary>[];
+    }>();
+    for (const order of orders) {
+      const { currencyCode, currencyMinorUnit } = order;
+      const group = groups.get(currencyCode) ?? {
+        currencyCode, currencyMinorUnit, remaining: 0n, overdue: 0n, orders: [] as ReturnType<typeof orderSummary>[],
+      };
+      const summary = orderSummary(order);
+      group.orders.push(summary);
+      group.remaining += order.receivedAmount - order.paidAmount;
+      if (summary.overdue) group.overdue += order.receivedAmount - order.paidAmount;
+      groups.set(currencyCode, group);
+    }
+    return [...groups.values()].map(({ remaining, overdue, ...group }) => ({
+      ...group, remainingAmount: documentAmount(remaining), overdueAmount: documentAmount(overdue),
+    }));
+  }
+
   async create(businessId: string, dto: CreatePurchaseOrderDto) {
     const vendorName = dto.vendorName.trim();
     const orderDate = new Date(dto.orderDate);
     const expectedDate = dto.expectedDate ? new Date(dto.expectedDate) : null;
+    const paymentTerms = dto.paymentTerms ?? 'credit';
+    const dueDate = dto.dueDate == null ? null : purchaseDay(dto.dueDate);
     if (!vendorName || !Number.isFinite(orderDate.getTime()) ||
         (expectedDate && (!Number.isFinite(expectedDate.getTime()) || jakartaDateKey(expectedDate) < jakartaDateKey(orderDate)))) {
       throw new BadRequestException('Periksa nama pemasok dan tanggal pesanan.');
+    }
+    if (!['credit', 'cash'].includes(paymentTerms) ||
+        (dueDate && (paymentTerms === 'cash' || jakartaDateKey(dueDate) < jakartaDateKey(orderDate)))) {
+      throw new BadRequestException('Jatuh tempo hanya untuk pembelian tempo dan tidak boleh mendahului tanggal pesanan.');
     }
     const { items, subtotal } = orderItems(dto.items);
     const request = dto.requestId && 'purchase:' + businessId + ':' + dto.requestId.toLowerCase();
     const payloadHash = request && createHash('sha256').update(JSON.stringify([
       vendorName, dto.vendorEmail, dto.vendorPhone, dto.notes, orderDate, expectedDate, dto.currencyCode,
       items.map(item => [item.productId, item.description, item.qty, String(item.unitPrice)]),
+      // Keep the old hash for retries of requests created before payment terms existed.
+      ...(paymentTerms === 'credit' && !dueDate ? [] : [paymentTerms, dueDate]),
     ])).digest('hex');
 
     return this.prisma.$transaction(async tx => {
@@ -161,7 +203,7 @@ export class PurchaseOrdersService {
       const orderNumber = prefix + (last.seq + 1n).toString().padStart(4, '0');
       const order = await tx.purchaseOrder.create({ data: {
         businessId, vendorName, vendorEmail: dto.vendorEmail, vendorPhone: dto.vendorPhone, orderNumber,
-        orderDate, expectedDate, notes: dto.notes, currencyCode: business.defaultCurrency.code,
+        orderDate, expectedDate, paymentTerms, dueDate, notes: dto.notes, currencyCode: business.defaultCurrency.code,
         currencyMinorUnit: business.defaultCurrency.minorUnit, subtotal, total: subtotal, items: { create: items },
       } });
       await tx.auditLog.create({ data: {
@@ -214,14 +256,23 @@ export class PurchaseOrdersService {
 
   async receiveStock(businessId: string, id: string, dto: ReceivePurchaseDto = {}) {
     return this.prisma.$transaction(async tx => {
-      await receivePurchase(tx, businessId, id, dto);
+      const change = await receivePurchase(tx, businessId, id, dto);
+      await applyReceiptAmount(tx, change);
       return orderDetail(tx, businessId, id);
     });
   }
 
   async correctReceipt(businessId: string, id: string, receiptItemId: number, dto: CorrectPurchaseReceiptDto) {
     return this.prisma.$transaction(async tx => {
-      await correctPurchase(tx, businessId, id, receiptItemId, dto);
+      const change = await correctPurchase(tx, businessId, id, receiptItemId, dto);
+      await applyReceiptAmount(tx, change);
+      return orderDetail(tx, businessId, id);
+    });
+  }
+
+  async paySupplier(businessId: string, id: string, dto: SupplierPaymentDto) {
+    return this.prisma.$transaction(async tx => {
+      await recordInstallment(tx, businessId, id, dto);
       return orderDetail(tx, businessId, id);
     });
   }

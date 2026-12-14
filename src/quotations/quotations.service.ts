@@ -48,7 +48,7 @@ const revisionLinks = {
   approvalLinks: {
     select: {
       contentVersion: true, decision: true, decidedAt: true, decisionSource: true, generation: true,
-      revokedAt: true, firstOpenedAt: true, lastOpenedAt: true,
+      revokedAt: true, accessExpiresAt: true, firstOpenedAt: true, lastOpenedAt: true,
     },
     orderBy: { contentVersion: 'desc' }, take: 1,
   },
@@ -105,7 +105,7 @@ export class QuotationsService {
       include: {
         ...revisionLinks,
         customer: true,
-        items: { include: { product: { omit: { unitCost: true, unitCostCurrencyCode: true } } } },
+        items: { include: { product: { omit: { unitCost: true, unitCostCurrencyCode: true, stockValue: true } } } },
       },
     });
 
@@ -150,7 +150,7 @@ export class QuotationsService {
     return this.prisma.$transaction(async tx => {
       const link = await tx.quotationApprovalLink.findFirst({
         where: { quotationId: id, contentVersion: dto.expectedVersion, quotation: { businessId } },
-        include: { quotation: { select: { contentVersion: true, nextRevision: { select: { id: true } } } } },
+        include: { quotation: { select: { customerId: true, contentVersion: true, nextRevision: { select: { id: true } } } } },
       });
       if (!link) throw new NotFoundException('Tautan penawaran tidak ditemukan.');
       if (action === 'regenerate' && (link.quotation.contentVersion !== link.contentVersion || link.quotation.nextRevision)) {
@@ -164,7 +164,8 @@ export class QuotationsService {
         where: { publicId: link.publicId, generation: dto.expectedGeneration },
         data: {
           generation: { increment: 1 },
-          ...(publicId ? { publicId, createdAt: now, firstOpenedAt: null, lastOpenedAt: null, revokedAt: null } : { revokedAt: now }),
+          ...(publicId ? { publicId, createdAt: now, firstOpenedAt: null, lastOpenedAt: null, revokedAt: null,
+            accessExpiresAt: null, sharedCustomerId: link.quotation.customerId } : { revokedAt: now }),
         },
       });
       if (!updated.count) throw new ConflictException('Tautan berubah. Periksa ulang sebelum melanjutkan.');

@@ -7,7 +7,8 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { generateId } from "@/lib/id";
-import { orderMoney, type PurchaseDetail, type ReceiptItem, type SubmitOrder } from "./order";
+import { orderMoney, receiptCost, type PurchaseDetail, type ReceiptItem, type SubmitOrder } from "./order";
+import { SupplierLedger, SupplierPayment } from "./supplier-payment";
 
 export function ReviewPurchase({ order, submit, close, saving, error }: {
   order: PurchaseDetail; submit: SubmitOrder; close: () => void; saving: boolean; error: string;
@@ -16,29 +17,42 @@ export function ReviewPurchase({ order, submit, close, saving, error }: {
   const locale = useLocale();
   const dates = new Intl.DateTimeFormat(locale, { timeZone: "Asia/Jakarta", dateStyle: "medium" });
   const times = new Intl.DateTimeFormat(locale, { timeZone: "Asia/Jakarta", dateStyle: "medium", timeStyle: "short" });
-  const [mode, setMode] = useState<"review" | "receive" | "correct" | "cancel">("review");
+  const [mode, setMode] = useState<"review" | "receive" | "correct" | "cancel" | "pay">("review");
   const [quantities, setQuantities] = useState<Record<string, string>>({});
-  const [correction, setCorrection] = useState<ReceiptItem>();
+  const [correction, setCorrection] = useState<ReceiptItem & { billable: boolean }>();
   const [actual, setActual] = useState("");
   const [reason, setReason] = useState("");
   const canReceive = order.status === "draft" || order.status === "sent";
+  const balance = BigInt(order.remainingAmount ?? 0);
+  const canPay = order.paymentTerms === "credit" && balance > 0 && order.status !== "cancelled";
   const remaining = order.items.filter(item => item.remainingQty > 0);
   const received = remaining.map(item => ({
     itemId: item.id, qty: Number(quantities[item.id] || 0), expectedReceivedQty: item.receivedQty,
     expectedStockProductId: item.product?.trackStock ? item.product.id : null,
   }));
+  const costs = remaining.map((item, index) => receiptCost(item, order.currencyCode, received[index].qty));
   const validReceipt = received.some(row => row.qty > 0) && received.every((row, index) =>
-    Number.isInteger(row.qty) && row.qty >= 0 && row.qty <= remaining[index].remainingQty);
+    Number.isInteger(row.qty) && row.qty >= 0 && row.qty <= remaining[index].remainingQty &&
+      (!row.qty || !costs[index]?.mismatch));
+  const receiptValue = validReceipt ? received.reduce((total, row, index) =>
+    total + BigInt(row.qty) * BigInt(remaining[index].unitPrice), BigInt(0)) : BigInt(0);
   const validCorrection = correction && actual !== "" && Number.isInteger(Number(actual))
     && Number(actual) >= 0 && Number(actual) < correction.actualQty && !!reason.trim();
+  const correctedPrice = order.items.find(item => item.id === correction?.itemId)?.unitPrice;
+  const reversal = correction?.billable && validCorrection && correctedPrice !== undefined
+    ? BigInt(correction.actualQty - Number(actual)) * BigInt(correctedPrice) : BigInt(0);
+  const exceedsBalance = order.paymentTerms === "credit" && reversal > balance;
   const orderId = order.id, label = order.orderNumber;
 
-  function startCorrection(line: ReceiptItem) {
-    setCorrection(line);
+  function startCorrection(line: ReceiptItem, billable: boolean) {
+    setCorrection({ ...line, billable });
     setReason("");
     setActual("");
     setMode("correct");
   }
+
+  if (mode === "pay") return <SupplierPayment order={order} submit={submit} saving={saving}
+    error={error} back={() => setMode("review")} />;
 
   return <>
     <DialogHeader className="border-b px-5 py-4 pr-10 text-left">
@@ -55,6 +69,7 @@ export function ReviewPurchase({ order, submit, close, saving, error }: {
           <p className="break-all text-lg font-semibold tabular-nums">{orderMoney(order, order.total)}</p>
         </div>
         {order.notes && <p className="break-words">{order.notes}</p>}
+        <SupplierLedger order={order} />
         <ul className="divide-y rounded-lg border">
           {order.items.map(item => <li key={item.id} className="space-y-1 p-3">
             <p className="break-words font-medium">{item.description}</p>
@@ -67,6 +82,7 @@ export function ReviewPurchase({ order, submit, close, saving, error }: {
           <h3 className="font-semibold">{t("history")}</h3>
           {order.history.map(event => <article key={event.id} className="space-y-2 border-l-2 pl-3">
             <p className="break-words text-xs text-muted-foreground">{times.format(new Date(event.createdAt))} WIB · {event.actorName}</p>
+            {event.billable === false && <p className="text-muted-foreground">{t("legacyEvent")}</p>}
             {event.items.map(line => <div key={line.id} className="space-y-2">
               <p className="break-words font-medium">{line.description} · {t("original", { qty: line.qty })}</p>
               {line.corrections.map(change => <div key={change.id} className="rounded-md bg-muted p-2">
@@ -74,7 +90,7 @@ export function ReviewPurchase({ order, submit, close, saving, error }: {
                 <p className="break-words">{change.reason}</p>
                 <p className="break-words text-xs text-muted-foreground">{times.format(new Date(change.createdAt))} WIB · {change.actorName}</p>
               </div>)}
-              {line.actualQty > 0 && <Button variant="outline" disabled={saving} onClick={() => startCorrection(line)}>{t("correct")}</Button>}
+              {line.actualQty > 0 && <Button variant="outline" disabled={saving} onClick={() => startCorrection(line, event.billable)}>{t("correct")}</Button>}
             </div>)}
           </article>)}
         </section>}
@@ -90,7 +106,7 @@ export function ReviewPurchase({ order, submit, close, saving, error }: {
         <Button variant="outline" disabled={saving} onClick={() => setQuantities(
           Object.fromEntries(remaining.map(item => [item.id, String(item.remainingQty)])),
         )}>{t("fillRemaining")}</Button>
-        {remaining.map(item => <div key={item.id} className="space-y-2 rounded-lg border p-3">
+        {remaining.map((item, index) => <div key={item.id} className="space-y-2 rounded-lg border p-3">
           <p className="break-words font-medium">{item.description}</p>
           <p>{t("remaining", { qty: item.remainingQty })} · {orderMoney(order, item.unitPrice)}</p>
           <label className="block space-y-1.5"><span>{t("receiving")}</span>
@@ -99,8 +115,15 @@ export function ReviewPurchase({ order, submit, close, saving, error }: {
               onChange={event => setQuantities({ ...quantities, [item.id]: event.target.value })} />
           </label>
           <p className="text-muted-foreground">{item.product?.trackStock ? t("stock", {
-            qty: item.product.currentStock, unit: item.product.unit, price: orderMoney(order, item.unitPrice),
+            qty: item.product.currentStock, unit: item.product.unit,
           }) : t("untracked")}</p>
+          {costs[index]?.mismatch && <p role="alert" className="text-destructive">
+            {t("currencyMismatch", { current: costs[index].mismatch, order: order.currencyCode })}
+          </p>}
+          {costs[index]?.unknown && <p className="text-muted-foreground">{t("unknownCost")}</p>}
+          {costs[index]?.price && <p className="break-words text-muted-foreground">
+            {t("weightedCost", { price: orderMoney(order, costs[index].price) })}
+          </p>}
         </div>)}
       </>}
       {mode === "correct" && correction && <>
@@ -113,12 +136,19 @@ export function ReviewPurchase({ order, submit, close, saving, error }: {
           <Input className="h-11" required maxLength={300} disabled={saving} value={reason} onChange={event => setReason(event.target.value)} />
         </label>
         <p className="text-muted-foreground">{t("correctHint")}</p>
+        {exceedsBalance && <p role="alert" className="text-destructive">{t("correctionBlocked")}</p>}
         {validCorrection && <p role="status" className="rounded-lg bg-muted p-3">
           {correction.stockDelta ? t("deduct", { qty: correction.actualQty - Number(actual) }) : t("untracked")}
+          {reversal > 0 && !exceedsBalance && <span className="block break-words">
+            {t(order.paymentTerms === "cash" ? "reverseCash" : "reverseCredit", { amount: orderMoney(order, String(reversal)) })}
+          </span>}
         </p>}
       </>}
     </div>
     <div className="space-y-2 border-t p-4">
+      {mode === "receive" && validReceipt && <p role="status" className="break-words text-sm font-medium tabular-nums">
+        {t(order.paymentTerms === "cash" ? "receiveCash" : "receiveCredit", { amount: orderMoney(order, String(receiptValue)) })}
+      </p>}
       {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
       <DialogFooter className="flex-col sm:flex-row">
         <Button className="h-11" variant="outline" disabled={saving} onClick={() => mode === "review" ? close() : setMode("review")}>
@@ -126,13 +156,15 @@ export function ReviewPurchase({ order, submit, close, saving, error }: {
         </Button>
         {mode === "review" && canReceive && <Button className="h-11" disabled={saving}
           onClick={() => setMode("receive")}><PackageCheck />{t("receive")}</Button>}
+        {mode === "review" && canPay && <Button className="h-11" variant={canReceive ? "secondary" : "default"}
+          disabled={saving} onClick={() => setMode("pay")}>{t("pay")}</Button>}
         {mode === "cancel" && <Button className="h-11" variant="destructive" disabled={saving}
           onClick={() => submit({ orderId, label, status: "cancelled" })}>{t("cancel")}</Button>}
         {mode === "receive" && <Button className="h-11" disabled={saving || !validReceipt}
           onClick={() => submit({ orderId, label, body: { requestId: generateId(), items: received.filter(row => row.qty > 0) } })}>
           {saving ? common("loading") : t("saveReceipt")}
         </Button>}
-        {mode === "correct" && correction && <Button className="h-11" disabled={saving || !validCorrection} onClick={() => submit({
+        {mode === "correct" && correction && <Button className="h-11" disabled={saving || !validCorrection || exceedsBalance} onClick={() => submit({
           orderId, label, receiptItemId: correction.id,
           body: { requestId: generateId(), expectedQty: correction.actualQty, actualQty: Number(actual), reason: reason.trim() },
         })}>{saving ? common("loading") : t("saveCorrection")}</Button>}

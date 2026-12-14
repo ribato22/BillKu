@@ -94,7 +94,7 @@ test("a mobile owner receives a purchase in stages, retries after reload and cor
   expect((await replay).postDataJSON()).toEqual(submitted);
   await expect(dialog).toContainText("3 dari 5 diterima");
   await expect(dialog.getByRole("article")).toHaveCount(1);
-  expect(await read("products/" + product.id)).toMatchObject({ currentStock: 5, unitCost: 625, unitCostCurrencyCode: "USD" });
+  expect(await read("products/" + product.id)).toMatchObject({ currentStock: 5, unitCost: 535, stockValue: "2675", unitCostCurrencyCode: "USD" });
   await action("Koreksi penerimaan").click();
   await dialog.getByLabel("Jumlah yang sebenarnya diterima").fill("2");
   await expect(action("Simpan koreksi")).toBeDisabled();
@@ -117,10 +117,10 @@ test("a mobile owner receives a purchase in stages, retries after reload and cor
   await expect(dialog).toContainText("5 dari 5 diterima");
   await expect(dialog).toContainText("Dikoreksi dari 3 menjadi 2");
   expect(await dialog.evaluate(element => element.scrollWidth <= element.clientWidth)).toBe(true);
-  expect(await read("products/" + product.id)).toMatchObject({ currentStock: 7, unitCost: 625 });
-  expect(await read("reports/balance-sheet")).toMatchObject({ assets: { inventory: 4375 }, currencyCode: "USD" });
+  expect(await read("products/" + product.id)).toMatchObject({ currentStock: 7, unitCost: 561, stockValue: "3925" });
+  expect(await read("reports/balance-sheet")).toMatchObject({ assets: { inventory: 3925 }, currencyCode: "USD" });
   await page.goto("/dashboard/reports/balance-sheet");
-  await expect(page.locator('[data-slot="card"]').filter({ hasText: "Persediaan" }).first()).toContainText(/43[.,]75/);
+  await expect(page.locator('[data-slot="card"]').filter({ hasText: "Persediaan" }).first()).toContainText(/39[.,]25/);
 });
 
 test("a product needed for a purchase returns to the catalog after rejected online and offline deletions", async ({ page, context, baseURL }) => {

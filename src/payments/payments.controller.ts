@@ -24,6 +24,7 @@ export class PublicReceiptController {
   @Public()
   @Get('public/:publicId')
   @Header('Cache-Control', 'private, no-store')
+  @Header('X-Robots-Tag', 'noindex, nofollow')
   async find(@Param('publicId') publicId: string) {
     return { data: await this.paymentsService.findPublicReceipt(publicId) };
   }

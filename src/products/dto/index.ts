@@ -1,4 +1,5 @@
 import {
+  IsDefined,
   IsString,
   IsOptional,
   MaxLength,
@@ -9,6 +10,9 @@ import {
   Max,
   Min,
 } from 'class-validator';
+import { Transform } from 'class-transformer';
+
+const rawNumber = ({ obj, key }: { obj: Record<string, unknown>; key: string }) => obj[key];
 
 class ProductCostDto {
   @IsOptional()
@@ -86,11 +90,49 @@ export class UpdateProductDto extends ProductCostDto {
   lowStockAlert?: number;
 }
 
-export class AdjustStockDto {
+export class StockCountDto {
+  @IsUUID()
+  requestId!: string;
+
+  @Transform(rawNumber)
+  @IsDefined()
   @IsInt()
+  @Min(0)
+  @Max(2147483647)
+  expectedStock!: number;
+
+  @Transform(rawNumber)
+  @IsInt()
+  @Min(0)
+  @Max(2147483647)
+  actualStock!: number;
+
+  @IsString()
+  @MaxLength(500)
+  @Matches(/\S/)
+  reason!: string;
+}
+
+export class AdjustStockDto {
+  @IsOptional()
+  @IsUUID()
+  requestId?: string;
+
+  @IsOptional()
+  @Transform(rawNumber)
+  @IsInt()
+  @Min(0)
+  @Max(2147483647)
+  expectedStock?: number;
+
+  @Transform(rawNumber)
+  @IsInt()
+  @Min(-2147483647)
+  @Max(2147483647)
   adjustment!: number; // positive to add, negative to deduct
 
   @IsOptional()
   @IsString()
+  @MaxLength(500)
   reason?: string;
 }
