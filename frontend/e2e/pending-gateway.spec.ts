@@ -78,7 +78,13 @@ test("owner sees pending Midtrans payments, avoids repeated collection and expli
   await expect(page.getByText(/Jangan tagih atau catat ulang/)).toBeVisible();
   await expect(page.getByRole("button", { name: "Cetak", exact: true })).toBeDisabled();
   await expect(page.getByRole("button", { name: "Unduh PDF" })).toBeDisabled();
-  await expect(page.locator("#printable-area")).toHaveCount(0);
+  await page.emulateMedia({ media: "print" });
+  const printed = page.locator("#printable-area");
+  await expect(printed).toBeVisible();
+  await expect(printed).toContainText(issued.invoiceNumber);
+  await expect(printed).toContainText(/Jangan tagih atau catat ulang/);
+  await expect(printed).not.toContainText(/Rp\s?120\.000/);
+  await page.emulateMedia({ media: "screen" });
   await expect(page.getByRole("link", { name: "Catat Pembayaran" })).toHaveCount(0);
   await expect(page.getByRole("button", { name: "Buat tautan pembayaran" })).toHaveCount(0);
   await page.goto("/dashboard/invoices");
