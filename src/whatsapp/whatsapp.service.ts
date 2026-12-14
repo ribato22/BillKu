@@ -12,6 +12,7 @@ import { invoiceBalanceRelations, getInvoiceBalance } from '../invoices/invoice-
 import { hasLinkAccess } from '../customers/link-access';
 import { randomBytes } from 'node:crypto';
 import { reminderDateRange, reminderDay, renderInvoiceReminder } from './invoice-reminder';
+import { inReminderHours, reminderPlan } from './reminder-recovery';
 import { Prisma, WAProvider } from '@prisma/client';
 
 const defaultReminder =
@@ -212,15 +213,34 @@ export class WhatsAppService {
     }
   }
 
+  onSenderConnected(callback: (event: { businessId: string }) => void) {
+    this.baileysAdapter.on('connected', callback);
+  }
+
+  async getReminderRecovery(businessId: string, now = new Date()) {
+    const today = reminderDay(now);
+    const { summary } = await reminderPlan(this.prisma, businessId, now);
+    const sent = await this.prisma.reminderLog.findMany({
+      where: { invoice: { businessId }, occurrenceKey: { not: null }, sentAt: reminderDateRange(today) },
+      select: { occurrenceKey: true },
+    });
+    const recoveredToday = sent.filter(row => Number(row.occurrenceKey!.split(':').at(-1)) < today).length;
+    return { ...summary, connected: this.baileysAdapter.isConnected(businessId), recoveredToday };
+  }
+
   async sendScheduledReminder(businessId: string, invoiceId: string, scheduleId: string, now: Date) {
+    if (!inReminderHours(now)) return;
     try {
       const log = await this.prisma.$transaction(async (tx) => {
+        // A payment, pause, newer schedule or concurrent restart can invalidate the batch.
+        const [task] = (await reminderPlan(tx, businessId, now, invoiceId)).tasks;
+        if (!task || task.scheduleId !== scheduleId) return null;
         const schedule = await tx.reminderSchedule.findFirst({
           where: { id: scheduleId, businessId, isActive: true },
         });
         if (!schedule) return null;
         const today = reminderDay(now);
-        const occurrenceKey = [scheduleId, invoiceId, today].join(':');
+        const { scheduledDay, occurrenceKey } = task;
         const previous = await tx.reminderLog.findUnique({ where: { occurrenceKey } });
         if (previous && (previous.status !== 'FAILED' || !previous.retryable)) return null;
         if (
@@ -230,7 +250,7 @@ export class WhatsAppService {
               scheduleId,
               invoiceId,
               occurrenceKey: null,
-              createdAt: reminderDateRange(today),
+              createdAt: reminderDateRange(scheduledDay),
             },
           }))
         )
@@ -239,10 +259,10 @@ export class WhatsAppService {
           tx,
           businessId,
           invoiceId,
-          schedule.template,
+          scheduledDay === today ? schedule.template : defaultReminder,
           now,
         );
-        if (reminderDay(dueDate) + schedule.triggerDays !== today) return null;
+        if (reminderDay(dueDate) + schedule.triggerDays !== scheduledDay) return null;
         if (previous) {
           const claim = await tx.reminderLog.updateMany({
             where: { id: previous.id, status: 'FAILED', retryable: true },
@@ -257,11 +277,12 @@ export class WhatsAppService {
             phoneNumber,
             message,
             occurrenceKey,
+            createdAt: now,
             providerMessageId: randomBytes(16).toString('hex').toUpperCase(),
           },
         });
       });
-      if (log) await this.deliver(businessId, log);
+      if (log) await this.deliver(businessId, log, now);
     } catch (error) {
       if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') return;
       if (error instanceof BadRequestException || error instanceof NotFoundException) return;
@@ -272,6 +293,7 @@ export class WhatsAppService {
   private async deliver(
     businessId: string,
     log: { id: string; phoneNumber: string; message: string; providerMessageId: string | null },
+    scheduledAt?: Date,
   ) {
     let result: { success: boolean; error?: string; retryable?: boolean; uncertain?: boolean };
     try {
@@ -289,7 +311,7 @@ export class WhatsAppService {
       where: { id: log.id, status: 'PENDING' },
       data: {
         status: result.success ? 'SENT' : result.uncertain ? 'PENDING' : 'FAILED',
-        sentAt: result.success ? new Date() : null,
+        sentAt: result.success ? scheduledAt ?? new Date() : null,
         retryable: !result.success && result.retryable === true,
         error: result.error ?? null,
       },

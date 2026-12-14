@@ -51,7 +51,21 @@ test("owner sees pending Midtrans payments, avoids repeated collection and expli
     month: new URL(route.request().url()).searchParams.get("month"), canClose: false, canReopen: false,
     closedThrough: null, reports: [], history: [], pendingGatewayCount: 1,
   } } }));
+  const summary = (await (await page.request.get("/api/v1/receivables/summary", { headers })).json()).data;
+  const recent = (await (await page.request.get("/api/v1/reports/recent-invoices?limit=5", { headers })).json()).data;
+  await page.route("**/api/v1/reports/recent-invoices?*", route => route.fulfill({
+    json: { data: recent.map((invoice: { id: string }) => ({ ...invoice, pendingPosting: invoice.id === issued.id })) },
+  }));
+  await page.route(/\/api\/v1\/receivables\/summary(\?|$)/, route => route.fulfill({ json: { data: {
+    ...summary, totalOutstanding: 0, totalOverdue: 0, invoiceCount: 0, overdueCount: 0, customerCount: 0, topDebtors: [],
+    pendingPosting: { invoiceCount: 1, amount: row.amount },
+  } } }));
+  await page.route("**/api/v1/receivables/aging?*", route => route.fulfill({ json: { data: {
+    ...summary, groups: ["current", "days1_6", "days7_14", "days15_30", "days31_plus"]
+      .map(key => ({ key, totalAmount: 0, count: 0, invoices: [] })),
+  } } }));
   await page.goto("/dashboard");
+  await expect(page.getByText("Menunggu pembukuan", { exact: true })).toBeVisible();
   const panel = page.getByRole("region", { name: "Pembayaran Midtrans" });
   await expect(panel).toContainText("1 pembayaran Midtrans menunggu pembukuan");
   await panel.getByRole("link", { name: "Tinjau pembayaran" }).click();
@@ -62,11 +76,29 @@ test("owner sees pending Midtrans payments, avoids repeated collection and expli
   await expect(retry).toHaveCount(0);
   await panel.getByRole("link", { name: issued.invoiceNumber }).click();
   await expect(page.getByText(/Jangan tagih atau catat ulang/)).toBeVisible();
+  await expect(page.getByRole("button", { name: "Cetak", exact: true })).toBeDisabled();
+  await expect(page.getByRole("button", { name: "Unduh PDF" })).toBeDisabled();
+  await page.emulateMedia({ media: "print" });
+  const printed = page.locator("#printable-area");
+  await expect(printed).toBeVisible();
+  await expect(printed).toContainText(issued.invoiceNumber);
+  await expect(printed).toContainText(/Jangan tagih atau catat ulang/);
+  await expect(printed).not.toContainText(/Rp\s?120\.000/);
+  await page.emulateMedia({ media: "screen" });
   await expect(page.getByRole("link", { name: "Catat Pembayaran" })).toHaveCount(0);
   await expect(page.getByRole("button", { name: "Buat tautan pembayaran" })).toHaveCount(0);
   await page.goto("/dashboard/invoices");
   await expect(page.getByText("Menunggu pembukuan")).toBeVisible();
   await expect(page.getByRole("link", { name: "Catat Pembayaran" })).toHaveCount(0);
+  await page.goto("/dashboard/invoices?status=overdue&currencyCode=IDR");
+  await expect(page.getByRole("heading", { level: 1 })).toBeVisible();
+  await expect(page.getByText(issued.invoiceNumber, { exact: true })).toHaveCount(0);
+  await page.goto("/dashboard/receivables");
+  const excluded = page.getByRole("complementary", { name: "Menunggu pembukuan" });
+  await expect(excluded).toContainText(/Rp\s?120\.000/);
+  await expect(excluded).toContainText("Penagihan dijeda");
+  await expect(excluded.getByRole("link")).toHaveAttribute("href", "/dashboard/payments");
+  await expect(page.getByText(issued.invoiceNumber, { exact: true })).toHaveCount(0);
   await page.goto("/dashboard/payments/new?invoiceId=" + issued.id);
   await expect(page.getByText(/Jangan tagih atau catat ulang/)).toBeVisible();
   await expect(page.locator("#amount")).toBeDisabled();
@@ -122,6 +154,22 @@ test("a pending customer checkout and public invoice do not offer repeat payment
   await expect(page.getByText("Amount outstanding")).toHaveCount(0);
   await expect(page.getByRole("button", { name: /Pay now/i })).toHaveCount(0);
   await expect(page.getByRole("link", { name: /Open receipt/i })).toHaveCount(0);
+  await page.route("**/api/v1/pay/older-checkout", route => route.fulfill({ json: {
+    ...row, id: "older-checkout", customer: invoice.customer, business: invoice.business, status: "EXPIRED",
+    provider: "MIDTRANS", invoice: { ...invoice, pendingPosting: true }, paymentUrl: null,
+  } }));
+  await page.goto("/pay/older-checkout");
+  await expect(notice).toBeInViewport();
+  await expect(page.getByText(/Amount outstanding|request a new payment link|Payment Success/i)).toHaveCount(0);
+  await expect(page.getByRole("button", { name: /Pay now/i })).toHaveCount(0);
+  await page.route("**/api/v1/receipts/public/earlier-payment", route => route.fulfill({ json: { data: {
+    publicId: "earlier-payment", receiptNumber: "KWT-123", invoiceNumber, date: "2026-10-01", method: "transfer",
+    customerName: "Dian", businessName: "Studio", currencyCode: "IDR", currencyMinorUnit: 0,
+    amount: 50000, invoiceTotal: 170000, remainingAfter: 120000, currentRemaining: 120000, pendingPosting: true,
+  } } }));
+  await page.goto("/r/earlier-payment");
+  await expect(notice).toBeVisible();
+  await expect(page.getByText("Current invoice balance")).toHaveCount(0);
   await page.goto("/i/" + publicId);
   await expect(notice).toBeInViewport();
   await expect(page.getByText("Amount outstanding")).toHaveCount(0);

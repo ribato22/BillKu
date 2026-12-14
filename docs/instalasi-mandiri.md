@@ -38,13 +38,19 @@ Setelah layanan siap, buka [pendaftaran di komputer ini](http://localhost:4001/r
 
 Anda bisa menjalankan pemasang lagi dari folder yang sama. Simpan `.env` beserta kunci sesi di tempat privat. Jika membawa volume dari BillKu v1.1.1, ikuti [prosedur peningkatan versi](https://github.com/ribato22/BillKu#upgrading-a-v111-sqlite-volume) lebih dahulu.
 
-## Image Docker v1.32.0
+## Image Docker v1.35.0
 
-Untuk memakai image siap pakai di server Linux AMD64, gunakan berkas Compose dari tag `v1.32.0`. Untuk **instalasi baru**, ambil tag dengan `git clone --branch v1.32.0 https://github.com/ribato22/BillKu.git`, masuk ke folder `BillKu`, lalu salin `.env.example` menjadi `.env`. Ganti `JWT_SECRET` di dalamnya dengan nilai acak privat, misalnya 32 byte yang dibuat oleh pengelola kata sandi. Untuk server dengan HTTPS, atur juga `FRONTEND_URL` dan `COOKIE_SECURE=true`.
+Untuk memakai image siap pakai di server Linux AMD64, gunakan berkas Compose dari tag `v1.35.0`. Untuk **instalasi baru**, ambil tag dengan `git clone --branch v1.35.0 https://github.com/ribato22/BillKu.git`, masuk ke folder `BillKu`, lalu salin `.env.example` menjadi `.env`. Ganti `JWT_SECRET` di dalamnya dengan nilai acak privat, misalnya 32 byte yang dibuat oleh pengelola kata sandi. Untuk server dengan HTTPS, atur juga `FRONTEND_URL` dan `COOKIE_SECURE=true`.
 
-Jika sudah menggunakan **v1.2.0 hingga v1.29.0**, [buat cadangan SQLite dan uji pemulihannya](pemulihan-cadangan.md) terlebih dahulu. Simpan salinan di luar volume aplikasi. Di folder instalasi yang sama, jalankan `git fetch origin tag v1.32.0` lalu `git switch --detach v1.32.0`. Pertahankan berkas `.env` dan volume. Jalankan kedua perintah Compose di bawah untuk memperbarui API dan web.
+Jika sudah menggunakan **v1.2.0 hingga v1.32.0**, [buat cadangan SQLite dan uji pemulihannya](pemulihan-cadangan.md) terlebih dahulu. Simpan salinan di luar volume aplikasi. Di folder instalasi yang sama, jalankan `git fetch origin tag v1.35.0` lalu `git switch --detach v1.35.0`. Pertahankan berkas `.env` dan volume. Jalankan kedua perintah Compose di bawah untuk memperbarui API dan web.
 
-Saat API dimulai, v1.32.0 menerapkan dua migrasi setelah v1.29.0. Tabel baru menyimpan antrean pembayaran Midtrans dan pembagian mutasi bank. Periode yang terkunci dan hasil pencocokan lama tetap tersimpan.
+Saat API dimulai, v1.35.0 menerapkan satu migrasi setelah v1.32.0. Tabel baru menyimpan riwayat penggunaan saldo pelanggan. Pembayaran dan faktur lama tetap tersimpan.
+
+Di **Pembayaran**, pemilik bisa memakai kelebihan pembayaran untuk faktur lain milik pelanggan yang sama dalam mata uang yang sama. Jika dana sudah dikembalikan di luar aplikasi, catat pengembaliannya satu kali. BillKu tidak mengirim uang. Sisa saldo tercatat sebagai kewajiban di Neraca.
+
+Selama pembayaran Midtrans terverifikasi menunggu pembukuan, seluruh faktur terkait dikeluarkan dari jumlah yang perlu ditagih. Setelah pembukuan, hanya sisa tagihan yang muncul kembali.
+
+Pengingat WhatsApp memerlukan jadwal aktif dan pengirim yang terhubung. API memeriksa jadwal setiap jam pukul 09.00–17.00 WIB, saat mulai berjalan, dan ketika pengirim tersambung kembali. Pengiriman otomatis hanya berlangsung pukul 09.00 hingga sebelum 18.00 WIB. Server yang tidur perlu aktif kembali agar pemeriksaan berjalan. BillKu memilih satu pengingat terakhir yang masih relevan per faktur dalam tujuh hari terakhir. Pesan susulan memakai teks standar dengan sisa tagihan terbaru. Periksa riwayat pengiriman jika statusnya belum pasti sebelum mengirim secara manual.
 
 - Di pengaturan pajak, pilih rentang tanggal terbit WIB dan satu mata uang. Periksa DPP dan PPN sebelum mengunduh CSV faktur atau CSV dengan rincian barang. Nilai mengikuti faktur terbit sebelum retur. Cocokkan dengan kebutuhan pelaporan Anda. BillKu tidak mengirim berkas ini ke otoritas pajak.
 - Di Rekonsiliasi Bank, pilih satu transfer masuk yang belum dicocokkan. Bagi seluruh nominal ke 2–20 faktur terbit milik satu pelanggan dalam mata uang yang sama. Tiap bagian bisa melunasi atau mencicil satu faktur. Periksa sisa tagihan dan kuitansi sebelum menyimpan. Jika sudah ada transfer manual dengan tanggal dan nominal yang sama pada faktur, periksa transaksi itu dahulu.
@@ -107,7 +113,7 @@ docker compose -f docker-compose.yaml -f compose.release.yaml pull api frontend
 docker compose -f docker-compose.yaml -f compose.release.yaml up -d --no-build --wait
 ```
 
-Buka `/register` di alamat web instalasi. Kedua image menggunakan tag `v1.32.0`. Web menghubungi layanan `api` di jaringan Compose pada port 4000.
+Buka `/register` di alamat web instalasi. Kedua image menggunakan tag `v1.35.0`. Web menghubungi layanan `api` di jaringan Compose pada port 4000.
 
 ## Upgrade dari v1.1.1 ke v1.2.0
 

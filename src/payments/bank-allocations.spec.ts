@@ -289,6 +289,13 @@ describe('one incoming bank transfer split across invoices over HTTP', () => {
     expect(await payments()).toEqual(recorded);
     expect((await call(base + '/' + existing.id + '/history')).body.meta.total).toBe(1);
     expect(await balance(b)).toMatchObject({ pendingPosting: true, paymentLinkId: null, receipts: [] });
+    for (const format of ['csv', 'pdf']) {
+      const download = await fetch(origin + '/invoices/' + b.id + '/' + format, {
+        headers: { Authorization: 'Bearer ' + owner },
+      });
+      expect(download.status).toBe(409);
+      expect((await download.json()).message).toContain('Midtrans');
+    }
     const closing = (await call('/reports/monthly-close?month=2026-02')).body.data;
     expect(closing).toMatchObject({ canClose: false, pendingGatewayCount: 1, unmatchedCount: 1 });
   });

@@ -7,6 +7,7 @@ import { RemindersService } from '../reminders/reminders.service';
 import { BaileysAdapter } from './adapters/baileys.adapter';
 import { WhatsAppService } from './whatsapp.service';
 import { ReminderSchedulerService } from './reminder.scheduler';
+import { reminderDay } from './invoice-reminder';
 
 jest.mock('./adapters/baileys.adapter', () => ({ BaileysAdapter: class {} }));
 
@@ -16,7 +17,7 @@ describe('invoice reminders', () => {
   let api: WhatsAppService, scheduler: ReminderSchedulerService;
   const sender = Object.assign(new EventEmitter(), {
     sendMessage: jest.fn(),
-    isConnected: () => false,
+    isConnected: (): boolean => false,
     getPhoneNumber: () => null,
   });
   beforeAll(async () => {
@@ -67,6 +68,156 @@ describe('invoice reminders', () => {
   }
   // Supplying an instant also makes clock boundaries testable independently of machine timezone.
   const run = (at = now) => scheduler.processAutoReminders(at);
+
+  describe('automatic recovery after a sleeping API', () => {
+    const createdAt = new Date('2026-11-01T00:00:00Z');
+    const original = new Date('2026-12-02T02:00:00Z');
+    const recovery = (at = now) => api.getReminderRecovery(businessId, at);
+    const schedule = (triggerDays: number, updatedAt = createdAt) => db.reminderSchedule.create({
+      data: { businessId, triggerDays, template: 'H' + triggerDays + ' {amount}', createdAt, updatedAt },
+    });
+    async function oldInvoice(day: number, options: { createdAt?: Date; issueDate?: Date } = {}) {
+      const doc = await invoice(day);
+      return db.invoice.update({ where: { id: doc.id }, data: { createdAt, updatedAt: createdAt, ...options } });
+    }
+    beforeEach(() => { jest.spyOn(sender, 'isConnected').mockReturnValue(true); });
+    afterEach(() => { jest.restoreAllMocks(); });
+
+    it('checks all active schedules at bootstrap and only the reconnecting business when the sender returns', () => {
+      let reconnect!: (event: { businessId: string }) => void;
+      jest.spyOn(api, 'onSenderConnected').mockImplementation(callback => { reconnect = callback; });
+      const restarted = new ReminderSchedulerService(db, api);
+      const check = jest.spyOn(restarted, 'processAutoReminders').mockResolvedValue(undefined);
+      restarted.onApplicationBootstrap();
+      reconnect({ businessId });
+      expect(check.mock.calls).toEqual([[], [undefined, businessId]]);
+    });
+
+    it('waits for working hours, uses the current installment balance and claims the original day once across restarts', async () => {
+      const doc = await oldInvoice(5);
+      const task = await schedule(-3);
+      await run(new Date('2026-12-02T11:00:00Z')); // 18:00 WIB
+      await run(new Date('2026-12-03T01:59:59.999Z')); // 08:59 WIB
+      expect(sender.sendMessage).not.toHaveBeenCalled();
+      expect(await recovery()).toMatchObject({
+        activeSchedules: 1, connected: true, waiting: 1, missed: 1, recoveredToday: 0, uncertain: 0,
+      });
+      await db.payment.create({ data: { invoiceId: doc.id, date: now, amount: 400000n, currencyCode: 'IDR', method: 'cash' } });
+      await db.invoice.update({ where: { id: doc.id }, data: { status: 'partial' } });
+      const restarted = new ReminderSchedulerService(db, api);
+      await Promise.all([run(), restarted.processAutoReminders(now)]);
+      await new ReminderSchedulerService(db, api).processAutoReminders(now);
+      expect(sender.sendMessage).toHaveBeenCalledTimes(1);
+      const message = sender.sendMessage.mock.calls[0][2];
+      expect(message).toContain(doc.invoiceNumber);
+      expect(message).toContain('Rp600.000');
+      expect(message).toContain('5 Desember 2026');
+      expect(message).not.toContain('H-3');
+      expect(await db.reminderLog.findMany({ where: { invoiceId: doc.id } })).toMatchObject([{
+        occurrenceKey: [task.id, doc.id, reminderDay(original)].join(':'), status: 'SENT',
+      }]);
+      expect(await recovery()).toMatchObject({ waiting: 0, missed: 0, recoveredToday: 1, uncertain: 0 });
+    });
+
+    it('chooses the latest eligible occurrence for each invoice and never falls back to an older alert', async () => {
+      const missed = await oldInvoice(4);
+      const today = await oldInvoice(5);
+      await schedule(-3);
+      const last = await schedule(-2);
+      const end = new Date('2026-12-03T10:59:59.999Z');
+      expect(await recovery(end)).toMatchObject({ activeSchedules: 2, waiting: 2, missed: 1 });
+      await run(end);
+      await run(end);
+      expect(sender.sendMessage).toHaveBeenCalledTimes(2);
+      for (const [doc, day] of [[missed, original], [today, now]] as const) {
+        expect(await db.reminderLog.findMany({ where: { invoiceId: doc.id } })).toMatchObject([{
+          scheduleId: last.id, occurrenceKey: [last.id, doc.id, reminderDay(day)].join(':'), status: 'SENT',
+        }]);
+      }
+      expect(sender.sendMessage.mock.calls.map(call => call[2])).toContain('H-2 Rp1.000.000');
+      expect(await recovery(end)).toMatchObject({ waiting: 0, missed: 0, recoveredToday: 1 });
+    });
+
+    it('does not send stale pre-due, same-day or retroactive schedules after the intended day', async () => {
+      await schedule(-3);
+      await schedule(0);
+      await oldInvoice(2); // Missed H0 and H-3 no longer apply.
+      await oldInvoice(5, { createdAt: now });
+      await oldInvoice(5, { issueDate: now });
+      const today = await oldInvoice(3); // Only H0 remains relevant.
+      const current = await oldInvoice(6);
+      expect(await recovery()).toMatchObject({ waiting: 2, missed: 0 });
+      await run();
+      expect(sender.sendMessage.mock.calls.map(call => call[2]).sort()).toEqual(['H-3 Rp1.000.000', 'H0 Rp1.000.000']);
+      expect(await db.reminderLog.count({ where: { invoiceId: { in: [today.id, current.id] } } })).toBe(2);
+    });
+
+    it('drops yesterday’s missed alert if the owner has edited or disabled the schedule since then', async () => {
+      const task = await schedule(-3);
+      await oldInvoice(5);
+      expect(await recovery()).toMatchObject({ waiting: 1, missed: 1 });
+      await db.reminderSchedule.update({ where: { id: task.id }, data: { template: 'Updated', updatedAt: now } });
+      expect(await recovery()).toMatchObject({ activeSchedules: 1, waiting: 0, missed: 0 });
+      await run();
+      await db.reminderSchedule.update({ where: { id: task.id }, data: { isActive: false, updatedAt: now } });
+      expect(await recovery()).toMatchObject({ activeSchedules: 0, waiting: 0, missed: 0 });
+      await run();
+      expect(sender.sendMessage).not.toHaveBeenCalled();
+    });
+
+    it('recovers at most seven missed days and excludes expired, paid and unposted gateway invoices', async () => {
+      await schedule(1);
+      const oldest = await oldInvoice(-5); // Nov 25, H+1 on Nov 26, seven days late.
+      await oldInvoice(-6); // Eight days late.
+      const paid = await oldInvoice(1);
+      await db.invoice.update({ where: { id: paid.id }, data: { status: 'paid' } });
+      const settled = await oldInvoice(1);
+      await db.payment.create({ data: { invoiceId: settled.id, date: now, amount: settled.total, currencyCode: 'IDR', method: 'cash' } });
+      const pending = await oldInvoice(1);
+      const config = await db.paymentGatewayConfig.create({ data: { businessId, provider: 'MIDTRANS', serverKey: 'fixture' } });
+      await db.paymentLink.create({ data: { configId: config.id, invoiceId: pending.id, status: 'PAID', paymentUrl: 'fixture',
+        amount: pending.total, paidAt: now, expiresAt: now, pendingPayment: { create: {
+          externalId: 'fixture', amount: pending.total, paidAt: now, isSandbox: true,
+        } } } });
+      expect(await recovery()).toMatchObject({ waiting: 1, missed: 1 });
+      await run();
+      expect(sender.sendMessage).toHaveBeenCalledTimes(1);
+      expect(sender.sendMessage.mock.calls[0][2]).toContain(oldest.invoiceNumber);
+      expect(sender.sendMessage.mock.calls[0][2]).toContain('25 November 2026');
+    });
+
+    it('retries only a known failure on the next working day, with the same delivery id and updated message', async () => {
+      const doc = await oldInvoice(5);
+      await schedule(-3);
+      sender.sendMessage.mockResolvedValueOnce({ success: false, retryable: true, error: 'Not connected' });
+      await run(original);
+      const attempt = await db.reminderLog.findFirstOrThrow({ where: { invoiceId: doc.id } });
+      expect(attempt).toMatchObject({ status: 'FAILED', retryable: true });
+      expect(await recovery()).toMatchObject({ waiting: 1, missed: 1, uncertain: 0 });
+      await db.payment.create({ data: { invoiceId: doc.id, amount: 200000, date: now, currencyCode: 'IDR', method: 'cash' } });
+      await run();
+      expect(sender.sendMessage).toHaveBeenCalledTimes(2);
+      expect(sender.sendMessage.mock.calls[1][2]).toContain('Rp800.000');
+      expect(sender.sendMessage.mock.calls[1][3]).toBe(attempt.providerMessageId);
+      expect(await db.reminderLog.findMany({ where: { invoiceId: doc.id } })).toMatchObject([{ id: attempt.id, status: 'SENT' }]);
+      expect(await recovery()).toMatchObject({ waiting: 0, missed: 0, recoveredToday: 1 });
+    });
+
+    it('reports uncertain submissions without redelivery and respects pre-versioned logs', async () => {
+      const task = await schedule(-3);
+      for (const status of ['FAILED', 'PENDING', 'SENT'] as const) {
+        const doc = await oldInvoice(5);
+        await db.reminderLog.create({ data: { invoiceId: doc.id, scheduleId: task.id, createdAt: original,
+          occurrenceKey: status === 'SENT' ? null : [task.id, doc.id, reminderDay(original)].join(':'),
+          phoneNumber: '0800000000', message: 'previous', status, retryable: false,
+          sentAt: status === 'SENT' ? original : null,
+        } });
+      }
+      expect(await recovery()).toMatchObject({ waiting: 0, missed: 0, uncertain: 2, recoveredToday: 0 });
+      await run();
+      expect(sender.sendMessage).not.toHaveBeenCalled();
+    });
+  });
 
   it('suppresses manual and scheduled collection while the verified payment awaits posting', async () => {
     const doc = await invoice(6);

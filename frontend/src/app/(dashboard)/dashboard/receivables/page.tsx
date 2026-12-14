@@ -35,6 +35,7 @@ import { agingReportHref, isAgingKey, type AgingKey } from "@/lib/receivables-ag
 import { AgingGroups, type AgingGroup } from "./aging-groups";
 
 interface ReceivablesSummary extends ReportCurrency {
+  pendingPosting?: { invoiceCount: number; amount: number | string };
   reconciliation: { id: string; invoiceNumber: string; customerName: string; remaining: number }[];
   customerCount: number;
   currencyCode: string;
@@ -81,6 +82,7 @@ function ReceivablesReport({ currency, selected, onCurrencyChange, onSelect }: {
   const tc = useTranslations("common");
   const tl = useTranslations("billingLedger");
   const [working, setWorking] = useState(false);
+  const gateway = useTranslations("pendingGateway");
   const [actionError, setActionError] = useState("");
   const format = useFormatter();
   const locale = useLocale();
@@ -162,6 +164,12 @@ function ReceivablesReport({ currency, selected, onCurrencyChange, onSelect }: {
       </div>
 
       <CurrencyPicker value={summary.currencyCode} options={summary.availableCurrencies} onChange={onCurrencyChange} />
+      {summary.pendingPosting && <aside aria-label={gateway("label")} className="rounded-xl border bg-muted/40 p-4 text-sm">
+        <h2 className="font-semibold">{gateway("label")} · {formatCurrency(summary.pendingPosting.amount)}</h2>
+        <p className="mt-1">{gateway("excluded", { count: summary.pendingPosting.invoiceCount })}</p>
+        {role === "owner" && <Link className="inline-flex min-h-11 items-center font-medium text-primary underline underline-offset-4"
+          href="/dashboard/payments">{gateway("review")}</Link>}
+      </aside>}
       {!!summary.reconciliation?.length && <Card><CardHeader><CardTitle>{tl("review")}</CardTitle><p>{tl("reviewHint")}</p></CardHeader>
         <CardContent className="space-y-3">{summary.reconciliation.map(row => <div key={row.id} className="flex flex-wrap items-center justify-between gap-2 border-t pt-3">
           <Link className="underline" href={"/dashboard/invoices/" + row.id}>{row.invoiceNumber}</Link><span>{row.customerName}</span>

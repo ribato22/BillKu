@@ -1,6 +1,6 @@
 import { authService } from "./auth";
 import { getBusinessDb, type Payment } from "./db";
-import { formatMinor, minorUnits } from "./money";
+import { formatMoney, minorUnits, reportUnits } from "./money";
 import { jakartaDay } from "./jakarta-date";
 export { jakartaDay } from "./jakarta-date";
 
@@ -16,6 +16,8 @@ export type HistoryPayment = {
   currencyCode: string;
   currencyMinorUnit?: number;
   gatewayLinkId?: string | null;
+  fromCustomerBalance?: boolean;
+  canCancel?: boolean;
   receiptPublicId?: string | null;
   status?: "active" | "cancelled";
   cancelledAt?: string | null;
@@ -27,18 +29,19 @@ type ServerPayment = Omit<HistoryPayment, "invoiceNumber" | "customerName"> & {
   invoice: { invoiceNumber: string; currencyMinorUnit: number; customer?: { name: string } };
 };
 
-export function filteredPaymentTotal(rows: HistoryPayment[], currency: string) {
+export function summarizePayments(rows: HistoryPayment[], currency: string) {
   const defaultDigits = minorUnits(currency);
   const digits = rows.reduce((max, row) => Math.max(max, row.currencyMinorUnit ?? defaultDigits), defaultDigits);
-  const total = rows.reduce((sum, row) => {
-    if (row.status === "cancelled") return sum;
-    const scale = digits - (row.currencyMinorUnit ?? defaultDigits);
-    return sum + BigInt(row.amount) * BigInt(10 ** scale);
-  }, BigInt(0));
-  const formatter = new Intl.NumberFormat("id-ID", {
-    style: "currency", currency, minimumFractionDigits: digits, maximumFractionDigits: digits,
-  });
-  return formatMinor(total.toString(), digits, formatter);
+  // Applying an overpayment moves funds already counted on the original payment.
+  const active = rows.filter(row => row.status !== "cancelled" && !row.fromCustomerBalance);
+  const total = active.reduce((sum, row) =>
+    sum + reportUnits(row.amount, row.currencyMinorUnit ?? defaultDigits, digits), BigInt(0));
+  const count = active.length;
+  const average = count ? (total + BigInt(Math.floor(count / 2))) / BigInt(count) : null;
+  return {
+    count, total: formatMoney(total.toString(), currency, digits),
+    average: average === null ? null : formatMoney(average.toString(), currency, digits),
+  };
 }
 
 function csvField(text: string) {
@@ -48,7 +51,7 @@ function csvField(text: string) {
 }
 
 export function paymentHistoryCsv(rows: HistoryPayment[], labels: {
-  headers: string[]; method: (method: HistoryPayment["method"]) => string; active: string; cancelled: string;
+  headers: string[]; method: (row: HistoryPayment) => string; active: string; cancelled: string;
 }) {
   const lines = [labels.headers.map(csvField).join(",")];
   for (const row of rows) {
@@ -56,8 +59,8 @@ export function paymentHistoryCsv(rows: HistoryPayment[], labels: {
     const minor = String(row.amount).padStart(digits + 1, "0");
     const amount = digits ? minor.slice(0, -digits) + "." + minor.slice(-digits) : minor;
     const cancelled = row.status === "cancelled";
-    const values = [jakartaDay.format(new Date(row.date)), row.invoiceNumber, row.customerName, labels.method(row.method),
-      row.currencyCode, amount, cancelled ? labels.cancelled : labels.active, cancelled ? "0" : amount];
+    const values = [jakartaDay.format(new Date(row.date)), row.invoiceNumber, row.customerName, labels.method(row),
+      row.currencyCode, amount, cancelled ? labels.cancelled : labels.active, cancelled || row.fromCustomerBalance ? "0" : amount];
     lines.push(values.map(csvField).join(","));
   }
   return "\uFEFF" + lines.join("\r\n") + "\r\n";
@@ -88,6 +91,7 @@ export async function readOfflineHistory(): Promise<HistoryPayment[]> {
       amount: payment.amount, method: payment.paymentMethod, date: new Date(payment.paymentDate).toISOString(),
       currencyCode: payment.currencyCode ?? invoice?.currencyCode ?? "IDR", currencyMinorUnit: invoice?.currencyMinorUnit,
       note: payment.notes, gatewayLinkId: payment.gatewayLinkId,
+      fromCustomerBalance: payment.fromCustomerBalance, canCancel: payment.canCancel,
     };
   });
 }

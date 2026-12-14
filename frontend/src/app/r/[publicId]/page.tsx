@@ -18,6 +18,8 @@ export default function ReceiptPage({ params }: { params: Promise<{ publicId: st
 
 function CustomerReceipt({ publicId }: { publicId: string }) {
   const t = useTranslations("paymentReceipt");
+  const balance = useTranslations("customerBalances");
+  const gateway = useTranslations("pendingGateway");
   const locale = useLocale();
   const { data: receipt, state, refresh } = usePublicDocument<PublicReceiptDocument>(
     API_BASE_URL + "/receipts/public/" + encodeURIComponent(publicId),
@@ -27,6 +29,9 @@ function CustomerReceipt({ publicId }: { publicId: string }) {
     missing={t("missing")} missingHint={t("missingHint")} />;
 
   const money = (value: MinorAmount) => formatMoney(value, receipt.currencyCode, receipt.currencyMinorUnit);
+  const current = receipt.pendingPosting
+    ? <div className="border-t pt-3"><dt className="font-semibold">{gateway("label")}</dt><dd>{gateway("customer")}</dd></div>
+    : <div className="flex flex-wrap justify-between gap-3 border-t pt-3 font-semibold"><dt>{t("currentRemaining")}</dt><dd className="tabular-nums">{money(receipt.currentRemaining)}</dd></div>;
   const invoiceUrl = receipt.invoicePublicId ? "/i/" + encodeURIComponent(receipt.invoicePublicId) : null;
   return <CustomerDocument>
       <header className="space-y-2 border-b pb-5">
@@ -44,7 +49,7 @@ function CustomerReceipt({ publicId }: { publicId: string }) {
         </div>
         <dl className="space-y-3 text-sm">
           <div className="flex flex-wrap justify-between gap-3"><dt>{t("invoice")}</dt><dd className="break-all font-medium">{receipt.invoiceNumber}</dd></div>
-          <div className="flex flex-wrap justify-between gap-3 border-t pt-3 font-semibold"><dt>{t("currentRemaining")}</dt><dd className="tabular-nums">{money(receipt.currentRemaining)}</dd></div>
+          {current}
         </dl>
       </> : <>
         <dl>
@@ -56,7 +61,7 @@ function CustomerReceipt({ publicId }: { publicId: string }) {
         <dl className="grid gap-x-6 gap-y-4 rounded-lg border bg-muted/30 p-4 text-sm min-[380px]:grid-cols-2 sm:p-5 print:bg-white">
             <div><dt className="text-muted-foreground">{t("payer")}</dt><dd className="mt-0.5 break-words font-medium">{receipt.customerName}</dd></div>
             <div><dt className="text-muted-foreground">{t("date")}</dt><dd className="mt-0.5 font-medium">{receiptDate(receipt.date, locale)}</dd></div>
-            <div><dt className="text-muted-foreground">{t("method")}</dt><dd className="mt-0.5 font-medium">{t("methods." + receipt.method)}</dd></div>
+            <div><dt className="text-muted-foreground">{t("method")}</dt><dd className="mt-0.5 font-medium">{receipt.fromCustomerBalance ? balance("method") : t("methods." + receipt.method)}</dd></div>
             <div><dt className="text-muted-foreground">{t("invoice")}</dt><dd className="mt-0.5 [overflow-wrap:anywhere] font-medium">{receipt.invoiceNumber}</dd></div>
         </dl>
 
@@ -64,7 +69,7 @@ function CustomerReceipt({ publicId }: { publicId: string }) {
           <div className="flex flex-wrap justify-between gap-x-3"><dt>{t("total")}</dt><dd className="tabular-nums">{money(receipt.invoiceTotal)}</dd></div>
           {receipt.remainingAfter !== null &&
             <div className="flex flex-wrap justify-between gap-x-3 font-medium"><dt>{t("remainingAfter")}</dt><dd className="tabular-nums">{money(receipt.remainingAfter)}</dd></div>}
-          <div className="flex flex-wrap justify-between gap-x-3 border-t pt-3 font-semibold"><dt>{t("currentRemaining")}</dt><dd className="tabular-nums">{money(receipt.currentRemaining)}</dd></div>
+          {current}
         </dl>
         {receipt.remainingAfter === null && <p className="text-sm text-muted-foreground">{t("historical")}</p>}
       </>}

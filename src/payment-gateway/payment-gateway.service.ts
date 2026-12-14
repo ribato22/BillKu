@@ -303,6 +303,7 @@ export class PaymentGatewayService {
       isSandbox: link.config.isSandbox,
       invoice: {
         accessible: invoiceAccessible,
+        ...(link.invoice._count.paymentLinks > 0 && { pendingPosting: true }),
         publicId: issuedPaidLink && invoiceAccessible ? link.invoice.publicId : null,
         invoiceNumber: link.invoice.invoiceNumber,
         issueDate: link.invoice.issueDate,

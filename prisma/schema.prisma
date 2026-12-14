@@ -360,6 +360,7 @@ model Invoice {
   items             InvoiceItem[]
   costSnapshot      InvoiceCostSnapshot?
   payments          Payment[]
+  balanceUses       CustomerBalanceUse[]
   cancelledPayments CancelledPayment[]
   reversedPaymentRequests ReversedPaymentRequest[]
   reminderLogs      ReminderLog[]
@@ -442,10 +443,36 @@ model Payment {
   gatewayLink  PaymentLink?  @relation(fields: [gatewayLinkId], references: [id], onDelete: SetNull)
   bankEntry    BankStatementEntry?
   bankAllocation BankAllocation?
+  balanceUse    CustomerBalanceUse?
 
   @@index([invoiceId, date])
   @@unique([invoiceId, idempotencyKey])
   @@map("payments")
+}
+
+// One immutable disposal of a customer's excess, in the source invoice's minor units.
+model CustomerBalanceUse {
+  id                  String   @id @default(cuid())
+  businessId          String   @map("business_id")
+  requestId           String   @map("request_id")
+  payloadHash         String   @map("payload_hash")
+  sourceInvoiceId     String   @map("source_invoice_id")
+  targetPaymentId     String?  @unique @map("target_payment_id")
+  amount              BigInt
+  currencyCode        String   @map("currency_code")
+  kind                String
+  date                DateTime
+  method              String?
+  reason              String
+  actorName           String   @map("actor_name")
+  createdAt           DateTime @default(now()) @map("created_at")
+  sourceInvoice       Invoice  @relation(fields: [sourceInvoiceId], references: [id], onDelete: Restrict)
+  targetPayment       Payment? @relation(fields: [targetPaymentId], references: [id], onDelete: Restrict)
+
+  @@unique([businessId, requestId])
+  @@index([sourceInvoiceId])
+  @@index([businessId, currencyCode, date])
+  @@map("customer_balance_uses")
 }
 
 model MonthlyClosure {

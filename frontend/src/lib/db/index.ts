@@ -72,6 +72,8 @@ export interface InvoiceItem {
 export interface Payment {
   currencyCode?: string;
   gatewayLinkId?: string | null;
+  fromCustomerBalance?: boolean;
+  canCancel?: boolean;
   id?: string;
   invoiceId: string;
   amount: number;

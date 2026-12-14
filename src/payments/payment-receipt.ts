@@ -10,6 +10,8 @@ export const receiptAccessSelect = {
 } as const;
 
 export const paymentViewSelect = {
+  balanceUse: { select: { id: true } },
+  bankAllocation: { select: { entryId: true } },
   id: true, invoiceId: true, amount: true, currencyCode: true, method: true,
   date: true, note: true, gatewayLinkId: true, createdAt: true, ...receiptAccessSelect,
 } as const;
@@ -30,9 +32,11 @@ export function visibleReceiptId(payment?: (LinkAccess & { receiptPublicId: stri
   return payment && hasLinkAccess(payment) ? payment.receiptPublicId : null;
 }
 
-export function paymentView<T extends ReceiptAccess>(payment: T) {
-  const { receiptPublicId, originalReceiptNumber, accessRevokedAt, accessExpiresAt, ...fields } = payment;
+export function paymentView<T extends ReceiptAccess & { balanceUse?: unknown; bankAllocation?: unknown }>(payment: T) {
+  const { receiptPublicId, originalReceiptNumber, accessRevokedAt, accessExpiresAt, balanceUse, bankAllocation, ...fields } = payment;
   return {
+    ...(balanceUse ? { fromCustomerBalance: true } : {}),
+    ...(balanceUse || bankAllocation ? { canCancel: false } : {}),
     ...fields, receiptPublicId: visibleReceiptId(payment),
     receiptNumber: receiptNumber(receiptPublicId, originalReceiptNumber),
   };

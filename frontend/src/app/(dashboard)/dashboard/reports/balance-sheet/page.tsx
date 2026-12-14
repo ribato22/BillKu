@@ -23,7 +23,7 @@ interface BalanceSheetData extends ReportCurrency {
   supplierPayments?: MinorAmount;
   supplierRefunds?: MinorAmount;
   customerRefunds?: MinorAmount;
-  liabilities: { expenses: MinorAmount; supplierPayables?: MinorAmount; total: MinorAmount };
+  liabilities: { expenses: MinorAmount; supplierPayables?: MinorAmount; customerBalances?: MinorAmount; total: MinorAmount };
   equity: MinorAmount;
   tax: { collected: MinorAmount; outstanding: MinorAmount };
   invoiceCounts: { paid: number; outstanding: number };
@@ -200,6 +200,12 @@ function Report({ currency, setCurrency }: { currency: string; setCurrency: (cod
                     <Link href="/dashboard/payables" className="underline underline-offset-4">{t("payables")}</Link>
                     <span className="font-medium tabular-nums">{formatCurrency(data.liabilities.supplierPayables)}</span>
                   </div>}
+                  {data.liabilities.customerBalances != null && Number(data.liabilities.customerBalances) > 0 &&
+                    <div className="flex flex-wrap justify-between gap-2 py-2 border-b">
+                      <Link href="/dashboard/payments/customer-balances" className="underline underline-offset-4">{t("customerBalances")}</Link>
+                      <span className="break-all font-medium tabular-nums">{formatCurrency(data.liabilities.customerBalances)}</span>
+                      <p className="w-full text-xs text-muted-foreground">{t("customerBalanceHint")}</p>
+                    </div>}
                   {Number(data.tax.outstanding) > 0 && (
                     <div className="flex justify-between py-2 border-b">
                       <div>

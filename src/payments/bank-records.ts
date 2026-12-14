@@ -32,6 +32,16 @@ export async function findRecords(tx: Tx, entry: EntryWithReceipt) {
       for (const row of expenses) add('expense', row.id, [row.description, row.vendorName].filter(Boolean).join(' · '),
         row.date, amount, currency.minorUnit);
     }
+    const returnedBalances = await tx.customerBalanceUse.findMany({
+      where: { businessId, currencyCode, kind: 'refund', method: 'transfer', date,
+        sourceInvoice: { businessId, currencyCode, customer: { businessId } } },
+      select: { id: true, date: true, amount: true,
+        sourceInvoice: { select: { invoiceNumber: true, customer: { select: { name: true } }, currencyMinorUnit: true } } },
+    });
+    for (const row of returnedBalances) {
+      add('customerRefund', row.id, 'Saldo ' + row.sourceInvoice.invoiceNumber + ' · ' + row.sourceInvoice.customer.name,
+        row.date, row.amount, row.sourceInvoice.currencyMinorUnit);
+    }
     const refunds = await tx.salesReturn.findMany({
       where: { businessId, currencyCode, createdAt: date, reversedAt: null, refundMethod: 'transfer', refundAmount: { gt: 0n },
         invoice: { businessId, currencyCode, customer: { businessId } } },

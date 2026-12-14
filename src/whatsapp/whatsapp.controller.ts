@@ -2,6 +2,7 @@ import {
   Controller,
   Post,
   Get,
+  Header,
   Delete,
   Patch,
   Body,
@@ -22,6 +23,12 @@ import {
 @UseGuards(JwtAuthGuard)
 export class WhatsAppController {
   constructor(private readonly whatsAppService: WhatsAppService) {}
+
+  @Get('reminder-recovery')
+  @Header('Cache-Control', 'private, no-store')
+  async reminderRecovery(@CurrentUser() user: CurrentUserData) {
+    return { data: await this.whatsAppService.getReminderRecovery(user.businessId) };
+  }
 
   /**
    * POST /whatsapp/connect

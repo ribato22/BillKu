@@ -1,19 +1,48 @@
-import { Expense } from '@prisma/client';
-import { costAt, CostedInvoice, saleTax } from '../invoices/invoice-margin';
+import { Expense, Prisma } from '@prisma/client';
+import { costAt, CostedInvoice, returnCostSelect, saleTax } from '../invoices/invoice-margin';
 import { documentAmount } from '../payments/payment-receipt';
 import { currencyScale } from './report-currency';
+import { reportDateRange, returnActivity } from './report-period';
 
-type ProfitInvoice = CostedInvoice & {
-  payments: { date: Date; amount: bigint }[];
-};
+// Use the same cutoff evidence for the P&L and its missing-cost drilldown.
+// Return credits are already included in costAt(). Standalone credits can
+// lower the sales cap before a previously opened gateway link settles.
+export function profitScope(businessId: string, currencyCode: string, date: ReturnType<typeof reportDateRange>) {
+  const throughEnd = { ...date, gte: undefined };
+  const credits: Prisma.CreditNoteWhereInput = { businessId, currencyCode, salesReturn: null,
+    appliedAmount: { gt: 0 }, status: { in: ['applied', 'cancelled'] } };
+  const where: Prisma.InvoiceWhereInput = { OR: [
+    { payments: { some: { currencyCode, date } } },
+    { salesReturns: { some: { businessId, currencyCode, ...returnActivity(date) } } },
+    { payments: { some: { currencyCode } },
+      creditNotes: { some: { ...credits, OR: [{ appliedAt: date }, { cancelledAt: date }] } } },
+  ] };
+  const select = {
+    customerId: true,
+    salesReturns: { where: { businessId, currencyCode, createdAt: throughEnd }, select: returnCostSelect },
+    payments: { where: { currencyCode, date: throughEnd }, select: { date: true, amount: true } },
+    balanceUses: { where: { businessId, currencyCode, date: throughEnd }, select: { date: true, amount: true } },
+    creditNotes: { where: credits, select: { customerId: true, appliedAmount: true, appliedAt: true, cancelledAt: true, status: true } },
+  } as const;
+  return { where, select };
+}
+
+type ProfitInvoice = CostedInvoice & Prisma.InvoiceGetPayload<{ select: ReturnType<typeof profitScope>['select'] }>;
 
 // Allocate integer minor units against cumulative receipts. Subtracting two
 // cutoffs releases each rounding remainder exactly once on final settlement.
 function recognised(invoice: ProfitInvoice, before?: Date) {
   const basis = costAt(invoice, before);
   const paid = invoice.payments.reduce((sum, row) => before && row.date >= before ? sum : sum + row.amount, 0n);
-  const netCash = paid - basis.refunded;
-  const gross = netCash <= 0n ? 0n : netCash < basis.total ? netCash : basis.total;
+  const used = invoice.balanceUses.reduce((sum, row) => before && row.date >= before ? sum : sum + row.amount, 0n);
+  const credited = invoice.creditNotes.reduce((sum, row) => {
+    if (row.customerId !== invoice.customerId || (before && row.appliedAt && row.appliedAt >= before)) return sum;
+    if (row.status === 'cancelled' && (!before || !row.cancelledAt || row.cancelledAt < before)) return sum;
+    return sum + row.appliedAmount;
+  }, 0n);
+  const cap = basis.total > credited ? basis.total - credited : 0n;
+  const netCash = paid - basis.refunded - used;
+  const gross = netCash <= 0n ? 0n : netCash < cap ? netCash : cap;
   const tax = saleTax(invoice, gross);
   const cost = basis.loss + (basis.total > 0n ? gross * basis.saleCost / basis.total : 0n);
   return { ...basis, gross, tax, net: gross - tax, cost };

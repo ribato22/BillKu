@@ -2,15 +2,17 @@ import { BadRequestException, Injectable } from '@nestjs/common';
 import type { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { ReceivablesService } from '../receivables/receivables.service';
+import { pendingCount } from '../payment-gateway/pending-payment';
 import { getInvoiceBalance, invoiceBalanceRelations } from '../invoices/invoice-balance';
 import { currencyScale, reportCurrency } from './report-currency';
 import { jakartaDateKey, jakartaDateRange, jakartaDay } from '../common/jakarta-calendar';
 import { reportDateRange as dateRange, inPeriod, reportEndExclusive, returnActivity } from './report-period';
 import { documentAmount } from '../payments/payment-receipt';
+import { balanceProofNumber } from '../payments/customer-balance-proof';
 import { carryingValue } from '../products/stock-ledger';
 import { pendingReturn } from '../purchase-orders/purchase-returns';
-import { cashProfit } from './cash-profit';
-import { issuedCostSelect, returnCostSelect, saleTax } from '../invoices/invoice-margin';
+import { cashProfit, profitScope } from './cash-profit';
+import { issuedCostSelect, saleTax } from '../invoices/invoice-margin';
 
 interface Period { from?: string; to?: string; currencyCode?: string }
 
@@ -56,10 +58,14 @@ export class ReportsService {
     const invoice = { select: { currencyMinorUnit: true } } as const;
     return [
       db.payment.findMany({
-        where: { ...scope, date }, select: { date: true, amount: true, method: true, invoice },
+        where: { ...scope, date, balanceUse: null }, select: { date: true, amount: true, method: true, invoice },
       }),
       db.salesReturn.findMany({
         where: { ...scope, businessId, ...returnActivity(date), refundAmount: { gt: 0n } }, select: { ...refundSelect, invoice },
+      }),
+      db.customerBalanceUse.findMany({
+        where: { businessId, currencyCode, kind: 'refund', date, sourceInvoice: scope.invoice },
+        select: { date: true, amount: true, sourceInvoice: invoice },
       }),
     ] as const;
   }
@@ -73,7 +79,7 @@ export class ReportsService {
     const now = new Date(Date.now());
     const from = monthStartInJakarta(now, 0);
     const next = monthStartInJakarta(now, 1);
-    const [counts, payments, refunds, customerCount] = await this.prisma.$transaction([
+    const [counts, payments, refunds, creditRefunds, customerCount] = await this.prisma.$transaction([
       this.invoiceCounts(businessId, currencyCode),
       ...this.customerMovements(businessId, currencyCode),
       this.prisma.customer.count({ where: { businessId, deletedAt: null } }),
@@ -86,6 +92,7 @@ export class ReportsService {
     };
     for (const payment of payments) add(payment.date, payment.amount, payment.invoice.currencyMinorUnit);
     for (const event of refundEvents(refunds, dateRange())) add(event.date, -event.amount, event.row.invoice.currencyMinorUnit);
+    for (const refund of creditRefunds) add(refund.date, -refund.amount, refund.sourceInvoice.currencyMinorUnit);
     const invoices = { total: 0, draft: 0, sent: 0, partial: 0, paid: 0, overdue: summary.overdueCount };
     for (const row of counts) {
       invoices.total += row._count;
@@ -106,20 +113,22 @@ export class ReportsService {
   ) {
     const currency = await reportCurrency(this.prisma, businessId, options.currencyCode);
     const currencyCode = currency.currencyCode;
-    const paymentScope = { currencyCode, date: dateRange(options.startDate, options.endDate) };
+    const paymentScope = { currencyCode, date: dateRange(options.startDate, options.endDate), balanceUse: null };
+    const creditRefundScope = { businessId, currencyCode, date: paymentScope.date, kind: 'refund' };
     const refundScope = { businessId, currencyCode, ...returnActivity(paymentScope.date), refundAmount: { gt: 0n } };
     const invoices = await this.prisma.invoice.findMany({
       where: { businessId, currencyCode, customer: { businessId }, OR: [
-        { payments: { some: paymentScope } }, { salesReturns: { some: refundScope } },
+        { payments: { some: paymentScope } }, { salesReturns: { some: refundScope } }, { balanceUses: { some: creditRefundScope } },
       ] },
       select: { id: true, invoiceNumber: true, currencyMinorUnit: true, customer: { select: { id: true, name: true } },
         salesReturns: { where: refundScope, select: refundSelect },
+        balanceUses: { where: creditRefundScope, select: { date: true, amount: true } },
         total: true, payments: { where: paymentScope, select: { amount: true, date: true }, orderBy: { date: 'desc' } } },
     });
     let total = 0n;
     const rows = invoices.map(invoice => {
       const factor = currencyScale(invoice.currencyMinorUnit, currency.currencyMinorUnit);
-      const events = refundEvents(invoice.salesReturns, paymentScope.date);
+      const events = [...refundEvents(invoice.salesReturns, paymentScope.date), ...invoice.balanceUses];
       const refunded = events.reduce((sum, event) => sum + event.amount, 0n) * factor;
       const received = invoice.payments.reduce((sum, row) => sum + row.amount, 0n) * factor - refunded;
       total += received;
@@ -241,7 +250,7 @@ export class ReportsService {
         revenue: 0n, invoiceCount: 0, paidCount: 0 };
     });
     const date = { gte: monthlyRevenue[0].start, lt: monthStartInJakarta(today, 1) };
-    const [invoices, payments, refunds, statuses] = await this.prisma.$transaction([
+    const [invoices, payments, refunds, creditRefunds, statuses] = await this.prisma.$transaction([
       this.prisma.invoice.findMany({ where: { businessId, currencyCode, issueDate: date }, select: { issueDate: true, status: true } }),
       ...this.customerMovements(businessId, currencyCode, date),
       this.invoiceCounts(businessId, currencyCode),
@@ -257,6 +266,7 @@ export class ReportsService {
     };
     for (const payment of payments) add(payment.date, payment.amount, payment.invoice.currencyMinorUnit);
     for (const event of refundEvents(refunds, date)) add(event.date, -event.amount, event.row.invoice.currencyMinorUnit);
+    for (const refund of creditRefunds) add(refund.date, -refund.amount, refund.sourceInvoice.currencyMinorUnit);
     const statusDistribution = { draft: 0, sent: 0, partial: 0, paid: 0 };
     for (const row of statuses) statusDistribution[row.status] = row._count;
     return {
@@ -273,13 +283,14 @@ export class ReportsService {
     const { currencyCode, currencyMinorUnit } = await reportCurrency(this.prisma, businessId, requested);
     const invoices = await this.prisma.invoice.findMany({
       where: { businessId, currencyCode, customer: { businessId } },
-      include: { customer: { select: { id: true, name: true } } },
+      include: { customer: { select: { id: true, name: true } }, _count: { select: { paymentLinks: pendingCount } } },
       orderBy: { createdAt: 'desc' },
       take: limit,
     });
 
     return invoices.map((inv) => ({
       id: inv.id,
+      ...(inv._count.paymentLinks && { pendingPosting: true }),
       invoiceNumber: inv.invoiceNumber,
       customer: inv.customer.name,
       total: documentAmount(inv.total * currencyScale(inv.currencyMinorUnit, currencyMinorUnit)), currencyCode, currencyMinorUnit,
@@ -296,17 +307,11 @@ export class ReportsService {
     const scope = await reportCurrency(db, businessId, options.currencyCode);
     const { currencyCode } = scope;
     const date = dateRange(options.from, options.to);
-    const throughEnd = { ...date, gte: undefined };
+    const activity = profitScope(businessId, currencyCode, date);
     const queries = [
       db.invoice.findMany({
-        where: { businessId, currencyCode, status: { not: 'draft' }, customer: { businessId },
-          OR: [
-            { payments: { some: { currencyCode, date } } },
-            { salesReturns: { some: { businessId, currencyCode, ...returnActivity(date) } } },
-          ] },
-        select: { ...issuedCostSelect,
-          salesReturns: { where: { businessId, currencyCode, createdAt: throughEnd }, select: returnCostSelect },
-          payments: { where: { currencyCode, date: throughEnd }, select: { date: true, amount: true } } },
+        where: { businessId, currencyCode, status: { not: 'draft' }, customer: { businessId }, ...activity.where },
+        select: { ...issuedCostSelect, ...activity.select },
       }),
       db.expense.findMany({ where: { businessId, currencyCode, date },
         select: { categoryType: true, amount: true }, orderBy: { categoryType: 'asc' } }),
@@ -327,7 +332,8 @@ export class ReportsService {
       this.prisma.invoice.findMany({
         where: { businessId, currencyCode, customer: { businessId } }, select: { businessId: true, customerId: true, currencyCode: true,
           salesReturns: { where: { businessId, currencyCode, reversedAt: null }, select: { refundAmount: true } },
-          currencyMinorUnit: true, total: true, taxAmount: true, status: true, ...invoiceBalanceRelations },
+          currencyMinorUnit: true, total: true, taxAmount: true, status: true, ...invoiceBalanceRelations,
+          balanceUses: { where: { businessId, currencyCode }, select: { ...invoiceBalanceRelations.balanceUses.select, kind: true } } },
       }),
       this.prisma.expense.findMany({ where: { businessId, currencyCode }, select: { amount: true } }),
       this.prisma.purchaseOrder.findMany({
@@ -345,15 +351,19 @@ export class ReportsService {
         select: { currentStock: true, unitCost: true, unitCostCurrencyCode: true, stockValue: true },
       }),
     ]);
-    let receipts = 0n, customerRefunds = 0n, open = 0n, collectedTax = 0n, openTax = 0n;
+    let receipts = 0n, customerRefunds = 0n, customerBalances = 0n, open = 0n, collectedTax = 0n, openTax = 0n;
     let outstanding = 0, paid = 0;
     for (const invoice of invoices) {
       const factor = currencyScale(invoice.currencyMinorUnit, currencyMinorUnit);
-      const { totalPaid, remaining } = getInvoiceBalance(invoice);
+      const { totalPaid, remaining, overpaid } = getInvoiceBalance(invoice);
       const refunded = invoice.salesReturns.reduce((sum, row) => sum + row.refundAmount, 0n);
-      customerRefunds += refunded * factor;
+      const returnedExcess = invoice.balanceUses.reduce((sum, row) => row.kind === 'refund' ? sum + row.amount : sum, 0n);
+      customerRefunds += (refunded + returnedExcess) * factor;
+      customerBalances += overpaid * factor;
+      // The source balance already nets refunds and transfers. The matching
+      // target payment offsets a transfer without adding any cash.
       receipts += (totalPaid - refunded) * factor;
-      const paidBase = (totalPaid > invoice.total ? invoice.total : totalPaid) - refunded;
+      const paidBase = totalPaid - overpaid - refunded;
       collectedTax += saleTax(invoice, paidBase) * factor;
       if (invoice.status === 'paid' && remaining === 0n) paid++;
       if ((invoice.status === 'sent' || invoice.status === 'partial') && remaining > 0n) {
@@ -397,7 +407,7 @@ export class ReportsService {
       }
     }
     const total = cash + open + valuedStock + supplierRefundsDue + supplierReplacementsDue;
-    const liabilities = collectedTax + supplierPayables;
+    const liabilities = collectedTax + supplierPayables + customerBalances;
     return {
       ...scope, asOf: new Date(), assets: {
         cash: documentAmount(cash), receivables: documentAmount(open), inventory: documentAmount(valuedStock),
@@ -408,6 +418,7 @@ export class ReportsService {
       supplierPayments: documentAmount(supplierPayments), supplierRefunds: documentAmount(supplierRefunds),
       customerRefunds: documentAmount(customerRefunds),
       liabilities: { expenses: documentAmount(expenses), supplierPayables: documentAmount(supplierPayables),
+        customerBalances: documentAmount(customerBalances),
         taxCollected: documentAmount(collectedTax), taxFromReceivables: documentAmount(openTax), total: documentAmount(liabilities) },
       equity: documentAmount(total - liabilities),
       tax: { collected: documentAmount(collectedTax), outstanding: documentAmount(openTax), totalTaxLiability: documentAmount(collectedTax) },
@@ -439,7 +450,7 @@ export class ReportsService {
         select: { amount: true, date: true, kind: true, purchaseOrder: { select: { currencyMinorUnit: true } } },
       }),
     ] as const;
-    const [payments, refunds, expenses, supplierPayments] = tx ? await Promise.all(queries) : await this.prisma.$transaction([...queries]);
+    const [payments, refunds, creditRefunds, expenses, supplierPayments] = tx ? await Promise.all(queries) : await this.prisma.$transaction([...queries]);
     const monthly = new Map<string, { inflow: bigint; outflow: bigint }>();
     function group(rows: { date: Date; amount: bigint; category: string }[], side: 'inflow' | 'outflow') {
       const totals = new Map<string, bigint>();
@@ -472,6 +483,9 @@ export class ReportsService {
       })),
       ...refundEvents(refunds, dateFilter).map(({ amount, date, row }) => ({
         date, amount: amount * scale(row.invoice), category: 'customerRefunds',
+      })),
+      ...creditRefunds.map(row => ({
+        date: row.date, amount: row.amount * scale(row.sourceInvoice), category: 'customerRefunds',
       })),
     ], 'outflow');
     const monthlyBreakdown = [...monthly.entries()]
@@ -551,7 +565,7 @@ export class ReportsService {
     // 2. Payments received (Debit: Cash, Credit: Receivables)
     const payments = await db.payment.findMany({
       where: {
-        invoice: { businessId, currencyCode, customer: { businessId } }, currencyCode, date: dateFilter,
+        invoice: { businessId, currencyCode, customer: { businessId } }, currencyCode, date: dateFilter, balanceUse: null,
       },
       include: {
         invoice: { select: { invoiceNumber: true, currencyMinorUnit: true, customer: { select: { name: true } } } },
@@ -568,6 +582,28 @@ export class ReportsService {
         credit: p.amount * currencyScale(p.invoice.currencyMinorUnit, currencyMinorUnit),
       });
     });
+
+    // An application moves credit from the balance to another receivable.
+    // Only an actual refund reduces cash and reverses the original excess.
+    const balanceUses = await db.customerBalanceUse.findMany({
+      where: { businessId, currencyCode, date: dateFilter, sourceInvoice: { businessId, currencyCode, customer: { businessId } } },
+      select: { id: true, date: true, amount: true, kind: true,
+        sourceInvoice: { select: { invoiceNumber: true, currencyMinorUnit: true } },
+        targetPayment: { select: { invoice: { select: { businessId: true, invoiceNumber: true } } } } },
+    });
+    for (const use of balanceUses) {
+      const source = use.sourceInvoice.invoiceNumber;
+      const target = use.targetPayment?.invoice;
+      const refund = use.kind === 'refund';
+      if (!refund && target?.businessId !== businessId) continue;
+      const amount = use.amount * currencyScale(use.sourceInvoice.currencyMinorUnit, currencyMinorUnit);
+      entries.push({
+        date: use.date, reference: balanceProofNumber(use.id),
+        type: refund ? 'CUSTOMER_BALANCE_REFUND' : 'CUSTOMER_BALANCE_APPLIED',
+        description: refund ? 'Pengembalian kelebihan bayar ' + source : 'Pemakaian saldo dari ' + source + ' untuk ' + target!.invoiceNumber,
+        debit: amount, credit: refund ? 0n : amount,
+      });
+    }
 
     // 3. Expenses recorded (Debit: Expense, Credit: Cash)
     const expenses = await db.expense.findMany({

@@ -66,7 +66,7 @@ export class RemindersService {
       const template = templates.find(entry => entry.type === reminderType);
       const { remaining, totalPaid, totalCredited } = getInvoiceBalance(invoice);
       if (!template || !remaining) return [];
-      const { payments, creditNotes, ...details } = invoice;
+      const { payments, creditNotes, balanceUses, ...details } = invoice;
       return [{
         ...details, publicId: hasLinkAccess(invoice, now) ? invoice.publicId : null,
         subtotal: Number(invoice.subtotal), taxAmount: Number(invoice.taxAmount), discountAmount: Number(invoice.discountAmount),
