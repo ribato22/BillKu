@@ -41,8 +41,10 @@ The public pilot stores business records on BillKu's server. It runs on Railway 
 
 ### 📋 Invoicing & Billing
 - Full invoice lifecycle management (Draft → Sent → Partial → Paid → Overdue)
-- Quotations with one-click conversion to invoices
-- Purchase orders & sales orders
+- Customer links retry temporary loading failures while the server wakes up
+- Quotations with customer approval, revocable links and conversion to invoices
+- Purchase orders with partial deliveries, stock updates and a history of corrections
+- Sales orders
 - Credit notes and delivery notes
 - Recurring invoices with automated generation (cron-based)
 - Customizable invoice templates with PDF export
@@ -268,7 +270,7 @@ Use a generated `JWT_SECRET` unique to the installation and keep it stable acros
 
 The API includes a command for online SQLite snapshots, checksum verification and recovery into an empty volume. The operator guide covers Railway and Docker Compose. [Panduan cadangan dan pemulihan](docs/pemulihan-cadangan.md)
 
-To use the v1.12.1 API and web images, combine `docker-compose.yaml` with `compose.release.yaml`. The override pins both services to the release and retains the installation's volumes, ports and environment. [Install or upgrade using the release images](docs/instalasi-mandiri.md#image-docker-v1121)
+To use the v1.14.0 API and web images, combine `docker-compose.yaml` with `compose.release.yaml`. The override pins both services to the release and retains the installation's volumes, ports and environment. Verify a SQLite backup before upgrading. The API applies two new migrations for purchase receipts and quotation link controls. [Install or upgrade using the release images](docs/instalasi-mandiri.md#image-docker-v1140)
 
 #### Upgrading a v1.1.1 SQLite volume
 

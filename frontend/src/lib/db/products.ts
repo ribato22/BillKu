@@ -112,11 +112,14 @@ export const productService = {
   async hardDelete(id: string): Promise<void> {
     const db = getBusinessDb();
     return db.transaction("rw", db.products, db.syncQueue, async () => {
+      // A purchase order may prevent deletion after this device reconnects.
+      const product = await db.products.get(id);
+      if (!product) return;
       await db.syncQueue.add({
         entityType: "product",
         entityId: id,
         operation: "delete",
-        data: null,
+        data: product,
         createdAt: new Date(),
         attempts: 0,
       });

@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.14.0] - 2026-12-14
+
+- Customer invoices, receipts, statements, quotations and checkout pages retry temporary loading failures while the API wakes up. Customers can retry manually if the service remains unavailable. Automatic retries are limited to reading data.
+- Owners can record partial or full deliveries against a purchase order and correct quantities with a reason. Tracked stock increases on receipt. BillKu uses the unit price from the latest receipt with a positive quantity after corrections.
+- Owners can review the first and last recorded opening of each quotation link, revoke access to any version and replace the current version's link. Anyone with the link can open it, so these timestamps cannot establish the reader's identity.
+- Before upgrading, verify a database backup. Two migrations add purchase receipt history and quotation link controls. Existing completed orders keep their stock levels, and previously shared quotation links retain their URLs and decisions.
+
 ## [1.12.1] - 2026-12-07
 
 - The API defaults to one SQLite connection per process so concurrent saves can finish on a single-core server. This fixes a timeout observed when retrying an expense and preserves explicit connection limits on self-hosted installations.

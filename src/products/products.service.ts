@@ -1,4 +1,4 @@
-import { Injectable, NotFoundException, BadRequestException, GoneException } from '@nestjs/common';
+import { Injectable, NotFoundException, BadRequestException, ConflictException, GoneException } from '@nestjs/common';
 import { Prisma, Product } from '@prisma/client';
 import { AuditService } from '../audit/audit.service';
 import { PrismaService } from '../prisma/prisma.service';
@@ -127,14 +127,21 @@ export class ProductsService {
    */
   async update(businessId: string, id: string, data: UpdateProductDto) {
     const product = await this.prisma.$transaction(async tx => {
-      const existing = await tx.product.findFirst({ where: { id, businessId }, select: { id: true } });
+      const existing = await tx.product.findFirst({
+        where: { id, businessId }, select: { unitCost: true, unitCostCurrencyCode: true },
+      });
       if (!existing) throw new NotFoundException('Product not found');
+      const cost = await unitCostFields(tx, businessId, data);
+      if (cost.unitCost !== undefined &&
+          (cost.unitCost !== existing.unitCost || cost.unitCostCurrencyCode !== existing.unitCostCurrencyCode)) {
+        await tx.purchaseReceiptItem.updateMany({ where: { costSourceProductId: id }, data: { costSourceProductId: null } });
+      }
       return tx.product.update({
         where: { id, businessId },
         data: {
           name: data.name,
           price: data.price !== undefined ? BigInt(data.price) : undefined,
-          ...await unitCostFields(tx, businessId, data),
+          ...cost,
           unit: data.unit,
           trackStock: data.trackStock,
           currentStock: data.currentStock,
@@ -191,15 +198,20 @@ export class ProductsService {
    * Delete a product (hard delete since no deletedAt field)
    */
   async remove(businessId: string, id: string) {
-    const existing = await this.prisma.product.findFirst({
-      where: { id, businessId },
+    // Guard the delete itself so a concurrent order cannot lose its product through ON DELETE SET NULL.
+    const removed = await this.prisma.product.deleteMany({
+      where: {
+        id, businessId,
+        purchaseOrderItems: { none: { OR: [
+          { purchaseOrder: { businessId, status: { in: ['draft', 'sent'] } } },
+          { receipts: { some: { stockProductId: id, actualQty: { gt: 0 } } } },
+        ] } },
+      },
     });
-
-    if (!existing) {
-      throw new NotFoundException('Product not found');
+    if (!removed.count) {
+      if (!await this.prisma.product.count({ where: { id, businessId } })) throw new NotFoundException('Product not found');
+      throw new ConflictException('Produk ini masih diperlukan untuk pesanan pembelian atau koreksi penerimaan stok.');
     }
-
-    await this.prisma.product.delete({ where: { id } });
     return { success: true };
   }
 }

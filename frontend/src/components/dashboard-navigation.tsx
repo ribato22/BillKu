@@ -7,7 +7,7 @@ import {
   BanknoteArrowDown, Boxes, Building2, CalendarClock, ChartNoAxesColumn, ChevronRight,
   ClipboardList, Clock, Coins, CreditCard, FileCheck, FileCode2, FileSpreadsheet,
   FileText, Landmark, LayoutDashboard, Mail, MessageCircle, Package, Receipt, Scale,
-  ScrollText, Search, Settings, Settings2, Smartphone, Store, TrendingUp, Truck,
+  ScrollText, Search, Settings, Settings2, ShoppingCart, Smartphone, Store, TrendingUp, Truck,
   Users, UsersRound, Wallet, X, type LucideIcon,
 } from "lucide-react";
 import { SidebarContent, SidebarInput, SidebarMenu, SidebarMenuButton, SidebarMenuItem, useSidebar } from "@/components/ui/sidebar";
@@ -34,6 +34,7 @@ const sections: Section[] = [
   { label: "nav.operations", icon: ClipboardList, links: [
     { label: "nav.products", href: "/dashboard/products", icon: Package },
     { label: "nav.stock", href: "/dashboard/stock", icon: Boxes },
+    { label: "nav.purchaseOrders", href: "/dashboard/purchase-orders", icon: ShoppingCart },
     { label: "nav.expenses", href: "/dashboard/expenses", icon: Receipt },
     { label: "bankReconciliation.title", href: "/dashboard/payments/reconciliation", icon: Landmark },
   ] },

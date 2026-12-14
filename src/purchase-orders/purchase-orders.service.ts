@@ -1,176 +1,228 @@
-import { Injectable, NotFoundException, BadRequestException } from '@nestjs/common';
+import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
+import { createHash } from 'node:crypto';
+import { Prisma, PurchaseOrderStatus } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
-import { CreatePurchaseOrderDto, UpdatePurchaseOrderDto } from './dto';
+import { jakartaDateKey } from '../common/jakarta-calendar';
+import { documentAmount } from '../payments/payment-receipt';
+import {
+  CorrectPurchaseReceiptDto, CreatePurchaseOrderDto, PurchaseOrderItemDto, ReceivePurchaseDto, UpdatePurchaseOrderDto,
+} from './dto';
+import { assertStockExpectation, correctPurchase, receivePurchase } from './purchase-receipts';
+
+const listFields = {
+  items: { orderBy: { id: 'asc' } },
+  _count: { select: { receipts: true } },
+} satisfies Prisma.PurchaseOrderInclude;
+
+const detailFields = {
+  ...listFields,
+  items: {
+    ...listFields.items,
+    include: { product: { select: {
+      id: true, businessId: true, name: true, unit: true, price: true, trackStock: true,
+      currentStock: true, unitCost: true, unitCostCurrencyCode: true,
+    } } },
+  },
+  receipts: {
+    orderBy: { createdAt: 'desc' },
+    include: { items: { orderBy: { id: 'asc' }, include: {
+      corrections: { orderBy: { actualQty: 'asc' } },
+    } } },
+  },
+} satisfies Prisma.PurchaseOrderInclude;
+
+function orderSummary({ _count, ...order }: Prisma.PurchaseOrderGetPayload<{ include: typeof listFields }>) {
+  return {
+    ...order, subtotal: documentAmount(order.subtotal), taxAmount: documentAmount(order.taxAmount), total: documentAmount(order.total),
+    partial: order.status !== 'received' && order.items.some(item => item.receivedQty > 0),
+    legacyReceived: order.status === 'received' && !_count.receipts,
+    items: order.items.map(item => ({
+      ...item, remainingQty: item.qty - item.receivedQty,
+      unitPrice: documentAmount(item.unitPrice), amount: documentAmount(item.amount),
+    })),
+  };
+}
+
+async function orderDetail(tx: Prisma.TransactionClient, businessId: string, id: string) {
+  const order = await tx.purchaseOrder.findFirst({ where: { id, businessId }, include: detailFields });
+  if (!order) throw new NotFoundException('Pesanan pembelian tidak ditemukan.');
+  const { receipts, ...base } = order;
+  const summary = orderSummary(base);
+  const items = summary.items.map((item, index) => {
+    const product = order.items[index].product;
+    return {
+      ...item,
+      product: product?.businessId === businessId ? {
+        ...product, price: documentAmount(product.price), unitCost: product.unitCost === null ? null : documentAmount(product.unitCost),
+      } : null,
+    };
+  });
+  const descriptions = new Map(items.map(item => [item.id, item.description]));
+  const history = receipts.map(receipt => ({
+    id: receipt.id, createdAt: receipt.createdAt, actorName: receipt.actorName,
+    items: receipt.items.map(line => ({
+      id: String(line.id), itemId: line.itemId, description: descriptions.get(line.itemId), qty: line.qty,
+      actualQty: line.actualQty, stockDelta: line.stockProductId ? line.qty : 0,
+      corrections: line.corrections.map(correction => ({
+        ...correction, stockDelta: line.stockProductId ? correction.actualQty - correction.previousQty : 0,
+      })),
+    })),
+  }));
+  return { ...summary, items, history };
+}
+
+function orderItems(lines: PurchaseOrderItemDto[]) {
+  if (!lines.length || lines.length > 100) throw new BadRequestException('Isi 1 sampai 100 baris pesanan.');
+  const items = lines.map(({ productId, description, qty, unitPrice }) => {
+    if (!description.trim() || !Number.isInteger(qty) || qty < 1 || qty > 2147483647 ||
+        !Number.isSafeInteger(unitPrice) || unitPrice < 0) {
+      throw new BadRequestException('Periksa nama, jumlah dan harga beli barang.');
+    }
+    return { productId: productId ?? null, description: description.trim(), qty,
+      unitPrice: BigInt(unitPrice), amount: BigInt(unitPrice) * BigInt(qty) };
+  });
+  const subtotal = items.reduce((sum, item) => sum + item.amount, 0n);
+  if (subtotal > 9223372036854775807n) throw new BadRequestException('Total pesanan terlalu besar.');
+  return { items, subtotal };
+}
+
+async function validateCatalog(tx: Prisma.TransactionClient, businessId: string, lines: PurchaseOrderItemDto[]) {
+  const ids = lines.flatMap(item => item.productId == null ? [] : [item.productId]);
+  const products = await tx.product.findMany({
+    where: { businessId, id: { in: ids } }, select: { id: true, trackStock: true },
+  });
+  const catalog = new Map(products.map(product => [product.id, product]));
+  for (const line of lines) {
+    assertStockExpectation(line.expectedStockProductId, line.productId ? catalog.get(line.productId) : null);
+  }
+  if (catalog.size !== ids.length) throw new BadRequestException('Periksa produk yang tidak tersedia atau dipilih dua kali.');
+}
 
 @Injectable()
 export class PurchaseOrdersService {
   constructor(private prisma: PrismaService) {}
 
-  private async generateNumber(businessId: string): Promise<string> {
-    const now = new Date();
-    const prefix = `PO-${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, '0')}`;
-    const count = await this.prisma.purchaseOrder.count({
-      where: { businessId, orderNumber: { startsWith: prefix } },
-    });
-    return `${prefix}-${String(count + 1).padStart(4, '0')}`;
-  }
-
   async findAll(businessId: string, query: { status?: string; page?: number; limit?: number } = {}) {
     const { status, page = 1, limit = 20 } = query;
-    const where: any = { businessId };
-    if (status) where.status = status;
-
-    const [data, total] = await Promise.all([
+    if ((status && !Object.values(PurchaseOrderStatus).includes(status as PurchaseOrderStatus)) ||
+        !Number.isSafeInteger(page) || !Number.isSafeInteger(limit) || page < 1 || limit < 1 || limit > 100 ||
+        (page - 1) * limit > 2147483647) {
+      throw new BadRequestException('Filter pesanan tidak valid.');
+    }
+    const where = { businessId, status: (status || undefined) as PurchaseOrderStatus | undefined };
+    const [orders, total] = await this.prisma.$transaction([
       this.prisma.purchaseOrder.findMany({
-        where,
-        include: { items: true },
-        orderBy: { createdAt: 'desc' },
-        skip: (page - 1) * limit,
-        take: limit,
+        where, include: listFields, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], skip: (page - 1) * limit, take: limit,
       }),
       this.prisma.purchaseOrder.count({ where }),
     ]);
-
-    return {
-      data: data.map((po) => ({
-        ...po,
-        subtotal: Number(po.subtotal),
-        taxAmount: Number(po.taxAmount),
-        total: Number(po.total),
-        items: po.items.map((i) => ({ ...i, unitPrice: Number(i.unitPrice), amount: Number(i.amount) })),
-      })),
-      pagination: { page, limit, total, totalPages: Math.ceil(total / limit) },
-    };
+    return { data: orders.map(orderSummary), pagination: { page, limit, total, totalPages: Math.ceil(total / limit) } };
   }
 
-  async findOne(businessId: string, id: string) {
-    const po = await this.prisma.purchaseOrder.findFirst({
-      where: { id, businessId },
-      include: { items: { include: { product: true } } },
-    });
-    if (!po) throw new NotFoundException('Purchase Order not found');
-    return {
-      ...po,
-      subtotal: Number(po.subtotal),
-      taxAmount: Number(po.taxAmount),
-      total: Number(po.total),
-      items: po.items.map((i) => ({ ...i, unitPrice: Number(i.unitPrice), amount: Number(i.amount) })),
-    };
+  findOne(businessId: string, id: string) {
+    return orderDetail(this.prisma, businessId, id);
   }
 
   async create(businessId: string, dto: CreatePurchaseOrderDto) {
-    const orderNumber = await this.generateNumber(businessId);
-    const items = dto.items.map((item) => ({
-      ...item,
-      unitPrice: BigInt(item.unitPrice),
-      amount: BigInt(item.unitPrice * item.qty),
-    }));
+    const vendorName = dto.vendorName.trim();
+    const orderDate = new Date(dto.orderDate);
+    const expectedDate = dto.expectedDate ? new Date(dto.expectedDate) : null;
+    if (!vendorName || !Number.isFinite(orderDate.getTime()) ||
+        (expectedDate && (!Number.isFinite(expectedDate.getTime()) || jakartaDateKey(expectedDate) < jakartaDateKey(orderDate)))) {
+      throw new BadRequestException('Periksa nama pemasok dan tanggal pesanan.');
+    }
+    const { items, subtotal } = orderItems(dto.items);
+    const request = dto.requestId && 'purchase:' + businessId + ':' + dto.requestId.toLowerCase();
+    const payloadHash = request && createHash('sha256').update(JSON.stringify([
+      vendorName, dto.vendorEmail, dto.vendorPhone, dto.notes, orderDate, expectedDate, dto.currencyCode,
+      items.map(item => [item.productId, item.description, item.qty, String(item.unitPrice)]),
+    ])).digest('hex');
 
-    const subtotal = items.reduce((sum, it) => sum + it.amount, BigInt(0));
-
-    const po = await this.prisma.purchaseOrder.create({
-      data: {
-        businessId,
-        vendorName: dto.vendorName,
-        vendorEmail: dto.vendorEmail,
-        vendorPhone: dto.vendorPhone,
-        orderNumber,
-        orderDate: new Date(dto.orderDate),
-        expectedDate: dto.expectedDate ? new Date(dto.expectedDate) : null,
-        notes: dto.notes,
-        subtotal,
-        total: subtotal,
-        items: { create: items.map(({ unitPrice, amount, ...rest }) => ({ ...rest, unitPrice, amount })) },
-      },
-      include: { items: true },
+    return this.prisma.$transaction(async tx => {
+      if (request) {
+        const prior = await tx.auditLog.findUnique({ where: { id: request } });
+        if (prior) {
+          if (prior.businessId !== businessId || JSON.parse(prior.changes || '{}').payloadHash !== payloadHash) {
+            throw new ConflictException('Referensi ini sudah digunakan untuk pesanan lain.');
+          }
+          return orderDetail(tx, businessId, prior.resourceId);
+        }
+      }
+      const business = await tx.business.findUniqueOrThrow({
+        where: { id: businessId }, select: { userId: true, defaultCurrency: { select: { code: true, minorUnit: true } } },
+      });
+      if (dto.currencyCode !== undefined && dto.currencyCode !== business.defaultCurrency.code) {
+        throw new ConflictException('Mata uang usaha berubah. Muat ulang pesanan.');
+      }
+      await validateCatalog(tx, businessId, dto.items);
+      const prefix = 'PO-' + jakartaDateKey(new Date()).slice(0, 7).replace('-', '') + '-';
+      const [last] = await tx.$queryRaw<{ seq: bigint }[]>`SELECT COALESCE(MAX(CAST(substr(order_number, ${prefix.length + 1}) AS INTEGER)), 0) AS seq
+        FROM purchase_orders WHERE business_id = ${businessId} AND order_number LIKE ${prefix + '%'}`;
+      const orderNumber = prefix + (last.seq + 1n).toString().padStart(4, '0');
+      const order = await tx.purchaseOrder.create({ data: {
+        businessId, vendorName, vendorEmail: dto.vendorEmail, vendorPhone: dto.vendorPhone, orderNumber,
+        orderDate, expectedDate, notes: dto.notes, currencyCode: business.defaultCurrency.code,
+        currencyMinorUnit: business.defaultCurrency.minorUnit, subtotal, total: subtotal, items: { create: items },
+      } });
+      await tx.auditLog.create({ data: {
+        id: request || undefined, businessId, userId: business.userId, resource: 'purchase-order', resourceId: order.id,
+        action: 'create', changes: JSON.stringify({ orderNumber, payloadHash }),
+      } });
+      return orderDetail(tx, businessId, order.id);
     });
-
-    return {
-      ...po,
-      subtotal: Number(po.subtotal),
-      taxAmount: Number(po.taxAmount),
-      total: Number(po.total),
-      items: po.items.map((i) => ({ ...i, unitPrice: Number(i.unitPrice), amount: Number(i.amount) })),
-    };
   }
 
   async update(businessId: string, id: string, dto: UpdatePurchaseOrderDto) {
-    const existing = await this.prisma.purchaseOrder.findFirst({ where: { id, businessId } });
-    if (!existing) throw new NotFoundException('Purchase Order not found');
-
-    const updateData: any = {};
-    if (dto.vendorName) updateData.vendorName = dto.vendorName;
-    if (dto.vendorEmail !== undefined) updateData.vendorEmail = dto.vendorEmail;
-    if (dto.vendorPhone !== undefined) updateData.vendorPhone = dto.vendorPhone;
-    if (dto.notes !== undefined) updateData.notes = dto.notes;
-    if (dto.status) updateData.status = dto.status;
-
-    if (dto.items) {
-      await this.prisma.purchaseOrderItem.deleteMany({ where: { purchaseOrderId: id } });
-      const items = dto.items.map((item) => ({
-        purchaseOrderId: id,
-        ...item,
-        unitPrice: BigInt(item.unitPrice),
-        amount: BigInt(item.unitPrice * item.qty),
-      }));
-      await this.prisma.purchaseOrderItem.createMany({ data: items });
-      const subtotal = items.reduce((sum, it) => sum + it.amount, BigInt(0));
-      updateData.subtotal = subtotal;
-      updateData.total = subtotal;
-    }
-
-    const po = await this.prisma.purchaseOrder.update({
-      where: { id },
-      data: updateData,
-      include: { items: true },
+    return this.prisma.$transaction(async tx => {
+      const order = await tx.purchaseOrder.findFirst({ where: { id, businessId }, include: { _count: listFields._count } });
+      if (!order) throw new NotFoundException('Pesanan pembelian tidak ditemukan.');
+      const { status, ...edits } = dto;
+      const statusOnly = Object.values(edits).every(value => value === undefined);
+      if (status !== undefined && status !== 'sent' && status !== 'cancelled') {
+        throw new ConflictException('Status barang diterima hanya dapat dicatat lewat penerimaan.');
+      }
+      if (statusOnly && status === order.status) return orderDetail(tx, businessId, id);
+      const cancelSent = order.status === 'sent' && statusOnly && status === 'cancelled';
+      if (order._count.receipts || (order.status !== 'draft' && !cancelSent)) {
+        throw new ConflictException('Pesanan ini sudah terkunci.');
+      }
+      if (dto.vendorName !== undefined && !dto.vendorName?.trim()) throw new BadRequestException('Isi nama pemasok.');
+      const data: Prisma.PurchaseOrderUpdateInput = {
+        vendorName: dto.vendorName?.trim(), vendorEmail: dto.vendorEmail, vendorPhone: dto.vendorPhone,
+        notes: dto.notes, status: dto.status,
+      };
+      if (dto.items) {
+        await validateCatalog(tx, businessId, dto.items);
+        const { items, subtotal } = orderItems(dto.items);
+        data.items = { deleteMany: {}, create: items };
+        data.subtotal = subtotal;
+        data.total = subtotal + order.taxAmount;
+      }
+      await tx.purchaseOrder.update({ where: { id }, data });
+      return orderDetail(tx, businessId, id);
     });
-
-    return {
-      ...po,
-      subtotal: Number(po.subtotal),
-      taxAmount: Number(po.taxAmount),
-      total: Number(po.total),
-      items: po.items.map((i) => ({ ...i, unitPrice: Number(i.unitPrice), amount: Number(i.amount) })),
-    };
   }
 
   async remove(businessId: string, id: string) {
-    const existing = await this.prisma.purchaseOrder.findFirst({ where: { id, businessId } });
-    if (!existing) throw new NotFoundException('Purchase Order not found');
-    await this.prisma.purchaseOrder.delete({ where: { id } });
+    const result = await this.prisma.purchaseOrder.deleteMany({ where: { id, businessId, status: 'draft', receipts: { none: {} } } });
+    if (!result.count) {
+      if (!await this.prisma.purchaseOrder.count({ where: { id, businessId } })) throw new NotFoundException('Pesanan pembelian tidak ditemukan.');
+      throw new ConflictException('Hanya draf tanpa penerimaan yang dapat dihapus.');
+    }
     return { message: 'Purchase Order deleted' };
   }
 
-  async receiveStock(businessId: string, id: string) {
-    const po = await this.prisma.purchaseOrder.findFirst({
-      where: { id, businessId },
-      include: { items: true },
+  async receiveStock(businessId: string, id: string, dto: ReceivePurchaseDto = {}) {
+    return this.prisma.$transaction(async tx => {
+      await receivePurchase(tx, businessId, id, dto);
+      return orderDetail(tx, businessId, id);
     });
-    if (!po) throw new NotFoundException('Purchase Order not found');
-    if (po.status === 'received') throw new BadRequestException('Already received');
+  }
 
-    // Auto-adjust stock for tracked products
-    for (const item of po.items) {
-      if (item.productId) {
-        const product = await this.prisma.product.findFirst({
-          where: { id: item.productId, businessId },
-        });
-        if (product && product.trackStock) {
-          await this.prisma.product.update({
-            where: { id: item.productId },
-            data: { currentStock: product.currentStock + item.qty },
-          });
-        }
-      }
-    }
-
-    await this.prisma.purchaseOrder.update({
-      where: { id },
-      data: { status: 'received' },
+  async correctReceipt(businessId: string, id: string, receiptItemId: number, dto: CorrectPurchaseReceiptDto) {
+    return this.prisma.$transaction(async tx => {
+      await correctPurchase(tx, businessId, id, receiptItemId, dto);
+      return orderDetail(tx, businessId, id);
     });
-
-    return {
-      message: `Purchase Order ${po.orderNumber} received. Stock adjusted for tracked products.`,
-    };
   }
 }

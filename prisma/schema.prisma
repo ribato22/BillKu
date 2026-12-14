@@ -805,6 +805,10 @@ model QuotationApprovalLink {
   publicId       String    @id @map("public_id")
   quotationId    String    @map("quotation_id")
   contentVersion Int       @map("content_version")
+  generation     Int       @default(1)
+  revokedAt      DateTime? @map("revoked_at")
+  firstOpenedAt  DateTime? @map("first_opened_at")
+  lastOpenedAt   DateTime? @map("last_opened_at")
   snapshot       String
   decision       String?
   decisionSource String?   @map("decision_source")
@@ -1097,6 +1101,8 @@ model PurchaseOrder {
   vendorPhone     String?             @map("vendor_phone")
   orderNumber     String              @map("order_number")
   status          PurchaseOrderStatus @default(draft)
+  currencyCode    String              @default("IDR") @map("currency_code")
+  currencyMinorUnit Int               @default(0) @map("currency_minor_unit")
   orderDate       DateTime            @map("order_date")
   expectedDate    DateTime?           @map("expected_date")
   notes           String?
@@ -1108,6 +1114,7 @@ model PurchaseOrder {
 
   business Business              @relation(fields: [businessId], references: [id], onDelete: Cascade)
   items    PurchaseOrderItem[]
+  receipts PurchaseReceipt[]
 
   @@unique([businessId, orderNumber])
   @@map("purchase_orders")
@@ -1119,13 +1126,64 @@ model PurchaseOrderItem {
   productId       String? @map("product_id")
   description     String
   qty             Int    @default(1)
+  receivedQty     Int    @default(0) @map("received_qty")
   unitPrice       BigInt @map("unit_price")
   amount          BigInt @default(0)
 
   purchaseOrder PurchaseOrder @relation(fields: [purchaseOrderId], references: [id], onDelete: Cascade)
   product       Product?      @relation(fields: [productId], references: [id])
+  receipts      PurchaseReceiptItem[]
 
   @@map("purchase_order_items")
+}
+
+model PurchaseReceipt {
+  id              String   @id
+  purchaseOrderId String   @map("purchase_order_id")
+  actorId         String   @map("actor_id")
+  actorName       String   @map("actor_name")
+  createdAt       DateTime @default(now()) @map("created_at")
+  purchaseOrder   PurchaseOrder @relation(fields: [purchaseOrderId], references: [id], onDelete: Cascade)
+  items           PurchaseReceiptItem[]
+
+  @@index([purchaseOrderId])
+  @@map("purchase_receipts")
+}
+
+model PurchaseReceiptItem {
+  id               Int      @id @default(autoincrement())
+  receiptId        String   @map("receipt_id")
+  itemId           String   @map("item_id")
+  expectedReceivedQty Int   @map("expected_received_qty")
+  qty              Int
+  actualQty        Int      @map("actual_qty")
+  stockProductId   String?  @map("stock_product_id")
+  costSourceProductId String? @unique @map("cost_source_product_id")
+  priorUnitCost    BigInt?  @map("prior_unit_cost")
+  priorCurrency    String?  @map("prior_currency")
+  priorReceiptItemId Int?   @map("prior_receipt_item_id")
+  receipt          PurchaseReceipt   @relation(fields: [receiptId], references: [id], onDelete: Cascade)
+  item             PurchaseOrderItem @relation(fields: [itemId], references: [id], onDelete: Cascade)
+  corrections      PurchaseCorrection[]
+
+  @@unique([receiptId, itemId])
+  @@index([stockProductId, id])
+  @@map("purchase_receipt_items")
+}
+
+model PurchaseCorrection {
+  id            String   @id
+  receiptItemId Int      @map("receipt_item_id")
+  previousQty   Int      @map("previous_qty")
+  actualQty     Int      @map("actual_qty")
+  reason        String
+  actorId       String   @map("actor_id")
+  actorName     String   @map("actor_name")
+  createdAt     DateTime @default(now()) @map("created_at")
+  receiptItem   PurchaseReceiptItem @relation(fields: [receiptItemId], references: [id], onDelete: Cascade)
+
+  @@unique([receiptItemId, previousQty])
+  @@map("purchase_corrections")
 }
 
 // ==========================================

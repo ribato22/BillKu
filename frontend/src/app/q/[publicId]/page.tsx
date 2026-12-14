@@ -4,6 +4,7 @@ import { use, useEffect, useState } from "react";
 import { useLocale, useTranslations } from "next-intl";
 import { Button } from "@/components/ui/button";
 import { CustomerDocument } from "@/components/customer-document";
+import { PublicDocumentStatus, usePublicDocument } from "@/components/public-document-status";
 import { API_BASE_URL } from "@/lib/auth";
 import { formatMoney } from "@/lib/money";
 
@@ -25,31 +26,40 @@ function CustomerOffer({ publicId }: { publicId: string }) {
   const t = useTranslations("quotationApproval");
   const common = useTranslations("common");
   const locale = useLocale();
-  const [offer, setOffer] = useState<Offer | null>(null);
-  const [error, setError] = useState<"missing" | "failed" | "changed" | null>(null);
+  const [error, setError] = useState<"failed" | "changed" | null>(null);
   const [selected, setSelected] = useState<Decision | null>(null);
   const [saving, setSaving] = useState(false);
-  const [revision, setRevision] = useState(0);
   const endpoint = API_BASE_URL + "/quotation-approvals/" + encodeURIComponent(publicId);
+  const { data: offer, setData: setOffer, state, refresh } = usePublicDocument<Offer>(endpoint);
+  const loaded = !!offer;
 
   useEffect(() => {
-    const controller = new AbortController();
-    async function load() {
-      try {
-        const res = await fetch(endpoint, { credentials: "omit", cache: "no-store", signal: controller.signal });
-        if (!res.ok) {
-          if (!controller.signal.aborted) setError(res.status === 404 ? "missing" : "failed");
-          return;
-        }
-        const result = await res.json();
-        if (!controller.signal.aborted) setOffer(result.data);
-      } catch {
-        if (!controller.signal.aborted) setError("failed");
-      }
+    if (!loaded) return;
+    // Count a visible document, not a preview fetch or a link opened in a background tab.
+    function recordOpen() {
+      if (document.visibilityState !== "visible") return;
+      document.removeEventListener("visibilitychange", recordOpen);
+      void fetch(endpoint + "/opened", {
+        method: "POST", credentials: "omit", cache: "no-store", referrerPolicy: "no-referrer",
+      }).catch(() => {
+        // Opening statistics are optional when the connection drops.
+      });
     }
-    void load();
-    return () => controller.abort();
-  }, [endpoint, revision]);
+    document.addEventListener("visibilitychange", recordOpen);
+    recordOpen();
+    return () => document.removeEventListener("visibilitychange", recordOpen);
+  }, [loaded, endpoint]);
+
+  useEffect(() => {
+    function restore(event: PageTransitionEvent) {
+      if (!event.persisted) return;
+      setSelected(null);
+      setError(null);
+      refresh();
+    }
+    window.addEventListener("pageshow", restore);
+    return () => window.removeEventListener("pageshow", restore);
+  }, [refresh]);
 
   async function confirm() {
     if (!selected || saving) return;
@@ -58,8 +68,8 @@ function CustomerOffer({ publicId }: { publicId: string }) {
     try {
       const res = await fetch(endpoint + "/decision", { method: "POST", credentials: "omit", cache: "no-store",
         headers: { "Content-Type": "application/json" }, body: JSON.stringify({ decision: selected }) });
-      if (res.status === 409) {
-        setSelected(null); setOffer(null); setError("changed"); setRevision(value => value + 1);
+      if (res.status === 404 || res.status === 409) {
+        setSelected(null); setError("changed"); refresh();
         return;
       }
       if (!res.ok) throw new Error();
@@ -70,10 +80,7 @@ function CustomerOffer({ publicId }: { publicId: string }) {
     } finally { setSaving(false); }
   }
 
-  if (!offer) return <CustomerDocument><h1 className="text-xl font-semibold">{t("title")}</h1>
-    <p role="status">{error === "missing" || error === "failed" ? t(error) : common("loading")}</p>
-    {error === "failed" && <Button onClick={() => { setError(null); setRevision(value => value + 1); }}>{common("tryAgain")}</Button>}
-  </CustomerDocument>;
+  if (!offer) return <PublicDocumentStatus state={state} retry={refresh} missing={t("missing")} />;
   const money = (value: string) => formatMoney(value, offer.currencyCode, offer.currencyMinorUnit);
   const date = new Intl.DateTimeFormat(locale, { day: "numeric", month: "long", year: "numeric", timeZone: "Asia/Jakarta" });
   return <CustomerDocument>

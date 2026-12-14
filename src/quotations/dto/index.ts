@@ -56,6 +56,12 @@ export class PublishQuotationDto {
   expectedVersion!: number;
 }
 
+export class ManageQuotationLinkDto extends PublishQuotationDto {
+  @IsInt()
+  @Min(1)
+  expectedGeneration!: number;
+}
+
 export class SendQuotationDto {
   @IsOptional()
   @IsInt()

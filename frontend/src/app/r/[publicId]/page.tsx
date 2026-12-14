@@ -1,6 +1,7 @@
 "use client";
 
-import { use, useEffect, useState } from "react";
+import { use } from "react";
+import { PublicDocumentStatus, usePublicDocument } from "@/components/public-document-status";
 import Link from "next/link";
 import { useLocale, useTranslations } from "next-intl";
 import { ArrowUpRight, Printer, RefreshCw } from "lucide-react";
@@ -17,45 +18,13 @@ export default function ReceiptPage({ params }: { params: Promise<{ publicId: st
 
 function CustomerReceipt({ publicId }: { publicId: string }) {
   const t = useTranslations("paymentReceipt");
-  const common = useTranslations("common");
   const locale = useLocale();
-  const [receipt, setReceipt] = useState<PublicReceiptDocument | null>(null);
-  const [error, setError] = useState<"missing" | "failed" | null>(null);
-  const [revision, setRevision] = useState(0);
+  const { data: receipt, state, refresh } = usePublicDocument<PublicReceiptDocument>(
+    API_BASE_URL + "/receipts/public/" + encodeURIComponent(publicId),
+  );
 
-  useEffect(() => {
-    const controller = new AbortController();
-    async function load() {
-      try {
-        const response = await fetch(API_BASE_URL + "/receipts/public/" + encodeURIComponent(publicId), {
-          credentials: "omit", cache: "no-store", signal: controller.signal,
-        });
-        if (response.status === 404) {
-          if (!controller.signal.aborted) setError("missing");
-          return;
-        }
-        if (!response.ok) throw new Error();
-        const { data } = await response.json();
-        if (!controller.signal.aborted) setReceipt(data);
-      } catch {
-        if (!controller.signal.aborted) setError("failed");
-      }
-    }
-    void load();
-    return () => controller.abort();
-  }, [publicId, revision]);
-
-  function refresh() {
-    setReceipt(null);
-    setError(null);
-    setRevision(value => value + 1);
-  }
-
-  if (error) return <main className="mx-auto max-w-md space-y-3 px-5 py-16">
-    <h1 className="text-2xl font-semibold">{t(error)}</h1>
-    {error === "missing" ? <p>{t("missingHint")}</p> : <Button onClick={refresh}>{common("tryAgain")}</Button>}
-  </main>;
-  if (!receipt) return <main role="status" className="p-6 text-center">{common("loading")}</main>;
+  if (!receipt) return <PublicDocumentStatus state={state} retry={refresh}
+    missing={t("missing")} missingHint={t("missingHint")} />;
 
   const money = (value: MinorAmount) => formatMoney(value, receipt.currencyCode, receipt.currencyMinorUnit);
   const invoiceUrl = "/i/" + encodeURIComponent(receipt.invoicePublicId);

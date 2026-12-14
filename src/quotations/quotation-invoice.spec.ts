@@ -10,7 +10,7 @@ import { MarketplaceService } from '../marketplace/marketplace.service';
 import { SalesOrdersService } from '../sales-orders/sales-orders.service';
 import { QuotationsService } from './quotations.service';
 import { QuotationsController } from './quotations.controller';
-import { readPublicQuotation, decidePublicQuotation } from './quotation-approval';
+import { readPublicQuotation, decidePublicQuotation, recordQuotationOpen } from './quotation-approval';
 import { readInvoiceMargin } from '../invoices/invoice-margin';
 import { PaymentsService } from '../payments/payments.service';
 import { CreditNotesService } from '../credit-notes/credit-notes.service';
@@ -297,6 +297,63 @@ describe('invoice issuance', () => {
     expect((await quotes.findOne(businessId, staff.id)).approvalLinks[0]).toMatchObject({ decisionSource: 'staff', decidedAt: expect.any(Date) });
     expect(await readPublicQuotation(db, staffLink.publicId)).toMatchObject({ state: 'accepted' });
     await expect(readPublicQuotation(db, 'missing')).rejects.toMatchObject({ status: 404 });
+  });
+
+  it('revokes every public operation and guards replacement links against stale owner screens', async () => {
+    const { userId } = await db.business.findUniqueOrThrow({ where: { id: businessId } });
+    const { id } = await quote();
+    const { publicId } = await quotes.publish(businessId, id, 0);
+    const list = () => quotes.listLinks(businessId, id);
+    const manage = (action: 'revoke' | 'regenerate', expectedGeneration: number, tenant = businessId) =>
+      quotes.manageLink(tenant, id, userId, { expectedVersion: 0, expectedGeneration }, action);
+    await expect(quotes.listLinks('other', id)).rejects.toMatchObject({ status: 404 });
+    await expect(manage('revoke', 1, 'other')).rejects.toMatchObject({ status: 404 });
+    await readPublicQuotation(db, publicId);
+    expect(await list()).toMatchObject([{ state: 'open', generation: 1, firstOpenedAt: null, lastOpenedAt: null }]);
+    const first = new Date('2026-12-14T01:00:00Z');
+    const last = new Date('2026-12-14T02:00:00Z');
+    await recordQuotationOpen(db, publicId, last);
+    await recordQuotationOpen(db, publicId, first);
+    await manage('revoke', 1);
+    await manage('revoke', 1);
+    expect(await list()).toMatchObject([{ state: 'revoked', generation: 2, firstOpenedAt: first, lastOpenedAt: last }]);
+    await expect(readPublicQuotation(db, publicId)).rejects.toMatchObject({ status: 404 });
+    await expect(recordQuotationOpen(db, publicId)).rejects.toMatchObject({ status: 404 });
+    await expect(decidePublicQuotation(db, publicId, 'accepted')).rejects.toMatchObject({ status: 404 });
+    await expect(quotes.publish(businessId, id, 0)).rejects.toMatchObject({ status: 409 });
+    await expect(manage('regenerate', 1)).rejects.toMatchObject({ status: 409 });
+    await manage('regenerate', 2);
+    const replacement = await quotes.publish(businessId, id, 0);
+    expect(replacement.publicId).not.toBe(publicId);
+    await expect(manage('revoke', 1)).rejects.toMatchObject({ status: 409 });
+    expect(await list()).toMatchObject([{ state: 'open', generation: 3, firstOpenedAt: null, lastOpenedAt: null }]);
+    const accepted = await decidePublicQuotation(db, replacement.publicId, 'accepted');
+    await manage('regenerate', 3);
+    const current = await quotes.publish(businessId, id, 0);
+    await expect(readPublicQuotation(db, replacement.publicId)).rejects.toMatchObject({ status: 404 });
+    expect(await readPublicQuotation(db, current.publicId)).toMatchObject({ state: 'accepted', decidedAt: accepted.decidedAt });
+    await expect(decidePublicQuotation(db, current.publicId, 'rejected')).rejects.toMatchObject({ status: 409 });
+    const audit = await db.auditLog.findMany({ where: { businessId, resourceId: id, action: { in: ['revoke', 'regenerate'] } } });
+    expect(audit).toHaveLength(3);
+    for (const secret of [publicId, replacement.publicId, current.publicId]) {
+      expect(JSON.stringify([await list(), audit])).not.toContain(secret);
+    }
+  });
+
+  it('lets owners revoke archived versions without affecting the current offer', async () => {
+    const { userId } = await db.business.findUniqueOrThrow({ where: { id: businessId } });
+    const { id } = await quote();
+    const old = await quotes.publish(businessId, id, 0);
+    const edited = await quotes.update(businessId, id, { notes: 'New terms', expectedVersion: 0 });
+    const current = await quotes.publish(businessId, id, edited.contentVersion);
+    const previous = { expectedVersion: 0, expectedGeneration: 1 };
+    await expect(quotes.manageLink(businessId, id, userId, previous, 'regenerate')).rejects.toMatchObject({ status: 409 });
+    await quotes.manageLink(businessId, id, userId, previous, 'revoke');
+    await expect(readPublicQuotation(db, old.publicId)).rejects.toMatchObject({ status: 404 });
+    expect(await readPublicQuotation(db, current.publicId)).toMatchObject({ state: 'open', notes: 'New terms' });
+    expect(await quotes.listLinks(businessId, id)).toMatchObject([
+      { state: 'open', archived: false }, { state: 'revoked', archived: true },
+    ]);
   });
 
   it('puts the same version-specific customer link into billing email and WhatsApp', async () => {
