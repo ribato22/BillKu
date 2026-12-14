@@ -14,6 +14,9 @@ export interface Purchase {
   dueDate: string | null;
   receivedAmount: MinorAmount;
   paidAmount: MinorAmount;
+  netPaidAmount: MinorAmount;
+  pendingRefundAmount: MinorAmount;
+  pendingReplacementQty: number;
   remainingAmount: MinorAmount;
   overdue: boolean;
   hasLegacyReceipts: boolean;
@@ -41,6 +44,9 @@ export interface ReceiptItem {
   qty: number;
   actualQty: number;
   stockDelta: number;
+  returnedQty: number;
+  returnableQty: number;
+  returnVersion: string;
   corrections: {
     id: string; createdAt: string; actorName: string; previousQty: number; actualQty: number;
     reason: string; stockDelta: number;
@@ -62,7 +68,7 @@ export interface Installment extends PaymentEntry {
   lastChangeDate: string;
 }
 
-type SupplierEntry = Installment | (PaymentEntry & { kind: "cash" | "correction" }) | (PaymentEntry & {
+type SupplierEntry = Installment | (PaymentEntry & { kind: "cash" | "correction" | "supplier_refund" }) | (PaymentEntry & {
   kind: "installment_correction" | "installment_cancellation";
   correctsPaymentId: string;
   previousAmount: MinorAmount;
@@ -70,14 +76,36 @@ type SupplierEntry = Installment | (PaymentEntry & { kind: "cash" | "correction"
   revision: number;
 });
 
+export interface SupplierReturn {
+  id: string;
+  receiptItemId: string;
+  itemId: string;
+  description: string;
+  qty: number;
+  mode: "refund" | "replacement";
+  total: MinorAmount;
+  creditAmount: MinorAmount;
+  refundAmount: MinorAmount;
+  createdAt: string;
+  reason: string;
+  actorName: string;
+  status: "pending" | "settled";
+  settledAt: string | null;
+  settlementActorName: string | null;
+  refundMethod: string | null;
+}
+
 export interface PurchaseDetail extends Purchase {
   history: { id: string; createdAt: string; actorName: string; billable: boolean; items: ReceiptItem[] }[];
   payments: SupplierEntry[];
+  returns: SupplierReturn[];
 }
 
 export interface OrderAction {
   orderId?: string;
   receiptItemId?: string;
+  returnReceiptId?: string;
+  settleReturnId?: string;
   payment?: true;
   paymentId?: string;
   status?: "sent" | "cancelled";
@@ -111,6 +139,8 @@ export function orderPath(action: OrderAction) {
   if (!action.orderId) return "/purchase-orders";
   const path = "/purchase-orders/" + encodeURIComponent(action.orderId);
   if (action.status) return path;
+  if (action.returnReceiptId) return path + "/receipts/" + encodeURIComponent(action.returnReceiptId) + "/returns";
+  if (action.settleReturnId) return path + "/returns/" + encodeURIComponent(action.settleReturnId) + "/settle";
   if (action.paymentId) return path + "/payments/" + encodeURIComponent(action.paymentId) + "/corrections";
   if (action.payment) return path + "/payments";
   if (action.receiptItemId) return path + "/receipts/" + encodeURIComponent(action.receiptItemId) + "/corrections";

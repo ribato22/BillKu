@@ -18,3 +18,18 @@ export function reportDateRange(from?: string, to?: string) {
   if (gte && (lt ? gte >= lt : end && gte > end)) throw new BadRequestException('Rentang tanggal tidak valid.');
   return { gte, ...(lt ? { lt } : { lte: end }) };
 }
+
+type ReportRange = { gte?: Date; lt?: Date; lte?: Date };
+
+export function reportEndExclusive(range: ReportRange) {
+  return range.lt ?? (range.lte && new Date(range.lte.getTime() + 1));
+}
+
+export function inPeriod(date: Date, range: ReportRange) {
+  return (!range.gte || date >= range.gte) && (!range.lt || date < range.lt) && (!range.lte || date <= range.lte);
+}
+
+// A return can affect two periods even when no money came in during either.
+export function returnActivity(range: ReportRange) {
+  return range.gte || range.lt || range.lte ? { OR: [{ createdAt: range }, { reversedAt: range }] } : {};
+}

@@ -181,3 +181,111 @@ test("a changing balance invalidates a preview and a fractional credit updates t
   await page.goto("/dashboard/receivables");
   await expect(page.getByRole("row").filter({ hasText: "Pelanggan Retur" })).toContainText(/Rp\s?5\.000/);
 });
+
+test("a corrected return only moves the refund and stock difference, and cancellation reopens the balance", async ({ page, browser, baseURL }) => {
+  const { api, issue, dialog, action, returns } = await store(page);
+  const product = await api("products", { name: "Cokelat", price: 10000, unitCost: 6000, unit: "pak", currentStock: 8, trackStock: true });
+  const { id, path } = await issue([{ description: product.name, productId: product.id, qty: 5, unitPrice: 10000 }]);
+  await api(path + "/payments", { amount: 40000, date: "2026-01-12", method: "cash" });
+  const invoiceItemId = (await api(path)).items[0].id;
+  const note = await api("delivery-notes", { invoiceId: id, recipient: "Pelanggan Retur", deliveryDate: "2026-01-10",
+    items: [{ invoiceItemId, description: product.name, qty: 3, unit: "pak" }] });
+  await api("delivery-notes/" + note.id + "/confirm", {});
+  const endpoint = path + "/returns";
+  const original = await api(endpoint, { requestId: randomUUID(), expectedVersion: (await api(endpoint)).version,
+    reason: "Retur awal", confirmedRefundAmount: 10000, refundMethod: "cash", items: [{ invoiceItemId, qty: 2, restock: true }] });
+  expect((await api("products/" + product.id)).currentStock).toBe(7);
+  await page.goto("/dashboard/" + path);
+  const edit = returns.getByRole("button", { name: "Koreksi retur" });
+  await edit.click();
+  const qty = dialog.getByLabel("Jumlah retur");
+  await expect(qty).toHaveValue("2");
+  await expect(dialog.getByRole("checkbox", { name: /Kembalikan ke stok.*3 unit/ })).toBeChecked();
+  await dialog.getByLabel("Alasan perubahan").fill("Satu pak terlewat");
+  await expect(action("Pratinjau retur")).toBeDisabled();
+  await qty.fill("3");
+  await action("Pratinjau retur").click();
+  await expect(dialog).toContainText(/Tambahan dana untuk pelanggan Rp\s?10\.000/);
+  await expect(dialog).toContainText("Perubahan stok Cokelat · +1");
+  const save = action("Simpan koreksi");
+  await expect(save).toBeDisabled();
+  await dialog.getByRole("combobox").selectOption("transfer");
+  await expect(save).toBeDisabled();
+  await dialog.getByRole("checkbox", { name: /tambahan Rp\s?10\.000/ }).check();
+  await expect(save).toBeInViewport({ ratio: 1 });
+  const target = "**/api/v1/" + endpoint + "/" + original.id + "/revisions";
+  let first: unknown;
+  await page.route(target, async route => {
+    first = route.request().postDataJSON();
+    const saved = await route.fetch();
+    expect(saved.ok()).toBe(true);
+    await saved.dispose();
+    await route.abort("connectionreset");
+  }, { times: 1 });
+  await save.click();
+  await expect(dialog).toContainText("Jangan kirim uang lagi");
+  expect(first).toMatchObject({ confirmedRefundDelta: 10000, refundMethod: "transfer", requestId: expect.any(String),
+    items: [{ invoiceItemId, qty: 3, restock: true }] });
+  await page.reload();
+  const replay = page.waitForRequest(target);
+  await action("Periksa penyimpanan").click();
+  expect((await replay).postDataJSON()).toEqual(first);
+  await expect(returns.getByRole("article")).toHaveCount(2);
+  await expect(returns).toContainText("Retur dikoreksi");
+  const updated = await api(endpoint);
+  expect(updated.history).toMatchObject([
+    { status: "active", refundAmount: 20000, creditAmount: 10000 },
+    { status: "corrected", replacementNumber: updated.history[0].returnNumber },
+  ]);
+  await expect(returns).toContainText("Diganti dengan " + updated.history[0].returnNumber);
+  expect((await api("products/" + product.id)).currentStock).toBe(8);
+  await expect(edit).toHaveCount(1);
+  await edit.click();
+  await qty.fill("2");
+  await dialog.getByLabel("Alasan perubahan").fill("Pemeriksaan ulang");
+  await action("Pratinjau retur").click();
+  await expect(dialog).toContainText(/diterima kembali dari pelanggan Rp\s?10\.000/);
+  await expect(dialog).toContainText("Perubahan stok Cokelat · -1");
+  await expect(dialog.getByRole("combobox")).toHaveCount(0);
+  await expect(save).toBeDisabled();
+  const confirm = dialog.getByRole("checkbox", { name: /sudah menerima kembali Rp\s?10\.000/ });
+  await confirm.check();
+  const decrease = page.waitForRequest("**/" + updated.history[0].id + "/revisions");
+  await save.click();
+  const decreaseBody = (await decrease).postDataJSON();
+  expect(decreaseBody.confirmedRefundDelta).toBe(-10000);
+  expect(decreaseBody).not.toHaveProperty("refundMethod");
+  await expect(returns.getByRole("article")).toHaveCount(3);
+  expect((await api("products/" + product.id)).currentStock).toBe(7);
+  const replacement = (await api(endpoint)).history[0];
+  await returns.getByRole("button", { name: "Batalkan retur" }).click();
+  await dialog.getByLabel("Alasan perubahan").fill("Pelanggan mengambil barang kembali");
+  await action("Pratinjau retur").click();
+  await expect(dialog).toContainText("Perubahan stok Cokelat · -2");
+  await expect(dialog).toContainText(/Sisa setelah returRp\s?10\.000/);
+  const cancel = action("Ya, batalkan retur");
+  await expect(cancel).toBeDisabled();
+  await confirm.check();
+  expect(await dialog.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+  await cancel.click();
+  await expect(returns).toContainText("Retur dibatalkan");
+  await expect(returns.getByRole("button", { name: "Batalkan retur" })).toHaveCount(0);
+  await expect(edit).toHaveCount(0);
+  await expect(returns.getByRole("button", { name: "Salin tautan retur" })).toHaveCount(0);
+  await expect(page.getByRole("link", { name: "Catat Pembayaran" }).first()).toBeVisible();
+  expect(await api(path)).toMatchObject({ remaining: 10000, totalCredited: 0 });
+  expect((await api("products/" + product.id)).currentStock).toBe(5);
+  const guest = await browser.newPage({ baseURL, viewport: { width: 390, height: 844 } });
+  try {
+    await guest.context().addCookies([{ name: "NEXT_LOCALE", value: "id", url: baseURL! }]);
+    await guest.goto("/retur/" + original.publicId);
+    await expect(guest.getByRole("heading", { name: "Bukti retur dikoreksi" })).toBeVisible();
+    await expect(guest.getByText(updated.history[0].returnNumber, { exact: false }).first()).toBeVisible();
+    await guest.goto("/retur/" + replacement.publicId);
+    await expect(guest.getByRole("heading", { name: "Bukti retur dibatalkan" })).toBeVisible();
+    await expect(guest.getByText("Pelanggan mengambil barang kembali")).toHaveCount(0);
+  } finally { await guest.close(); }
+  await page.goto("/dashboard/stock");
+  await page.getByRole("row").filter({ hasText: product.name }).getByRole("button", { name: "Kartu stok" }).click();
+  await expect(dialog.getByRole("listitem").filter({ hasText: "Koreksi retur" })).toHaveCount(3);
+});

@@ -37,7 +37,7 @@ export class DeliveryNotesService {
       where: { id: invoiceId, businessId, customer: { businessId } },
       select: { status: true, customer: { select: { name: true, address: true } }, items: {
         orderBy: { id: 'asc' }, select: { id: true, description: true, qty: true,
-          returnItems: { where: { deliveryItemId: null }, select: { qty: true } },
+          returnItems: { where: { deliveryItemId: null, salesReturn: { reversedAt: null } }, select: { qty: true } },
           product: { select: { id: true, businessId: true, name: true, unit: true, trackStock: true, currentStock: true } },
           deliveryItems: { where: { deliveryNote: { businessId, invoiceId, confirmedAt: { not: null }, ...(excludeNote && { id: { not: excludeNote } }) } },
             select: { qty: true, corrections: { take: 1, orderBy: { actualQty: 'asc' }, select: { actualQty: true } } } },
@@ -130,7 +130,7 @@ export class DeliveryNotesService {
       const item = await tx.deliveryNoteItem.findFirst({
         where: { id: itemId, deliveryNote: where },
         include: { deliveryNote: { select: { confirmedAt: true, noteNumber: true } }, corrections: itemDetails.include.corrections,
-          returnItems: { select: { qty: true, restock: true } } },
+          returnItems: { where: { salesReturn: { reversedAt: null } }, select: { qty: true, restock: true } } },
       });
       if (!item) throw new NotFoundException('Baris surat jalan tidak ditemukan.');
       if (!item.deliveryNote.confirmedAt) throw new ConflictException('Penyerahan belum dikonfirmasi.');

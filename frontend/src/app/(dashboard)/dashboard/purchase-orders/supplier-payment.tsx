@@ -15,7 +15,7 @@ export function SupplierLedger({ order, correct, saving }: {
 }) {
   const t = useTranslations("purchaseOrders");
   const dates = new Intl.DateTimeFormat(useLocale(), { timeZone: "Asia/Jakarta", dateStyle: "medium" });
-  const hasActivity = BigInt(order.receivedAmount ?? 0) > 0 || !!order.payments?.length;
+  const hasActivity = BigInt(order.receivedAmount ?? 0) > 0 || !!order.payments?.length || !!order.returns?.length;
   const entries = new Map(order.payments?.map(entry => [entry.id, entry]));
   if (order.status === "cancelled") return null;
   return <section className="space-y-3 rounded-lg bg-muted/60 p-3">
@@ -36,6 +36,9 @@ export function SupplierLedger({ order, correct, saving }: {
       <div className="flex flex-wrap justify-between gap-x-2">
         <dt>{t("paidValue")}</dt><dd className="break-all">{orderMoney(order, order.paidAmount)}</dd>
       </div>
+      {!!order.returns?.length && <div className="flex flex-wrap justify-between gap-x-2">
+        <dt>{t("netPaid")}</dt><dd className="break-all">{orderMoney(order, order.netPaidAmount)}</dd>
+      </div>}
       <div className="flex flex-wrap justify-between gap-x-2 pt-1 font-semibold">
         <dt>{t("balance")}</dt><dd className="break-all">{orderMoney(order, order.remainingAmount)}</dd>
       </div>

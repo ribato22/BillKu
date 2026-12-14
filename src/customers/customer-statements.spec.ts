@@ -293,6 +293,56 @@ describe('customer statements over HTTP', () => {
     expect(JSON.stringify(logs)).not.toContain(replacement);
   });
 
+  it('keeps cancelled and superseded return archives separate from link access and the live invoice', async () => {
+    const invoices = new InvoicesService(db, new InvoiceNumberingService(db));
+    const returns = new SalesReturnsService(db, new AuditService(db));
+    const account = await customer('Arsip retur');
+    const invoice = await issue(account.id, 'INV-ARSIP', 500n);
+    const { path, load } = access(account.id);
+    const row = (view: Inventory, label: string) => view.links.find(link => link.label === label)!;
+    const data = {
+      businessId, invoiceId: invoice.id, currencyCode: 'IDR', payloadHash: 'private-hash', actorId: 'private-actor',
+      reason: 'private-note', total: 300n, creditAmount: 300n, refundAmount: 0n, remainingAfter: 200n,
+    };
+    const original = await db.salesReturn.create({ data: {
+      ...data, returnNumber: 'RET-ORIG', requestId: 'request-original', publicId: '1234'.repeat(8),
+    } });
+    const before = row(await load(), original.returnNumber);
+    expect(before.returnStatus).toBe('active');
+    const replacement = await db.salesReturn.create({ data: {
+      ...data, returnNumber: 'RET-NEW', requestId: 'request-new', publicId: '4567'.repeat(8),
+      total: 100n, creditAmount: 100n, remainingAfter: 400n,
+    } });
+    const reversal = { reversedAt: new Date(), reversalReason: 'private-reason', reversedBy: 'private-owner' };
+    await db.salesReturn.update({ where: { id: original.id }, data: { ...reversal, replacementId: replacement.id } });
+    const updated = await load();
+    const corrected = row(updated, original.returnNumber);
+    expect(corrected).toMatchObject({ returnStatus: 'corrected', state: 'active', path: '/retur/' + original.publicId });
+    expect((await request(path, 'POST', owner, { action: 'revoke', expectedVersion: before.version })).status).toBe(409);
+    expect((await invoices.findByPublicId(invoice.publicId)).salesReturns).toMatchObject([
+      { publicId: replacement.publicId, returnNumber: replacement.returnNumber, total: 100 },
+    ]);
+    const archive = await returns.publicProof(original.publicId);
+    expect(archive).toMatchObject({ status: 'corrected', total: 300, remainingAfter: 200, replacementNumber: replacement.returnNumber });
+    expect(JSON.stringify(archive)).not.toContain(replacement.publicId);
+    expect(JSON.stringify(archive)).not.toContain('private-');
+    await db.salesReturn.update({ where: { id: replacement.id }, data: reversal });
+    const cancelled = row(await load(), replacement.returnNumber);
+    expect(cancelled).toMatchObject({ returnStatus: 'cancelled', state: 'active', path: '/retur/' + replacement.publicId });
+    expect(await returns.publicProof(replacement.publicId)).toMatchObject({ status: 'cancelled', total: 100, replacementNumber: null });
+    expect((await invoices.findByPublicId(invoice.publicId)).salesReturns).toEqual([]);
+    const revoked = await load({ action: 'revoke', expectedVersion: corrected.version });
+    expect(row(revoked, original.returnNumber)).toMatchObject({ returnStatus: 'corrected', state: 'revoked', path: null });
+    await expect(returns.publicProof(original.publicId)).rejects.toMatchObject({ status: 404 });
+    const rotated = await load({ action: 'rotate', expectedVersion: cancelled.version });
+    const current = row(rotated, replacement.returnNumber);
+    expect(current).toMatchObject({ returnStatus: 'cancelled', state: 'active' });
+    await expect(returns.publicProof(replacement.publicId)).rejects.toMatchObject({ status: 404 });
+    expect(await returns.publicProof(current.path!.split('/').pop()!)).toMatchObject({ status: 'cancelled' });
+    const closed = await load({ action: 'revoke-all', expectedVersion: rotated.version });
+    expect(closed.links.every(link => link.path === null)).toBe(true);
+  });
+
   it('enforces access deadlines, requires a new token after expiry and keeps legacy statement controls safe', async () => {
     const account = await customer('Tanggal');
     const initialPath = await publish(account.id);

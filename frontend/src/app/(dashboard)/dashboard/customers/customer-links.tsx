@@ -21,6 +21,7 @@ interface CustomerLink {
   revokedAt: string | null;
   canRotate: boolean;
   cancelled: boolean;
+  returnStatus?: "active" | "corrected" | "cancelled";
   contentVersion: number | null;
 }
 
@@ -231,6 +232,8 @@ export function CustomerLinks({ customer, onClose }: { customer: { id: string; n
                   {time ? <p>{t(state === "revoked" ? "removedAt" : "until", { date: dates.format(new Date(time)) })}</p>
                     : state === "active" && <p>{t("unlimited")}</p>}
                   {link.cancelled && <p>{t("cancelled")}</p>}
+                  {link.returnStatus === "corrected" && <p>{t("correctedReturn")}</p>}
+                  {link.returnStatus === "cancelled" && <p>{t("cancelledReturn")}</p>}
                   {link.kind === "checkout" && <p>{t("checkoutHint")}</p>}
                   {link.kind === "quotation" && !link.canRotate && <p>{t("archived")}</p>}
                 </div>

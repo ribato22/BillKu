@@ -8,6 +8,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/components/ui/card";
 import { CurrencyPicker, type ReportCurrency } from "@/components/report-currency";
+import { HistoricalCosts } from "@/components/historical-costs";
 import { formatMoney, type MinorAmount } from "@/lib/money";
 import { authService } from "@/lib/auth";
 import { defaultReportPeriod } from "@/lib/jakarta-date";
@@ -96,16 +97,20 @@ export default function ProfitLossPage() {
       <p>{t("loadError")}</p>
       <Button variant="outline" onClick={() => load({ ...query })}>{common("tryAgain")}</Button>
     </div>}
-    {state === "ready" && data && <Report data={data} />}
+    {state === "ready" && data && <Report data={data} applied={query}
+      refresh={() => load({ ...query, currencyCode: data.currencyCode })} />}
   </div>;
 }
 
-function Report({ data }: { data: ProfitLossData }) {
+function Report({ data, applied, refresh }: {
+  data: ProfitLossData; applied: { from: string; to: string }; refresh: () => void;
+}) {
   const t = useTranslations("reports.profitLoss"), expenses = useTranslations("expenses");
   const ledger = useTranslations("billingLedger");
   const locale = useLocale();
   const provisional = data.missingInvoiceCount > 0;
-  const hasReturns = BigInt(data.returns ?? 0) > 0 || BigInt(data.customerRefunds ?? 0) > 0;
+  const hasReturns = BigInt(data.returns ?? 0) !== BigInt(0) || BigInt(data.customerRefunds ?? 0) !== BigInt(0);
+  const hasReversals = BigInt(data.returns ?? 0) < 0 || BigInt(data.customerRefunds ?? 0) < 0;
   const money = (value: MinorAmount) => formatMoney(value, data.currencyCode, data.currencyMinorUnit);
   const date = (value: string | null) => value ? new Date(value).toLocaleDateString(locale, { timeZone: "Asia/Jakarta" }) : "—";
   const percent = new Intl.NumberFormat(locale, { maximumFractionDigits: 2 });
@@ -116,6 +121,9 @@ function Report({ data }: { data: ProfitLossData }) {
   };
   const gross = t(provisional ? "provisionalGross" : "grossProfit");
   const net = t(provisional ? "provisionalNet" : "netProfit");
+  const review = <HistoricalCosts entry={{ filter: {
+    currencyCode: data.currencyCode, from: applied.from, to: applied.to,
+  } }} refresh={refresh} />;
   const totals = [
     { label: gross, amount: data.grossProfit, marginLabel: t("grossMargin"), margin: data.grossMarginPercent },
     { label: net, amount: data.netProfit, marginLabel: t("netMargin"), margin: data.netMarginPercent },
@@ -127,6 +135,7 @@ function Report({ data }: { data: ProfitLossData }) {
       <div className="space-y-1">
         <p className="font-semibold">{t("provisional")}</p>
         <p>{t("missingCosts", { lines: data.missingCostCount, invoices: data.missingInvoiceCount })}</p>
+        {review}
       </div>
     </div>}
     <div className="grid gap-3 sm:grid-cols-2">
@@ -161,10 +170,11 @@ function Report({ data }: { data: ProfitLossData }) {
         </dl>
         <div className="space-y-2 rounded-lg bg-muted/60 p-3 text-sm text-muted-foreground">
           <p>{t("invoiceCount", { count: data.invoiceCount })} · {t("taxCollected", { amount: money(data.taxCollected) })}</p>
-          {hasReturns && <p className="break-words">{t("returns", {
+          {hasReturns && <p className="break-words">{t(hasReversals ? "returnChanges" : "returns", {
             total: money(data.returns), refunds: money(data.customerRefunds),
           })}</p>}
           <p>{hasReturns ? t("returnBasis") : ledger("cashBasis")} {t("costBasis")}</p>
+          {!provisional && review}
         </div>
       </CardContent>
     </Card>

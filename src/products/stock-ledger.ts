@@ -18,7 +18,7 @@ function rounded(numerator: bigint, denominator: number) {
 type Change = {
   businessId: string;
   productId: string;
-  kind: 'purchase' | 'purchase_correction' | 'delivery' | 'delivery_correction' | 'return' | 'adjustment' | 'count' | 'sale' | 'edit' | 'cost';
+  kind: 'purchase' | 'purchase_correction' | 'purchase_return' | 'purchase_replacement' | 'delivery' | 'delivery_correction' | 'return' | 'return_correction' | 'adjustment' | 'count' | 'sale' | 'edit' | 'cost';
   delta: number;
   actorId?: string;
   sourceId?: string;
@@ -60,6 +60,9 @@ export async function moveStock(tx: Tx, change: Change) {
   let unitCost = product.unitCost;
   let currencyCode = product.unitCostCurrencyCode;
   let value = previousValue;
+  if ((kind === 'purchase_return' || kind === 'purchase_replacement') && currencyCode && change.currencyCode !== currencyCode) {
+    throw new ConflictException('Mata uang retur pemasok berbeda dari persediaan.');
+  }
   if (change.override) {
     unitCost = change.override.unitCost;
     currencyCode = change.override.unitCostCurrencyCode;
@@ -81,14 +84,15 @@ export async function moveStock(tx: Tx, change: Change) {
     value = previousStock ? previousValue + (delta < 0 ? -1n : 1n) *
       rounded(previousValue * BigInt(Math.abs(delta)), previousStock) : unitCost! * BigInt(currentStock);
     if (change.reverseSource && currentStock > 0) {
+      const undoPurchase = kind === 'purchase_correction' || kind === 'purchase_return';
       const origin = await tx.stockMovement.findFirst({ where: {
         businessId, productId, sourceId: change.reverseSource,
-        kind: kind === 'purchase_correction' ? 'purchase' : 'delivery',
+        kind: undoPurchase ? 'purchase' : kind === 'purchase_replacement' ? 'purchase_return' : 'delivery',
       } });
       // Returns and delivery corrections restore the original outflow even if
       // another shipment depleted the shelf. An explicit revaluation wins.
       const superseded: Prisma.StockMovementWhereInput[] = [{ kind: 'cost' }];
-      if (kind === 'purchase_correction') superseded.push({ currentStock: 0 });
+      if (undoPurchase) superseded.push({ currentStock: 0 });
       if (origin && origin.currencyCode === currencyCode && (origin.previousValue !== null || !origin.previousStock) && origin.stockValue !== null &&
           !await tx.stockMovement.findFirst({ where: { businessId, productId, id: { gt: origin.id },
             OR: superseded }, select: { id: true } })) {

@@ -15,6 +15,7 @@ import { orderMoney, orderPath, type OrderAction, type Purchase, type PurchaseDe
 import { CreatePurchase } from "./create-purchase";
 import { ReviewPurchase } from "./review-purchase";
 import { SupplierBalances } from "./supplier-balances";
+import { PendingReturns } from "./supplier-returns";
 
 function readAttempt(storageKey: string): OrderAction | null {
   try {
@@ -26,6 +27,10 @@ function readAttempt(storageKey: string): OrderAction | null {
     if (action.receiptItemId && !/^\d+$/.test(action.receiptItemId)) return null;
     if (action.payment && (!action.orderId || !action.body?.requestId || action.status || action.receiptItemId)) return null;
     if (action.paymentId !== undefined && (!action.payment || !/^[a-z0-9_-]+$/i.test(action.paymentId))) return null;
+    if (action.returnReceiptId !== undefined || action.settleReturnId !== undefined) {
+      if (!action.orderId || !action.body?.requestId || action.payment || action.status || action.receiptItemId ||
+        (action.returnReceiptId && action.settleReturnId) || !/^[a-z0-9_-]+$/i.test(action.returnReceiptId || action.settleReturnId || "")) return null;
+    }
     return action;
   } catch { return null; }
 }
@@ -140,7 +145,8 @@ function Purchases({ businessId, storageKey, payables }: { businessId: string; s
       if (action.orderId && !action.status && !action.payment) {
         void refreshProducts(true).catch(() => toast.warning(t("cachePending")));
       }
-      toast.success(t(action.paymentId ? "paymentCorrectionSaved" : action.payment ? "paymentSaved" : "saved"));
+      toast.success(t(action.returnReceiptId ? "returnSaved" : action.settleReturnId ? "settled" :
+        action.paymentId ? "paymentCorrectionSaved" : action.payment ? "paymentSaved" : "saved"));
     } catch {
       setPending(action);
       setModal("pending");
@@ -188,6 +194,7 @@ function Purchases({ businessId, storageKey, payables }: { businessId: string; s
                     <span className="break-all font-medium tabular-nums">{orderMoney(order, order.total)}</span>
                   </div>
                   {order.partial && <p className="text-sm text-muted-foreground">{t("progress", { received, ordered })}</p>}
+                  <PendingReturns summary={order} />
                   {BigInt(order.remainingAmount ?? 0) > 0 && <p className={`break-words text-sm font-medium sm:col-span-2 ${order.overdue ? "text-destructive" : ""}`}>
                     {t("balance")} · {orderMoney(order, order.remainingAmount)}
                     {order.dueDate && " · " + t(order.overdue ? "overdue" : "dueOn", { date: dates.format(new Date(order.dueDate)) })}

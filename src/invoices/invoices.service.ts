@@ -163,6 +163,7 @@ export class InvoicesService {
           orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
         },
         salesReturns: {
+          where: { reversedAt: null },
           select: { businessId: true, currencyCode: true, publicId: true, accessRevokedAt: true, accessExpiresAt: true,
             returnNumber: true, total: true, creditAmount: true, refundAmount: true, createdAt: true },
           orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],

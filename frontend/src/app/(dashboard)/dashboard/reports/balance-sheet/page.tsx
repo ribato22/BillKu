@@ -17,8 +17,10 @@ import { useSync } from "@/components/sync-provider";
 interface BalanceSheetData extends ReportCurrency {
   defaultCurrencyCode: string;
   inventoryValuation?: { basis: "unitCost"; applicable: boolean; missingCostCount: number };
-  assets: { cash: MinorAmount; receivables: MinorAmount; inventory: MinorAmount; total: MinorAmount };
+  assets: { cash: MinorAmount; receivables: MinorAmount; inventory: MinorAmount; total: MinorAmount;
+    supplierRefundsDue?: MinorAmount; supplierReplacementsDue?: MinorAmount };
   supplierPayments?: MinorAmount;
+  supplierRefunds?: MinorAmount;
   customerRefunds?: MinorAmount;
   liabilities: { expenses: MinorAmount; supplierPayables?: MinorAmount; total: MinorAmount };
   equity: MinorAmount;
@@ -148,7 +150,9 @@ function Report({ currency, setCurrency }: { currency: string; setCurrency: (cod
                   <div className="flex justify-between py-2 border-b">
                     <div>{t("cash")}
                       <p className="text-xs text-muted-foreground">{t("deductedExpenses", { amount: formatCurrency(data.liabilities.expenses) })}</p>
-                      {data.supplierPayments != null && <p className="text-xs text-muted-foreground">{t("paidSuppliers", { amount: formatCurrency(data.supplierPayments) })}</p>}
+                      {data.supplierPayments != null && <p className="text-xs text-muted-foreground">{t(Number(data.supplierRefunds) > 0 ? "paidSuppliersNet" : "paidSuppliers", { amount: formatCurrency(data.supplierPayments) })}</p>}
+                      {data.supplierRefunds != null && Number(data.supplierRefunds) > 0 &&
+                        <p className="text-xs text-muted-foreground">{t("receivedRefunds", { amount: formatCurrency(data.supplierRefunds) })}</p>}
                       {data.customerRefunds != null && Number(data.customerRefunds) > 0 &&
                         <p className="text-xs text-muted-foreground">{t("refundedCustomers", { amount: formatCurrency(data.customerRefunds) })}</p>}
                     </div>
@@ -158,6 +162,13 @@ function Report({ currency, setCurrency }: { currency: string; setCurrency: (cod
                     <span>{t("receivables")} ({data.invoiceCounts.outstanding} invoice)</span>
                     <span className="font-medium text-blue-600">{formatCurrency(data.assets.receivables)}</span>
                   </div>
+                  {(["supplierRefundsDue", "supplierReplacementsDue"] as const).map(key => {
+                    const amount = data.assets[key];
+                    return amount != null && Number(amount) > 0 && <div key={key} className="flex flex-wrap justify-between gap-2 py-2 border-b">
+                      <Link href="/dashboard/purchase-orders" className="underline underline-offset-4">{t(key)}</Link>
+                      <span className="font-medium tabular-nums">{formatCurrency(amount)}</span>
+                    </div>;
+                  })}
                   <div className="flex justify-between py-2 border-b">
                     <span>{inventoryLabel}</span>
                     <span className="font-medium text-purple-600">{inventoryAmount}</span>
@@ -220,7 +231,7 @@ function Report({ currency, setCurrency }: { currency: string; setCurrency: (cod
 
 interface CashFlow {
   operatingActivities: {
-    inflows: { total: MinorAmount };
+    inflows: { total: MinorAmount; supplierRefunds?: MinorAmount };
     outflows: { total: MinorAmount; supplierPayments?: MinorAmount; customerRefunds?: MinorAmount };
   };
   netCashFlow: MinorAmount;
@@ -247,6 +258,7 @@ function MonthlyCashFlow({ currency }: { currency: ReportCurrency }) {
     return () => controller.abort();
   }, [month, currencyCode]);
   const refunds = result && result !== "error" ? result.operatingActivities.outflows.customerRefunds : undefined;
+  const received = result && result !== "error" ? result.operatingActivities.inflows.supplierRefunds : undefined;
   return <Card>
     <CardHeader className="flex flex-wrap items-center justify-between gap-2">
       <CardTitle>{t("cashFlow")}</CardTitle>
@@ -258,11 +270,12 @@ function MonthlyCashFlow({ currency }: { currency: ReportCurrency }) {
         <dl className="divide-y text-sm">
           {([
             ["inflows", result.operatingActivities.inflows.total],
+            ["supplierRefundShare", Number(received) > 0 ? received : undefined],
             ["outflows", result.operatingActivities.outflows.total],
             ["supplierShare", result.operatingActivities.outflows.supplierPayments],
-            ["refundShare", Number(refunds) > 0 ? refunds : undefined],
+            [Number(refunds) < 0 ? "refundReversal" : "refundShare", Number(refunds) ? refunds : undefined],
             ["netFlow", result.netCashFlow],
-          ] as const).map(([label, value]) => value != null && <div key={label} className={`flex flex-wrap justify-between gap-2 py-3 ${label === "supplierShare" || label === "refundShare" ? "pl-3 text-muted-foreground" : label === "netFlow" ? "font-semibold" : ""}`}>
+          ] as const).map(([label, value]) => value != null && <div key={label} className={`flex flex-wrap justify-between gap-2 py-3 ${label === "netFlow" ? "font-semibold" : label === "inflows" || label === "outflows" ? "" : "pl-3 text-muted-foreground"}`}>
             <dt>{t(label)}</dt><dd className="tabular-nums">{formatMoney(value, currencyCode, currencyMinorUnit)}</dd>
           </div>)}
         </dl>}
