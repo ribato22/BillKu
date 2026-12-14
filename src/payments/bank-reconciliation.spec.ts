@@ -739,6 +739,34 @@ describe('bank reconciliation over HTTP', () => {
       }
     });
 
+    it('matches only additional money transferred on a sales return correction, never the replacement total', async () => {
+      const issued = await invoice('REFUND-DELTA', 300000n, 'paid');
+      const revise = async (ref: string, before: number, after: number) => {
+        const create = (returnNumber: string, refundAmount: number, replacementId?: string) => db.salesReturn.create({ data: {
+          businessId, invoiceId: issued.id, publicId: 'proof-' + returnNumber, requestId: returnNumber, payloadHash: 'test',
+          returnNumber, reason: 'Retur', actorId: 'owner', currencyCode: 'IDR', total: refundAmount, creditAmount: 0,
+          refundAmount, remainingAfter: 0, refundMethod: 'transfer', replacementId,
+          createdAt: replacementId ? new Date(last.getTime() - 86400000) : last, reversedAt: replacementId ? last : null,
+        } });
+        const replacement = await create(ref, after);
+        await create(ref + '-OLD', before, replacement.id);
+        return replacement;
+      };
+      const increased = await revise('RT-MORE', 100000, 150000);
+      await revise('RT-LESS', 200000, 150000);
+      await revise('RT-SAME', 150000, 150000);
+      const full = await statement('DELTA-FULL', '-150000');
+      expect((await call(full.path + '/records')).body.data).toEqual([]);
+      const delta = await statement('DELTA-ONLY', '-50000');
+      expect((await call(delta.path + '/records')).body.data).toMatchObject([{
+        kind: 'customerRefund', id: increased.id, amount: 50000,
+      }]);
+      const match = (row: typeof full) => call(row.path + '/record', 'POST',
+        { kind: 'customerRefund', id: increased.id, expectedVersion: row.entry.version });
+      expect((await match(full)).status).toBe(409);
+      expect((await match(delta)).body.data.status).toBe('matched');
+    });
+
     it('links only unreversed customer bank refunds and converts historical invoice precision exactly', async () => {
       const issued = await invoice('CUSTOMER-REFUND-USD', 90n, 'paid', 'USD');
       await db.invoice.update({ where: { id: issued.id }, data: { currencyMinorUnit: 0 } });

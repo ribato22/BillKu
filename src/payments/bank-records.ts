@@ -35,11 +35,22 @@ export async function findRecords(tx: Tx, entry: EntryWithReceipt) {
     const refunds = await tx.salesReturn.findMany({
       where: { businessId, currencyCode, createdAt: date, reversedAt: null, refundMethod: 'transfer', refundAmount: { gt: 0n },
         invoice: { businessId, currencyCode, customer: { businessId } } },
-      select: { id: true, returnNumber: true, createdAt: true, refundAmount: true,
+      select: { id: true, invoiceId: true, returnNumber: true, createdAt: true, refundAmount: true,
         invoice: { select: { currencyMinorUnit: true, customer: { select: { name: true } } } } },
     });
-    for (const row of refunds) add('customerRefund', row.id, row.returnNumber + ' · ' + row.invoice.customer.name,
-      row.createdAt, row.refundAmount, row.invoice.currencyMinorUnit);
+    // A replacement contains the full revised refund. Only a positive
+    // difference represents a new transfer to the customer on this date.
+    const prior = refunds.length ? await tx.salesReturn.findMany({
+      where: { businessId, currencyCode, replacementId: { in: refunds.map(r => r.id) }, reversedAt: { not: null } },
+      select: { replacementId: true, invoiceId: true, refundAmount: true },
+    }) : [];
+    const previous = new Map(prior.map(r => [r.replacementId, r]));
+    for (const row of refunds) {
+      const original = previous.get(row.id);
+      if (original && original.invoiceId !== row.invoiceId) continue;
+      add('customerRefund', row.id, row.returnNumber + ' · ' + row.invoice.customer.name,
+        row.createdAt, row.refundAmount - (original?.refundAmount ?? 0n), row.invoice.currencyMinorUnit);
+    }
   }
   const purchaseOrder = { businessId, currencyCode };
   const payments = await tx.supplierPayment.findMany({
