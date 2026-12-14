@@ -9,7 +9,8 @@ import { CreateInvoiceDto, InvoiceItemDto, UpdateInvoiceDto } from './dto';
 import { nanoid } from 'nanoid';
 import { InvoiceStatus, DiscountType, Prisma } from '@prisma/client';
 import { getInvoiceBalance, invoiceBalanceRelations } from './invoice-balance';
-import { documentAmount, paymentViewSelect, receiptNumber } from '../payments/payment-receipt';
+import { documentAmount, paymentView, paymentViewSelect, receiptAccessSelect, receiptNumber } from '../payments/payment-receipt';
+import { activeLinkWhere, hasLinkAccess } from '../customers/link-access';
 import { captureIssuedCosts } from './invoice-margin';
 import { lineAmount } from './line-amount';
 
@@ -97,7 +98,7 @@ export class InvoicesService {
         },
         customer: true,
         currency: true,
-        items: { include: { product: { omit: { unitCost: true, unitCostCurrencyCode: true } } } },
+        items: { include: { product: { omit: { unitCost: true, unitCostCurrencyCode: true, stockValue: true } } } },
         payments: { select: paymentViewSelect },
         creditNotes: {
           select: {
@@ -127,7 +128,7 @@ export class InvoicesService {
         customer: true,
         currency: true,
         items: true,
-        payments: true,
+        payments: invoiceBalanceRelations.payments,
         creditNotes: invoiceBalanceRelations.creditNotes,
       },
     });
@@ -136,15 +137,17 @@ export class InvoicesService {
       throw new NotFoundException('Invoice not found');
     }
 
-    return { ...invoice, ...getInvoiceBalance(invoice) };
+    return { ...invoice, publicId: hasLinkAccess(invoice) ? invoice.publicId : null, ...getInvoiceBalance(invoice) };
   }
 
   /**
    * Get invoice by public ID (for public links)
    */
-  async findByPublicId(publicId: string) {
+  async findByPublicId(publicId: string | null) {
+    if (!publicId) throw new NotFoundException('Invoice not found');
+    const now = new Date();
     const invoice = await this.prisma.invoice.findFirst({
-      where: { publicId, status: { in: ['sent', 'partial', 'paid'] } },
+      where: { publicId, status: { in: ['sent', 'partial', 'paid'] }, ...activeLinkWhere(now) },
       select: {
         invoiceNumber: true, issueDate: true, dueDate: true, status: true, notes: true,
         currencyCode: true, currencyMinorUnit: true, subtotal: true, discountAmount: true, taxAmount: true, total: true,
@@ -154,11 +157,12 @@ export class InvoicesService {
         items: { select: { description: true, qty: true, unitPrice: true, total: true } },
         ...invoiceBalanceRelations,
         payments: {
-          select: { receiptPublicId: true, amount: true, date: true, method: true, currencyCode: true },
+          // Keep all payments in the balance, including those with a closed receipt link.
+          select: { ...receiptAccessSelect, amount: true, date: true, method: true, currencyCode: true },
           orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
         },
         paymentLinks: {
-          where: { status: 'ACTIVE', paidAt: null, expiresAt: { gt: new Date() }, config: { isActive: true } },
+          where: { status: 'ACTIVE', paidAt: null, expiresAt: { gt: now }, config: { isActive: true }, ...activeLinkWhere(now) },
           orderBy: { createdAt: 'desc' },
           select: { id: true, amount: true, config: { select: { businessId: true } } },
         },
@@ -182,8 +186,8 @@ export class InvoicesService {
       remaining: documentAmount(remaining), overpaid: documentAmount(overpaid), paymentLinkId: link?.id ?? null,
       customer: { name: invoice.customer.name },
       business: { name: invoice.business.name, address: invoice.business.address },
-      receipts: invoice.payments.filter(p => p.currencyCode === invoice.currencyCode && p.amount > 0n).map(p => ({
-        publicId: p.receiptPublicId, receiptNumber: receiptNumber(p.receiptPublicId),
+      receipts: invoice.payments.filter(p => p.currencyCode === invoice.currencyCode && p.amount > 0n && hasLinkAccess(p, now)).map(p => ({
+        publicId: p.receiptPublicId, receiptNumber: receiptNumber(p.receiptPublicId, p.originalReceiptNumber),
         date: p.date, amount: documentAmount(p.amount), method: p.method,
       })),
       bankTransfer: collectible && invoice.business.bankName && invoice.business.bankAccountNumber ? {
@@ -451,6 +455,7 @@ export class InvoicesService {
     const balance = creditNotes && invoice.payments ? getInvoiceBalance(invoice) : null;
     return {
       ...details,
+      publicId: hasLinkAccess(invoice) ? invoice.publicId : null,
       ...(balance && {
         totalPaid: Number(balance.totalPaid), totalCredited: Number(balance.totalCredited),
         remaining: Number(balance.remaining), overpaid: Number(balance.overpaid),
@@ -478,7 +483,7 @@ export class InvoicesService {
         } : undefined,
       })),
       payments: invoice.payments?.map((p: any) => ({
-        ...p,
+        ...(p.receiptPublicId ? paymentView(p) : p),
         amount: Number(p.amount),
       })),
     };

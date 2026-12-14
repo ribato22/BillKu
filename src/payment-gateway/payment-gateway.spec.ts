@@ -54,7 +54,7 @@ describe('Midtrans invoice checkout', () => {
     await db.paymentLink.deleteMany();
     await db.creditNote.deleteMany();
     await db.payment.deleteMany({ where: { id: { not: 'legacy-payment' } } });
-    await db.invoice.update({ where: { id: 'legacy-invoice' }, data: { status: 'partial' } });
+    await db.invoice.update({ where: { id: 'legacy-invoice' }, data: { status: 'partial', accessRevokedAt: null } });
   });
 
   afterEach(() => jest.restoreAllMocks());
@@ -226,6 +226,23 @@ describe('Midtrans invoice checkout', () => {
     expect(create.mock.calls[0][0].amount).toBe(125000);
   });
 
+  it('revokes BillKu checkout access without dropping a verified settlement or issuing duplicate receipts', async () => {
+    const { id } = await existingLink();
+    const view = () => service.getPaymentLinkById(id);
+    const expired = new Date(Date.now() - 5000);
+    await db.paymentLink.update({ where: { id }, data: { accessExpiresAt: expired } });
+    await expect(view()).rejects.toMatchObject({ status: 404 });
+    expect(await service.getPaymentLink('legacy-business', 'legacy-invoice')).toBeNull();
+    await db.paymentLink.update({ where: { id }, data: { accessExpiresAt: null, accessRevokedAt: new Date() } });
+    await expect(view()).rejects.toMatchObject({ status: 404 });
+    jest.spyOn(global, 'fetch').mockImplementation(async () => Response.json({ ...notification, fraud_status: 'accept', payment_type: 'qris' }));
+    await service.processWebhook(provider, notification);
+    await service.processWebhook(provider, notification);
+    await expect(view()).rejects.toMatchObject({ status: 404 });
+    expect(await db.payment.count({ where: { gatewayLinkId: id } })).toBe(1);
+    expect(await db.invoice.findUnique({ where: { id: 'legacy-invoice' } })).toMatchObject({ status: 'paid' });
+  });
+
   it('posts one receipt for concurrent deliveries and retains the settled link on later delivery', async () => {
     const link = await existingLink();
     expect(await service.getPaymentLinkById(link.id)).toMatchObject({ status: 'ACTIVE', receiptPublicId: null, invoice: { publicId: null } });
@@ -249,6 +266,11 @@ describe('Midtrans invoice checkout', () => {
     });
     expect(await service.getPaymentLinkById(link.id)).toMatchObject({
       status: 'PAID', receiptPublicId: receipt.receiptPublicId, invoice: { publicId: 'legacy-public' },
+    });
+    await db.payment.update({ where: { id: receipt.id }, data: { accessExpiresAt: new Date(0) } });
+    await db.invoice.update({ where: { id: 'legacy-invoice' }, data: { accessRevokedAt: new Date() } });
+    expect(await service.getPaymentLinkById(link.id)).toMatchObject({
+      status: 'PAID', receiptPublicId: null, invoice: { publicId: null, accessible: false, remaining: '0' },
     });
     const historical = await db.payment.findUniqueOrThrow({ where: { id: 'legacy-payment' } });
     expect(await servicePayments.findPublicReceipt(historical.receiptPublicId)).toMatchObject({

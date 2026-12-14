@@ -7,7 +7,7 @@ export { jakartaDay as reminderDay, jakartaDateRange as reminderDateRange } from
 export function renderInvoiceReminder(
   template: string,
   invoice: {
-    publicId: string;
+    publicId: string | null;
     invoiceNumber: string;
     dueDate: Date;
     total: bigint;

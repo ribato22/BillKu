@@ -9,6 +9,7 @@ import {
 import { PrismaService } from '../prisma/prisma.service';
 import { BaileysAdapter } from './adapters/baileys.adapter';
 import { invoiceBalanceRelations, getInvoiceBalance } from '../invoices/invoice-balance';
+import { hasLinkAccess } from '../customers/link-access';
 import { randomBytes } from 'node:crypto';
 import { reminderDateRange, reminderDay, renderInvoiceReminder } from './invoice-reminder';
 import { Prisma, WAProvider } from '@prisma/client';
@@ -148,7 +149,7 @@ export class WhatsAppService {
       throw new BadRequestException('Nomor telepon pelanggan belum tersedia.');
     const message = renderInvoiceReminder(
       template || defaultReminder,
-      invoice,
+      { ...invoice, publicId: hasLinkAccess(invoice, now) ? invoice.publicId : null },
       remaining,
       {
         day: 'numeric',

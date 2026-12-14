@@ -2,11 +2,14 @@ import { Injectable, NotFoundException, BadRequestException, ConflictException, 
 import { Prisma, Product } from '@prisma/client';
 import { AuditService } from '../audit/audit.service';
 import { PrismaService } from '../prisma/prisma.service';
-import { CreateProductDto, UpdateProductDto } from './dto';
+import { AdjustStockDto, CreateProductDto, StockCountDto, UpdateProductDto } from './dto';
+import { carryingValue, moveStock, recordOpening } from './stock-ledger';
+import { documentAmount } from '../payments/payment-receipt';
 
 function serializeProduct(product: Product) {
   return {
     ...product,
+    stockValue: carryingValue(product)?.toString() ?? null,
     price: Number(product.price),
     unitCost: product.unitCost === null ? null : Number(product.unitCost),
   };
@@ -108,6 +111,7 @@ export class ProductsService {
           trackStock: data.trackStock ?? false, currentStock: data.currentStock ?? 0,
           lowStockAlert: data.lowStockAlert || null,
         } });
+        await recordOpening(tx, row, userId);
         // Retain the creation identity in the audit log even if the product is later deleted.
         await this.audit.log({ id, businessId, userId, action: 'create', resource: 'product',
           resourceId: row.id, changes: { name: data.name, price: data.price, unitCost: data.unitCost, unitCostCurrencyCode: row.unitCostCurrencyCode } }, tx);
@@ -125,26 +129,30 @@ export class ProductsService {
   /**
    * Update a product
    */
-  async update(businessId: string, id: string, data: UpdateProductDto) {
+  async update(businessId: string, id: string, data: UpdateProductDto, actorId?: string) {
     const product = await this.prisma.$transaction(async tx => {
-      const existing = await tx.product.findFirst({
-        where: { id, businessId }, select: { unitCost: true, unitCostCurrencyCode: true },
-      });
+      const existing = await tx.product.findFirst({ where: { id, businessId } });
       if (!existing) throw new NotFoundException('Product not found');
       const cost = await unitCostFields(tx, businessId, data);
-      if (cost.unitCost !== undefined &&
-          (cost.unitCost !== existing.unitCost || cost.unitCostCurrencyCode !== existing.unitCostCurrencyCode)) {
-        await tx.purchaseReceiptItem.updateMany({ where: { costSourceProductId: id }, data: { costSourceProductId: null } });
+      const revalue = cost.unitCost !== undefined &&
+        (cost.unitCost !== existing.unitCost || cost.unitCostCurrencyCode !== existing.unitCostCurrencyCode);
+      const delta = (data.currentStock ?? existing.currentStock) - existing.currentStock;
+      if (existing.trackStock && delta) {
+        throw new ConflictException('Ubah jumlah melalui kartu stok agar data terbaru tidak tertimpa.');
+      }
+      if (revalue || delta || (data.trackStock && !existing.trackStock)) {
+        await moveStock(tx, {
+          businessId, productId: id, delta, actorId, kind: revalue ? 'cost' : 'edit',
+          override: revalue ? { unitCost: cost.unitCost!, unitCostCurrencyCode: cost.unitCostCurrencyCode! } : undefined,
+        });
       }
       return tx.product.update({
         where: { id, businessId },
         data: {
           name: data.name,
           price: data.price !== undefined ? BigInt(data.price) : undefined,
-          ...cost,
           unit: data.unit,
           trackStock: data.trackStock,
-          currentStock: data.currentStock,
           lowStockAlert: data.lowStockAlert,
         },
       });
@@ -152,20 +160,55 @@ export class ProductsService {
     return serializeProduct(product);
   }
 
-  /**
-   * Adjust stock for a product
-   */
-  async adjustStock(businessId: string, id: string, adjustment: number, reason?: string) {
+  async changeStock(businessId: string, id: string, actorId: string, dto: AdjustStockDto | StockCountDto) {
+    const isCount = 'actualStock' in dto;
+    const kind = isCount ? 'count' : 'adjustment';
+    const sourceId = dto.requestId?.toLowerCase();
+    const reason = dto.reason?.trim() || undefined;
+    if (isCount ? !reason || !sourceId : !dto.adjustment) throw new BadRequestException('Periksa jumlah dan alasan perubahan stok.');
     return this.prisma.$transaction(async tx => {
       const product = await tx.product.findFirst({ where: { id, businessId } });
-      if (!product) throw new NotFoundException('Product not found');
-      if (!product.trackStock) throw new BadRequestException('Stock tracking is not enabled for this product');
-      if (product.currentStock + adjustment < 0) {
-        throw new BadRequestException(`Insufficient stock. Current: ${product.currentStock}, adjustment: ${adjustment}`);
+      if (!product) throw new NotFoundException('Produk tidak ditemukan.');
+      const prior = sourceId && await tx.stockMovement.findFirst({ where: { businessId, sourceId, kind: { in: ['count', 'adjustment'] } } });
+      if (prior) {
+        if (prior.kind !== kind || prior.productId !== id || prior.actorId !== actorId || prior.reason !== (reason ?? null) ||
+            (dto.expectedStock !== undefined && prior.previousStock !== dto.expectedStock) ||
+            (isCount ? prior.currentStock !== dto.actualStock : prior.delta !== dto.adjustment)) {
+          throw new ConflictException('Referensi stok sudah dipakai untuk perubahan lain.');
+        }
+        return { ...serializeProduct(product), previousStock: prior.previousStock, adjustment: prior.delta, reason: prior.reason };
       }
-      const updated = await tx.product.update({ where: { id, businessId }, data: { currentStock: { increment: adjustment } } });
-      return { ...serializeProduct(updated), previousStock: product.currentStock, adjustment, reason: reason || null };
+      if (dto.expectedStock !== undefined && product.currentStock !== dto.expectedStock) {
+        throw new ConflictException('Stok berubah. Muat ulang sebelum menyimpan hasil hitung.');
+      }
+      const delta = isCount ? dto.actualStock - product.currentStock : dto.adjustment;
+      const updated = await moveStock(tx, { businessId, productId: id, delta, kind, reason, actorId, sourceId });
+      await this.audit.log({ businessId, userId: actorId, resource: 'product', resourceId: id,
+        action: isCount ? 'stock-count' : 'adjust-stock', changes: { previousStock: product.currentStock,
+          currentStock: updated.currentStock, adjustment: delta, reason, requestId: sourceId } }, tx);
+      return { ...serializeProduct(updated), previousStock: product.currentStock, adjustment: delta, reason: reason ?? null };
     });
+  }
+
+  async stockCard(businessId: string, id: string, page = 1, limit = 30) {
+    if (!Number.isSafeInteger(page) || !Number.isSafeInteger(limit) || page < 1 || limit < 1 || limit > 100 ||
+        (page - 1) * limit > 2147483647) throw new BadRequestException('Halaman tidak valid.');
+    const where = { businessId, productId: id };
+    const [product, total, rows] = await this.prisma.$transaction([
+      this.prisma.product.findFirst({ where: { businessId, id } }),
+      this.prisma.stockMovement.count({ where }),
+      this.prisma.stockMovement.findMany({ where, orderBy: { id: 'desc' }, skip: (page - 1) * limit, take: limit }),
+    ]);
+    if (!product) throw new NotFoundException('Produk tidak ditemukan.');
+    return {
+      product: serializeProduct(product), page, totalPages: Math.ceil(total / limit),
+      entries: rows.map(row => ({
+        id: row.id, kind: row.kind, reference: row.reference, reason: row.reason, actorName: row.actorName,
+        createdAt: row.createdAt, previousStock: row.previousStock, delta: row.delta, currentStock: row.currentStock,
+        unitCost: row.unitCost === null ? null : documentAmount(row.unitCost), currencyCode: row.currencyCode,
+        stockValue: carryingValue(row)?.toString() ?? null,
+      })),
+    };
   }
 
   /**

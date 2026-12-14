@@ -4,7 +4,7 @@ import Link from "next/link";
 import { useEffect, useId, useRef, useState } from "react";
 import { useTranslations } from "next-intl";
 import {
-  BanknoteArrowDown, Boxes, Building2, CalendarClock, ChartNoAxesColumn, ChevronRight,
+  BanknoteArrowDown, BanknoteArrowUp, Boxes, Building2, CalendarClock, ChartNoAxesColumn, ChevronRight,
   ClipboardList, Clock, Coins, CreditCard, FileCheck, FileCode2, FileSpreadsheet,
   FileText, Landmark, LayoutDashboard, Mail, MessageCircle, Package, Receipt, Scale,
   ScrollText, Search, Settings, Settings2, ShoppingCart, Smartphone, Store, TrendingUp, Truck,
@@ -40,6 +40,7 @@ const sections: Section[] = [
   ] },
   { label: "nav.reports", icon: ChartNoAxesColumn, links: [
     { label: "nav.receivables", href: "/dashboard/receivables", icon: BanknoteArrowDown },
+    { label: "nav.payables", href: "/dashboard/payables", icon: BanknoteArrowUp },
     { label: "nav.profitLoss", href: "/dashboard/reports/profit-loss", icon: TrendingUp },
     { label: "nav.balanceSheet", href: "/dashboard/reports/balance-sheet", icon: Scale },
   ] },

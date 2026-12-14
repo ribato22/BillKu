@@ -1,4 +1,4 @@
-import { INestApplication } from '@nestjs/common';
+import { INestApplication, ValidationPipe } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
 import { Test } from '@nestjs/testing';
 import { InvoiceStatus } from '@prisma/client';
@@ -10,6 +10,11 @@ import { getJwtSecret } from '../auth/session-token';
 import { PrismaModule } from '../prisma/prisma.module';
 import { PrismaService } from '../prisma/prisma.service';
 import { CustomersModule } from './customers.module';
+import type { CustomerLinksService } from './customer-links.service';
+import { receiptNumber } from '../payments/payment-receipt';
+import { decidePublicQuotation, readPublicQuotation, recordQuotationOpen } from '../quotations/quotation-approval';
+
+type Inventory = Awaited<ReturnType<CustomerLinksService['list']>>;
 
 describe('customer statements over HTTP', () => {
   let app: INestApplication;
@@ -54,6 +59,9 @@ describe('customer statements over HTTP', () => {
     const module = await Test.createTestingModule({ imports: [PrismaModule, CustomersModule],
       providers: [JwtStrategy] }).overrideProvider(PrismaService).useValue(db).compile();
     app = module.createNestApplication();
+    app.useGlobalPipes(new ValidationPipe({
+      whitelist: true, forbidNonWhitelisted: true, transform: true, transformOptions: { enableImplicitConversion: true },
+    }));
     await app.listen(0, '127.0.0.1');
     origin = await app.getUrl();
   }, 30000);
@@ -64,8 +72,21 @@ describe('customer statements over HTTP', () => {
     if (directory) rmSync(directory, { recursive: true, force: true });
   });
 
-  function request(path: string, method = 'GET', bearer?: string) {
-    return fetch(origin + path, { method, headers: bearer ? { Authorization: 'Bearer ' + bearer } : {} });
+  function request(path: string, method = 'GET', bearer?: string, body?: object) {
+    return fetch(origin + path, { method, headers: {
+      ...(bearer && { Authorization: 'Bearer ' + bearer }), ...(body && { 'Content-Type': 'application/json' }),
+    }, body: body && JSON.stringify(body) });
+  }
+
+  function access(id: string) {
+    const path = '/customers/' + id + '/links';
+    async function load(body?: object): Promise<Inventory> {
+      const response = await request(path, body ? 'POST' : 'GET', owner, body);
+      expect(response.ok).toBe(true);
+      expect(response.headers.get('cache-control')).toContain('no-store');
+      return (await response.json()).data;
+    }
+    return { path, load };
   }
 
   async function customer(name: string, tenant = businessId) {
@@ -163,5 +184,155 @@ describe('customer statements over HTTP', () => {
     const [group] = (await (await request(url)).json()).data.groups;
     expect(group).toMatchObject({ currencyMinorUnit: 2, remaining: '9007199254741191' });
     expect(group.invoices.find((row: { invoiceNumber: string }) => row.invoiceNumber === 'USD-OLD').remaining).toBe(200);
+  });
+
+  it('reserves access changes for owners and rejects stale individual and bulk confirmations', async () => {
+    const account = await customer('Akses');
+    const invoice = await issue(account.id, 'LINK-1', 50000n);
+    await issue(account.id, 'LINK-DRAFT', 25000n, 'IDR', 'draft');
+    const foreign = await issue(account.id, 'LINK-FOREIGN', 25000n, 'IDR', 'sent', otherBusinessId);
+    const { path, load } = access(account.id);
+    const first = await load();
+    expect(first.links).toHaveLength(1);
+    const rotate = { action: 'rotate', expectedVersion: first.links[0].version };
+    for (const token of [undefined, staff, admin, otherOwner]) {
+      const status = !token ? 401 : token === otherOwner ? 404 : 403;
+      expect((await request(path, 'GET', token)).status).toBe(status);
+      expect((await request(path, 'POST', token, rotate)).status).toBe(status);
+    }
+    const second = access((await customer('Unrelated')).id);
+    expect((await request(second.path, 'POST', owner, rotate)).status).toBe(409);
+    const rotated = await load(rotate);
+    expect(rotated.links[0].path).not.toEqual('/i/' + invoice.publicId);
+    expect((await request(path, 'POST', owner, rotate)).status).toBe(409);
+    const statementPath = await publish(account.id);
+    const all = { action: 'revoke-all', expectedVersion: rotated.version };
+    expect((await request(path, 'POST', owner, all)).status).toBe(409);
+    const one = await load({ action: 'revoke', expectedVersion: rotated.links[0].version });
+    expect(one.links.find(row => row.kind === 'invoice')).toMatchObject({ state: 'revoked', path: null });
+    const shown = (await (await request(statementPath)).json()).data;
+    expect(shown.groups[0]).toMatchObject({ remaining: 50000, invoices: [{ publicId: null, remaining: 50000 }] });
+    const closed = await load({ action: 'revoke-all', expectedVersion: one.version });
+    expect(closed.links.every(row => !row.path && row.state === 'revoked')).toBe(true);
+    expect((await request(statementPath)).status).toBe(404);
+    const legacy = '/customers/' + account.id + '/statement-link';
+    expect((await (await request(legacy, 'GET', owner)).json()).data).toEqual({ publicId: null });
+    const replacement = await publish(account.id);
+    expect(replacement).not.toBe(statementPath);
+    expect((await request(statementPath)).status).toBe(404);
+    expect(await db.invoice.findUnique({ where: { id: foreign.id } })).toMatchObject({ accessRevokedAt: null });
+  });
+
+  it('enforces access deadlines, requires a new token after expiry and keeps legacy statement controls safe', async () => {
+    const account = await customer('Tanggal');
+    const initialPath = await publish(account.id);
+    const { path, load } = access(account.id);
+    const statement = '/customers/' + account.id + '/statement-link';
+    const [first] = (await load()).links;
+    for (const expiresAt of [undefined, '2020-01-01T12:00:00Z', '2030-02-30T17:00:00Z', '2100-01-01']) {
+      const response = await request(path, 'POST', owner, { action: 'expire', expectedVersion: first.version, expiresAt });
+      expect(response.status).toBe(400);
+    }
+    const expiresAt = new Date(Date.now() + 60000).toISOString();
+    const [scheduled] = (await load({ action: 'expire', expectedVersion: first.version, expiresAt })).links;
+    expect(scheduled).toMatchObject({ expiresAt, state: 'active', path: first.path });
+    expect((await (await request(statement, 'GET', owner)).json()).data.expiresAt).toBe(expiresAt);
+    expect((await (await request(statement, 'POST', owner)).json()).data.expiresAt).toBe(expiresAt);
+    await db.customerStatementLink.update({ where: { customerId: account.id }, data: { accessExpiresAt: new Date(0) } });
+    expect((await request(initialPath)).status).toBe(404);
+    expect((await (await request(statement, 'GET', owner)).json()).data).toEqual({ publicId: null });
+    const [expired] = (await load()).links;
+    expect(expired).toMatchObject({ state: 'expired', path: null });
+    expect((await request(path, 'POST', owner, { action: 'expire', expectedVersion: expired.version, expiresAt: null })).status).toBe(409);
+    const [fresh] = (await load({ action: 'rotate', expectedVersion: expired.version })).links;
+    expect(fresh.path).not.toBe(first.path);
+    expect(fresh.expiresAt).toBeNull();
+    expect((await request(initialPath)).status).toBe(404);
+    expect((await request(statement, 'DELETE', owner, { expectedPublicId: initialPath.split('/').pop() })).status).toBe(409);
+    expect((await load()).links[0].path).toBe(fresh.path);
+    await db.customerStatementLink.update({ where: { customerId: account.id }, data: { accessExpiresAt: new Date(0) } });
+    const replacement = await publish(account.id);
+    expect(replacement).not.toBe('/statements/public/' + fresh.path!.split('/').pop());
+    expect((await request(replacement)).status).toBe(200);
+  });
+
+  it('preserves receipt numbers and paid checkout accounting when rotating and revoking customer access', async () => {
+    const account = await customer('Cicilan');
+    const invoice = await issue(account.id, 'LINK-2', 50000n, 'IDR', 'partial');
+    const config = await db.paymentGatewayConfig.create({ data: { businessId, provider: 'MIDTRANS', serverKey: 'test' } });
+    const checkout = await db.paymentLink.create({ data: {
+      invoiceId: invoice.id, configId: config.id, amount: 20000n, expiresAt: date, paidAt: date, status: 'PAID',
+      paymentUrl: 'https://example.test/pay',
+    } });
+    const payment = await db.payment.create({ data: {
+      invoiceId: invoice.id, gatewayLinkId: checkout.id, date, amount: 20000n, method: 'transfer', currencyCode: 'IDR',
+    } });
+    const business = await db.business.findUniqueOrThrow({ where: { id: businessId } });
+    const archived = await db.cancelledPayment.create({ data: {
+      id: 'cancelled', invoiceId: invoice.id, receiptPublicId: 'a'.repeat(32), date, amount: 10000n, method: 'cash', currencyCode: 'IDR',
+      createdAt: date, receiptInvoiceNumber: invoice.invoiceNumber, receiptBusinessName: business.name,
+      receiptCustomerName: account.name, cancelledByUserId: business.userId, cancelledBy: 'Owner',
+    } });
+    const { path, load } = access(account.id);
+    let view = await load();
+    const pay = view.links.find(row => row.kind === 'checkout')!;
+    expect(pay).toMatchObject({ canRotate: false, path: '/pay/' + checkout.id, state: 'active' });
+    expect((await request(path, 'POST', owner, { action: 'rotate', expectedVersion: pay.version })).status).toBe(409);
+    view = await load({ action: 'expire', expectedVersion: pay.version, expiresAt: new Date(Date.now() + 60000).toISOString() });
+    for (const prior of [payment, archived]) {
+      const label = receiptNumber(prior.receiptPublicId);
+      let previous = '/r/' + prior.receiptPublicId;
+      for (let rotation = 0; rotation < 2; rotation++) {
+        const row = view.links.find(link => link.label === label)!;
+        expect(row).toMatchObject({ cancelled: prior.id === archived.id, path: previous });
+        view = await load({ action: 'rotate', expectedVersion: row.version });
+        const next = view.links.find(link => link.label === label)!;
+        expect(next.path).toMatch(/^\/r\/[a-f0-9]{32}$/);
+        expect(next.path).not.toBe(previous);
+        previous = next.path!;
+      }
+    }
+    const after = await load({ action: 'revoke-all', expectedVersion: view.version });
+    expect(after.links).toHaveLength(4);
+    expect(after.links.every(link => link.state === 'revoked' && !link.path)).toBe(true);
+    expect(await db.paymentLink.findUnique({ where: { id: checkout.id } })).toMatchObject({ status: 'PAID', paidAt: date, expiresAt: date });
+    expect(await db.payment.findUnique({ where: { id: payment.id } })).toMatchObject({
+      amount: payment.amount, gatewayLinkId: checkout.id, originalReceiptNumber: receiptNumber(payment.receiptPublicId),
+    });
+    expect(await db.invoice.findUnique({ where: { id: invoice.id } })).toMatchObject({ total: invoice.total, status: 'partial' });
+    const audit = JSON.stringify(await db.auditLog.findMany({ where: { resourceId: account.id } }));
+    for (const token of [payment.receiptPublicId, archived.receiptPublicId, checkout.id, invoice.publicId]) expect(audit).not.toContain(token);
+  });
+
+  it('retains a customer decision through quote rotation and scopes prior versions to the original customer', async () => {
+    const account = await customer('Pemesan');
+    const later = await customer('Pengganti');
+    const quote = await db.quotation.create({ data: {
+      businessId, customerId: account.id, quotationNumber: 'Q-APPROVED', issueDate: date, validUntil: new Date('2100-01-01'),
+    } });
+    const token = 'A'.repeat(43);
+    await db.quotationApprovalLink.create({ data: {
+      quotationId: quote.id, publicId: token, contentVersion: 0, sharedCustomerId: account.id,
+      snapshot: JSON.stringify({ validUntil: '2100-01-01', customerName: account.name }),
+    } });
+    await decidePublicQuotation(db, token, 'accepted');
+    const { path, load } = access(account.id);
+    const [first] = (await load()).links;
+    const deadline = new Date(Date.now() + 60000);
+    const [rotated] = (await load({ action: 'rotate', expectedVersion: first.version, expiresAt: deadline.toISOString() })).links;
+    const active = rotated.path!.split('/').pop()!;
+    await expect(readPublicQuotation(db, token)).rejects.toMatchObject({ status: 404 });
+    await expect(readPublicQuotation(db, active)).resolves.toMatchObject({ decision: 'accepted', state: 'accepted' });
+    await expect(readPublicQuotation(db, active, deadline)).rejects.toMatchObject({ status: 404 });
+    await expect(recordQuotationOpen(db, active, deadline)).rejects.toMatchObject({ status: 404 });
+    await expect(decidePublicQuotation(db, active, 'accepted', deadline)).rejects.toMatchObject({ status: 404 });
+    await db.quotation.update({ where: { id: quote.id }, data: { customerId: later.id, contentVersion: 1 } });
+    expect((await access(later.id).load()).links).toHaveLength(0);
+    const current = await load();
+    expect(current.links[0].canRotate).toBe(false);
+    expect((await request(path, 'POST', owner, { action: 'rotate', expectedVersion: current.links[0].version })).status).toBe(409);
+    await load({ action: 'revoke-all', expectedVersion: current.version });
+    await expect(readPublicQuotation(db, active)).rejects.toMatchObject({ status: 404 });
+    expect(await db.quotationApprovalLink.findUnique({ where: { publicId: active } })).toMatchObject({ decision: 'accepted' });
   });
 });

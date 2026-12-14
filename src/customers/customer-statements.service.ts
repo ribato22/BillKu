@@ -1,12 +1,18 @@
-import { Injectable, NotFoundException } from '@nestjs/common';
+import { ConflictException, Injectable, NotFoundException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { randomBytes } from 'node:crypto';
 import { getInvoiceBalance, invoiceBalanceSelect } from '../invoices/invoice-balance';
 import { PrismaService } from '../prisma/prisma.service';
+import { activeLinkWhere, hasLinkAccess, LinkAccess, linkAccessSelect } from './link-access';
 
 const publicIdFields = { publicId: true } as const;
+
+function statementView(link: LinkAccess & { publicId: string }) {
+  return { publicId: link.publicId, ...(link.accessExpiresAt && { expiresAt: link.accessExpiresAt }) };
+}
+
 const statementInvoiceFields = {
-  ...invoiceBalanceSelect, publicId: true, invoiceNumber: true, issueDate: true, dueDate: true, currencyMinorUnit: true,
+  ...invoiceBalanceSelect, ...linkAccessSelect, publicId: true, invoiceNumber: true, issueDate: true, dueDate: true, currencyMinorUnit: true,
 } as const;
 type StatementInvoice = Prisma.InvoiceGetPayload<{ select: typeof statementInvoiceFields }>;
 
@@ -34,7 +40,8 @@ function currencyGroups(invoices: StatementInvoice[], businessId: string) {
       const scale = 10n ** BigInt(currencyMinorUnit - invoice.currencyMinorUnit);
       remaining += balance.remaining * scale;
       return {
-        publicId: invoice.publicId, invoiceNumber: invoice.invoiceNumber, issueDate: invoice.issueDate, dueDate: invoice.dueDate,
+        publicId: hasLinkAccess(invoice) ? invoice.publicId : null,
+        invoiceNumber: invoice.invoiceNumber, issueDate: invoice.issueDate, dueDate: invoice.dueDate,
         total: jsonAmount(invoice.total * scale), totalPaid: jsonAmount(balance.totalPaid * scale),
         totalCredited: jsonAmount(balance.totalCredited * scale), remaining: jsonAmount(balance.remaining * scale),
       };
@@ -49,33 +56,39 @@ export class CustomerStatementsService {
 
   private async customerLink(db: Prisma.TransactionClient, businessId: string, id: string) {
     const customer = await db.customer.findFirst({
-      where: { id, businessId, deletedAt: null }, select: { statementLink: { select: publicIdFields } },
+      where: { id, businessId, deletedAt: null }, select: { statementLink: { select: { ...publicIdFields, ...linkAccessSelect } } },
     });
     if (!customer) throw new NotFoundException('Pelanggan tidak ditemukan.');
     return customer.statementLink;
   }
 
   async getLink(businessId: string, id: string) {
-    return await this.customerLink(this.prisma, businessId, id) ?? { publicId: null };
+    const link = await this.customerLink(this.prisma, businessId, id);
+    return link && hasLinkAccess(link) ? statementView(link) : { publicId: null };
   }
 
   async publish(businessId: string, id: string, userId: string) {
     return this.prisma.$transaction(async tx => {
       const existing = await this.customerLink(tx, businessId, id);
-      if (existing) return existing;
-      const link = await tx.customerStatementLink.create({
-        data: { customerId: id, publicId: randomBytes(16).toString('hex') }, select: publicIdFields,
+      if (existing && hasLinkAccess(existing)) return statementView(existing);
+      const publicId = randomBytes(16).toString('hex');
+      const link = await tx.customerStatementLink.upsert({
+        where: { customerId: id }, create: { customerId: id, publicId },
+        update: { publicId, accessRevokedAt: null, accessExpiresAt: null }, select: publicIdFields,
       });
       await tx.auditLog.create({ data: { businessId, userId, action: 'share', resource: 'customer-statement', resourceId: id } });
       return link;
     });
   }
 
-  async revoke(businessId: string, id: string, userId: string) {
+  async revoke(businessId: string, id: string, userId: string, expectedPublicId?: string) {
     return this.prisma.$transaction(async tx => {
       const existing = await this.customerLink(tx, businessId, id);
-      if (existing) {
-        await tx.customerStatementLink.delete({ where: { customerId: id } });
+      if (expectedPublicId !== undefined && expectedPublicId !== existing?.publicId) {
+        throw new ConflictException('Tautan rekap telah berubah. Muat ulang sebelum mencabutnya.');
+      }
+      if (existing && !existing.accessRevokedAt) {
+        await tx.customerStatementLink.update({ where: { customerId: id }, data: { accessRevokedAt: new Date() } });
         await tx.auditLog.create({ data: { businessId, userId, action: 'revoke', resource: 'customer-statement', resourceId: id } });
       }
       return { publicId: null };
@@ -86,7 +99,7 @@ export class CustomerStatementsService {
     const missing = () => new NotFoundException('Rekap tagihan tidak tersedia.');
     if (!/^[a-f0-9]{32}$/.test(publicId)) throw missing();
     const link = await this.prisma.customerStatementLink.findFirst({
-      where: { publicId, customer: { deletedAt: null } },
+      where: { publicId, customer: { deletedAt: null }, ...activeLinkWhere() },
       select: { customer: { select: {
         name: true, businessId: true, business: { select: { name: true } },
         invoices: { where: { status: { in: ['sent', 'partial'] } }, select: statementInvoiceFields,

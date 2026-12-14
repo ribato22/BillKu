@@ -27,7 +27,7 @@ function CustomerReceipt({ publicId }: { publicId: string }) {
     missing={t("missing")} missingHint={t("missingHint")} />;
 
   const money = (value: MinorAmount) => formatMoney(value, receipt.currencyCode, receipt.currencyMinorUnit);
-  const invoiceUrl = "/i/" + encodeURIComponent(receipt.invoicePublicId);
+  const invoiceUrl = receipt.invoicePublicId ? "/i/" + encodeURIComponent(receipt.invoicePublicId) : null;
   return <CustomerDocument>
       <header className="space-y-2 border-b pb-5">
         <p className="bx-enter-late break-words text-sm font-semibold text-muted-foreground">{receipt.businessName}</p>
@@ -70,7 +70,7 @@ function CustomerReceipt({ publicId }: { publicId: string }) {
       </>}
       <div className="flex flex-wrap gap-2 border-t pt-5 print:hidden">
         {receipt.status !== "cancelled" && <Button type="button" className="min-h-11" onClick={() => window.print()}><Printer aria-hidden="true" />{t("print")}</Button>}
-        <Button asChild variant="outline" className="min-h-11"><Link href={invoiceUrl}>{t("viewInvoice")}<ArrowUpRight aria-hidden="true" /></Link></Button>
+        {invoiceUrl && <Button asChild variant="outline" className="min-h-11"><Link href={invoiceUrl} prefetch={false}>{t("viewInvoice")}<ArrowUpRight aria-hidden="true" /></Link></Button>}
         <Button type="button" variant="ghost" className="min-h-11" onClick={refresh}><RefreshCw aria-hidden="true" />{t("refresh")}</Button>
       </div>
   </CustomerDocument>;

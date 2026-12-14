@@ -38,7 +38,7 @@ export interface Product {
 export interface Invoice {
   id?: string;
   invoiceNumber: string;
-  publicId?: string;
+  publicId?: string | null;
   totalCredited?: number;
   currencyCode?: string;
   currencyMinorUnit?: number;

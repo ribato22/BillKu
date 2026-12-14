@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.17.0] - 2026-12-14
+
+- Cash purchases record a payment on receipt. Credit purchases create supplier balances as goods arrive. Owners can record installments and review amounts due in each currency. The balance sheet, cash flow and ledger include supplier payments.
+- Stock cards track movements, corrections, physical counts and moving weighted average costs. BillKu preserves the full inventory value before rounding unit costs and freezes invoice costs on issue.
+- Owners can review customer links, set expiry times, revoke individual links or revoke all listed links. Replacement URLs preserve invoice balances, receipt numbers and quotation decisions. Checkout access controls apply to BillKu pages. Payments already processing at a provider can still settle.
+- Upgrade from v1.14.0 with a verified SQLite backup. Existing stock becomes the opening balance and previous deliveries create no inferred debt or payments. Previously shared links retain their addresses. Check earlier quotation versions without a known customer ID under Quotations.
+- Update tracked quantities via stock count or adjustment instead of overwriting them in a product edit. POS integrations must send a UUID `requestId` on each sale and reuse it for retries. The authenticated owner identifies the cashier. Cash reports cover invoice payments, expenses and supplier payments. POS sales remain separate.
+
 ## [1.14.0] - 2026-12-14
 
 - Customer invoices, receipts, statements, quotations and checkout pages retry temporary loading failures while the API wakes up. Customers can retry manually if the service remains unavailable. Automatic retries are limited to reading data.

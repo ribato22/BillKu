@@ -30,6 +30,7 @@ import { toast } from "sonner";
 import { ReminderHistory } from "@/components/reminder-preview";
 import { whatsappService } from "@/lib/services/whatsapp";
 import { authService } from "@/lib/auth";
+import { onCustomerLinksChange } from "@/lib/customer-link-events";
 import { useAuth } from "@/components/auth-provider";
 import { paymentGatewayService } from "@/lib/services/payment-gateway";
 
@@ -201,7 +202,8 @@ function InvoiceDetail({ id, owner }: { id: string; owner: boolean }) {
 
   useEffect(() => {
     void loadData();
-    return () => detailRequest.current?.abort();
+    const unsubscribe = onCustomerLinksChange(() => void loadData());
+    return () => { unsubscribe(); detailRequest.current?.abort(); };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [id]);
 
@@ -276,7 +278,7 @@ function InvoiceDetail({ id, owner }: { id: string; owner: boolean }) {
         const body = await res.json().catch(() => null);
         const updated = body?.data;
         if (updated?.id === id && updated.status === status) {
-          setInvoice({ ...invoice, status: updated.status, publicId: updated.publicId ?? invoice.publicId });
+          setInvoice({ ...invoice, status: updated.status, publicId: updated.publicId === undefined ? invoice.publicId : updated.publicId });
         }
         if (status === "sent") setJustIssued(true);
         toast.success(status === "paid" ? t("markedPaid") : tLedger("issuedInvoice"));

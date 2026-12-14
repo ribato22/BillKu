@@ -7,6 +7,7 @@ import { ReceivablesService } from '../receivables/receivables.service';
 import { ReportsService } from './reports.service';
 import { AuditService } from '../audit/audit.service';
 import { ProductsService } from '../products/products.service';
+import { PurchaseOrdersService } from '../purchase-orders/purchase-orders.service';
 
 describe('receivables across reports', () => {
   const day = 86_400_000;
@@ -40,6 +41,7 @@ describe('receivables across reports', () => {
   }, 30000);
 
   beforeEach(async () => {
+    await db.purchaseOrder.deleteMany();
     await db.creditNote.deleteMany();
     await db.invoice.deleteMany();
     await db.product.deleteMany();
@@ -63,6 +65,43 @@ describe('receivables across reports', () => {
       payments: payment ? { create: { amount: payment, date: new Date(), currencyCode: 'IDR', method: 'transfer' } } : undefined,
     } });
   }
+
+  it('recognizes supplier debt on receipt, then counts a retried installment once in the correct currency and WIB month', async () => {
+    const service = new PurchaseOrdersService(db);
+    const product = await db.product.create({ data: { businessId, name: 'Barang', price: 60000, trackStock: true } });
+    const po = await service.create(businessId, {
+      vendorName: 'Toko', orderDate: '2025-01-01', paymentTerms: 'credit', dueDate: '2025-02-20',
+      items: [{ productId: product.id, description: 'Barang', qty: 10, unitPrice: 50000 }],
+    });
+    const balance = () => reports.getBalanceSheet(businessId);
+    expect((await balance()).liabilities.supplierPayables).toBe(0);
+    await service.receiveStock(businessId, po.id);
+    expect(await balance()).toMatchObject({ assets: { cash: 0, inventory: 500000 }, liabilities: { supplierPayables: 500000 }, equity: 0 });
+    const dto = { requestId: crypto.randomUUID(), amount: 200000, expectedRemainingAmount: 500000 };
+    const pay = () => service.paySupplier(businessId, po.id, dto);
+    await pay();
+    await pay();
+    expect(await balance()).toMatchObject({ assets: { cash: -200000, inventory: 500000 }, liabilities: { supplierPayables: 300000, total: 300000 }, equity: 0 });
+    expect(await reports.getBalanceSheet(businessId, 'USD')).toMatchObject({ assets: { cash: 0 }, liabilities: { supplierPayables: 0 } });
+    expect((await reports.getProfitLoss(businessId)).totalExpenses).toBe(0);
+    await db.supplierPayment.updateMany({ where: { purchaseOrderId: po.id }, data: { date: new Date('2025-01-31T17:00:00Z') } });
+    const feb = { from: '2025-02-01', to: '2025-02-28' };
+    expect(await reports.getCashFlowStatement(businessId, { to: '2025-01-31' })).toMatchObject({ netCashFlow: 0 });
+    expect(await reports.getCashFlowStatement(businessId, feb)).toMatchObject({
+      netCashFlow: -200000, operatingActivities: { outflows: { transactionCount: 1, supplierPayments: 200000 } },
+      monthlyBreakdown: [{ month: '2025-02', outflow: 200000 }],
+    });
+    expect((await reports.getGeneralLedger(businessId, feb)).entries).toMatchObject([{ type: 'SUPPLIER_PAYMENT', debit: 200000 }]);
+    try {
+      await db.business.update({ where: { id: businessId }, data: { defaultCurrencyCode: 'USD' } });
+      expect(await reports.getBalanceSheet(businessId, 'IDR')).toMatchObject({
+        inventoryValuation: { applicable: true }, assets: { cash: -200000, inventory: 500000 },
+        liabilities: { supplierPayables: 300000 }, equity: 0,
+      });
+    } finally {
+      await db.business.update({ where: { id: businessId }, data: { defaultCurrencyCode: 'IDR' } });
+    }
+  });
 
   it('uses recorded acquisition costs for stocked units and identifies incomplete valuations', async () => {
     const products = new ProductsService(db, new AuditService(db));

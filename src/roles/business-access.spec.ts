@@ -63,7 +63,7 @@ describe('active business role access', () => {
   });
 
   it('withholds acquisition costs from catalog reads and admin writes, including explicit removal', async () => {
-    const product = { id: 'product', name: 'Lamp', price: 1200, unitCost: 750, unitCostCurrencyCode: 'USD' };
+    const product = { id: 'product', name: 'Lamp', price: 1200, unitCost: 750, unitCostCurrencyCode: 'USD', stockValue: '1500' };
     const service = {
       findOne: jest.fn().mockResolvedValue(product), findAll: jest.fn().mockResolvedValue({ data: [product], meta: { total: 1 } }),
       update: jest.fn().mockResolvedValue(product), create: jest.fn().mockResolvedValue(product),
@@ -82,7 +82,7 @@ describe('active business role access', () => {
     expect(service.create).not.toHaveBeenCalled();
     const admin = { ...account, role: 'admin' as const };
     expect((await catalog.update(admin, product.id, { price: 1200 })).data).not.toHaveProperty('unitCost');
-    expect(service.update).toHaveBeenCalledWith('shop', 'product', { price: 1200 });
+    expect(service.update).toHaveBeenCalledWith('shop', 'product', { price: 1200 }, admin.userId);
     expect((await catalog.create(admin, { name: 'Lamp', price: 1200 })).data).not.toHaveProperty('unitCost');
     expect((await catalog.findOne({ ...account, role: 'owner' }, product.id)).data).toEqual(product);
   });

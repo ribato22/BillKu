@@ -6,11 +6,13 @@ import { CustomersController } from './customers.controller';
 import { AuditModule } from '../audit/audit.module';
 import { CustomerStatementLinksController, PublicStatementsController } from './customer-statements.controller';
 import { CustomerStatementsService } from './customer-statements.service';
+import { CustomerLinksController } from './customer-links.controller';
+import { CustomerLinksService } from './customer-links.service';
 
 @Module({
   imports: [AuditModule],
-  providers: [CustomersService, CustomerStatementsService, CatalogImportService],
-  controllers: [CustomersController, CustomerImportController, CustomerStatementLinksController, PublicStatementsController],
+  providers: [CustomersService, CustomerStatementsService, CustomerLinksService, CatalogImportService],
+  controllers: [CustomersController, CustomerImportController, CustomerStatementLinksController, CustomerLinksController, PublicStatementsController],
   exports: [CustomersService],
 })
 export class CustomersModule {}

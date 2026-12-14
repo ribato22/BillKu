@@ -3,6 +3,7 @@ import { PrismaService } from '../prisma/prisma.service';
 import { invoiceBalanceRelations, getInvoiceBalance } from '../invoices/invoice-balance';
 import { reminderDateRange, reminderDay } from '../whatsapp/invoice-reminder';
 import { ReminderType } from '@prisma/client';
+import { hasLinkAccess } from '../customers/link-access';
 
 @Injectable()
 export class RemindersService {
@@ -66,7 +67,8 @@ export class RemindersService {
       if (!template || !remaining) return [];
       const { payments, creditNotes, ...details } = invoice;
       return [{
-        ...details, subtotal: Number(invoice.subtotal), taxAmount: Number(invoice.taxAmount), discountAmount: Number(invoice.discountAmount),
+        ...details, publicId: hasLinkAccess(invoice, now) ? invoice.publicId : null,
+        subtotal: Number(invoice.subtotal), taxAmount: Number(invoice.taxAmount), discountAmount: Number(invoice.discountAmount),
         total: Number(invoice.total), remaining: Number(remaining),
         totalPaid: Number(totalPaid), totalCredited: Number(totalCredited), reminderType, template: template.template,
       }];

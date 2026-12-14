@@ -10,7 +10,7 @@ import { formatMinor } from "@/lib/money";
 
 type MinorAmount = number | string;
 interface OpenInvoice {
-  publicId: string;
+  publicId: string | null;
   invoiceNumber: string;
   issueDate: string;
   dueDate: string;
@@ -47,10 +47,12 @@ function InvoiceGroup({ group }: { group: CurrencyGroup }) {
         <dd className="break-all text-xl font-semibold tabular-nums">{money(group.remaining)}</dd></dl>
     </header>
     <ul className="divide-y">
-      {group.invoices.map(invoice => <li key={invoice.publicId} className="space-y-3 px-4 py-4 sm:px-6">
+      {group.invoices.map(invoice => <li key={invoice.invoiceNumber} className="space-y-3 px-4 py-4 sm:px-6">
         <div className="space-y-1">
-          <h3><Link href={"/i/" + encodeURIComponent(invoice.publicId)} prefetch={false}
-            className="break-all font-semibold text-primary underline underline-offset-4">{invoice.invoiceNumber}</Link></h3>
+          <h3 className="break-all font-semibold">{invoice.publicId
+            ? <Link href={"/i/" + encodeURIComponent(invoice.publicId)} prefetch={false}
+                className="text-primary underline underline-offset-4">{invoice.invoiceNumber}</Link>
+            : invoice.invoiceNumber}</h3>
           <p className="text-sm text-muted-foreground">{t("dueDate", { date: dates.format(new Date(invoice.dueDate)) })}</p>
         </div>
         <dl className="grid grid-cols-2 gap-3 text-sm sm:grid-cols-4">

@@ -95,6 +95,20 @@ describe('tenant billing mail through SMTP', () => {
     expect(messages[1]).not.toContain('application/pdf');
   });
 
+  it('keeps inactive invoice URLs out of invoice email and collection reminders', async () => {
+    const before = messages.length;
+    try {
+      for (const access of [{ accessExpiresAt: new Date(0) }, { accessExpiresAt: null, accessRevokedAt: new Date() }]) {
+        await db.invoice.update({ where: { id }, data: { ...access, dueDate: new Date(Date.now() - 2 * 86400000) } });
+        await expect(controller.sendInvoiceEmail(owner, { invoiceId: id })).rejects.toMatchObject({ status: 400 });
+        await expect(controller.sendReminder(owner, id)).rejects.toMatchObject({ status: 400 });
+      }
+      expect(messages).toHaveLength(before);
+    } finally {
+      await db.invoice.update({ where: { id }, data: { accessExpiresAt: null, accessRevokedAt: null } });
+    }
+  });
+
   it('holds notices for drafts, closed, current, foreign and wrong-recipient invoices', async () => {
     const before = messages.length;
     await expect(controller.sendReminder({ ...owner, businessId: 'missing' }, id)).rejects.toMatchObject({ status: 404 });

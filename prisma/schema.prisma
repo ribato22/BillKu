@@ -241,6 +241,8 @@ model Customer {
 model CustomerStatementLink {
   customerId String   @id @map("customer_id")
   publicId   String   @unique @map("public_id")
+  accessRevokedAt DateTime? @map("access_revoked_at")
+  accessExpiresAt DateTime? @map("access_expires_at")
   customer   Customer @relation(fields: [customerId], references: [id], onDelete: Cascade)
 
   @@map("customer_statement_links")
@@ -253,6 +255,7 @@ model Product {
   price         BigInt   @default(0)
   unitCost      BigInt?  @map("unit_cost")
   unitCostCurrencyCode String? @map("unit_cost_currency_code")
+  stockValue    String?  @map("stock_value") // Exact minor units, before rounding the average unit cost.
   unit          String   @default("pcs")
   trackStock    Boolean  @default(false) @map("track_stock")
   currentStock  Int      @default(0) @map("current_stock")
@@ -271,6 +274,30 @@ model Product {
 
   @@index([businessId, name])
   @@map("products")
+}
+
+model StockMovement {
+  id             Int      @id @default(autoincrement())
+  businessId     String   @map("business_id")
+  productId      String   @map("product_id")
+  kind           String
+  sourceId       String?  @map("source_id")
+  reference      String?
+  reason         String?
+  actorId        String?  @map("actor_id")
+  actorName      String?  @map("actor_name")
+  previousStock  Int      @map("previous_stock")
+  delta          Int
+  currentStock   Int      @map("current_stock")
+  previousValue  String?  @map("previous_value")
+  stockValue     String?  @map("stock_value")
+  unitCost       BigInt?  @map("unit_cost")
+  currencyCode   String?  @map("currency_code")
+  createdAt      DateTime @default(now()) @map("created_at")
+
+  @@unique([businessId, kind, sourceId])
+  @@index([businessId, productId, id])
+  @@map("stock_movements")
 }
 
 model InvoiceNumberRule {
@@ -305,6 +332,8 @@ model Invoice {
   customerId        String        @map("customer_id")
   invoiceNumber     String        @map("invoice_number")
   publicId          String        @unique @map("public_id")
+  accessRevokedAt   DateTime?     @map("access_revoked_at")
+  accessExpiresAt   DateTime?     @map("access_expires_at")
   notes             String?
   issueDate         DateTime      @map("issue_date")
   dueDate           DateTime      @map("due_date")
@@ -373,6 +402,7 @@ model InvoiceItemCost {
   itemId       String              @id @map("item_id")
   invoiceId    String              @map("invoice_id")
   unitCost     BigInt?             @map("unit_cost")
+  lineCost     String?             @map("line_cost")
   currencyCode String?             @map("currency_code")
   item         InvoiceItem         @relation(fields: [itemId], references: [id], onDelete: Cascade)
   snapshot     InvoiceCostSnapshot @relation(fields: [invoiceId], references: [invoiceId], onDelete: Cascade)
@@ -391,6 +421,9 @@ model Payment {
   note         String?
   gatewayLinkId String?       @unique @map("gateway_link_id")
   receiptPublicId String      @unique @default(dbgenerated("(lower(hex(randomblob(16))))")) @map("receipt_public_id")
+  originalReceiptNumber String? @map("original_receipt_number")
+  accessRevokedAt DateTime? @map("access_revoked_at")
+  accessExpiresAt DateTime? @map("access_expires_at")
   receiptRemainingAfter BigInt? @map("receipt_remaining_after")
   receiptInvoiceTotal BigInt? @map("receipt_invoice_total")
   receiptInvoiceNumber String? @map("receipt_invoice_number")
@@ -450,6 +483,9 @@ model CancelledPayment {
   id                     String   @id
   invoiceId              String   @map("invoice_id")
   receiptPublicId        String   @unique @map("receipt_public_id")
+  originalReceiptNumber  String?  @map("original_receipt_number")
+  accessRevokedAt        DateTime? @map("access_revoked_at")
+  accessExpiresAt        DateTime? @map("access_expires_at")
   date                   DateTime
   amount                 BigInt
   currencyCode           String   @map("currency_code")
@@ -648,6 +684,8 @@ model PaymentGatewayConfig {
 
 model PaymentLink {
   id            String                 @id @default(cuid())
+  accessRevokedAt DateTime?            @map("access_revoked_at")
+  accessExpiresAt DateTime?            @map("access_expires_at")
   invoiceId     String                 @map("invoice_id")
   configId      String                 @map("config_id")
   
@@ -803,10 +841,12 @@ model Quotation {
 
 model QuotationApprovalLink {
   publicId       String    @id @map("public_id")
+  sharedCustomerId String? @map("shared_customer_id")
   quotationId    String    @map("quotation_id")
   contentVersion Int       @map("content_version")
   generation     Int       @default(1)
   revokedAt      DateTime? @map("revoked_at")
+  accessExpiresAt DateTime? @map("access_expires_at")
   firstOpenedAt  DateTime? @map("first_opened_at")
   lastOpenedAt   DateTime? @map("last_opened_at")
   snapshot       String
@@ -817,6 +857,7 @@ model QuotationApprovalLink {
   quotation      Quotation @relation(fields: [quotationId], references: [id], onDelete: Cascade)
 
   @@unique([quotationId, contentVersion])
+  @@index([sharedCustomerId])
   @@map("quotation_approval_links")
 }
 
@@ -1101,6 +1142,11 @@ model PurchaseOrder {
   vendorPhone     String?             @map("vendor_phone")
   orderNumber     String              @map("order_number")
   status          PurchaseOrderStatus @default(draft)
+  paymentTerms    String              @default("credit") @map("payment_terms")
+  dueDate         DateTime?           @map("due_date")
+  hasLegacyReceipts Boolean           @default(false) @map("has_legacy_receipts")
+  receivedAmount  BigInt              @default(0) @map("received_amount")
+  paidAmount      BigInt              @default(0) @map("paid_amount")
   currencyCode    String              @default("IDR") @map("currency_code")
   currencyMinorUnit Int               @default(0) @map("currency_minor_unit")
   orderDate       DateTime            @map("order_date")
@@ -1115,6 +1161,7 @@ model PurchaseOrder {
   business Business              @relation(fields: [businessId], references: [id], onDelete: Cascade)
   items    PurchaseOrderItem[]
   receipts PurchaseReceipt[]
+  payments SupplierPayment[]
 
   @@unique([businessId, orderNumber])
   @@map("purchase_orders")
@@ -1140,6 +1187,7 @@ model PurchaseOrderItem {
 model PurchaseReceipt {
   id              String   @id
   purchaseOrderId String   @map("purchase_order_id")
+  billable        Boolean  @default(true)
   actorId         String   @map("actor_id")
   actorName       String   @map("actor_name")
   createdAt       DateTime @default(now()) @map("created_at")
@@ -1184,6 +1232,24 @@ model PurchaseCorrection {
 
   @@unique([receiptItemId, previousQty])
   @@map("purchase_corrections")
+}
+
+model SupplierPayment {
+  id              String        @id @default(cuid())
+  purchaseOrderId String        @map("purchase_order_id")
+  requestId       String        @unique @map("request_id")
+  kind            String
+  amount          BigInt
+  expectedRemainingAmount BigInt? @map("expected_remaining_amount")
+  date            DateTime
+  note            String?
+  actorId         String        @map("actor_id")
+  actorName       String        @map("actor_name")
+  createdAt       DateTime      @default(now()) @map("created_at")
+  purchaseOrder   PurchaseOrder @relation(fields: [purchaseOrderId], references: [id], onDelete: Cascade)
+
+  @@index([purchaseOrderId, date])
+  @@map("supplier_payments")
 }
 
 // ==========================================

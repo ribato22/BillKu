@@ -24,6 +24,7 @@ interface PaymentLinkData {
   provider: string;
   isSandbox: boolean;
   invoice: {
+    accessible?: boolean;
     publicId?: string | null;
     invoiceNumber: string;
     issueDate: string;
@@ -203,7 +204,8 @@ function PublicPayment({ linkId }: { linkId: string }) {
   const isPaid = data.status === 'PAID';
   const isExpired = data.status === 'EXPIRED';
   const isActive = data.status === 'ACTIVE' && Boolean(data.paymentUrl);
-  const invoicePath = data.invoice.publicId ? '/i/' + encodeURIComponent(data.invoice.publicId) : invoiceOrigin;
+  const invoicePath = data.invoice.publicId ? '/i/' + encodeURIComponent(data.invoice.publicId)
+    : data.invoice.accessible === false || isPaid ? null : invoiceOrigin;
   const money = (amount: string) => formatCurrency(amount, data.invoice.currencyCode);
   const showBalance = data.invoice.remaining !== undefined &&
     !(data.invoice.status === 'paid' && Number(data.invoice.remaining) > 0);

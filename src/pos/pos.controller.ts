@@ -1,5 +1,6 @@
-import { Controller, Get, Post, Param, Body, Query, UseGuards } from '@nestjs/common';
+import { BadRequestException, Controller, Get, Post, Param, Body, Query, UseGuards } from '@nestjs/common';
 import { PosService } from './pos.service';
+import type { SaleInput } from './sale';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { CurrentUser, CurrentUserData } from '../auth/decorators';
 
@@ -10,36 +11,41 @@ export class PosController {
 
   // Sessions
   @Post('sessions/open')
-  async openSession(@CurrentUser() user: CurrentUserData, @Body() dto: any) {
+  async openSession(
+    @CurrentUser() user: CurrentUserData,
+    @Body() dto: { cashierId?: string; cashierName?: string; openingCash?: number },
+  ) {
+    if (dto?.cashierId && dto.cashierId !== user.userId) throw new BadRequestException('Identitas kasir tidak sesuai.');
     const sessionDto = {
-      cashierId: dto.cashierId || user.userId,
-      cashierName: dto.cashierName || user.email,
-      openingCash: dto.openingCash,
+      cashierId: user.userId,
+      cashierName: dto?.cashierName || user.email,
+      openingCash: dto?.openingCash,
     };
     const data = await this.service.openSession(user.businessId, sessionDto);
-    return { data: { ...data, openingCash: Number(data.openingCash) } };
+    return { data: { ...data, openingCash: Number(data.openingCash), totalSales: Number(data.totalSales) } };
   }
 
   @Post('sessions/:id/close')
   async closeSession(@CurrentUser() user: CurrentUserData, @Param('id') id: string, @Body() body: { closingCash?: number }) {
-    const data = await this.service.closeSession(user.businessId, id, body.closingCash);
+    const data = await this.service.closeSession(user.businessId, id, body?.closingCash);
     return { data };
   }
 
   @Get('sessions/active')
   async getActiveSession(@CurrentUser() user: CurrentUserData, @Query('cashierId') cashierId?: string) {
-    const data = await this.service.getActiveSession(user.businessId, cashierId || user.userId);
+    if (cashierId && cashierId !== user.userId) throw new BadRequestException('Identitas kasir tidak sesuai.');
+    const data = await this.service.getActiveSession(user.businessId, user.userId);
     return { data };
   }
 
   @Get('sessions')
-  async getSessions(@CurrentUser() user: CurrentUserData, @Query() query: any) {
-    return this.service.getSessions(user.businessId, query);
+  async getSessions(@CurrentUser() user: CurrentUserData, @Query('page') page?: number, @Query('limit') limit?: number) {
+    return this.service.getSessions(user.businessId, { page, limit });
   }
 
   // Transactions
   @Post('sessions/:sessionId/transactions')
-  async createTransaction(@CurrentUser() user: CurrentUserData, @Param('sessionId') sessionId: string, @Body() dto: any) {
+  async createTransaction(@CurrentUser() user: CurrentUserData, @Param('sessionId') sessionId: string, @Body() dto: SaleInput) {
     const data = await this.service.createTransaction(user.businessId, sessionId, dto);
     return { data };
   }

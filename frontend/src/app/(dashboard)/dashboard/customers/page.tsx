@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { useTranslations } from "next-intl";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -30,6 +30,7 @@ import {
   Trash2,
   Users,
   Loader2,
+  Link2,
 } from "lucide-react";
 import { toast } from "sonner";
 import { authService } from "@/lib/auth";
@@ -37,6 +38,7 @@ import { getServerCustomers, refreshCustomerCatalog } from "@/lib/db/remote-cach
 import { useAuth } from "@/components/auth-provider";
 import { CustomerStatementLink } from "@/components/customer-statement-link";
 import { CatalogCsvImport } from "@/components/catalog-csv-import";
+import { CustomerLinks } from "./customer-links";
 
 interface CustomerData {
   id: string;
@@ -57,6 +59,7 @@ export default function CustomersPage() {
   const [searchQuery, setSearchQuery] = useState("");
   const [isDialogOpen, setIsDialogOpen] = useState(false);
   const [editingCustomer, setEditingCustomer] = useState<CustomerData | null>(null);
+  const [linkCustomer, setLinkCustomer] = useState<CustomerData | null>(null);
   const [formData, setFormData] = useState({
     name: "",
     email: "",
@@ -64,21 +67,16 @@ export default function CustomersPage() {
     address: "",
   });
 
-  useEffect(() => {
-    if (!authLoading && isAuthenticated) loadCustomers();
-  }, [authLoading, isAuthenticated]);
-
-  async function loadCustomers() {
-    try {
-      setLoading(true);
-      setCustomers(await getServerCustomers());
-    } catch (error) {
+  const loadCustomers = useCallback(() => {
+    return getServerCustomers().then(setCustomers).catch(error => {
       console.error("Failed to load customers:", error);
       toast.error(t("loadError"));
-    } finally {
-      setLoading(false);
-    }
-  }
+    }).finally(() => setLoading(false));
+  }, [t]);
+
+  useEffect(() => {
+    if (!authLoading && isAuthenticated) void loadCustomers();
+  }, [authLoading, isAuthenticated, loadCustomers]);
 
   function handleSearch(query: string) {
     setSearchQuery(query);
@@ -304,8 +302,8 @@ export default function CustomersPage() {
               )}
             </div>
           ) : (
-            <Table>
-              <TableHeader>
+            <Table className="max-md:block">
+              <TableHeader className="max-md:sr-only">
                 <TableRow>
                   <TableHead>{tc("name")}</TableHead>
                   <TableHead>{t("contact")}</TableHead>
@@ -313,13 +311,13 @@ export default function CustomersPage() {
                   {canEdit && <TableHead className="w-[100px]">{tc("actions")}</TableHead>}
                 </TableRow>
               </TableHeader>
-              <TableBody>
+              <TableBody className="max-md:block">
                 {filteredCustomers.map((customer) => (
-                  <TableRow key={customer.id}>
-                    <TableCell className="font-medium">
+                  <TableRow key={customer.id} className="max-md:flex max-md:flex-col max-md:gap-1 max-md:p-3">
+                    <TableCell className="font-medium max-md:whitespace-normal max-md:break-words max-md:p-0">
                       {customer.name}
                     </TableCell>
-                    <TableCell>
+                    <TableCell className="max-md:whitespace-normal max-md:break-words max-md:p-0">
                       <div className="text-sm">
                         {customer.email && <div>{customer.email}</div>}
                         {customer.phone && (
@@ -329,11 +327,13 @@ export default function CustomersPage() {
                         )}
                       </div>
                     </TableCell>
-                    <TableCell className="max-w-[200px] truncate">
+                    <TableCell className="max-md:p-0 max-md:whitespace-normal max-md:break-words md:max-w-[200px] md:truncate">
                       {customer.address || "-"}
                     </TableCell>
-                    {canEdit && <TableCell>
-                      <div className="flex items-center gap-2">
+                    {canEdit && <TableCell className="max-md:p-0 max-md:pt-2">
+                      <div className="grid grid-cols-2 items-center gap-2 max-md:[&>button]:min-h-11 max-md:[&>button]:w-full md:flex">
+                        {role === "owner" && <Button type="button" size="sm" variant="outline"
+                          onClick={() => setLinkCustomer(customer)}><Link2 aria-hidden />{t("manageLinks")}</Button>}
                         {role === "owner" && <CustomerStatementLink customerId={customer.id} customerName={customer.name} />}
                         <Button
                           variant="ghost"
@@ -342,6 +342,7 @@ export default function CustomersPage() {
                           onClick={() => openEditDialog(customer)}
                         >
                           <Pencil className="h-4 w-4" />
+                          <span className="md:hidden">{tc("edit")}</span>
                         </Button>
                         {role === "owner" && <Button
                           aria-label={tc("delete")}
@@ -351,6 +352,7 @@ export default function CustomersPage() {
                           onClick={() => handleDelete(customer)}
                         >
                           <Trash2 className="h-4 w-4" />
+                          <span className="md:hidden">{tc("delete")}</span>
                         </Button>}
                       </div>
                     </TableCell>}
@@ -361,6 +363,7 @@ export default function CustomersPage() {
           )}
         </CardContent>
       </Card>
+      {role === "owner" && linkCustomer && <CustomerLinks customer={linkCustomer} onClose={() => setLinkCustomer(null)} />}
     </div>
   );
 }

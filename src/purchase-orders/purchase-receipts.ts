@@ -1,5 +1,6 @@
 import { BadRequestException, ConflictException, NotFoundException } from '@nestjs/common';
-import { Prisma, PurchaseOrderItem, PurchaseReceiptItem } from '@prisma/client';
+import { Prisma } from '@prisma/client';
+import { moveStock } from '../products/stock-ledger';
 import { CorrectPurchaseReceiptDto, ReceivePurchaseDto, ReceivePurchaseItemDto } from './dto';
 
 const owner = { select: { user: { select: { id: true, email: true } } } };
@@ -10,30 +11,6 @@ export function assertStockExpectation(
   if (expected !== undefined && expected !== (product?.trackStock ? product.id : null)) {
     throw new ConflictException('Produk atau pelacakan stok berubah. Muat ulang dan periksa pesanan.');
   }
-}
-
-async function addStock(
-  tx: Prisma.TransactionClient, businessId: string, currencyCode: string, item: PurchaseOrderItem,
-  { qty, expectedStockProductId }: ReceivePurchaseItemDto,
-) {
-  const product = item.productId ? await tx.product.findFirst({ where: { id: item.productId, businessId } }) : null;
-  assertStockExpectation(expectedStockProductId, product);
-  if (item.productId && !product) throw new ConflictException('Produk pesanan tidak tersedia di usaha ini.');
-  if (!product?.trackStock) return {};
-  // Link the current catalog cost to its exact receipt. An owner-entered cost has no source.
-  const prior = await tx.purchaseReceiptItem.findUnique({
-    where: { costSourceProductId: product.id }, select: { id: true },
-  });
-  if (prior) await tx.purchaseReceiptItem.update({ where: { id: prior.id }, data: { costSourceProductId: null } });
-  const updated = await tx.product.updateMany({
-    where: { id: product.id, businessId, trackStock: true, currentStock: { lte: 2147483647 - qty } },
-    data: { currentStock: { increment: qty }, unitCost: item.unitPrice, unitCostCurrencyCode: currencyCode },
-  });
-  if (!updated.count) throw new ConflictException('Jumlah penerimaan melebihi kapasitas stok.');
-  return {
-    stockProductId: product.id, priorUnitCost: product.unitCost, priorCurrency: product.unitCostCurrencyCode,
-    costSourceProductId: product.id, priorReceiptItemId: prior?.id ?? null,
-  };
 }
 
 export async function receivePurchase(tx: Prisma.TransactionClient, businessId: string, id: string, dto: ReceivePurchaseDto) {
@@ -66,9 +43,10 @@ export async function receivePurchase(tx: Prisma.TransactionClient, businessId: 
     throw new ConflictException('Pesanan ini sudah berubah. Muat ulang rinciannya.');
   }
   const items = new Map(order.items.map(item => [item.id, item]));
-  await tx.purchaseReceipt.create({ data: {
+  const receipt = await tx.purchaseReceipt.create({ data: {
     id: receiptId, purchaseOrderId: id, actorId: actor.id, actorName: actor.email, createdAt: new Date(),
   } });
+  let amount = 0n;
   for (const line of request) {
     const { itemId, qty, expectedReceivedQty } = line;
     const item = items.get(itemId);
@@ -83,8 +61,19 @@ export async function receivePurchase(tx: Prisma.TransactionClient, businessId: 
       data: { receivedQty: { increment: qty } },
     });
     if (!claimed.count) throw new ConflictException('Penerimaan sudah berubah. Muat ulang pesanan.');
-    const stock = await addStock(tx, businessId, order.currencyCode, item, line);
-    await tx.purchaseReceiptItem.create({ data: { receiptId, itemId, qty, expectedReceivedQty, actualQty: qty, ...stock } });
+    const product = item.productId ? await tx.product.findFirst({ where: { id: item.productId, businessId } }) : null;
+    assertStockExpectation(line.expectedStockProductId, product);
+    if (item.productId && !product) throw new ConflictException('Produk pesanan tidak tersedia di usaha ini.');
+    const saved = await tx.purchaseReceiptItem.create({ data: {
+      receiptId, itemId, qty, expectedReceivedQty, actualQty: qty,
+      stockProductId: product?.trackStock ? product.id : null,
+      priorUnitCost: product?.unitCost, priorCurrency: product?.unitCostCurrencyCode,
+    } });
+    if (product?.trackStock) await moveStock(tx, {
+      businessId, productId: product.id, delta: qty, kind: 'purchase', price: item.unitPrice, currencyCode: order.currencyCode,
+      actorId: actor.id, sourceId: String(saved.id), reference: order.orderNumber,
+    });
+    amount += item.unitPrice * BigInt(qty);
   }
   const complete = order.items.every(item => item.receivedQty + (lines.get(item.id)?.qty ?? 0) === item.qty);
   await tx.purchaseOrder.update({ where: { id }, data: { status: complete ? 'received' : 'sent' } });
@@ -92,22 +81,7 @@ export async function receivePurchase(tx: Prisma.TransactionClient, businessId: 
     businessId, userId: actor.id, action: 'receive', resource: 'purchase-order', resourceId: id,
     changes: JSON.stringify({ receiptId, items: request }),
   } });
-}
-
-// A full reversal only changes the price if this receipt still supplies the catalog cost.
-// Skip older receipts that were themselves reversed in the meantime.
-async function restoreCost(tx: Prisma.TransactionClient, line: PurchaseReceiptItem) {
-  await tx.purchaseReceiptItem.update({ where: { id: line.id }, data: { costSourceProductId: null } });
-  let source = line;
-  while (source.priorReceiptItemId !== null) {
-    const prior = await tx.purchaseReceiptItem.findUniqueOrThrow({ where: { id: source.priorReceiptItemId } });
-    if (prior.actualQty > 0) {
-      await tx.purchaseReceiptItem.update({ where: { id: prior.id }, data: { costSourceProductId: line.stockProductId } });
-      break;
-    }
-    source = prior;
-  }
-  return { unitCost: source.priorUnitCost, unitCostCurrencyCode: source.priorCurrency };
+  return { order, actor, amount, date: receipt.createdAt, kind: 'cash' as const, sourceId: receiptId, note: null };
 }
 
 export async function correctPurchase(
@@ -140,18 +114,11 @@ export async function correctPurchase(
   if (line.actualQty !== dto.expectedQty || line.item.receivedQty < delta) {
     throw new ConflictException('Jumlah penerimaan berubah. Muat ulang pesanan.');
   }
-  if (line.stockProductId) {
-    const product = await tx.product.findFirst({ where: { id: line.stockProductId, businessId } });
-    if (!product) throw new ConflictException('Periksa produk asal di katalog.');
-    const resetCost = dto.actualQty === 0 && line.costSourceProductId === product.id &&
-      product.unitCost === line.item.unitPrice && product.unitCostCurrencyCode === order.currencyCode;
-    const updated = await tx.product.updateMany({
-      where: { id: product.id, businessId, currentStock: { gte: delta } },
-      data: { currentStock: { decrement: delta }, ...(resetCost ? await restoreCost(tx, line) : {}) },
-    });
-    if (!updated.count) throw new ConflictException('Stok tersisa tidak cukup untuk koreksi ini.');
-  }
-  await tx.purchaseCorrection.create({ data: {
+  if (line.stockProductId) await moveStock(tx, {
+    businessId, productId: line.stockProductId, delta: -delta, kind: 'purchase_correction',
+    actorId: actor.id, sourceId: requestId, reference: order.orderNumber, reason, reverseSource: String(line.id),
+  });
+  const correction = await tx.purchaseCorrection.create({ data: {
     id: requestId, receiptItemId, actorId: actor.id, actorName: actor.email, reason,
     previousQty: line.actualQty, actualQty: dto.actualQty,
   } });
@@ -162,4 +129,8 @@ export async function correctPurchase(
     businessId, userId: actor.id, action: 'correct', resource: 'purchase-order', resourceId: id,
     changes: JSON.stringify({ receiptItemId, previousQty: line.actualQty, actualQty: dto.actualQty, reason }),
   } });
+  if (line.receipt.billable) {
+    return { order, actor, amount: -BigInt(delta) * line.item.unitPrice, date: correction.createdAt,
+      kind: 'correction' as const, sourceId: correction.id, note: reason };
+  }
 }

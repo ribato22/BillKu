@@ -6,10 +6,23 @@ import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { authService } from "@/lib/auth";
+import { onCustomerLinksChange } from "@/lib/customer-link-events";
 
 type LinkState =
   | { status: "loading" | "error" }
-  | { status: "ready"; publicId: string | null };
+  | { status: "ready"; publicId: string | null; expiresAt?: string };
+
+async function statementRequest(endpoint: string, method: "GET" | "POST" | "DELETE", signal?: AbortSignal, expectedPublicId?: string) {
+  let response = await authService.fetchWithAuth(endpoint, {
+    method, cache: "no-store", signal, body: expectedPublicId ? JSON.stringify({ expectedPublicId }) : undefined,
+  });
+  const stale = method === "DELETE" && response.status === 409;
+  if (stale) response = await authService.fetchWithAuth(endpoint, { cache: "no-store", signal });
+  if (!response.ok) throw new Error();
+  const { data } = await response.json();
+  if (data?.publicId !== null && (typeof data?.publicId !== "string" || !data.publicId)) throw new Error();
+  return { data, stale };
+}
 
 export function CustomerStatementLink({ customerId, customerName }: { customerId: string; customerName: string }) {
   const t = useTranslations("customerStatement");
@@ -32,32 +45,41 @@ function StatementControls({ customerId }: { customerId: string }) {
   const common = useTranslations("common");
   const [link, setLink] = useState<LinkState>({ status: "loading" });
   const [confirmRevoke, setConfirmRevoke] = useState(false);
-  const [notice, setNotice] = useState<"copied" | "copyManually" | "revoked" | null>(null);
+  const [notice, setNotice] = useState<"copied" | "copyManually" | "revoked" | "changed" | null>(null);
   const input = useRef<HTMLInputElement>(null);
+  const requestVersion = useRef(0);
   const endpoint = "/customers/" + encodeURIComponent(customerId) + "/statement-link";
 
-  const request = useCallback(async (method: "GET" | "POST" | "DELETE", signal?: AbortSignal) => {
+  const load = useCallback((method: "GET" | "POST" | "DELETE", signal?: AbortSignal, expectedPublicId?: string) => {
+    const current = ++requestVersion.current;
+    return statementRequest(endpoint, method, signal, expectedPublicId).then(({ data, stale }) => {
+      if (signal?.aborted || requestVersion.current !== current) return;
+      setLink({ status: "ready", publicId: data.publicId, expiresAt: data.expiresAt });
+      if (method === "DELETE") setNotice(stale ? "changed" : "revoked");
+    }).catch(() => {
+      if (!signal?.aborted && requestVersion.current === current) setLink({ status: "error" });
+    });
+  }, [endpoint]);
+
+  const request = useCallback((...args: Parameters<typeof load>) => {
     setLink({ status: "loading" });
     setNotice(null);
     setConfirmRevoke(false);
-    try {
-      const response = await authService.fetchWithAuth(endpoint, { method, cache: "no-store", signal });
-      if (!response.ok) throw new Error();
-      const { data } = await response.json();
-      if (data?.publicId !== null && (typeof data?.publicId !== "string" || !data.publicId)) throw new Error();
-      if (signal?.aborted) return;
-      setLink({ status: "ready", publicId: data.publicId });
-      if (method === "DELETE") setNotice("revoked");
-    } catch {
-      if (!signal?.aborted) setLink({ status: "error" });
-    }
-  }, [endpoint]);
+    return load(...args);
+  }, [load]);
 
   useEffect(() => {
     const controller = new AbortController();
-    void request("GET", controller.signal);
-    return () => controller.abort();
-  }, [request]);
+    void load("GET", controller.signal);
+    const unsubscribe = onCustomerLinksChange(() => void request("GET", controller.signal));
+    return () => { unsubscribe(); controller.abort(); };
+  }, [load, request]);
+
+  useEffect(() => {
+    if (link.status !== "ready" || !link.expiresAt) return;
+    const timer = window.setTimeout(() => void request("GET"), Math.min(86400_000, Math.max(0, Date.parse(link.expiresAt) - Date.now()) + 1));
+    return () => window.clearTimeout(timer);
+  }, [link, request]);
 
   async function copy(url: string) {
     try {
@@ -90,7 +112,7 @@ function StatementControls({ customerId }: { customerId: string }) {
         {confirmRevoke ? <div className="space-y-2">
           <p className="text-sm">{t("revokeHint")}</p>
           <div className="flex flex-wrap gap-2">
-            <Button type="button" size="sm" variant="destructive" onClick={() => void request("DELETE")}>{t("confirmRevoke")}</Button>
+            <Button type="button" size="sm" variant="destructive" onClick={() => void request("DELETE", undefined, link.publicId!)}>{t("confirmRevoke")}</Button>
             <Button type="button" size="sm" variant="outline" onClick={() => setConfirmRevoke(false)}>{common("cancel")}</Button>
           </div>
         </div> : <Button type="button" variant="ghost" size="sm" onClick={() => setConfirmRevoke(true)}>{t("revoke")}</Button>}

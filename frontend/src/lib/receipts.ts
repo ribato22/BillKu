@@ -11,7 +11,7 @@ export interface ReceiptListItem {
 export interface PublicReceipt extends ReceiptListItem {
   status?: "active";
   invoiceNumber: string;
-  invoicePublicId: string;
+  invoicePublicId: string | null;
   businessName: string;
   customerName: string;
   currencyCode: string;

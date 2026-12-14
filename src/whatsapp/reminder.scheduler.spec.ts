@@ -148,6 +148,24 @@ describe('invoice reminders', () => {
     }
   });
 
+  it('removes a closed invoice link from WhatsApp previews, manual sends and scheduled reminders without changing the balance', async () => {
+    jest.replaceProperty(process, 'env', { ...process.env, FRONTEND_URL: 'https://pilot.example.test' });
+    try {
+      const doc = await invoice(6);
+      const template = '{amount} {invoice_url}';
+      const reminders = new RemindersService(db);
+      await reminders.upsertTemplate(businessId, 'H_MINUS_3', { template });
+      await db.invoice.update({ where: { id: doc.id }, data: { accessRevokedAt: now } });
+      expect(await api.previewReminder(businessId, doc.id, template)).toMatchObject({ message: 'Rp1.000.000' });
+      expect(await reminders.getInvoicesDueForReminder(businessId, now)).toMatchObject([{ id: doc.id, publicId: null }]);
+      expect((await api.sendInvoiceReminder(businessId, doc.id, template)).success).toBe(true);
+      await db.invoice.update({ where: { id: doc.id }, data: { accessRevokedAt: null, accessExpiresAt: now } });
+      await api.createReminderSchedule(businessId, -3, template);
+      await run();
+      expect(sender.sendMessage.mock.calls.map(call => call[2])).toEqual(['Rp1.000.000', 'Rp1.000.000']);
+    } finally { jest.restoreAllMocks(); }
+  });
+
   it('previews only H-3 or genuinely overdue invoices in Jakarta and returns JSON-safe values', async () => {
     const ready = await invoice(6),
       late = await invoice(2);

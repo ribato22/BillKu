@@ -15,7 +15,7 @@ export interface ServerProduct extends BusinessRow {
 }
 interface ServerCustomer extends BusinessRow { name: string; email?: string; phone?: string; address?: string }
 interface ServerInvoice extends BusinessRow {
-  invoiceNumber: string; publicId?: string; customerId: string; issueDate: string; dueDate: string;
+  invoiceNumber: string; publicId?: string | null; customerId: string; issueDate: string; dueDate: string;
   totalCredited: number; currencyCode: string; currencyMinorUnit?: number;
   status: Invoice["status"]; subtotal: number; taxAmount: number; total: number; taxEnabled?: boolean; taxRateBps?: number;
 }

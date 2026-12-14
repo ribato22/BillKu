@@ -9,17 +9,19 @@ import { Separator } from "@/components/ui/separator";
 import { Loader2, Wallet, TrendingUp, Package, DollarSign } from "lucide-react";
 import { toast } from "sonner";
 import { CurrencyPicker, type ReportCurrency } from "@/components/report-currency";
-import { formatMoney } from "@/lib/money";
+import { formatMoney, type MinorAmount } from "@/lib/money";
+import { jakartaDay } from "@/lib/jakarta-date";
 import { authService } from "@/lib/auth";
 import { useSync } from "@/components/sync-provider";
 
 interface BalanceSheetData extends ReportCurrency {
   defaultCurrencyCode: string;
   inventoryValuation?: { basis: "unitCost"; applicable: boolean; missingCostCount: number };
-  assets: { cash: number; receivables: number; inventory: number; total: number };
-  liabilities: { expenses: number; taxCollected: number; taxFromReceivables: number; total: number };
-  equity: number;
-  tax: { collected: number; outstanding: number; totalTaxLiability: number };
+  assets: { cash: MinorAmount; receivables: MinorAmount; inventory: MinorAmount; total: MinorAmount };
+  supplierPayments?: MinorAmount;
+  liabilities: { expenses: MinorAmount; supplierPayables?: MinorAmount; total: MinorAmount };
+  equity: MinorAmount;
+  tax: { collected: MinorAmount; outstanding: MinorAmount };
   invoiceCounts: { paid: number; outstanding: number };
 }
 
@@ -55,7 +57,7 @@ function Report({ currency, setCurrency }: { currency: string; setCurrency: (cod
     return () => controller.abort();
   }, [currency, revision, lastSyncResult, t]);
 
-  function formatCurrency(amount: number) {
+  function formatCurrency(amount: MinorAmount) {
     return formatMoney(amount, data?.currencyCode, data?.currencyMinorUnit);
   }
 
@@ -81,6 +83,7 @@ function Report({ currency, setCurrency }: { currency: string; setCurrency: (cod
           <h1 className="text-2xl font-bold tracking-tight">{t("title")}</h1>
           {data && <CurrencyPicker value={data.currencyCode} options={data.availableCurrencies} onChange={setCurrency} />}
           <p className="text-muted-foreground">{t("subtitle")}</p>
+          <p className="mt-1 max-w-prose text-sm text-muted-foreground">{t("cashScope")}</p>
         </div>
         <Button variant="outline" onClick={() => setRevision(value => value + 1)}>{t("generateReport")}</Button>
       </div>
@@ -120,13 +123,13 @@ function Report({ currency, setCurrency }: { currency: string; setCurrency: (cod
                   ? t("costBasis") : t("inventoryCurrency", { currency: data.defaultCurrencyCode })}</p>
               </CardContent>
             </Card>
-            <Card className={data.equity >= 0 ? "border-green-200 bg-green-50/50" : "border-red-200 bg-red-50/50"}>
+            <Card className={Number(data.equity) >= 0 ? "border-green-200 bg-green-50/50" : "border-red-200 bg-red-50/50"}>
               <CardHeader className="flex flex-row items-center justify-between pb-2">
                 <CardTitle className="text-sm font-medium text-muted-foreground">{equityLabel}</CardTitle>
-                <DollarSign className={`h-4 w-4 ${data.equity >= 0 ? "text-green-500" : "text-red-500"}`} />
+                <DollarSign className={`h-4 w-4 ${Number(data.equity) >= 0 ? "text-green-500" : "text-red-500"}`} />
               </CardHeader>
               <CardContent>
-                <div className={`text-xl font-bold ${data.equity >= 0 ? "text-green-600" : "text-red-600"}`}>
+                <div className={`text-xl font-bold ${Number(data.equity) >= 0 ? "text-green-600" : "text-red-600"}`}>
                   {equityAmount}
                 </div>
               </CardContent>
@@ -142,7 +145,10 @@ function Report({ currency, setCurrency }: { currency: string; setCurrency: (cod
                 <h3 className="text-sm font-semibold text-green-700 uppercase tracking-wider mb-3">{t("assets")}</h3>
                 <div className="space-y-2">
                   <div className="flex justify-between py-2 border-b">
-                    <div>{t("cash")}<p className="text-xs text-muted-foreground">{t("deductedExpenses", { amount: formatCurrency(data.liabilities.expenses) })}</p></div>
+                    <div>{t("cash")}
+                      <p className="text-xs text-muted-foreground">{t("deductedExpenses", { amount: formatCurrency(data.liabilities.expenses) })}</p>
+                      {data.supplierPayments != null && <p className="text-xs text-muted-foreground">{t("paidSuppliers", { amount: formatCurrency(data.supplierPayments) })}</p>}
+                    </div>
                     <span className="font-medium text-green-600">{formatCurrency(data.assets.cash)}</span>
                   </div>
                   <div className="flex justify-between py-2 border-b">
@@ -172,10 +178,14 @@ function Report({ currency, setCurrency }: { currency: string; setCurrency: (cod
                     </div>
                     <span className="font-medium text-orange-600">{formatCurrency(data.tax.collected)}</span>
                   </div>
-                  {data.tax.outstanding > 0 && (
+                  {data.liabilities.supplierPayables != null && <div className="flex flex-wrap justify-between gap-2 py-2 border-b">
+                    <Link href="/dashboard/payables" className="underline underline-offset-4">{t("payables")}</Link>
+                    <span className="font-medium tabular-nums">{formatCurrency(data.liabilities.supplierPayables)}</span>
+                  </div>}
+                  {Number(data.tax.outstanding) > 0 && (
                     <div className="flex justify-between py-2 border-b">
                       <div>
-                        <span>{t("payables")}</span>
+                        <span>{t("taxOutstanding")}</span>
                         <p className="text-xs text-muted-foreground">{data.invoiceCounts.outstanding} invoice</p>
                       </div>
                       <span className="font-medium text-orange-400">{formatCurrency(data.tax.outstanding)}</span>
@@ -191,15 +201,63 @@ function Report({ currency, setCurrency }: { currency: string; setCurrency: (cod
               <Separator />
 
               <div className={`flex justify-between py-3 text-lg font-bold rounded-lg px-3 ${
-                data.equity >= 0 ? "bg-green-50 text-green-700" : "bg-red-50 text-red-700"
+                Number(data.equity) >= 0 ? "bg-green-50 text-green-700" : "bg-red-50 text-red-700"
               }`}>
                 <span>{equityLabel} ({t("assets")} - {t("liabilities")})</span>
                 <span>{equityAmount}</span>
               </div>
             </CardContent>
           </Card>
+          <MonthlyCashFlow key={revision} currency={data} />
         </>
       )}
     </div>
   );
+}
+
+interface CashFlow {
+  operatingActivities: { inflows: { total: MinorAmount }; outflows: { total: MinorAmount; supplierPayments?: MinorAmount } };
+  netCashFlow: MinorAmount;
+}
+
+function MonthlyCashFlow({ currency }: { currency: ReportCurrency }) {
+  const t = useTranslations("reports.balanceSheet");
+  const [month, setMonth] = useState(() => jakartaDay.format(new Date()).slice(0, 7));
+  const [result, setResult] = useState<CashFlow | "error" | null>(null);
+  const { currencyCode, currencyMinorUnit } = currency;
+  useEffect(() => {
+    if (!month) return;
+    const controller = new AbortController();
+    const [year, number] = month.split("-").map(Number);
+    const to = new Date(Date.UTC(year, number, 0)).toISOString().slice(0, 10);
+    const params = new URLSearchParams({ from: month + "-01", to, currencyCode });
+    async function load() {
+      const response = await authService.fetchWithAuth("/reports/cash-flow?" + params, { signal: controller.signal });
+      if (!response.ok) throw Error();
+      const { data } = await response.json();
+      if (!controller.signal.aborted) setResult(data ?? "error");
+    }
+    void load().catch(() => { if (!controller.signal.aborted) setResult("error"); });
+    return () => controller.abort();
+  }, [month, currencyCode]);
+  return <Card>
+    <CardHeader className="flex flex-wrap items-center justify-between gap-2">
+      <CardTitle>{t("cashFlow")}</CardTitle>
+      <input className="min-h-11 rounded-md border px-3 text-sm" aria-label={t("flowMonth")} type="month"
+        value={month} onChange={e => { setMonth(e.target.value); setResult(null); }} />
+    </CardHeader>
+    <CardContent aria-live="polite">
+      {result === "error" ? <p role="alert">{t("loadError")}</p> : !month ? t("flowMonth") : !result ? <Loader2 className="size-5 animate-spin" /> :
+        <dl className="divide-y text-sm">
+          {([
+            ["inflows", result.operatingActivities.inflows.total],
+            ["outflows", result.operatingActivities.outflows.total],
+            ["supplierShare", result.operatingActivities.outflows.supplierPayments],
+            ["netFlow", result.netCashFlow],
+          ] as const).map(([label, value]) => value != null && <div key={label} className={`flex flex-wrap justify-between gap-2 py-3 ${label === "supplierShare" ? "pl-3 text-muted-foreground" : label === "netFlow" ? "font-semibold" : ""}`}>
+            <dt>{t(label)}</dt><dd className="tabular-nums">{formatMoney(value, currencyCode, currencyMinorUnit)}</dd>
+          </div>)}
+        </dl>}
+    </CardContent>
+  </Card>;
 }
