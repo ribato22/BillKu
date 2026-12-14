@@ -132,12 +132,14 @@ test("checkout access stays separate from the provider and the statement shortcu
   const { api, path, dialog, action, item, open } = await fixture(page, baseURL!);
   const inventory = await api("GET", path);
   // The checkout page is synthetic to avoid creating a live gateway transaction.
-  await page.route("**/api/v1/" + path, route => route.fulfill({ json: { data: {
+  // The development server may cancel the first read and remount the dialog.
+  const inventoryRoute = "**/api/v1/" + path;
+  await page.route(inventoryRoute, route => route.request().method() !== "GET" ? route.continue() : route.fulfill({ json: { data: {
     ...inventory, links: [...inventory.links, {
       kind: "checkout", state: "active", label: "INV-CHECKOUT", path: "/pay/demo-order", version: "sample",
       canRotate: false, revokedAt: null, expiresAt: null, cancelled: false, contentVersion: null,
     }],
-  } } }), { times: 1 });
+  } } }));
   await open();
   const checkout = item(/^Pembayaran/);
   await expect(checkout).toContainText("Masa berlaku transaksi di penyedia pembayaran tetap sama");
@@ -146,6 +148,8 @@ test("checkout access stays separate from the provider and the statement shortcu
   await expect(dialog).toContainText("Masa berlaku transaksi di penyedia pembayaran tetap sama");
   await action("Batal").click();
   await page.keyboard.press("Escape");
+  await expect(dialog).toHaveCount(0);
+  await page.unroute(inventoryRoute);
   await page.getByRole("row").filter({ hasText: "Pelanggan Utama" }).getByRole("button", { name: "Rekap tagihan" }).click();
   await action("Cabut tautan").click();
   const statement = inventory.links.find((link: { kind: string }) => link.kind === "statement");
