@@ -8,7 +8,7 @@ describe('e-Faktur exports use issued invoice amounts', () => {
     description: 'Kain', total, unitPrice, qty,
   });
   const invoice = (invoiceNumber: string, items: ReturnType<typeof item>[], discountAmount: bigint, taxAmount: bigint) => ({
-    invoiceNumber, issueDate: new Date('2026-12-01T12:00:00Z'), customer: { name: 'Toko', npwp: null, address: null },
+    invoiceNumber, currencyMinorUnit: 0, issueDate: new Date('2026-12-01T12:00:00Z'), customer: { name: 'Toko', npwp: null, address: null },
     items, subtotal: items.reduce((sum, line) => sum + line.total, 0n), discountAmount, taxAmount,
   });
   const records = [
@@ -17,7 +17,11 @@ describe('e-Faktur exports use issued invoice amounts', () => {
     invoice('DISKON', [item(58n), item(58n)], 1n, 9n),
     invoice('NOL', [item(0n, 0n), item(58n)], 58n, 0n),
   ];
-  const db = { invoice: { findMany: jest.fn().mockResolvedValue(records) } } as unknown as PrismaService;
+  const db = {
+    business: { findUniqueOrThrow: jest.fn().mockResolvedValue({ defaultCurrencyCode: 'IDR' }) },
+    currency: { findMany: jest.fn().mockResolvedValue([{ code: 'IDR', minorUnit: 0 }]) },
+    invoice: { findMany: jest.fn().mockResolvedValue(records) },
+  } as unknown as PrismaService;
 
   it('emits stored taxable bases and VAT in the invoice export', async () => {
     const res = { set: jest.fn(), send: jest.fn() };

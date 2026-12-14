@@ -1,5 +1,6 @@
 import { BadRequestException, ConflictException, NotFoundException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
+import { requireNoPendingPayment } from '../payment-gateway/pending-payment';
 import { PreviewReturnRevisionDto } from './dto/sales-return.dto';
 import { allocateReturn, returnState } from './return-allocation';
 
@@ -51,6 +52,7 @@ function inventoryChanges(state: ReturnState, before: Source[], after: Source[])
 export async function revisionPlan(tx: Prisma.TransactionClient, current: ReturnState, returnId: string,
   actorId: string, dto: PreviewReturnRevisionDto) {
   const { invoice } = current;
+  requireNoPendingPayment(invoice._count.paymentLinks);
   const prior = invoice.salesReturns.find(row => row.id === returnId);
   if (!prior) throw new NotFoundException('Retur tidak ditemukan.');
   if (prior.reversedAt || current.version !== dto.expectedVersion) {

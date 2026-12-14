@@ -2,6 +2,7 @@
 
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { BookLock, Download } from "lucide-react";
+import Link from "next/link";
 import { useLocale, useTranslations } from "next-intl";
 import { useAuth } from "@/components/auth-provider";
 import { useSync } from "@/components/sync-provider";
@@ -25,6 +26,7 @@ interface Snapshot {
 interface Preview {
   month: string; reports: CurrencyReport[]; version: string; closedThrough: string | null;
   canClose: boolean; canReopen: boolean; missingCostCount: number; draftCount: number; unmatchedCount: number;
+  pendingGatewayCount?: number;
   history: { id: string; month: string; action: Action; actorName: string; reason: string | null; createdAt: string }[];
 }
 
@@ -140,6 +142,7 @@ function Review({ data, current, saving, select, archive, save, close }: {
 }) {
   const t = useTranslations("monthlyClose"), common = useTranslations("common");
   const { isOnline, pendingCount } = useSync();
+  const gateway = useTranslations("pendingGateway");
   const [acknowledgedPending, setAcknowledgedPending] = useState<number | null>(null);
   const [reason, setReason] = useState("");
   const dates = new Intl.DateTimeFormat(useLocale(), { timeZone: "Asia/Jakarta", dateStyle: "medium", timeStyle: "short" });
@@ -149,7 +152,8 @@ function Review({ data, current, saving, select, archive, save, close }: {
   const needsReview = warnings.length > 0 || pendingCount > 0;
   const ack = needsReview && acknowledgedPending === pendingCount;
   const action = canReopen ? "reopen" : "close";
-  const valid = canReopen ? !!reason.trim() : canClose && month < current && (!needsReview || ack);
+  const blocked = (data.pendingGatewayCount ?? 0) > 0;
+  const valid = canReopen ? !!reason.trim() : canClose && !blocked && month < current && (!needsReview || ack);
   return <>
     <div className="min-h-0 space-y-4 overflow-y-auto px-5 py-4 text-sm">
       <div className="space-y-2">
@@ -161,7 +165,11 @@ function Review({ data, current, saving, select, archive, save, close }: {
         {closedThrough && !canReopen && <Button disabled={saving} variant="link" className="min-h-11 px-1"
           onClick={() => select(closedThrough)}>{t("latest", { month: closedThrough })}</Button>}
       </div>
-      {canClose && needsReview && <section aria-label={t("warning")} className="space-y-2 rounded-lg border border-amber-400/60 bg-amber-50 p-3 text-amber-950 dark:bg-amber-950 dark:text-amber-100">
+      {blocked && <div role="alert" className="space-y-2 rounded-lg border border-amber-400/60 bg-amber-50 p-3 dark:bg-amber-950">
+        <p>{gateway("blocksClose", { count: data.pendingGatewayCount! })}</p>
+        <Button asChild className="min-h-11"><Link href="/dashboard/payments">{gateway("review")}</Link></Button>
+      </div>}
+      {canClose && !blocked && needsReview && <section aria-label={t("warning")} className="space-y-2 rounded-lg border border-amber-400/60 bg-amber-50 p-3 text-amber-950 dark:bg-amber-950 dark:text-amber-100">
         <h3 className="font-semibold">{t("warning")}</h3>
         <ul className="list-disc pl-4">
           {warnings.map(key => <li key={key}>{t(key, { count: data[key] })}</li>)}

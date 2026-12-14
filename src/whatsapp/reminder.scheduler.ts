@@ -20,7 +20,8 @@ export class ReminderSchedulerService {
     for (const schedule of schedules) {
       const dueDate = reminderDateRange(reminderDay(now) - schedule.triggerDays);
       const invoices = await this.prisma.invoice.findMany({
-        where: { businessId: schedule.businessId, status: { in: ['sent', 'partial'] }, dueDate },
+        where: { businessId: schedule.businessId, status: { in: ['sent', 'partial'] }, dueDate,
+          paymentLinks: { none: { pendingPayment: { processedAt: null } } } },
         select: { id: true },
       });
       for (const invoice of invoices) {

@@ -47,6 +47,26 @@ describe('WIB monthly closing', () => {
     data: { businessId: owner.businessId, currencyCode, date, amount, categoryType: 'other', description: 'Belanja' },
   });
 
+  it('allows reopening but blocks closing through an unposted gateway date even with warnings acknowledged', async () => {
+    const { businessId } = owner;
+    const customer = await db.customer.create({ data: { businessId, name: 'Buyer' } });
+    const doc = await db.invoice.create({ data: { businessId, customerId: customer.id, invoiceNumber: randomUUID(), publicId: randomUUID(),
+      issueDate: last, dueDate: next, status: 'sent', total: 300, currencyCode: 'IDR', currencyMinorUnit: 0 } });
+    await save(await action());
+    const config = await db.paymentGatewayConfig.create({ data: { businessId, provider: 'MIDTRANS', serverKey: 'fixture' } });
+    const link = await db.paymentLink.create({ data: { configId: config.id, invoiceId: doc.id, status: 'PAID', paymentUrl: 'fixture',
+      amount: doc.total, paidAt: last, expiresAt: next, pendingPayment: { create: {
+        externalId: 'test', amount: doc.total, paidAt: last, isSandbox: true,
+      } } } });
+    expect(await preview()).toMatchObject({ pendingGatewayCount: 1, canReopen: true });
+    await save(await action(month, true));
+    await expect(save({ ...await action(), acknowledgeWarnings: true })).rejects.toThrow(/Midtrans/);
+    await db.pendingGatewayPayment.update({ where: { linkId: link.id }, data: { paidAt: next } });
+    expect(await preview()).toMatchObject({ pendingGatewayCount: 0, canClose: true });
+    await db.invoice.update({ where: { id: doc.id }, data: { status: 'draft' } });
+    expect(await preview()).toMatchObject({ pendingGatewayCount: 1, canClose: false });
+  });
+
   it('archives actual reports for each currency through the last millisecond WIB, with history, retry and isolation', async () => {
     await expense(125);
     await expense(75, next);

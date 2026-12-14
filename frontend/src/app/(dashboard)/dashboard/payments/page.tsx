@@ -17,6 +17,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { formatMoney } from "@/lib/money";
 import { filteredPaymentTotal, jakartaDay, paymentHistoryCsv, readOfflineHistory, readServerHistory, type HistoryPayment } from "@/lib/payment-history";
 import { receiptDate } from "@/lib/receipts";
+import { PendingGateway } from "./pending-gateway";
 
 export default function PaymentsPage() {
   const t = useTranslations("payments");
@@ -57,10 +58,11 @@ export default function PaymentsPage() {
   }, []);
 
   useEffect(() => {
-    void load();
+    const initialRead = window.setTimeout(load, 0);
     window.addEventListener("online", load);
     window.addEventListener("offline", load);
     return () => {
+      window.clearTimeout(initialRead);
       activeRead.current?.abort();
       window.removeEventListener("online", load);
       window.removeEventListener("offline", load);
@@ -111,6 +113,7 @@ export default function PaymentsPage() {
         <Button asChild><Link href="/dashboard/payments/new"><Plus />{t("addPayment")}</Link></Button>
       </div>}
     </header>
+    {owner && <PendingGateway onPosted={load} />}
 
     {source === "loading" && <p role="status" className="flex items-center gap-2 py-8"><Loader2 className="size-4 animate-spin" />{tc("loading")}</p>}
     {source === "error" && <Card className="gap-3 p-5">

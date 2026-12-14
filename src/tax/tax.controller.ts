@@ -1,6 +1,7 @@
 import { Controller, Get, Query, Res, UseGuards } from '@nestjs/common';
 import { Response } from 'express';
 import { TaxService } from './tax.service';
+import { jakartaDateKey } from '../common/jakarta-calendar';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { CurrentUser, CurrentUserData } from '../auth/decorators';
 
@@ -18,14 +19,15 @@ export class TaxController {
     @CurrentUser() user: CurrentUserData,
     @Query('from') from?: string,
     @Query('to') to?: string,
+    @Query('currencyCode') currencyCode?: string,
   ) {
-    const data = await this.taxService.getTaxSummary(user.businessId, { from, to });
+    const data = await this.taxService.getTaxSummary(user.businessId, { from, to, currencyCode });
     return { data };
   }
 
   /**
    * GET /tax/efaktur-export
-   * Generate e-Faktur CSV for DJP import
+   * Export FK and OF records using the same filters as the VAT summary.
    */
   @Get('efaktur-export')
   async exportEFaktur(
@@ -33,14 +35,17 @@ export class TaxController {
     @Query('from') from?: string,
     @Query('to') to?: string,
     @Res() res?: Response,
+    @Query('currencyCode') currencyCode?: string,
+    @Query('expectedVersion') expectedVersion?: string,
   ) {
-    const result = await this.taxService.generateEFakturCSV(user.businessId, { from, to });
+    const result = await this.taxService.generateEFakturCSV(user.businessId, { from, to, currencyCode, expectedVersion });
 
     if (res) {
+      const suffix = result.currencyCode === 'IDR' ? '' : '-' + result.currencyCode;
       res.setHeader('Content-Type', 'text/csv; charset=utf-8');
       res.setHeader(
         'Content-Disposition',
-        `attachment; filename="efaktur-${new Date().toISOString().split('T')[0]}.csv"`,
+        `attachment; filename="efaktur${suffix}-${jakartaDateKey(new Date())}.csv"`,
       );
       return res.send(result.csv);
     }

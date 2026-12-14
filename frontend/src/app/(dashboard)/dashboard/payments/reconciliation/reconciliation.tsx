@@ -14,6 +14,21 @@ interface Currency {
   currencyMinorUnit: number;
 }
 
+export interface BankAllocation {
+  invoiceId: string;
+  invoiceNumber: string;
+  amount: number;
+  receiptNumber: string;
+  receiptPublicId: string | null;
+}
+
+export interface AllocationEffect {
+  invoiceNumber: string;
+  previousAmount: number;
+  amount: number;
+  receiptEffect: "keep" | "create" | "replace" | "cancel";
+}
+
 export interface BankEntry extends Currency {
   id: string;
   date: string;
@@ -31,6 +46,7 @@ export interface BankEntry extends Currency {
   recordKind: BankRecord["kind"] | null;
   recordId: string | null;
   recordLabel: string | null;
+  allocations?: BankAllocation[];
 }
 
 export interface BankRecord extends Currency {
@@ -59,7 +75,7 @@ export function money(value: number | string, unit: Currency, locale: string) {
   }));
 }
 
-type Result<T> = { key: string; data: T[]; total: number; unmatched?: number; error?: boolean };
+type Result<T> = { key: string; data: T[]; total: number; unmatched?: number; current?: T[]; error?: boolean };
 
 export function useLedgerPage<T>(path: string, revision: number) {
   const key = revision + ":" + path;
@@ -71,7 +87,7 @@ export function useLedgerPage<T>(path: string, revision: number) {
         const response = await authService.fetchWithAuth(path, { signal: controller.signal, cache: "no-store" });
         if (!response.ok) throw new Error();
         const { data, meta } = await response.json();
-        if (!controller.signal.aborted) setResult({ key, data, total: meta.total, unmatched: meta.unmatched });
+        if (!controller.signal.aborted) setResult({ key, data, total: meta.total, unmatched: meta.unmatched, current: meta.current });
       } catch {
         if (!controller.signal.aborted) setResult({ key, data: [], total: 0, error: true });
       }

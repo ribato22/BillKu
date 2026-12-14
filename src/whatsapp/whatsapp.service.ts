@@ -138,9 +138,11 @@ export class WhatsAppService {
   ) {
     const invoice = await db.invoice.findFirst({
       where: { id: invoiceId, businessId, customer: { businessId } },
-      include: { customer: true, business: true, currency: true, ...invoiceBalanceRelations },
+      include: { customer: true, business: true, currency: true, ...invoiceBalanceRelations,
+        paymentLinks: { where: { pendingPayment: { processedAt: null } }, select: { id: true }, take: 1 } },
     });
     if (!invoice) throw new NotFoundException('Faktur tidak ditemukan.');
+    if (invoice.paymentLinks.length) throw new BadRequestException('Pembayaran sudah diterima. Tunggu pembukuan sebelum mengirim pengingat.');
     const { remaining } = getInvoiceBalance(invoice);
     if (!['sent', 'partial'].includes(invoice.status) || !remaining) {
       throw new BadRequestException('Hanya faktur terbit dengan sisa tagihan yang dapat diingatkan.');

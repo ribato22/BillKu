@@ -441,6 +441,7 @@ model Payment {
   currency     Currency      @relation(fields: [currencyCode], references: [code])
   gatewayLink  PaymentLink?  @relation(fields: [gatewayLinkId], references: [id], onDelete: SetNull)
   bankEntry    BankStatementEntry?
+  bankAllocation BankAllocation?
 
   @@index([invoiceId, date])
   @@unique([invoiceId, idempotencyKey])
@@ -492,11 +493,26 @@ model BankStatementEntry {
   recordLabel       String?  @map("record_label")
   business          Business @relation(fields: [businessId], references: [id], onDelete: Cascade)
   payment           Payment? @relation(fields: [paymentId], references: [id], onDelete: SetNull)
+  allocations       BankAllocation[]
 
   @@unique([businessId, accountKey, reference])
   @@unique([businessId, recordKind, recordId])
   @@index([businessId, date, id])
   @@map("bank_statement_entries")
+}
+
+// One active allocation per invoice. Amount is in the statement's minor units.
+model BankAllocation {
+  entryId       String @map("entry_id")
+  invoiceId     String @map("invoice_id")
+  invoiceNumber String @map("invoice_number")
+  paymentId     String @unique @map("payment_id")
+  amount        BigInt
+  entry         BankStatementEntry @relation(fields: [entryId], references: [id], onDelete: Cascade)
+  payment       Payment @relation(fields: [paymentId], references: [id], onDelete: Restrict)
+
+  @@id([entryId, invoiceId])
+  @@map("bank_allocations")
 }
 
 // Keep a reversed offline operation from being booked again when its original request is retried.
@@ -736,11 +752,30 @@ model PaymentLink {
   invoice       Invoice                @relation(fields: [invoiceId], references: [id], onDelete: Cascade)
   config        PaymentGatewayConfig   @relation(fields: [configId], references: [id])
   receipt       Payment?
+  pendingPayment PendingGatewayPayment?
 
   @@index([invoiceId])
   @@index([externalId])
   @@index([status])
   @@map("payment_links")
+}
+
+// Confirmed by the provider, held outside the ledger until an owner verifies
+// the same settlement again with the relevant accounting periods open.
+model PendingGatewayPayment {
+  linkId        String    @id @map("link_id")
+  externalId    String    @map("external_id")
+  amount        BigInt
+  paidAt        DateTime  @map("paid_at")
+  paymentMethod String?   @map("payment_method")
+  isSandbox     Boolean   @map("is_sandbox")
+  verifiedAt    DateTime  @default(now()) @map("verified_at")
+  processedAt   DateTime? @map("processed_at")
+  processedBy   String?   @map("processed_by")
+  link          PaymentLink @relation(fields: [linkId], references: [id], onDelete: Cascade)
+
+  @@index([processedAt, paidAt])
+  @@map("pending_gateway_payments")
 }
 
 // ===== MULTI-USER / ROLES =====

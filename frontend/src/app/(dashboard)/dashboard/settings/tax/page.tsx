@@ -2,7 +2,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import { useTranslations } from "next-intl";
-import { Download, FileSpreadsheet, Loader2, Receipt } from "lucide-react";
+import { Loader2, Receipt } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -12,8 +12,13 @@ import { useAuth } from "@/components/auth-provider";
 import { rememberInvoiceDefaults } from "@/components/use-invoice-defaults";
 import { authService } from "@/lib/auth";
 import { businessTaxFrom, percentFromBps, percentToBps, type BusinessTax } from "@/lib/invoice-tax";
+import { TaxExport } from "./tax-export";
 
-type Settings = BusinessTax & { country: string | null };
+type Settings = BusinessTax & { country: string | null; currencyCode: string };
+
+function readSettings(data: BusinessTax & { id: string; country: string | null; defaultCurrencyCode: string }, businessId: string) {
+  return { ...businessTaxFrom(data, businessId), country: data.country, currencyCode: data.defaultCurrencyCode };
+}
 
 export default function TaxSettingsPage() {
   const { business, role } = useAuth();
@@ -33,10 +38,6 @@ function TaxSettings({ businessId }: { businessId: string }) {
   const [notice, setNotice] = useState<"saveSuccess" | "saveError" | "saveUnknown" | null>(null);
   const locked = saving || notice === "saveUnknown";
   const savingRef = useRef(false);
-  const [exportFrom, setExportFrom] = useState("");
-  const [exportTo, setExportTo] = useState("");
-  const [exporting, setExporting] = useState(false);
-  const [exportState, setExportState] = useState<"error" | "ready" | null>(null);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -45,9 +46,9 @@ function TaxSettings({ businessId }: { businessId: string }) {
         const res = await authService.fetchWithAuth("/business", { signal: controller.signal, cache: "no-store" });
         if (!res.ok) throw new Error();
         const { data } = await res.json();
-        const profile = businessTaxFrom(data, businessId);
+        const profile = readSettings(data, businessId);
         if (controller.signal.aborted) return;
-        setSettings({ ...profile, country: data.country });
+        setSettings(profile);
         setEnabled(profile.defaultTaxEnabled);
         setRate(percentFromBps(profile.defaultTaxRateBps));
         setTaxId(profile.taxId ?? "");
@@ -83,11 +84,11 @@ function TaxSettings({ businessId }: { businessId: string }) {
         return;
       }
       const { data } = await res.json();
-      const profile = businessTaxFrom(data, businessId);
+      const profile = readSettings(data, businessId);
       if (data.defaultCurrency?.code && Number.isInteger(data.defaultCurrency.minorUnit)) {
         rememberInvoiceDefaults(data, businessId);
       }
-      setSettings({ ...profile, country: data.country });
+      setSettings(profile);
       setEnabled(profile.defaultTaxEnabled);
       setRate(percentFromBps(profile.defaultTaxRateBps));
       setTaxId(profile.taxId ?? "");
@@ -98,26 +99,6 @@ function TaxSettings({ businessId }: { businessId: string }) {
       savingRef.current = false;
       setSaving(false);
     }
-  }
-
-  async function exportCsv() {
-    setExporting(true);
-    setExportState(null);
-    try {
-      const params = new URLSearchParams();
-      if (exportFrom) params.set("from", exportFrom);
-      if (exportTo) params.set("to", exportTo);
-      const res = await authService.fetchWithAuth("/invoices/export/efaktur?" + params);
-      if (!res.ok) throw new Error();
-      const url = URL.createObjectURL(await res.blob());
-      const link = document.createElement("a");
-      link.href = url;
-      link.download = "efaktur-export-" + new Date().toISOString().slice(0, 10) + ".csv";
-      link.click();
-      setTimeout(() => URL.revokeObjectURL(url), 1000);
-      setExportState("ready");
-    } catch { setExportState("error"); }
-    finally { setExporting(false); }
   }
 
   return <div className="mx-auto w-full max-w-3xl space-y-6">
@@ -171,24 +152,6 @@ function TaxSettings({ businessId }: { businessId: string }) {
           </form>}
       </CardContent>
     </Card>
-    <Card>
-      <CardHeader>
-        <CardTitle className="flex items-center gap-2"><FileSpreadsheet aria-hidden="true" size={20} />{t("eFaktur")}</CardTitle>
-        <CardDescription>{t("eFakturDesc")}</CardDescription>
-      </CardHeader>
-      <CardContent className="space-y-4">
-        <div className="grid gap-3 sm:grid-cols-2">
-          <div className="min-w-0 space-y-1.5"><Label htmlFor="export-from">{t("from")}</Label>
-            <Input id="export-from" type="date" value={exportFrom} max={exportTo || undefined} onChange={event => setExportFrom(event.target.value)} /></div>
-          <div className="min-w-0 space-y-1.5"><Label htmlFor="export-to">{t("to")}</Label>
-            <Input id="export-to" type="date" value={exportTo} min={exportFrom || undefined} onChange={event => setExportTo(event.target.value)} /></div>
-        </div>
-        {exportState && <p role={exportState === "ready" ? "status" : "alert"} className="text-sm">
-          {t(exportState === "ready" ? "exportReady" : "exportError")}
-        </p>}
-        <Button variant="outline" onClick={exportCsv} disabled={exporting || !!(exportFrom && exportTo && exportFrom > exportTo)}
-          className="min-h-11 w-full sm:w-auto"><Download aria-hidden="true" />{t(exporting ? "exporting" : "download")}</Button>
-      </CardContent>
-    </Card>
+    {settings && <TaxExport key={settings.currencyCode} defaultCurrency={settings.currencyCode} />}
   </div>;
 }

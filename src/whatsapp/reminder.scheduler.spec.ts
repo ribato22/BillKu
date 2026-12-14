@@ -68,6 +68,22 @@ describe('invoice reminders', () => {
   // Supplying an instant also makes clock boundaries testable independently of machine timezone.
   const run = (at = now) => scheduler.processAutoReminders(at);
 
+  it('suppresses manual and scheduled collection while the verified payment awaits posting', async () => {
+    const doc = await invoice(6);
+    const reminders = new RemindersService(db);
+    await reminders.upsertTemplate(businessId, 'H_MINUS_3', { template: '{amount}' });
+    await api.createReminderSchedule(businessId, -3, '{amount}');
+    const config = await db.paymentGatewayConfig.create({ data: { businessId, provider: 'MIDTRANS', serverKey: 'fixture' } });
+    await db.paymentLink.create({ data: { configId: config.id, invoiceId: doc.id, status: 'PAID', paymentUrl: 'fixture',
+      amount: doc.total, paidAt: now, expiresAt: now, pendingPayment: { create: {
+        externalId: 'test', amount: doc.total, paidAt: now, isSandbox: true,
+      } } } });
+    expect(await reminders.getInvoicesDueForReminder(businessId, now)).toEqual([]);
+    expect((await api.sendInvoiceReminder(businessId, doc.id)).success).toBe(false);
+    await run();
+    expect(sender.sendMessage).not.toHaveBeenCalled();
+  });
+
   it('sends H-3 and H+1 using the unpaid amount and claims each occurrence once across concurrent runs', async () => {
     const upcoming = await invoice(6, 'partial'),
       overdue = await invoice(2);

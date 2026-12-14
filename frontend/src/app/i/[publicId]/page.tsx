@@ -23,6 +23,7 @@ interface CustomerInvoice {
   bankTransfer: { bankName: string; accountNumber: string; accountName: string | null } | null;
   items: { description: string; qty: number; unitPrice: MinorAmount; total: MinorAmount }[];
   paymentLinkId: string | null;
+  pendingPosting?: boolean;
   receipts?: ReceiptListItem[];
   salesReturns?: {
     publicId: string | null; returnNumber: string; createdAt: string;
@@ -72,6 +73,7 @@ function BankTransferDetails({ transfer, primary }: { transfer: NonNullable<Cust
 }
 
 function PublicInvoice({ publicId }: { publicId: string }) {
+  const gateway = useTranslations("pendingGateway");
   const t = useTranslations("customerInvoice");
   const receipts = useTranslations("paymentReceipt");
   const returns = useTranslations("publicReturn");
@@ -88,18 +90,20 @@ function PublicInvoice({ publicId }: { publicId: string }) {
 
   const money = (value: MinorAmount) => formatMoney(value, invoice.currencyCode, invoice.currencyMinorUnit);
   const date = (value: string) => new Intl.DateTimeFormat(locale, { dateStyle: "long", timeZone: "UTC" }).format(new Date(value));
-  const review = invoice.status === "paid" && BigInt(invoice.remaining) > BigInt(0);
+  const pending = invoice.pendingPosting === true;
+  const review = !pending && invoice.status === "paid" && BigInt(invoice.remaining) > BigInt(0);
   const amounts: [string, MinorAmount][] = [[p("subtotal"), invoice.subtotal]];
   if (BigInt(invoice.discountAmount) > BigInt(0)) amounts.push([t("discount"), "-" + invoice.discountAmount]);
   if (BigInt(invoice.taxAmount) > BigInt(0)) amounts.push([t("tax"), invoice.taxAmount]);
-  amounts.push([p("total"), invoice.total], [t("cash"), invoice.totalPaid]);
+  amounts.push([p("total"), invoice.total]);
+  if (!pending) amounts.push([t("cash"), invoice.totalPaid]);
   const proofs = invoice.salesReturns ?? [];
   if (BigInt(invoice.totalCredited) > BigInt(0)) {
     const hasReturnCredit = proofs.some(row => BigInt(row.creditAmount) > BigInt(0));
     amounts.push([hasReturnCredit ? returns("creditIncluded") : t("credit"), invoice.totalCredited]);
   }
   const refunded = proofs.reduce((sum, row) => sum + BigInt(row.refundAmount), BigInt(0));
-  if (refunded > BigInt(0)) {
+  if (!pending && refunded > BigInt(0)) {
     amounts.push([returns("refund"), refunded.toString()], [returns("netPaid"), (BigInt(invoice.totalPaid) - refunded).toString()]);
   }
 
@@ -110,13 +114,14 @@ function PublicInvoice({ publicId }: { publicId: string }) {
           <h1 className="min-w-0 [overflow-wrap:anywhere] text-2xl font-semibold tracking-tight sm:text-3xl">{invoice.invoiceNumber}</h1>
           <Badge variant="secondary" className="gap-1.5 px-2.5 py-1 print:border-current print:bg-transparent">
             {invoice.status === "paid" ? <CheckCircle2 aria-hidden="true" /> : <Clock3 aria-hidden="true" />}
-            {invoice.status === "sent" ? ledger("issued") : statuses(invoice.status === "partial" ? "statusPartial" : "statusPaid")}
+            {pending ? gateway("label") : invoice.status === "sent" ? ledger("issued") : statuses(invoice.status === "partial" ? "statusPartial" : "statusPaid")}
           </Badge>
         </div>
       </header>
       <section aria-label={t("amounts")} className="space-y-4">
+        {pending && <p role="status" className="rounded-lg border bg-muted p-3 text-sm font-medium">{gateway("customer")}</p>}
         <dl className="flex flex-wrap items-end justify-between gap-x-6 gap-y-3">
-          {!review && <div className="min-w-0">
+          {!review && !pending && <div className="min-w-0">
             <dt className="text-sm font-medium">{t("due")}</dt>
             <dd className="break-words text-3xl font-semibold tracking-tight text-primary tabular-nums print:text-black">{money(invoice.remaining)}</dd>
           </div>}
@@ -124,7 +129,7 @@ function PublicInvoice({ publicId }: { publicId: string }) {
         </dl>
         {review && <p>{t("review")}</p>}
         <div className="flex flex-wrap gap-2 print:hidden">
-          {invoice.paymentLinkId && <Button asChild className="min-h-11">
+          {!pending && invoice.paymentLinkId && <Button asChild className="min-h-11">
             <Link href={"/pay/" + encodeURIComponent(invoice.paymentLinkId)}
               onNavigate={() => { if (invoice.paymentLinkId) rememberCheckoutInvoice(invoice.paymentLinkId, publicId); }}>
               {t("checkout")}<ArrowRight aria-hidden="true" />
@@ -132,7 +137,7 @@ function PublicInvoice({ publicId }: { publicId: string }) {
           </Button>}
           <Button variant="outline" className="min-h-11" onClick={reload}><RefreshCw aria-hidden="true" />{t("refresh")}</Button>
         </div>
-        {invoice.bankTransfer && <BankTransferDetails transfer={invoice.bankTransfer} primary={!invoice.paymentLinkId} />}
+        {!pending && invoice.bankTransfer && <BankTransferDetails transfer={invoice.bankTransfer} primary={!invoice.paymentLinkId} />}
         <dl className="space-y-2 border-y py-4 text-sm">
           {amounts.map(([label, value]) => <div key={label} className="flex flex-wrap justify-between gap-x-3">
             <dt>{label}</dt><dd className="break-words text-right tabular-nums">{money(value)}</dd>

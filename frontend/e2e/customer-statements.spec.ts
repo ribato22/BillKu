@@ -32,6 +32,33 @@ const refresh = /perbarui rekap|refresh statement/i;
 const empty = /tidak ada tagihan terbuka|no open invoices/i;
 const unavailable = /rekap tidak tersedia|statement unavailable/i;
 
+test("a mobile statement excludes pending Midtrans invoices until posting restores the actual balance", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  const token = "ab".repeat(16);
+  let posted = false;
+  const fields = { publicId: null, issueDate: "2026-12-01", dueDate: "2026-12-15", totalCredited: 0 };
+  await page.route("**/api/v1/statements/public/" + token, route => route.fulfill({ json: { data: {
+    businessName: "Usaha Rekap", customerName: "Pelanggan Rekap",
+    groups: [{ currencyCode: "IDR", currencyMinorUnit: 0, remaining: posted ? 125000 : 25000, invoices: [
+      { ...fields, invoiceNumber: "INV-GATEWAY", total: 300000, totalPaid: posted ? 200000 : 0,
+        remaining: posted ? 100000 : 300000, pendingPosting: !posted },
+      { ...fields, invoiceNumber: "INV-OPEN", total: 25000, totalPaid: 0, remaining: 25000 },
+    ] }],
+  } } }));
+  await page.goto("/s/" + token);
+  const idr = page.getByRole("region", { name: "IDR", exact: true });
+  const pending = idr.getByRole("listitem").filter({ hasText: "INV-GATEWAY" });
+  await expect(pending.getByRole("status")).toContainText(/menunggu pembukuan|awaiting posting/i);
+  await expect(pending).toContainText(/jangan bayar lagi|do not pay again/i);
+  await expect(pending).not.toContainText(/300[.,]000/);
+  await expect(idr.locator("header")).toContainText(/25[.,]000/);
+  posted = true;
+  await page.getByRole("button", { name: refresh }).click();
+  await expect(idr.locator("header")).toContainText(/125[.,]000/);
+  await expect(pending).toContainText(/100[.,]000/);
+  await expect(pending.getByRole("status")).toHaveCount(0);
+});
+
 async function manageStatement(seller: Page, name: string) {
   await seller.goto("/dashboard/customers");
   await seller.getByRole("textbox").fill(name);

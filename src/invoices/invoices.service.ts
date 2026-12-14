@@ -13,6 +13,7 @@ import { documentAmount, paymentView, paymentViewSelect, receiptAccessSelect, re
 import { activeLinkWhere, hasLinkAccess } from '../customers/link-access';
 import { captureIssuedCosts } from './invoice-margin';
 import { assertPeriodOpen } from '../common/period-lock';
+import { pendingCount, requireNoPendingPayment } from '../payment-gateway/pending-payment';
 import { lineAmount } from './line-amount';
 
 function invoiceItems(items: InvoiceItemDto[], amountFor = (item: InvoiceItemDto, _index: number) => lineAmount(item.qty, item.unitPrice)) {
@@ -68,7 +69,7 @@ export class InvoicesService {
           customer: { select: { id: true, name: true, email: true } },
           currency: { select: { code: true, symbol: true } },
           ...invoiceBalanceRelations,
-          _count: { select: { items: true, payments: true } },
+          _count: { select: { items: true, payments: true, paymentLinks: pendingCount } },
         },
       }),
       this.prisma.invoice.count({ where }),
@@ -87,6 +88,7 @@ export class InvoicesService {
     const invoice = await this.prisma.invoice.findFirst({
       where: { id, businessId, customer: { businessId } },
       include: {
+        _count: { select: { paymentLinks: pendingCount } },
         business: {
           select: {
             name: true,
@@ -154,6 +156,7 @@ export class InvoicesService {
         invoiceNumber: true, issueDate: true, dueDate: true, status: true, notes: true,
         currencyCode: true, currencyMinorUnit: true, subtotal: true, discountAmount: true, taxAmount: true, total: true,
         businessId: true, customerId: true,
+        _count: { select: { paymentLinks: pendingCount } },
         business: { select: { name: true, address: true, bankName: true, bankAccountNumber: true, bankAccountName: true } },
         customer: { select: { name: true, businessId: true } },
         items: { select: { description: true, qty: true, unitPrice: true, total: true } },
@@ -182,7 +185,8 @@ export class InvoicesService {
     }
 
     const { totalPaid, totalCredited, remaining, overpaid } = getInvoiceBalance(invoice);
-    const collectible = invoice.status !== 'paid' && remaining > 0n;
+    const pendingPosting = invoice._count.paymentLinks > 0;
+    const collectible = !pendingPosting && invoice.status !== 'paid' && remaining > 0n;
     const link = collectible && invoice.currencyCode === 'IDR' && invoice.currencyMinorUnit === 0 && remaining <= BigInt(Number.MAX_SAFE_INTEGER)
       ? invoice.paymentLinks.find(entry => entry.config.businessId === invoice.businessId && entry.amount === remaining)
       : undefined;
@@ -192,6 +196,7 @@ export class InvoicesService {
       subtotal: documentAmount(invoice.subtotal), discountAmount: documentAmount(invoice.discountAmount), taxAmount: documentAmount(invoice.taxAmount),
       total: documentAmount(invoice.total), totalPaid: documentAmount(totalPaid), totalCredited: documentAmount(totalCredited),
       remaining: documentAmount(remaining), overpaid: documentAmount(overpaid), paymentLinkId: link?.id ?? null,
+      ...(pendingPosting && { pendingPosting }),
       customer: { name: invoice.customer.name },
       business: { name: invoice.business.name, address: invoice.business.address },
       receipts: invoice.payments.filter(p => p.currencyCode === invoice.currencyCode && p.amount > 0n && hasLinkAccess(p, now)).map(p => ({
@@ -296,6 +301,7 @@ export class InvoicesService {
       const existing = await tx.invoice.findFirst({
         where: { id, businessId }, include: {
           items: { select: { total: true } },
+          _count: { select: { paymentLinks: pendingCount } },
           payments: { orderBy: { date: 'asc' }, take: 1, select: { date: true } },
         },
       });
@@ -307,6 +313,7 @@ export class InvoicesService {
       if (existing.status !== 'draft') {
         throw new BadRequestException('Can only edit draft invoices');
       }
+      requireNoPendingPayment(existing._count.paymentLinks);
       // Legacy drafts can already have a receipt. Changing their lines would
       // also change the basis for profit recognized in the receipt's month.
       if (existing.payments.length) await assertPeriodOpen(tx, businessId, existing.payments[0].date);
@@ -382,9 +389,10 @@ export class InvoicesService {
   async updateStatus(businessId: string, id: string, status: string) {
     const invoice = await this.prisma.$transaction(async (tx) => {
       const existing = await tx.invoice.findFirst({
-        where: { id, businessId }, select: { total: true, status: true },
+        where: { id, businessId }, select: { total: true, status: true, _count: { select: { paymentLinks: pendingCount } } },
       });
       if (!existing) throw new NotFoundException('Invoice not found');
+      requireNoPendingPayment(existing._count.paymentLinks);
       if (status === 'paid' && existing.total !== 0n) {
         throw new BadRequestException('Record a payment to settle this invoice');
       }
@@ -473,10 +481,12 @@ export class InvoicesService {
   }
 
   private serializeInvoice(invoice: any, includeCreditNotes = false) {
-    const { creditNotes, ...details } = invoice;
+    const { creditNotes, _count, ...details } = invoice;
     const balance = creditNotes && invoice.payments ? getInvoiceBalance(invoice) : null;
     return {
       ...details,
+      ...(_count?.items !== undefined && { _count: { items: _count.items, payments: _count.payments } }),
+      ...(_count?.paymentLinks > 0 && { pendingPosting: true }),
       publicId: hasLinkAccess(invoice) ? invoice.publicId : null,
       ...(balance && {
         totalPaid: Number(balance.totalPaid), totalCredited: Number(balance.totalCredited),

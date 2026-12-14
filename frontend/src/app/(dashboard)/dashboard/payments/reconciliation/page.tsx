@@ -12,11 +12,13 @@ import MatchDialog from "./match-dialog";
 import CorrectionDialog from "./correction-dialog";
 import MatchHistory from "./match-history";
 import RecordDialog from "./record-dialog";
+import AllocationDialog from "./allocation-dialog";
 import { base, money, pageSize, Pagination, useLedgerPage, type BankEntry } from "./reconciliation";
 
 export default function ReconciliationPage() {
   const t = useTranslations("bankReconciliation");
   const records = useTranslations("bankRecords");
+  const split = useTranslations("bankAllocation");
   const correct = useTranslations("bankCorrection");
   const common = useTranslations("common");
   const payments = useTranslations("payments");
@@ -27,6 +29,7 @@ export default function ReconciliationPage() {
   const [entry, setEntry] = useState<BankEntry | null>(null);
   const [correction, setCorrection] = useState<BankEntry | null>(null);
   const [record, setRecord] = useState<BankEntry | null>(null);
+  const [allocation, setAllocation] = useState<BankEntry | null>(null);
   const [notice, setNotice] = useState("");
   const result = useLedgerPage<BankEntry>(base + "?page=" + page + "&pageSize=" + pageSize + (onlyUnmatched ? "&status=unmatched" : ""), revision);
   const refresh = () => setRevision(v => v + 1);
@@ -34,6 +37,7 @@ export default function ReconciliationPage() {
     setNotice(message);
     setEntry(null);
     setRecord(null);
+    setAllocation(null);
     if (onlyUnmatched && result?.data.length === 1 && page > 1) setPage(page - 1);
     refresh();
   }
@@ -76,6 +80,16 @@ export default function ReconciliationPage() {
                 {records(row.recordKind)}{row.recordLabel && " · " + row.recordLabel}
               </p>}
               {row.invoiceId && <Link className="break-words text-sm font-medium text-primary underline" href={"/dashboard/invoices/" + encodeURIComponent(row.invoiceId)}>{row.invoiceNumber ?? t("viewInvoice")}</Link>}
+              {!!row.allocations?.length && <ul aria-label={split("applied")} className="divide-y text-sm">
+                {row.allocations.map(line => <li key={line.invoiceId} className="min-w-0 space-y-1 py-2">
+                  <div className="flex flex-wrap items-center justify-between gap-x-2 font-medium">
+                    <Link className="break-all text-primary underline" href={"/dashboard/invoices/" + encodeURIComponent(line.invoiceId)}>{line.invoiceNumber}</Link>
+                    <span className="tabular-nums">{money(line.amount, row, locale)}</span>
+                  </div>
+                  <p className="break-all text-xs text-muted-foreground">{line.receiptNumber}</p>
+                  {line.receiptPublicId && <CustomerDocumentLinks kind="receipt" publicId={line.receiptPublicId} />}
+                </li>)}
+              </ul>}
               <div><MatchHistory entry={row} /></div>
             </div>
             <div className="flex flex-wrap items-center justify-between gap-2 sm:flex-col sm:items-end">
@@ -83,14 +97,18 @@ export default function ReconciliationPage() {
                 <span className="text-sm font-medium text-muted-foreground">{t(row.direction === "outgoing" ? "outgoing" : "incoming")}</span>
                 {money(row.amount, row, locale)}
               </span>
-              {row.status === "unmatched" && row.direction !== "outgoing" &&
+              {row.status === "unmatched" && row.direction !== "outgoing" && !row.allocations?.length &&
                 <Button id={"bank-action-" + row.id} type="button" variant="outline" className="min-h-11" onClick={() => { setNotice(""); setEntry(row); }}>{t("select")}</Button>}
-              {row.version && (row.status === "unmatched" || row.recordKind) &&
+              {row.version && row.direction === "incoming" && (row.status === "unmatched" || !!row.allocations?.length) &&
+                <Button type="button" variant="outline" className="min-h-11" onClick={() => { setNotice(""); setAllocation(row); }}>
+                  {split(row.allocations?.length ? "correct" : "start")}
+                </Button>}
+              {row.version && !row.allocations?.length && (row.status === "unmatched" || row.recordKind) &&
                 <Button type="button" variant="outline" className="min-h-11" onClick={() => { setNotice(""); setRecord(row); }}>
                   {records(row.recordKind ? "unlink" : "select")}
                 </Button>}
               {row.receiptPublicId && row.status === "matched" && <CustomerDocumentLinks publicId={row.receiptPublicId} kind="receipt" />}
-              {row.status !== "unmatched" && row.direction !== "outgoing" && !row.recordKind && row.version &&
+              {row.status !== "unmatched" && row.direction !== "outgoing" && !row.recordKind && !row.allocations?.length && row.version &&
                 <Button id={"bank-action-" + row.id} type="button" variant="outline" className="min-h-11" onClick={() => { setNotice(""); setCorrection(row); }}>{correct("title")}</Button>}
             </div>
           </section>)}
@@ -103,6 +121,9 @@ export default function ReconciliationPage() {
     {record && <RecordDialog entry={record} onClose={() => setRecord(null)}
       onSaved={() => matched(records(record.recordKind ? "unlinked" : "linked"))}
       onReload={() => { setRecord(null); setNotice(correct("checkLedger")); refresh(); }} />}
+    {allocation && <AllocationDialog entry={allocation} onClose={() => setAllocation(null)}
+      onSaved={cancelled => matched(split(cancelled ? "cancelled" : "saved"))}
+      onReload={() => { setAllocation(null); setNotice(correct("checkLedger")); refresh(); }} />}
     {correction && <CorrectionDialog key={correction.id} entry={correction} onClose={() => setCorrection(null)}
       onSaved={() => { setNotice(correct("saved")); refresh(); }}
       onReload={() => { setCorrection(null); setNotice(correct("checkLedger")); refresh(); }} />}

@@ -22,6 +22,8 @@ import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { CurrentUser, CurrentUserData, Public } from '../auth/decorators';
 import { AuditService } from '../audit/audit.service';
 import { readInvoiceMargin } from './invoice-margin';
+import { jakartaDateKey } from '../common/jakarta-calendar';
+import { exportIssuedTax } from '../tax/issued-tax';
 
 @Controller('invoices')
 @UseGuards(JwtAuthGuard)
@@ -36,7 +38,7 @@ export class InvoicesController {
 
   /**
    * GET /invoices/export/efaktur
-   * Export invoices in DJP E-Faktur compatible CSV format
+   * Export the FK header and one row per issued taxable invoice.
    */
   @Get('export/efaktur')
   async exportEfaktur(
@@ -44,72 +46,17 @@ export class InvoicesController {
     @Query('from') from?: string,
     @Query('to') to?: string,
     @Res() res?: Response,
+    @Query('currencyCode') currencyCode?: string,
+    @Query('expectedVersion') expectedVersion?: string,
   ) {
-    const dateFilter: Record<string, Date> = {};
-    if (from) dateFilter.gte = new Date(from);
-    if (to) dateFilter.lte = new Date(to);
-
-    const invoices = await this.prisma.invoice.findMany({
-      where: {
-        businessId: user.businessId,
-        taxEnabled: true,
-        status: { in: ['sent', 'partial', 'paid'] },
-        ...(Object.keys(dateFilter).length > 0 ? { issueDate: dateFilter } : {}),
-      },
-      include: {
-        customer: true,
-      },
-      orderBy: { issueDate: 'asc' },
-    });
-
-    // E-Faktur CSV header
-    const headers = [
-      'FK', 'KD_JENIS_TRANSAKSI', 'FG_PENGGANTI', 'NOMOR_FAKTUR', 'MASA_PAJAK',
-      'TAHUN_PAJAK', 'TANGGAL_FAKTUR', 'NPWP', 'NAMA', 'ALAMAT_LENGKAP',
-      'JUMLAH_DPP', 'JUMLAH_PPN', 'JUMLAH_PPNBM', 'ID_KETERANGAN_TAMBAHAN',
-      'FG_UANG_MUKA', 'UANG_MUKA_DPP', 'UANG_MUKA_PPN', 'UANG_MUKA_PPNBM',
-      'REFERENSI',
-    ];
-
-    const rows = invoices.map((inv) => {
-      const dpp = inv.subtotal - inv.discountAmount;
-      const ppn = inv.taxAmount;
-      const issueDate = inv.issueDate;
-      const month = String(issueDate.getMonth() + 1).padStart(2, '0');
-      const year = String(issueDate.getFullYear());
-      const dateStr = `${String(issueDate.getDate()).padStart(2, '0')}/${month}/${year}`;
-
-      return [
-        'FK',                           // FK marker
-        '01',                           // KD_JENIS_TRANSAKSI (01 = to domestic customer)
-        '0',                            // FG_PENGGANTI (0 = original)
-        inv.invoiceNumber,              // NOMOR_FAKTUR
-        month,                          // MASA_PAJAK
-        year,                           // TAHUN_PAJAK
-        dateStr,                        // TANGGAL_FAKTUR
-        inv.customer.npwp || '',        // NPWP
-        inv.customer.name,              // NAMA
-        inv.customer.address || '',     // ALAMAT_LENGKAP
-        String(dpp),                    // JUMLAH_DPP
-        String(ppn),                    // JUMLAH_PPN
-        '0',                           // JUMLAH_PPNBM
-        '',                            // ID_KETERANGAN_TAMBAHAN
-        '0',                           // FG_UANG_MUKA
-        '0',                           // UANG_MUKA_DPP
-        '0',                           // UANG_MUKA_PPN
-        '0',                           // UANG_MUKA_PPNBM
-        inv.invoiceNumber,             // REFERENSI
-      ].join(',');
-    });
-
-    const csv = [headers.join(','), ...rows].join('\n');
-
+    const result = await exportIssuedTax(this.prisma, user.businessId, { from, to, currencyCode, expectedVersion }, 'invoices');
+    const suffix = result.currencyCode === 'IDR' ? '' : '-' + result.currencyCode;
     if (res) {
       res.set({
         'Content-Type': 'text/csv; charset=utf-8',
-        'Content-Disposition': `attachment; filename="efaktur-export-${new Date().toISOString().slice(0, 10)}.csv"`,
+        'Content-Disposition': `attachment; filename="efaktur-export${suffix}-${jakartaDateKey(new Date())}.csv"`,
       });
-      res.send(csv);
+      res.send(result.csv);
     }
   }
 

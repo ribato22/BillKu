@@ -20,6 +20,7 @@ interface PaymentLinkData {
   status: 'ACTIVE' | 'PAID' | 'EXPIRED' | 'CANCELLED';
   expiresAt: string;
   paidAt?: string;
+  pendingPosting?: boolean;
   receiptPublicId?: string | null;
   provider: string;
   isSandbox: boolean;
@@ -54,7 +55,7 @@ interface PaymentLinkData {
 }
 
 function checkoutUrl(link: PaymentLinkData) {
-  return link.status === 'ACTIVE' && new Date(link.expiresAt).getTime() > Date.now() ? link.paymentUrl : null;
+  return !link.pendingPosting && link.status === 'ACTIVE' && new Date(link.expiresAt).getTime() > Date.now() ? link.paymentUrl : null;
 }
 
 async function readPaymentLink(endpoint: string, signal: AbortSignal, onRetry?: () => void) {
@@ -62,6 +63,9 @@ async function readPaymentLink(endpoint: string, signal: AbortSignal, onRetry?: 
   if ('error' in result) return result;
   const link = result.value;
   if (!link?.business || !link.customer || !Array.isArray(link.invoice?.items)) return { error: 'failed' } as const;
+  if (link.pendingPosting) {
+    return { value: { ...link, status: 'PAID' as const, paymentUrl: null, receiptPublicId: null } };
+  }
   if (link.status === 'ACTIVE' && Date.parse(link.expiresAt) <= Date.now()) {
     return { value: { ...link, status: 'EXPIRED' as const, paymentUrl: null } };
   }
@@ -80,6 +84,7 @@ export default function PaymentPage({
 function PublicPayment({ linkId }: { linkId: string }) {
   const t = useTranslations('payLink');
   const bill = useTranslations('customerInvoice');
+  const gateway = useTranslations('pendingGateway');
   const receipt = useTranslations('paymentReceipt');
   const read = useTranslations('publicRead');
   const locale = useLocale();
@@ -207,7 +212,7 @@ function PublicPayment({ linkId }: { linkId: string }) {
   const invoicePath = data.invoice.publicId ? '/i/' + encodeURIComponent(data.invoice.publicId)
     : data.invoice.accessible === false || isPaid ? null : invoiceOrigin;
   const money = (amount: string) => formatCurrency(amount, data.invoice.currencyCode);
-  const showBalance = data.invoice.remaining !== undefined &&
+  const showBalance = !data.pendingPosting && data.invoice.remaining !== undefined &&
     !(data.invoice.status === 'paid' && Number(data.invoice.remaining) > 0);
 
   return (
@@ -233,6 +238,7 @@ function PublicPayment({ linkId }: { linkId: string }) {
           {isPaid && <div role="status" className="mt-4 flex items-start gap-2 text-primary">
             <CheckCircle aria-hidden="true" className="mt-0.5 size-5 shrink-0" />
             <div><p className="font-semibold">{t('paymentSuccess')}</p>
+              {data.pendingPosting && <p className="mt-1 text-sm text-foreground">{gateway('customer')}</p>}
               {data.paidAt && <p className="text-sm text-muted-foreground">{t('paidOn', { date: formatDate(data.paidAt) })}</p>}
             </div>
           </div>}
@@ -252,10 +258,10 @@ function PublicPayment({ linkId }: { linkId: string }) {
 
           <dl className="mt-5 space-y-2">
             <div className="mb-3">
-              <dt className="text-sm font-medium text-muted-foreground">{bill('linkAmount')}</dt>
+              <dt className="text-sm font-medium text-muted-foreground">{data.pendingPosting ? gateway('received') : bill('linkAmount')}</dt>
               <dd className="break-words text-3xl font-semibold tracking-tight text-primary tabular-nums">{money(data.amount)}</dd>
             </div>
-            {Number(data.invoice.totalPaid) > 0 && <div className="flex flex-wrap justify-between gap-x-3 text-sm">
+            {!data.pendingPosting && Number(data.invoice.totalPaid) > 0 && <div className="flex flex-wrap justify-between gap-x-3 text-sm">
               <dt className="text-muted-foreground">{bill('cash')}</dt><dd className="tabular-nums">{money(data.invoice.totalPaid)}</dd>
             </div>}
             {Number(data.invoice.totalCredited) > 0 && <div className="flex flex-wrap justify-between gap-x-3 text-sm">

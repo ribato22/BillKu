@@ -66,7 +66,7 @@ The public pilot stores business records on BillKu's server. It runs on Railway 
 - Cash flow statement
 - General ledger
 - Receivables aging report
-- CSV & tax export (e-Faktur ready)
+- VAT summary and two e-Faktur CSV layouts by currency and WIB issue date. Review issued amounts before returns and validate the export against your filing requirements.
 
 ### 🤝 CRM (Customer Relationship Management)
 - Deal pipeline with 5 configurable stages
@@ -89,6 +89,8 @@ The public pilot stores business records on BillKu's server. It runs on Railway 
 ### 🔌 Integrations
 - **WhatsApp** — Send invoices and payment reminders automatically
 - **Payment gateway** — Midtrans Snap checkout for IDR invoices.
+- **Late settlements** — Owners can reopen closed periods and reverify queued Midtrans payments before posting the original dates and issuing receipts.
+- **Bank reconciliation** — Split one incoming transfer across 2–20 issued invoices for one customer in the same currency. Preview balances and receipt changes before saving or correcting a split.
 - **E-commerce** — Tokopedia, Shopee, Lazada, Bukalapak marketplace sync
 - **Email** — SMTP-based notifications
 - **PDF** — Server-side PDF generation via Puppeteer
@@ -278,7 +280,7 @@ Use a generated `JWT_SECRET` unique to the installation and keep it stable acros
 
 The API includes a command for online SQLite snapshots, checksum verification and recovery into an empty volume. The operator guide covers Railway and Docker Compose. [Panduan cadangan dan pemulihan](docs/pemulihan-cadangan.md)
 
-To use the v1.29.0 API and web images, combine `docker-compose.yaml` with `compose.release.yaml`. The override pins both services to the release and retains the installation's volumes, ports and environment. Verify a SQLite backup before upgrading. Three migrations after v1.26.0 add supplier settlement corrections, two-way bank matching and monthly closing. [Install or upgrade using the release images](docs/instalasi-mandiri.md#image-docker-v1290)
+To use the v1.32.0 API and web images, combine `docker-compose.yaml` with `compose.release.yaml`. The override pins both services to the release and retains the installation's volumes, ports and environment. Verify a SQLite backup before upgrading. Two migrations after v1.29.0 add the Midtrans queue and bank allocations. [Install or upgrade using the release images](docs/instalasi-mandiri.md#image-docker-v1320)
 
 #### Upgrading a v1.1.1 SQLite volume
 

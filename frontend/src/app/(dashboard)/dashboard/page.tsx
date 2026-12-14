@@ -12,6 +12,7 @@ import { formatMoney, type MinorAmount } from "@/lib/money";
 import { calendarDaysPastDue, invoiceListHref, reportJakartaDay } from "@/lib/invoice-list";
 import { authService } from "@/lib/auth";
 import { useAuth } from "@/components/auth-provider";
+import { PendingGateway } from "./payments/pending-gateway";
 import {
   AreaChart,
   Area,
@@ -108,7 +109,7 @@ function DashboardCurrency() {
 function Report({ currency, setCurrency }: { currency: string; setCurrency: (code: string) => void }) {
   const t = useTranslations("dashboard");
   const tc = useTranslations("common");
-  const { business, isAuthenticated, isLoading: authLoading } = useAuth();
+  const { business, role, isAuthenticated, isLoading: authLoading } = useAuth();
   const [dashboard, setDashboard] = useState<DashboardData | null>(null);
   const [chartData, setChartData] = useState<ChartData | null>(null);
   const [recentInvoices, setRecentInvoices] = useState<RecentInvoice[]>([]);
@@ -199,6 +200,7 @@ function Report({ currency, setCurrency }: { currency: string; setCurrency: (cod
           {hasInvoices && <Button asChild><Link href="/dashboard/invoices/new"><Plus aria-hidden />{t("newInvoice")}</Link></Button>}
         </div>
       </header>
+      {role === "owner" && <PendingGateway />}
 
       {!hasInvoices && <section className="bx-enter-late flex flex-wrap items-center justify-between gap-5 rounded-xl border border-primary/25 bg-secondary/55 p-5 sm:p-7" aria-labelledby="empty-ledger">
         <div className="flex min-w-0 items-start gap-4">

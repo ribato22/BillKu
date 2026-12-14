@@ -5,14 +5,15 @@ import { History, X } from "lucide-react";
 import { useLocale, useTranslations } from "next-intl";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogClose, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
-import { base, money, pageSize, Pagination, useLedgerPage, type BankEntry } from "./reconciliation";
+import { base, money, pageSize, Pagination, useLedgerPage, type AllocationEffect, type BankEntry } from "./reconciliation";
 
 type ReceiptEffect = "cancel" | "cancelled" | "keep" | "create";
 interface MatchEvent {
   id: string;
   createdAt: string;
   actorEmail: string;
-  action: "match" | "move" | "relink" | "unlink" | "correct";
+  action: "match" | "move" | "relink" | "unlink" | "correct" | "allocate" | "reallocate" | "unallocate";
+  lines?: AllocationEffect[];
   sourceInvoiceNumber: string | null;
   targetInvoiceNumber: string | null;
   sourceRecordLabel?: string | null;
@@ -68,6 +69,11 @@ function HistoryContent({ entry }: { entry: BankEntry }) {
               </p>
             </div>
             <dl className="grid gap-2 sm:grid-cols-2">
+              {event.lines?.map(line => <div key={line.invoiceNumber} className="min-w-0 space-y-0.5 break-words">
+                <dt className="font-medium">{line.invoiceNumber}</dt>
+                <dd className="tabular-nums">{money(line.previousAmount, entry, locale)} → {money(line.amount, entry, locale)}</dd>
+                <dd className="text-xs text-muted-foreground">{t("receipt." + line.receiptEffect)}</dd>
+              </div>)}
               {event.sourceRecordLabel ? <div className="min-w-0">
                 <dt className="text-xs text-muted-foreground">{t("sourceRecord")}</dt>
                 <dd className="break-words font-medium">{event.sourceRecordLabel}</dd>

@@ -12,16 +12,14 @@ import {
   PaymentGatewayProvider,
   PaymentLink,
   PaymentLinkStatus,
-  PaymentMethod,
   InvoiceStatus,
 } from '@prisma/client';
 import { PaymentAdapterFactory, PaymentStatus } from './adapters';
 import { CreateGatewayConfigDto, UpdateGatewayConfigDto, CreatePaymentLinkDto } from './dto';
 import { randomUUID } from 'node:crypto';
 import { getInvoiceBalance, invoiceBalanceRelations } from '../invoices/invoice-balance';
-import { captureIssuedCosts } from '../invoices/invoice-margin';
 import { assertPeriodOpen, isPeriodClosed } from '../common/period-lock';
-import { receiptPartiesSelect, receiptSnapshot } from '../payments/payment-receipt';
+import { finishPendingPayment, listPendingPayments, loadPending, pendingCount, postOrHold, requireNoPendingPayment } from './pending-payment';
 import { checkoutReturnUrl } from '../invoices/public-invoice-url';
 import { hasLinkAccess, linkAccessSelect } from '../customers/link-access';
 
@@ -105,14 +103,15 @@ export class PaymentGatewayService {
   async createPaymentLink(businessId: string, invoiceId: string, dto: CreatePaymentLinkDto) {
     // Get invoice with customer details
     const invoice = await this.prisma.invoice.findFirst({
-      where: { id: invoiceId, businessId },
-      include: { customer: true, ...invoiceBalanceRelations },
+      where: { id: invoiceId, businessId, customer: { businessId } },
+      include: { customer: true, ...invoiceBalanceRelations, _count: { select: { paymentLinks: pendingCount } } },
     });
 
     if (!invoice) {
       throw new NotFoundException('Invoice not found');
     }
 
+    requireNoPendingPayment(invoice._count.paymentLinks);
     const { remaining } = getInvoiceBalance(invoice);
     if (invoice.status === InvoiceStatus.paid || remaining === 0n) {
       throw new BadRequestException('Invoice is already paid');
@@ -184,8 +183,9 @@ export class PaymentGatewayService {
         });
         const latest = await tx.invoice.findUniqueOrThrow({
           where: { id: invoiceId },
-          include: invoiceBalanceRelations,
+          include: { ...invoiceBalanceRelations, _count: { select: { paymentLinks: pendingCount } } },
         });
+        requireNoPendingPayment(latest._count.paymentLinks);
         if (latest.status === 'draft') await assertPeriodOpen(tx, businessId, latest.issueDate);
         const other = await tx.paymentLink.findFirst({
           where: { invoiceId, status: 'ACTIVE', paidAt: null, id: { not: link.id } },
@@ -212,6 +212,7 @@ export class PaymentGatewayService {
       where: { id: invoiceId, businessId },
       include: {
         ...invoiceBalanceRelations,
+        _count: { select: { paymentLinks: pendingCount } },
         business: { select: { closedThrough: true } },
         paymentLinks: {
           where: {
@@ -231,6 +232,7 @@ export class PaymentGatewayService {
     }
 
     const { remaining } = getInvoiceBalance(invoice);
+    if (invoice._count.paymentLinks) return null;
     if (invoice.status === 'draft' && isPeriodClosed(invoice.business.closedThrough, invoice.issueDate)) return null;
     if (remaining === 0n || invoice.status === 'paid' || invoice.currencyCode !== 'IDR') return null;
     return invoice.paymentLinks.find((link) => link.amount === remaining && hasLinkAccess(link)) ?? null;
@@ -241,11 +243,13 @@ export class PaymentGatewayService {
     const link = await this.prisma.paymentLink.findFirst({
       where: { id: linkId },
       include: {
+        pendingPayment: { select: { processedAt: true } },
         receipt: { select: { ...linkAccessSelect, receiptPublicId: true, invoiceId: true, amount: true, currencyCode: true } },
         invoice: {
           include: {
             customer: { select: { name: true, businessId: true } },
             business: { select: { name: true, address: true, closedThrough: true } },
+            _count: { select: { paymentLinks: pendingCount } },
             items: { select: { description: true, qty: true, unitPrice: true, total: true } },
             ...invoiceBalanceRelations,
           },
@@ -271,6 +275,7 @@ export class PaymentGatewayService {
       if (link.expiresAt <= new Date()) status = 'EXPIRED';
       else if (
         !link.config.isActive ||
+        link.invoice._count.paymentLinks > 0 ||
         (link.invoice.status === 'draft' && isPeriodClosed(link.invoice.business.closedThrough, link.invoice.issueDate)) ||
         link.invoice.status === 'paid' ||
         link.invoice.currencyCode !== 'IDR' ||
@@ -288,6 +293,7 @@ export class PaymentGatewayService {
       receipt.amount === link.amount && receipt.amount > 0n ? receipt.receiptPublicId : null;
     return {
       id: link.id, receiptPublicId,
+      ...(link.pendingPayment?.processedAt === null && { pendingPosting: true }),
       paymentUrl: status === 'ACTIVE' ? link.paymentUrl : null,
       amount: link.amount.toString(),
       status,
@@ -370,6 +376,23 @@ export class PaymentGatewayService {
 
   // ============== Webhook Processing ==============
 
+  async listPending(businessId: string, userId: string) {
+    return listPendingPayments(this.prisma, businessId, userId);
+  }
+
+  async retryPending(businessId: string, userId: string, linkId: string) {
+    const pending = await loadPending(this.prisma, businessId, userId, linkId);
+    const { link } = pending;
+    if (!pending.processedAt) {
+      // Never hold a database transaction over a provider request.
+      const adapter = this.adapterFactory.getAdapter(link.config.provider);
+      const verified = await adapter.getPaymentStatus(pending.externalId, link.config);
+      if (!verified) throw new ServiceUnavailableException('Status transaksi Midtrans belum tersedia.');
+      await this.prisma.$transaction(tx => finishPendingPayment(tx, businessId, userId, link, verified));
+    }
+    return { status: 'PAID', invoiceId: link.invoiceId, linkId, pendingPosting: false };
+  }
+
   async processWebhook(provider: PaymentGatewayProvider, payload: unknown, signature?: string) {
     const adapter = this.adapterFactory.getAdapter(provider);
 
@@ -402,7 +425,7 @@ export class PaymentGatewayService {
     if (
       verified.externalId !== link.externalId ||
       verified.currency !== 'IDR' ||
-      !verified.paidAmount ||
+      !verified.paidAmount || !Number.isSafeInteger(verified.paidAmount) || verified.paidAmount < 1 ||
       BigInt(verified.paidAmount) !== link.amount
     ) {
       throw new BadRequestException('Detail transaksi Midtrans tidak cocok.');
@@ -411,42 +434,17 @@ export class PaymentGatewayService {
     const receipt = JSON.stringify(verified);
     return this.prisma.$transaction(async (tx) => {
       if (status === 'PAID') {
-        const paidAt = verified.paidAt ?? new Date();
-        // Claim and receipt commit together. This also recognizes PAID links created before this change.
+        const paidAt = verified.paidAt;
+        if (!paidAt || !Number.isFinite(paidAt.getTime())) {
+          throw new ServiceUnavailableException('Tanggal pembayaran Midtrans belum dapat diverifikasi.');
+        }
+        // A successful claim always commits with a receipt or a durable hold.
+        // Replayed webhooks cannot bypass the owner's pending-payment review.
         const claimed = await tx.paymentLink.updateMany({
           where: { id: link.id, status: { not: 'PAID' }, paidAt: null },
           data: { status, paidAt, webhookData: receipt },
         });
-        if (claimed.count > 0) {
-          const invoice = await tx.invoice.findUniqueOrThrow({
-            where: { id: link.invoiceId },
-            include: { ...invoiceBalanceRelations, ...receiptPartiesSelect },
-          });
-          if (invoice.currencyCode !== 'IDR' || invoice.currencyMinorUnit !== 0) {
-            throw new ConflictException('Mata uang transaksi Midtrans dan faktur berbeda.');
-          }
-          await assertPeriodOpen(tx, invoice.businessId, paidAt);
-          const { remaining } = getInvoiceBalance(invoice);
-          await tx.payment.create({
-            data: {
-              ...receiptSnapshot(invoice, remaining, link.amount),
-              invoiceId: invoice.id,
-              gatewayLinkId: link.id,
-              amount: link.amount,
-              currencyCode: 'IDR',
-              date: paidAt,
-              method: this.receiptMethod(verified.paymentMethod),
-              note: `Paid via ${link.config.provider} - ${verified.paymentMethod || 'unknown'} (${verified.externalId})`,
-            },
-          });
-          await captureIssuedCosts(tx, invoice.id, invoice.businessId, invoice.status);
-          await tx.invoice.update({
-            where: { id: invoice.id },
-            data: {
-              status: link.amount >= remaining ? 'paid' : 'partial',
-            },
-          });
-        }
+        if (claimed.count > 0) await postOrHold(tx, link, verified);
       } else if (status === 'EXPIRED' || status === 'CANCELLED') {
         await tx.paymentLink.updateMany({
           where: { id: link.id, status: 'ACTIVE', paidAt: null },
@@ -455,21 +453,14 @@ export class PaymentGatewayService {
       }
       const stored = await tx.paymentLink.findUniqueOrThrow({
         where: { id: link.id },
-        select: { status: true, paidAt: true },
+        select: { status: true, paidAt: true, pendingPayment: { select: { processedAt: true } } },
       });
-      return { success: true, status: stored.paidAt ? PaymentLinkStatus.PAID : stored.status };
+      return { success: true, status: stored.paidAt ? PaymentLinkStatus.PAID : stored.status,
+        ...(stored.pendingPayment?.processedAt === null && { pendingPosting: true }) };
     });
   }
 
   // ============== Helper Methods ==============
-
-  private receiptMethod(type?: string): PaymentMethod {
-    if (type === 'qris') return 'qris';
-    if (type === 'bank_transfer' || type === 'echannel' || type === 'permata' || type?.endsWith('_va'))
-      return 'transfer';
-    if (type === 'gopay' || type === 'shopeepay' || type === 'dana') return 'ewallet';
-    return 'other';
-  }
 
   private async getActiveConfig(businessId: string, provider?: PaymentGatewayProvider) {
     const where: Record<string, unknown> = { businessId, isActive: true };
