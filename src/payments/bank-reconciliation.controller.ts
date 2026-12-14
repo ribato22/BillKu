@@ -1,5 +1,6 @@
 import { Body, Controller, Get, Header, Param, Post, Query, UseGuards } from '@nestjs/common';
-import { IsIn, IsNotEmpty, IsObject, IsOptional, IsString, MaxLength } from 'class-validator';
+import { ArrayMaxSize, IsArray, IsIn, IsInt, IsNotEmpty, IsObject, IsOptional, IsString, MaxLength, Min, ValidateNested } from 'class-validator';
+import { Transform, Type } from 'class-transformer';
 import { CurrentUser, CurrentUserData } from '../auth/decorators';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { BankReconciliationService } from './bank-reconciliation.service';
@@ -42,6 +43,20 @@ class CorrectionDto implements CorrectionInput {
   @IsOptional() @IsString() @MaxLength(64) reviewVersion?: string;
 }
 
+class AllocationLineDto {
+  @Transform(({ obj }) => obj.invoiceId) @IsString() @IsNotEmpty() @MaxLength(128) invoiceId!: string;
+  // The global implicit conversion would otherwise accept true as a payment of one minor unit.
+  @Transform(({ obj }) => obj.amount) @IsInt() @Min(1) amount!: number;
+}
+
+class AllocationDto {
+  @IsArray() @ArrayMaxSize(20) @ValidateNested({ each: true }) @Type(() => AllocationLineDto)
+  allocations!: AllocationLineDto[];
+  @IsString() @MaxLength(80) expectedVersion!: string;
+  @IsOptional() @IsString() @MaxLength(64) reviewVersion?: string;
+  @Transform(({ obj }) => obj.reason) @IsOptional() @IsString() @MaxLength(500) reason?: string;
+}
+
 class LinkRecordDto {
   @IsIn(['expense', 'supplierPayment', 'supplierRefund', 'customerRefund']) kind!: string;
   @IsString() @IsNotEmpty() @MaxLength(128) id!: string;
@@ -82,6 +97,23 @@ export class BankReconciliationController {
   candidates(@CurrentUser() user: CurrentUserData, @Param('id') id: string, @Query('q') q = '',
     @Query('page') page = '1', @Query('pageSize') size = '20', @Query('correction') correction?: string) {
     return this.bank.candidates(user.businessId, id, q, Number(page), Number(size), correction);
+  }
+
+  @Get(':id/allocation-candidates')
+  @Header('Cache-Control', 'private, no-store')
+  allocationCandidates(@CurrentUser() user: CurrentUserData, @Param('id') id: string, @Query('q') q = '',
+    @Query('page') page = '1', @Query('pageSize') size = '20') {
+    return this.bank.allocationCandidates(user.businessId, id, q, Number(page), Number(size));
+  }
+
+  @Post(':id/allocations/preview')
+  async allocationPreview(@CurrentUser() user: CurrentUserData, @Param('id') id: string, @Body() dto: AllocationDto) {
+    return { data: await this.bank.allocate(user, id, dto, false) };
+  }
+
+  @Post(':id/allocations')
+  async allocate(@CurrentUser() user: CurrentUserData, @Param('id') id: string, @Body() dto: AllocationDto) {
+    return { data: await this.bank.allocate(user, id, dto, true) };
   }
 
   @Get(':id/history')

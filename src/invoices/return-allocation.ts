@@ -1,6 +1,7 @@
 import { BadRequestException, ConflictException, NotFoundException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { createHash } from 'node:crypto';
+import { pendingCount, requireNoPendingPayment } from '../payment-gateway/pending-payment';
 import { getInvoiceBalance, invoiceBalanceRelations } from './invoice-balance';
 import { PreviewSalesReturnDto } from './dto/sales-return.dto';
 import { lineAmount } from './line-amount';
@@ -16,6 +17,7 @@ export async function returnState(tx: Prisma.TransactionClient, businessId: stri
   const invoice = await tx.invoice.findFirst({
     where: { id: invoiceId, businessId, business: { userId: actorId }, customer: { businessId } },
     include: {
+      _count: { select: { paymentLinks: pendingCount } },
       payments: { select: { amount: true, currencyCode: true, id: true }, orderBy: { id: 'asc' } },
       creditNotes: { where: { ...invoiceBalanceRelations.creditNotes.where, ...(exclude?.creditNoteId && { id: { not: exclude.creditNoteId } }) },
         select: { ...invoiceBalanceRelations.creditNotes.select, id: true }, orderBy: { id: 'asc' } },
@@ -93,6 +95,7 @@ export function availablePortion(amount: bigint, allocated: bigint, before: Pris
 type Part = Prisma.SalesReturnItemUncheckedCreateWithoutSalesReturnInput & { previouslyReversed: number };
 export function allocateReturn(state: Awaited<ReturnType<typeof returnState>>, dto: PreviewSalesReturnDto) {
   const { invoice, balance, lines } = state;
+  requireNoPendingPayment(invoice._count.paymentLinks);
   if (dto.expectedVersion !== state.version) throw new ConflictException('Faktur berubah. Muat ulang sebelum mencatat retur.');
   if (!dto.items.length || new Set(dto.items.map(i => i.invoiceItemId)).size !== dto.items.length) {
     throw new BadRequestException('Pilih minimal satu baris faktur tanpa duplikasi.');

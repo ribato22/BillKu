@@ -8,6 +8,7 @@ import { correctBankEntry, CorrectionInput, matchAuditId } from './bank-correcti
 import type { CurrentUserData } from '../auth/decorators';
 import { PaymentsService } from './payments.service';
 import { bankHistory } from './bank-history';
+import { allocate, allocationCandidates, type AllocationInput } from './bank-allocations';
 import { findRecords, linkRecord, type RecordSelection } from './bank-records';
 
 function pageOptions(page: number, pageSize: number) {
@@ -72,7 +73,7 @@ export class BankReconciliationService {
   async list(businessId: string, page: number, pageSize: number, status?: string) {
     const options = pageOptions(page, pageSize);
     if (status !== undefined && status !== 'unmatched') throw new BadRequestException('Filter status tidak sah.');
-    const pending = { businessId, invoiceId: null, recordId: null };
+    const pending = { businessId, invoiceId: null, recordId: null, allocations: { none: {} } };
     const where = status === 'unmatched' ? pending : { businessId };
     const [rows, total, unmatched] = await this.prisma.$transaction([
       this.prisma.bankStatementEntry.findMany({ where, include: withReceipt, orderBy: [{ date: 'desc' }, { id: 'desc' }], ...options }),
@@ -112,7 +113,7 @@ export class BankReconciliationService {
     if (typeof q !== 'string' || q.length > 128) throw new BadRequestException('Kata pencarian terlalu panjang.');
     const entry = await this.entry(this.prisma, businessId, id);
     if (correction !== undefined && correction !== 'move' && correction !== 'relink') throw new BadRequestException('Jenis koreksi tidak sah.');
-    if (entry.direction !== 'incoming' || entry.recordId || (correction ? !entry.invoiceId : !!entry.invoiceId) ||
+    if (entry.direction !== 'incoming' || entry.recordId || entry.allocations.length || (correction ? !entry.invoiceId : !!entry.invoiceId) ||
         (correction === 'relink' && (entry.createdPayment || !entry.paymentId))) {
       return { data: [], meta: { total: 0, page, pageSize } };
     }
@@ -120,7 +121,7 @@ export class BankReconciliationService {
     const invoices = await this.prisma.invoice.findMany({
       where: { businessId, ...(entry.invoiceId && { id: { not: entry.invoiceId } }), customer: { businessId }, currencyCode: entry.currencyCode, AND: [
         { OR: [{ status: { in: ['sent', 'partial'] } }, { status: 'paid', payments: { some: {
-          method: 'transfer', gatewayLinkId: null, bankEntry: null, currencyCode: entry.currencyCode,
+          method: 'transfer', gatewayLinkId: null, bankEntry: null, bankAllocation: null, currencyCode: entry.currencyCode,
           date: jakartaDateRange(jakartaDay(entry.date)),
         } } }] },
         ...(term ? [{ OR: [{ invoiceNumber: { contains: term } }, { customer: { name: { contains: term } } }] }] : []),
@@ -139,7 +140,7 @@ export class BankReconciliationService {
     }
     return this.prisma.$transaction(async tx => {
       const row = await this.entry(tx, businessId, id);
-      if (row.direction !== 'incoming' || row.recordId) throw new ConflictException('Mutasi ini tidak bisa membayar faktur.');
+      if (row.direction !== 'incoming' || row.recordId || row.allocations.length) throw new ConflictException('Mutasi ini tidak bisa membayar faktur.');
       if (row.invoiceId) {
         if (row.paymentId && row.invoiceId === invoiceId && (paymentId ? paymentId === row.paymentId : row.createdPayment)) return rowView(row);
         throw new ConflictException('Mutasi ini sudah diproses. Muat ulang daftar mutasi.');
@@ -169,5 +170,23 @@ export class BankReconciliationService {
 
   async correct(user: CurrentUserData, id: string, input: CorrectionInput, commit: boolean) {
     return this.prisma.$transaction(async tx => correctBankEntry(tx, this.payments, await this.entry(tx, user.businessId, id), user, input, commit));
+  }
+
+  async allocationCandidates(businessId: string, id: string, query: string, page: number, pageSize: number) {
+    const { skip, take } = pageOptions(page, pageSize);
+    return this.prisma.$transaction(async tx => {
+      const row = await this.entry(tx, businessId, id);
+      const choices = await allocationCandidates(tx, row, query);
+      const currentIds = new Set(row.allocations.map(a => a.invoiceId));
+      const current = choices.filter(c => currentIds.has(c.invoiceId));
+      const term = query.trim().toLowerCase();
+      const matches = term ? choices.filter(c => c.invoiceNumber.toLowerCase().includes(term) || c.customerName.toLowerCase().includes(term)) : choices;
+      return { data: matches.slice(skip, skip + take), meta: { total: matches.length, page, pageSize, current } };
+    });
+  }
+
+  async allocate(user: CurrentUserData, id: string, input: AllocationInput, commit: boolean) {
+    return this.prisma.$transaction(async tx =>
+      allocate(tx, this.payments, await this.entry(tx, user.businessId, id), user, input, commit), { timeout: 30000 });
   }
 }

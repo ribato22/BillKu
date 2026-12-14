@@ -49,12 +49,15 @@ export class MonthlyCloseService {
       (!closedThrough || closedThrough === previous.toISOString().slice(0, 7));
     const canReopen = closedThrough === month;
     const through = reportDateRange(undefined, to);
-    const [invoices, expenses, orders, draftCount, unmatchedCount] = await Promise.all([
+    const [invoices, expenses, orders, draftCount, unmatchedCount, pendingGatewayCount] = await Promise.all([
       tx.invoice.groupBy({ by: ['currencyCode'], where: { businessId, status: { not: 'draft' } } }),
       tx.expense.groupBy({ by: ['currencyCode'], where: { businessId } }),
       tx.purchaseOrder.groupBy({ by: ['currencyCode'], where: { businessId } }),
       tx.invoice.count({ where: { businessId, status: 'draft', issueDate: through } }),
-      tx.bankStatementEntry.count({ where: { businessId, invoiceId: null, recordId: null, date: through } }),
+      tx.bankStatementEntry.count({ where: { businessId, invoiceId: null, recordId: null, allocations: { none: {} }, date: through } }),
+      tx.pendingGatewayPayment.count({ where: { processedAt: null, link: { invoice: { businessId } },
+        OR: [{ paidAt: through }, { link: { invoice: { status: 'draft',
+          OR: [{ issueDate: through }, { payments: { some: { date: through } } }] } } }] } }),
     ]);
     const currencies = new Set([defaultCurrencyCode, ...[...invoices, ...expenses, ...orders].map(r => r.currencyCode)]);
     const reports = [];
@@ -69,8 +72,8 @@ export class MonthlyCloseService {
       missingCostCount += Math.max(checked.missingCostCount, profitLoss.missingCostCount);
       reports.push({ currencyCode, currencyMinorUnit: profitLoss.currencyMinorUnit, profitLoss, cashFlow, ledger });
     }
-    const snapshot = { month, reports, missingCostCount, draftCount, unmatchedCount };
-    return { ...snapshot, closedThrough, canClose, canReopen, version: hash([businessId, closingRevision, snapshot]) };
+    const snapshot = { month, reports, missingCostCount, draftCount, unmatchedCount, pendingGatewayCount };
+    return { ...snapshot, closedThrough, canClose: canClose && !pendingGatewayCount, canReopen, version: hash([businessId, closingRevision, snapshot]) };
   }
 
   async preview(user: CurrentUserData, month: string) {
@@ -115,6 +118,9 @@ export class MonthlyCloseService {
       const reviewed = await this.review(tx, businessId, business, month);
       if (expectedVersion !== reviewed.version) throw new ConflictException('Data berubah. Tinjau ulang laporan sebelum melanjutkan.');
       const closing = action === 'close';
+      if (closing && reviewed.pendingGatewayCount) {
+        throw new ConflictException('Selesaikan pembayaran Midtrans yang tertunda sebelum menutup bulan ini.');
+      }
       if (closing ? !reviewed.canClose : !reviewed.canReopen) {
         throw new ConflictException('Tutup bulan yang sudah selesai secara berurutan. Hanya bulan terakhir yang dapat dibuka kembali.');
       }

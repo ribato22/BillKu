@@ -253,6 +253,148 @@ async function upload(page: Page, account: string, csv: string) {
   return (await response.json()).data;
 }
 
+test("mobile split transfer supports partial payments, lost replies, receipt replacement and audited cancellation", async ({ page, context, baseURL }) => {
+  test.setTimeout(90_000);
+  await context.addCookies([{ name: "NEXT_LOCALE", value: "id", url: baseURL! }]);
+  await page.setViewportSize({ width: 390, height: 844 });
+  const { api, invoice } = await business(page);
+  const a = await invoice(200000), b = await invoice(180000), c = await invoice(150000);
+  const customer = await api("POST", "/customers", { name: "Toko Lain" });
+  const other = await api("POST", "/invoices", { customerId: customer.id, issueDate: date, dueDate: date,
+    items: [{ description: "Jasa", qty: 1, unitPrice: 100000 }] });
+  await api("PATCH", "/invoices/" + other.id + "/status", { status: "sent" });
+  await api("POST", base + "/import", { account: "Rekening usaha",
+    csv: "date,reference,description,amount,currency\n" + date + ",SPLIT-1,Tiga faktur,220000,IDR" });
+  const [entry] = await api("GET", base);
+  const balances = async () => Promise.all([a, b, c].map(async item => (await api("GET", "/invoices/" + item.id)).remaining));
+  const receipt = async (number: string) => {
+    const [row] = await api("GET", base);
+    return row.allocations.find((line: {invoiceNumber: string}) => line.invoiceNumber === number).receiptPublicId as string;
+  };
+  await page.goto("/dashboard/payments/reconciliation");
+  const row = page.getByRole("region", { name: "SPLIT-1", exact: true });
+  const dialog = page.getByRole("dialog");
+  const button = (name: string) => dialog.getByRole("button", { name, exact: true });
+  const choose = (number: string) => button("Pilih faktur " + number);
+  const amount = (number: string) => dialog.getByLabel("Nominal untuk " + number, { exact: true });
+  const review = button("Tinjau pembagian");
+  const save = button("Simpan pembagian");
+  const reason = dialog.getByLabel("Alasan koreksi");
+  const correct = row.getByRole("button", { name: "Koreksi pembagian" });
+  await row.getByRole("button", { name: "Bagi transfer" }).click();
+  await choose(a.invoiceNumber).click();
+  await expect(choose(other.invoiceNumber)).toBeDisabled();
+  await expect(review).toBeDisabled();
+  await expect(amount(a.invoiceNumber)).toHaveValue("200000");
+  await amount(a.invoiceNumber).fill("150000");
+  await dialog.getByLabel("Cari pelanggan atau nomor faktur").fill(b.invoiceNumber);
+  await choose(b.invoiceNumber).click();
+  await expect(amount(b.invoiceNumber)).toHaveValue("70000");
+  await amount(b.invoiceNumber).fill("180001");
+  await expect(dialog.getByRole("alert")).toContainText("melebihi batas");
+  await amount(b.invoiceNumber).fill("70001");
+  await expect(dialog.getByRole("status")).toContainText("Melebihi transfer");
+  await expect(review).toBeDisabled();
+  await amount(b.invoiceNumber).fill("70000");
+  await review.click();
+  const impact = (number: string) => dialog.getByRole("region", { name: number, exact: true });
+  await expect(impact(a.invoiceNumber)).toContainText(/Rp\s?50\.000/);
+  await expect(impact(b.invoiceNumber)).toContainText(/Rp\s?110\.000/);
+  await expect(save).toBeInViewport({ ratio: 1 });
+  expect(await dialog.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+  const path = base + "/" + entry.id + "/allocations";
+  let body: object | undefined;
+  await page.route("**/api/v1" + path, async route => {
+    body = route.request().postDataJSON();
+    const committed = await route.fetch();
+    expect(committed.ok()).toBe(true);
+    await committed.dispose();
+    await route.abort("connectionreset");
+  }, { times: 1 });
+  await save.click();
+  await expect(dialog.getByRole("alert")).toContainText("Hasil belum diketahui");
+  const repeated = page.waitForRequest(req => req.url().endsWith(path));
+  await button("Periksa hasil").click();
+  expect((await repeated).postDataJSON()).toEqual(body);
+  await expect(correct).toBeVisible();
+  await expect(row.getByRole("link", { name: openReceipt })).toHaveCount(2);
+  await expect(row.getByRole("button", { name: select })).toHaveCount(0);
+  await expect(row.getByRole("button", { name: correction })).toHaveCount(0);
+  expect(await balances()).toEqual([50000, 110000, 150000]);
+  const original = await receipt(a.invoiceNumber);
+  const replaced = await receipt(b.invoiceNumber);
+  await correct.click();
+  await expect(amount(a.invoiceNumber)).toHaveValue("150000");
+  await expect(amount(b.invoiceNumber)).toHaveValue("70000");
+  await amount(b.invoiceNumber).fill("40000");
+  await choose(c.invoiceNumber).click();
+  await expect(amount(c.invoiceNumber)).toHaveValue("30000");
+  await expect(review).toBeDisabled();
+  await reason.fill("Pesanan ketiga belum dimasukkan");
+  await review.click();
+  await expect(impact(a.invoiceNumber)).toContainText("tetap berlaku");
+  await expect(impact(b.invoiceNumber)).toContainText("diganti");
+  await expect(impact(c.invoiceNumber)).toContainText("baru akan diterbitkan");
+  await save.click();
+  await expect(row.getByRole("link", { name: openReceipt })).toHaveCount(3);
+  expect(await balances()).toEqual([50000, 140000, 120000]);
+  expect(await receipt(a.invoiceNumber)).toBe(original);
+  expect(await receipt(b.invoiceNumber)).not.toBe(replaced);
+  await correct.click();
+  await dialog.getByLabel("Batalkan seluruh pembagian").check();
+  await reason.fill("   ");
+  await expect(review).toBeDisabled();
+  await reason.fill("Salah rekening");
+  await review.click();
+  await expect(dialog.getByText("Kuitansi ini akan dibatalkan.")).toHaveCount(3);
+  await button("Konfirmasi pembatalan").click();
+  await expect(row.getByRole("button", { name: select })).toBeVisible();
+  await expect(row.getByRole("link", { name: openReceipt })).toHaveCount(0);
+  expect(await balances()).toEqual([200000, 180000, 150000]);
+  await row.getByRole("button", { name: "Lihat riwayat" }).click();
+  await expect(dialog.getByRole("listitem")).toHaveCount(3);
+  await expect(dialog).toContainText("Transfer dibagi");
+  await expect(dialog).toContainText("Kuitansi diganti");
+  await expect(dialog).toContainText("Pesanan ketiga belum dimasukkan");
+  await expect(dialog).toContainText("Salah rekening");
+});
+
+test("a mobile split transfer blocks duplicate manual payments and keeps precision during pagination", async ({ page, context, baseURL }) => {
+  await context.addCookies([{ name: "NEXT_LOCALE", value: "en", url: baseURL! }]);
+  await page.setViewportSize({ width: 390, height: 844 });
+  const { api, invoice } = await business(page);
+  const a = await invoice(90000), b = await invoice(180000);
+  await api("POST", "/invoices/" + a.id + "/payments", { date, amount: 30000, method: "transfer", idempotencyKey: randomUUID() });
+  await api("POST", base + "/import", { account: "Bank",
+    csv: "date,reference,description,amount,currency\n" + date + ",SPLIT-2,Transfer,80000,IDR" });
+  const [entry] = await api("GET", base);
+  const candidates = base + "/" + entry.id + "/allocation-candidates";
+  const choices = await api("GET", candidates);
+  const choice = (invoiceId: string) => choices.find((item: { invoiceId: string }) => item.invoiceId === invoiceId);
+  // A synthetic page break and precision step exercise the picker. Review runs against the real ledger.
+  await page.route("**/api/v1" + candidates + "?*", route => {
+    const page = Number(new URL(route.request().url()).searchParams.get("page"));
+    return route.fulfill({ json: { data: [page === 1 ? { ...choice(a.id), step: 100 } : choice(b.id)], meta: { page, pageSize: 20, total: 21, current: [] } } });
+  });
+  await page.goto("/dashboard/payments/reconciliation");
+  const row = page.getByRole("region", { name: "SPLIT-2", exact: true });
+  await row.getByRole("button", { name: "Split transfer" }).click();
+  const dialog = page.getByRole("dialog");
+  const button = (name: string) => dialog.getByRole("button", { name, exact: true });
+  await button("Select invoice " + a.invoiceNumber).click();
+  await dialog.getByLabel("Amount for " + a.invoiceNumber).fill("30001");
+  await expect(dialog.getByRole("alert")).toContainText("multiple");
+  await dialog.getByLabel("Amount for " + a.invoiceNumber).fill("30000");
+  await button("Next").click();
+  await button("Select invoice " + b.invoiceNumber).click();
+  await expect(dialog.getByLabel("Amount for " + b.invoiceNumber)).toHaveValue("50000");
+  await button("Review split").click();
+  await expect(dialog.getByRole("alert")).toContainText("manual transfers");
+  await expect(button("Save split")).toHaveCount(0);
+  expect((await api("GET", "/invoices/" + a.id + "/payments"))).toHaveLength(1);
+  expect((await api("GET", "/invoices/" + b.id + "/payments"))).toHaveLength(0);
+});
+
 test("mobile debits link an existing expense, recover after a lost reply and keep the reason for rematching", async ({ page, context, baseURL }) => {
   test.setTimeout(90_000);
   await context.addCookies([{ name: "NEXT_LOCALE", value: "id", url: baseURL! }]);

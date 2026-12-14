@@ -13,6 +13,7 @@ import { hasLinkAccess, linkAccessSelect } from '../customers/link-access';
 import type { CurrentUserData } from '../auth/decorators';
 import { captureIssuedCosts } from '../invoices/invoice-margin';
 import { assertPeriodOpen } from '../common/period-lock';
+import { pendingCount, requireNoPendingPayment } from '../payment-gateway/pending-payment';
 
 const historyInvoiceSelect = {
   id: true, invoiceNumber: true, status: true, total: true, currencyCode: true, currencyMinorUnit: true,
@@ -129,7 +130,8 @@ export class PaymentsService {
     const key = data.idempotencyKey?.toLowerCase();
     const invoice = await tx.invoice.findFirst({
       where: { id: invoiceId, businessId, customer: { businessId } },
-      select: { ...invoiceBalanceSelect, ...receiptPartiesSelect, invoiceNumber: true, status: true },
+      select: { ...invoiceBalanceSelect, ...receiptPartiesSelect, invoiceNumber: true, status: true,
+        _count: { select: { paymentLinks: pendingCount } } },
     });
     if (!invoice) throw new NotFoundException('Invoice not found');
     if (key) {
@@ -148,6 +150,7 @@ export class PaymentsService {
     }
     // Bank imports and moves also post through this method. Linking an
     // existing receipt without changing cash needs no new posting.
+    requireNoPendingPayment(invoice._count.paymentLinks);
     await assertPeriodOpen(tx, businessId, date);
     if (invoice.status === 'paid') {
       throw new BadRequestException('Cannot add payment to an already paid invoice');
@@ -198,7 +201,8 @@ export class PaymentsService {
     const cancellationReason = reason?.trim() ?? null;
     const invoice = await tx.invoice.findFirst({
       where: { id: invoiceId, businessId, customer: { businessId } },
-      select: { ...invoiceBalanceSelect, ...receiptPartiesSelect, invoiceNumber: true, status: true },
+      select: { ...invoiceBalanceSelect, ...receiptPartiesSelect, invoiceNumber: true, status: true,
+        _count: { select: { paymentLinks: pendingCount } } },
     });
     if (!invoice) throw new NotFoundException('Invoice not found');
     const where = { id: paymentId, invoiceId };
@@ -208,6 +212,10 @@ export class PaymentsService {
       throw new NotFoundException('Payment not found');
     }
     const { idempotencyKey, gatewayLinkId, ...original } = payment;
+    requireNoPendingPayment(invoice._count.paymentLinks);
+    if (await tx.bankAllocation.findUnique({ where: { paymentId }, select: { entryId: true } })) {
+      throw new ConflictException('Koreksi pembagian transfer ini melalui Rekonsiliasi Bank.');
+    }
     if (gatewayLinkId) throw new BadRequestException('Penerimaan yang telah dikonfirmasi oleh penyedia pembayaran tidak dapat dibatalkan.');
     // Cancellation removes the payment from its original reporting month.
     await assertPeriodOpen(tx, businessId, payment.date);
@@ -247,7 +255,7 @@ export class PaymentsService {
   async getSummary(businessId: string, invoiceId: string) {
     const invoice = await this.prisma.invoice.findFirst({
       where: { id: invoiceId, businessId, customer: { businessId } },
-      select: invoiceBalanceSelect,
+      select: { ...invoiceBalanceSelect, _count: { select: { paymentLinks: pendingCount } } },
     });
 
     if (!invoice) {
@@ -259,6 +267,7 @@ export class PaymentsService {
     return {
       invoiceId,
       total: Number(invoice.total),
+      ...(invoice._count.paymentLinks > 0 && { pendingPosting: true }),
       totalPaid: Number(totalPaid),
       totalCredited: Number(totalCredited),
       currencyCode: invoice.currencyCode,

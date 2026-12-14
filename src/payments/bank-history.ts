@@ -41,9 +41,12 @@ export async function bankHistory(tx: Prisma.TransactionClient, businessId: stri
   const data = events.map(({ details, ...event }) => {
     const { mode, sourceReceiptEffect, targetReceiptEffect, createdPayment } = details;
     const isMatch = event.action === 'match';
+    const allocated = mode === 'allocate' || mode === 'reallocate' || mode === 'unallocate';
     return {
       ...event,
-      action: isMatch ? 'match' : mode === 'move' || mode === 'unlink' || mode === 'relink' ? mode : 'correct',
+      action: allocated ? mode : isMatch ? 'match' : mode === 'move' || mode === 'unlink' || mode === 'relink' ? mode : 'correct',
+      ...(allocated && Array.isArray(details.lines) && { lines: details.lines.map(({ invoiceNumber, previousAmount, amount, receiptEffect }) =>
+        ({ invoiceNumber, previousAmount, amount, receiptEffect })) }),
       ...(typeof details.sourceRecordLabel === 'string' && { sourceRecordLabel: details.sourceRecordLabel }),
       ...(typeof details.recordLabel === 'string' && { targetRecordLabel: details.recordLabel }),
       sourceInvoiceNumber: isMatch ? null : numberFor(details.sourceInvoiceNumber, details.sourceInvoiceId),

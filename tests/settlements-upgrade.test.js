@@ -80,6 +80,10 @@ test('upgrade from v1.17 preserves costs, documents and old return settlements w
       [['money',70000,0],['goods',0,2]]);
     migrate('20261214120000_bank_directions');
     migrate('20261214130000_monthly_close');
+    migrate('20261214140000_pending_gateway_payments');
+    migrate('20261214150000_bank_allocations');
+    assert.equal(db.prepare('SELECT count(*) n FROM pending_gateway_payments').get().n, 0);
+    assert.equal(db.prepare('SELECT count(*) n FROM bank_allocations').get().n, 0);
     assert.equal(db.prepare('SELECT count(*) n FROM businesses WHERE closed_through IS NOT NULL OR closing_revision <> 0').get().n, 0);
     assert.equal(db.prepare('SELECT count(*) n FROM monthly_closures').get().n, 0);
     assert.deepEqual(oldReturn(), v120);

@@ -12,6 +12,7 @@ export interface InvoiceListItem {
   totalPaid: number;
   totalCredited: number;
   remaining: number;
+  pendingPosting?: boolean;
   overpaid: number;
   customer?: { id: string; name: string };
 }

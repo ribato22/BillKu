@@ -88,6 +88,7 @@ function InvoiceList({ currency, initialSearch, statusFilter, select }: {
   const formatter = useFormatter();
   const formatDate = (date: string) => formatter.dateTime(new Date(date), { dateStyle: "long", timeZone: "UTC" });
   const tDetail = useTranslations("invoiceDetail");
+  const gateway = useTranslations("pendingGateway");
   const tc = useTranslations("common");
   const [invoices, setInvoices] = useState<InvoiceListItem[]>([]);
   const [loading, setLoading] = useState(true);
@@ -314,7 +315,7 @@ function InvoiceList({ currency, initialSearch, statusFilter, select }: {
               <TableBody role="rowgroup" className="block @4xl:table-row-group">
                 {filteredInvoices.map(invoice => {
                   const lateDays = daysOverdue(invoice);
-                  const canRecord = payableStatuses.includes(invoice.status) && invoice.remaining > 0;
+                  const canRecord = !invoice.pendingPosting && payableStatuses.includes(invoice.status) && invoice.remaining > 0;
                   const directPayment = canRecord && invoice.status !== "draft";
                   const canSettle = payableStatuses.includes(invoice.status) && Number(invoice.total) === 0;
                   const mobileMenu = invoice.status === "draft" || canSettle;
@@ -354,7 +355,8 @@ function InvoiceList({ currency, initialSearch, statusFilter, select }: {
                           <Badge variant={getStatusVariant(invoice.status)}>
                             {STATUS_LABELS[invoice.status] || invoice.status}
                           </Badge>
-                          {lateDays > 0 && <span className="text-xs font-medium text-destructive">{t("lateDays", { days: lateDays })}</span>}
+                          {invoice.pendingPosting ? <span className="text-xs font-medium">{gateway("label")}</span> :
+                            lateDays > 0 && <span className="text-xs font-medium text-destructive">{t("lateDays", { days: lateDays })}</span>}
                           {lateDays === 0 && directPayment &&
                             <span className="text-xs text-muted-foreground @4xl:hidden">{t("dueOn", { date: formatDate(invoice.dueDate) })}</span>}
                         </div>

@@ -4,6 +4,7 @@ import { PrismaService } from '../prisma/prisma.service';
 import { getInvoiceBalance, invoiceBalanceSelect, statusAfterSettlementChange } from '../invoices/invoice-balance';
 import { captureIssuedCosts } from '../invoices/invoice-margin';
 import { assertPeriodOpen } from '../common/period-lock';
+import { pendingCount, requireNoPendingPayment } from '../payment-gateway/pending-payment';
 import { CreateCreditNoteDto, UpdateCreditNoteDto } from './dto';
 
 function ownedNote(businessId: string): Prisma.CreditNoteWhereInput {
@@ -119,9 +120,10 @@ export class CreditNotesService {
       if (changing && note.status === 'applied' && note.appliedAmount > 0n && note.invoiceId) {
         const invoice = await tx.invoice.findFirst({
           where: { id: note.invoiceId, businessId, customerId: note.customerId, currencyCode: note.currencyCode },
-          select: { ...invoiceBalanceSelect, status: true },
+          select: { ...invoiceBalanceSelect, status: true, _count: { select: { paymentLinks: pendingCount } } },
         });
         if (invoice) {
+          requireNoPendingPayment(invoice._count.paymentLinks);
           const before = getInvoiceBalance({ ...invoice, creditNotes: [...invoice.creditNotes, note] });
           if (invoice.status === 'paid' && before.remaining > 0n) {
             throw new BadRequestException('Rekonsiliasi tagihan lama ini sebelum membatalkan nota kredit.');
@@ -150,7 +152,8 @@ export class CreditNotesService {
       const note = await tx.creditNote.findFirst({ where: { ...ownedNote(businessId), id } });
       if (!note) throw new NotFoundException('Credit Note not found');
       const invoice = await tx.invoice.findFirst({
-        where: { id: invoiceId, businessId }, select: { ...invoiceBalanceSelect, status: true, invoiceNumber: true },
+        where: { id: invoiceId, businessId }, select: { ...invoiceBalanceSelect, status: true, invoiceNumber: true,
+          _count: { select: { paymentLinks: pendingCount } } },
       });
       if (!invoice) throw new NotFoundException('Invoice not found');
       if ((note.invoiceId && note.invoiceId !== invoiceId) || note.customerId !== invoice.customerId || note.currencyCode !== invoice.currencyCode) {
@@ -160,6 +163,7 @@ export class CreditNotesService {
         throw new BadRequestException('Nota kredit lama tidak memiliki bukti penerapan pada tagihan ini.');
       }
       if (note.status !== 'applied') {
+        requireNoPendingPayment(invoice._count.paymentLinks);
         const { remaining } = getInvoiceBalance(invoice);
         if (note.status === 'cancelled' || invoice.status === 'paid' || note.total <= 0n || note.total > remaining) {
           throw new BadRequestException('Credit cannot be applied to the current outstanding balance');

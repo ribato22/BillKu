@@ -2,10 +2,16 @@ import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { join, resolve } from 'node:path';
+import { JwtService } from '@nestjs/jwt';
+import { Test } from '@nestjs/testing';
 import { AuditService } from '../audit/audit.service';
+import { JwtStrategy } from '../auth/jwt.strategy';
+import { getJwtSecret } from '../auth/session-token';
 import { CreditNotesService } from '../credit-notes/credit-notes.service';
+import { CustomerStatementsService } from '../customers/customer-statements.service';
 import { InvoiceNumberingService } from '../invoice-numbering/invoice-numbering.service';
 import { MidtransAdapter, PaymentAdapterFactory } from '../payment-gateway/adapters';
+import { PaymentGatewayController, WebhookController } from '../payment-gateway/payment-gateway.controller';
 import { PaymentGatewayService } from '../payment-gateway/payment-gateway.service';
 import { BankReconciliationService } from '../payments/bank-reconciliation.service';
 import { PaymentsService } from '../payments/payments.service';
@@ -164,6 +170,8 @@ describe('closed sales periods', () => {
 
   it('checks provider settlement time inside the claim and prevents paying locked drafts', async () => {
     const adapter = new MidtransAdapter();
+    jest.spyOn(adapter, 'createPaymentLink').mockRejectedValue(new Error('Unexpected provider call'));
+    jest.spyOn(adapter, 'cancelPaymentLink').mockRejectedValue(new Error('Unexpected provider call'));
     const gateway = new PaymentGatewayService(db, new PaymentAdapterFactory(adapter));
     const config = await db.paymentGatewayConfig.create({ data: { businessId, provider: 'MIDTRANS', serverKey: 'fixture' } });
     const link = (invoiceId: string) => db.paymentLink.create({ data: { invoiceId, externalId: randomUUID(), configId: config.id,
@@ -180,15 +188,218 @@ describe('closed sales periods', () => {
     await expect(gateway.createPaymentLink(businessId, draftId, {})).rejects.toMatchObject(locked);
     expect(await gateway.getPaymentLink(businessId, draftId)).toBeNull();
     expect(await gateway.getPaymentLinkById(oldDraft.id)).toMatchObject({ status: 'CANCELLED', paymentUrl: null });
-    await expect(receive()).rejects.toMatchObject(locked);
-    expect(await db.paymentLink.findUniqueOrThrow({ where: { id: issued.id } })).toMatchObject({ status: 'ACTIVE', paidAt: null });
+    expect(await receive()).toMatchObject({ status: 'PAID', pendingPosting: true });
+    expect(await db.paymentLink.findUniqueOrThrow({ where: { id: issued.id } }))
+      .toMatchObject({ status: 'PAID', paidAt: new Date(january) });
+    expect(await gateway.getPaymentLinkById(issued.id)).toMatchObject({ pendingPosting: true, paymentUrl: null, receiptPublicId: null });
+    expect(await db.payment.count({ where: { invoiceId: issued.invoiceId } })).toBe(0);
+    // A different link paid one millisecond later belongs to the next WIB month.
+    await close(null);
+    const next = await link(await issue());
+    await close();
     status.mockImplementation(async externalId => ({
       status: 'paid', externalId, currency: 'IDR', paidAmount: 200, paidAt: new Date(february),
     }));
-    expect(await receive()).toMatchObject({ status: 'PAID' });
+    const receiveNext = () => gateway.processWebhook('MIDTRANS', { order_id: next.externalId, gross_amount: '200.00' });
+    expect(await receiveNext()).toMatchObject({ status: 'PAID' });
     await close('2020-02');
-    expect(await receive()).toMatchObject({ status: 'PAID' });
-    expect(await db.payment.count({ where: { invoiceId: issued.invoiceId } })).toBe(1);
+    expect(await receiveNext()).toMatchObject({ status: 'PAID' });
+    expect(await db.payment.count({ where: { invoiceId: next.invoiceId } })).toBe(1);
+  });
+
+  async function checkout(invoiceId: string, amount = 200, paidAt = january) {
+    const adapter = new MidtransAdapter();
+    jest.spyOn(adapter, 'createPaymentLink').mockRejectedValue(new Error('Unexpected provider call'));
+    jest.spyOn(adapter, 'cancelPaymentLink').mockRejectedValue(new Error('Unexpected provider call'));
+    const gateway = new PaymentGatewayService(db, new PaymentAdapterFactory(adapter));
+    const config = await db.paymentGatewayConfig.create({ data: {
+      businessId, provider: 'MIDTRANS', serverKey: 'fixture-key', isSandbox: true,
+    } });
+    const externalId = randomUUID();
+    const { id: linkId } = await db.paymentLink.create({ data: { invoiceId, externalId, configId: config.id,
+      amount, expiresAt: new Date(Date.now() + 60000), paymentUrl: 'https://example.test/pay' } });
+    const signature = jest.spyOn(adapter, 'validateWebhook').mockReturnValue(true);
+    const evidence = { status: 'paid' as const, externalId, currency: 'IDR', paidAmount: amount,
+      paidAt: new Date(paidAt), paymentMethod: 'qris' };
+    const verify = jest.spyOn(adapter, 'getPaymentStatus').mockResolvedValue(evidence);
+    const receive = () => gateway.processWebhook('MIDTRANS', { order_id: externalId, gross_amount: amount + '.00' });
+    const list = () => gateway.listPending(businessId, userId);
+    const retry = () => gateway.retryPending(businessId, userId, linkId);
+    return { gateway, signature, verify, evidence, receive, list, retry, linkId, configId: config.id };
+  }
+
+  it('keeps one verified settlement outside the books until owner rechecks it, including retries and installments', async () => {
+    const id = await issue();
+    const statements = new CustomerStatementsService(db);
+    const shared = await statements.publish(businessId, customerId, userId);
+    const statement = () => statements.publicStatement(shared.publicId);
+    const initial = transfer('2020-01-01');
+    const part = await payments.create(businessId, id, initial);
+    const before = await invoices.findOne(businessId, id);
+    const { gateway, verify, receive, list, retry, linkId } = await checkout(id, 150);
+    await close();
+    const [received, duplicate] = await Promise.all([receive(), receive()]);
+    expect(received).toMatchObject({ status: 'PAID', pendingPosting: true });
+    expect(duplicate).toEqual(received);
+    const queue = await list();
+    expect(queue).toMatchObject([{ invoiceId: id, linkId, invoiceNumber: before.invoiceNumber, customerName: 'Pelanggan',
+      lockedMonth: '2020-01', canRetry: false, amount: 150, isSandbox: true, currencyCode: 'IDR' }]);
+    expect(JSON.stringify(queue)).not.toMatch(/fixture-key|webhookData|serverKey|paymentUrl/);
+    expect(await invoices.findByPublicId(before.publicId))
+      .toMatchObject({ pendingPosting: true, remaining: 150, totalPaid: 50, paymentLinkId: null, bankTransfer: null });
+    expect(await invoices.findOne(businessId, id)).toMatchObject({ pendingPosting: true, status: 'partial' });
+    expect((await invoices.findAll(businessId)).data).toMatchObject([{ pendingPosting: true }]);
+    expect(await payments.getSummary(businessId, id)).toMatchObject({ pendingPosting: true, remaining: 150 });
+    expect((await statement()).groups).toMatchObject([{ remaining: 0, invoices: [
+      { pendingPosting: true, invoiceNumber: before.invoiceNumber, totalPaid: 50, remaining: 150 },
+    ] }]);
+    expect(await payments.create(businessId, id, initial)).toEqual(part);
+    await expect(payments.create(businessId, id, transfer(february))).rejects.toMatchObject({ status: 409 });
+    await expect(gateway.createPaymentLink(businessId, id, {})).rejects.toMatchObject({ status: 409 });
+    verify.mockClear();
+    await expect(retry()).rejects.toMatchObject(locked);
+    expect(verify).not.toHaveBeenCalled();
+    await close(null);
+    // Another webhook does not bypass the owner's explicit review.
+    expect(await receive()).toMatchObject({ pendingPosting: true });
+    const credits = new CreditNotesService(db);
+    const note = await credits.create(businessId, { invoiceId: id, customerId, issueDate: january, items: [{ ...item, qty: 1 }] });
+    await expect(credits.applyToInvoice(businessId, note.id, id)).rejects.toMatchObject({ status: 409 });
+    await expect(payments.cancel(businessId, id, part.id, { userId, email }, null)).rejects.toMatchObject({ status: 409 });
+    const returns = new SalesReturnsService(db, new AuditService(db));
+    const state = await returns.list(businessId, id, userId);
+    await expect(returns.create(businessId, id, userId, { requestId: randomUUID(), expectedVersion: state.version,
+      reason: 'Rusak', confirmedRefundAmount: 0, items: [{ invoiceItemId: state.items[0].invoiceItemId, qty: 1, restock: false }] }))
+      .rejects.toMatchObject({ status: 409 });
+    expect(await list()).toMatchObject([{ lockedMonth: null, canRetry: true }]);
+    expect(await db.payment.count({ where: { gatewayLinkId: linkId } })).toBe(0);
+    const [first, second] = await Promise.all([retry(), retry()]);
+    expect(first).toMatchObject({ invoiceId: id, linkId, status: 'PAID', pendingPosting: false });
+    expect(second).toEqual(first);
+    expect(await list()).toEqual([]);
+    expect((await statement()).groups).toEqual([]);
+    const payment = await db.payment.findUniqueOrThrow({ where: { gatewayLinkId: linkId } });
+    expect(payment).toMatchObject({ method: 'qris', date: new Date(january), amount: 150n, receiptRemainingAfter: 0n });
+    expect(await gateway.getPaymentLinkById(linkId)).toMatchObject({ status: 'PAID', receiptPublicId: payment.receiptPublicId });
+    expect(await payments.getSummary(businessId, id)).toMatchObject({ totalPaid: 200, remaining: 0, paymentCount: 2 });
+    await close();
+    verify.mockClear();
+    expect(await retry()).toEqual(first);
+    expect(verify).not.toHaveBeenCalled();
+    expect(await db.auditLog.count({ where: { businessId, resourceId: linkId, userId } })).toBe(1);
+  });
+
+  it('retains verified evidence on changed provider details, configuration changes and a concurrent new close', async () => {
+    const id = await issue();
+    const { gateway, verify, signature, receive, evidence, retry, list, linkId, configId } = await checkout(id);
+    const other = await db.business.create({ data: { name: 'Lain',
+      user: { create: { email: randomUUID() + '@example.test', passwordHash: 'test' } } } });
+    await close();
+    signature.mockReturnValueOnce(false);
+    await expect(receive()).rejects.toMatchObject({ status: 401 });
+    expect(verify).not.toHaveBeenCalled();
+    verify.mockResolvedValueOnce({ ...evidence, paidAmount: 201 });
+    await expect(receive()).rejects.toMatchObject({ status: 400 });
+    expect(await list()).toEqual([]);
+    await receive();
+    await close(null);
+    const snapshot = await list();
+    verify.mockClear();
+    await expect(gateway.retryPending(other.id, other.userId, linkId)).rejects.toMatchObject({ status: 404 });
+    expect(await gateway.listPending(other.id, other.userId)).toEqual([]);
+    expect(verify).not.toHaveBeenCalled();
+    await db.paymentGatewayConfig.update({ where: { id: configId }, data: { isSandbox: false } });
+    await expect(retry()).rejects.toMatchObject({ status: 409 });
+    expect(verify).not.toHaveBeenCalled();
+    await db.paymentGatewayConfig.update({ where: { id: configId }, data: { isSandbox: true } });
+    verify.mockResolvedValueOnce(null);
+    await expect(retry()).rejects.toMatchObject({ status: 503 });
+    for (const changed of [{ externalId: 'other' }, { paidAmount: 201 }, { currency: 'USD' },
+      { paidAt: new Date(february) }, { paidAt: undefined }, { status: 'pending' as const }]) {
+      verify.mockResolvedValueOnce({ ...evidence, ...changed });
+      await expect(retry()).rejects.toMatchObject({ status: 409 });
+    }
+    expect(await list()).toEqual(snapshot);
+    verify.mockImplementationOnce(async () => { await close(); return evidence; });
+    await expect(retry()).rejects.toMatchObject(locked);
+    expect(await db.payment.count({ where: { invoiceId: id } })).toBe(0);
+    expect(await list()).toMatchObject([{ linkId, lockedMonth: '2020-01' }]);
+  });
+
+  it('keeps a paid draft locked until both the issue and the payment months are open', async () => {
+    const { id } = await draft();
+    const { receive, list, retry } = await checkout(id, 200, february);
+    await close('2020-02');
+    await receive();
+    await close();
+    expect(await list()).toMatchObject([{ lockedMonth: '2020-01', canRetry: false }]);
+    await expect(retry()).rejects.toMatchObject(locked);
+    await expect(invoices.update(businessId, id, { issueDate: february })).rejects.toMatchObject({ status: 409 });
+    expect(await db.invoiceCostSnapshot.count({ where: { invoiceId: id } })).toBe(0);
+    await close(null);
+    await retry();
+    expect(await invoices.findOne(businessId, id)).toMatchObject({ status: 'paid', totalPaid: 200 });
+    expect(await db.invoiceCostSnapshot.count({ where: { invoiceId: id } })).toBe(1);
+  });
+
+  it('requires owner access over HTTP and records a late partial payment once on its original date', async () => {
+    const id = await issue();
+    await issue();
+    const statements = new CustomerStatementsService(db);
+    const shared = await statements.publish(businessId, customerId, userId);
+    const statement = () => statements.publicStatement(shared.publicId);
+    const { gateway, evidence, linkId, verify } = await checkout(id, 75);
+    const module = await Test.createTestingModule({
+      controllers: [PaymentGatewayController, WebhookController],
+      providers: [JwtStrategy, { provide: PrismaService, useValue: db }, { provide: PaymentGatewayService, useValue: gateway }],
+    }).compile();
+    const app = module.createNestApplication();
+    await app.listen(0, '127.0.0.1');
+    try {
+      const base = await app.getUrl();
+      const jwt = new JwtService({ secret: getJwtSecret() });
+      const session = (sub: string, membershipId?: string) =>
+        jwt.sign({ sub, membershipId, businessId, sessionVersion: 0, type: 'access' });
+      const owner = session(userId);
+      const pending = base + '/payment-gateway/pending';
+      const post = (token: string) => fetch(pending + '/' + linkId + '/retry', {
+        method: 'POST', headers: { Authorization: 'Bearer ' + token },
+      });
+      await close();
+      const callback = await fetch(base + '/webhooks/midtrans', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ order_id: evidence.externalId, gross_amount: '75.00' }),
+      });
+      expect(callback.status).toBe(200);
+      expect(await callback.json()).toMatchObject({ success: true, pendingPosting: true });
+      expect((await statement()).groups).toMatchObject([{ remaining: 200, invoices: [
+        { pendingPosting: true, remaining: 200 }, { remaining: 200 },
+      ] }]);
+      expect((await fetch(pending)).status).toBe(401);
+      for (const role of ['admin', 'staff'] as const) {
+        const member = await db.businessMember.create({ data: { business: { connect: { id: businessId } }, role,
+          acceptedAt: new Date(), user: { create: { email: randomUUID() + '@example.test', passwordHash: 'test' } } } });
+        const token = session(member.userId, member.id);
+        expect((await fetch(pending, { headers: { Authorization: 'Bearer ' + token } })).status).toBe(403);
+        expect((await post(token)).status).toBe(403);
+      }
+      const response = await fetch(pending, { headers: { Authorization: 'Bearer ' + owner } });
+      expect(response.headers.get('cache-control')).toContain('no-store');
+      expect(await response.json()).toMatchObject({ data: [{ invoiceId: id, linkId, amount: 75, canRetry: false }] });
+      expect((await post(owner)).status).toBe(409);
+      expect(verify).toHaveBeenCalledTimes(1);
+      await close(null);
+      expect(await (await post(owner)).json()).toMatchObject({ data: { status: 'PAID', linkId, pendingPosting: false } });
+      expect((await post(owner)).status).toBe(200);
+      expect(verify).toHaveBeenCalledTimes(2);
+      expect(await payments.getSummary(businessId, id)).toMatchObject({ totalPaid: 75, remaining: 125, paymentCount: 1 });
+      expect((await statement()).groups).toMatchObject([{ remaining: 325, invoices: [
+        { totalPaid: 75, remaining: 125 }, { remaining: 200 },
+      ] }]);
+      expect(await invoices.findOne(businessId, id)).toMatchObject({ status: 'partial' });
+      expect(await db.payment.findUniqueOrThrow({ where: { gatewayLinkId: linkId } }))
+        .toMatchObject({ date: new Date(january), receiptRemainingAfter: 125n });
+    } finally { await app.close(); }
   });
 
   it('allows unlinking a legacy UTC match without moving cash across the WIB boundary', async () => {

@@ -73,13 +73,14 @@ function PaymentForm({ preselectedInvoiceId, currencyFilter, returnHref, onRecor
   preselectedInvoiceId: string; currencyFilter?: string; returnHref: string; onRecorded: (payment: RecordedPayment) => void;
 }) {
   const t = useTranslations("paymentNew");
+  const gateway = useTranslations("pendingGateway");
   const tc = useTranslations("common");
   const router = useRouter();
   const [invoices, setInvoices] = useState<InvoiceListItem[] | null>(null);
   const [listError, setListError] = useState(false);
   const [reloadList, setReloadList] = useState(0);
   const [invoiceId, setInvoiceId] = useState(preselectedInvoiceId);
-  const [balance, setBalance] = useState<{ id: string; remaining: number; amount: string } | null>(null);
+  const [balance, setBalance] = useState<{ id: string; remaining: number; amount: string; pending?: boolean } | null>(null);
   const [balanceError, setBalanceError] = useState(false);
   const [reloadBalance, setReloadBalance] = useState(0);
   const [saving, setSaving] = useState(false);
@@ -132,7 +133,7 @@ function PaymentForm({ preselectedInvoiceId, currencyFilter, returnHref, onRecor
         const { data } = await response.json();
         if (!Number.isSafeInteger(data?.remaining) || data.remaining < 0) throw new Error("Invalid balance");
         if (!controller.signal.aborted) {
-          setBalance({ id, remaining: data.remaining, amount: String(data.remaining / 10 ** digits) });
+          setBalance({ id, remaining: data.remaining, amount: String(data.remaining / 10 ** digits), pending: data.pendingPosting === true });
         }
       } catch {
         if (!controller.signal.aborted) setBalanceError(true);
@@ -148,8 +149,9 @@ function PaymentForm({ preselectedInvoiceId, currencyFilter, returnHref, onRecor
     setInvoiceId(id);
   }
 
-  const remainingBalance = balance?.id === selectedId ? balance?.remaining : undefined;
-  const amount = balance?.id === selectedId ? balance?.amount ?? "" : "";
+  const pending = selectedInvoice?.pendingPosting || (balance?.id === selectedId && balance?.pending);
+  const remainingBalance = !pending && balance?.id === selectedId ? balance?.remaining : undefined;
+  const amount = !pending && balance?.id === selectedId ? balance?.amount ?? "" : "";
   const amountNum = toMinorUnits(amount, digits);
   const canSave = remainingBalance !== undefined && Number.isSafeInteger(amountNum)
     && amountNum > 0 && amountNum <= remainingBalance && Boolean(paymentDate);
@@ -319,6 +321,10 @@ function PaymentForm({ preselectedInvoiceId, currencyFilter, returnHref, onRecor
                     placeholder="0"
                   />
                 </div>
+                {pending && <div role="status" className="space-y-2 text-sm">
+                  <p>{gateway("owner")}</p>
+                  <Button asChild variant="outline" className="min-h-11"><Link href="/dashboard/payments">{gateway("review")}</Link></Button>
+                </div>}
                 {balanceError && (
                   <div role="alert" className="flex items-center gap-2 text-sm">
                     {t("balanceUnavailable")}

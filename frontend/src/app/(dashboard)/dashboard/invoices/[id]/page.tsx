@@ -187,6 +187,7 @@ function InvoiceDetail({ id, owner }: { id: string; owner: boolean }) {
   const tLedger = useTranslations("billingLedger");
   const tReceipt = useTranslations("paymentReceipt");
   const tInvoice = useTranslations("invoices");
+  const gateway = useTranslations("pendingGateway");
   const printRef = useRef<HTMLDivElement>(null);
   const detailRequest = useRef<AbortController | null>(null);
   const [loading, setLoading] = useState(true);
@@ -370,7 +371,8 @@ function InvoiceDetail({ id, owner }: { id: string; owner: boolean }) {
   const overpaid = Number(invoice.overpaid);
   const digits = invoice.currencyMinorUnit ?? invoice.currency?.minorUnit ?? minorUnits(invoice.currencyCode);
   const money = (value: number) => formatMoney(Number(value), invoice.currencyCode, digits);
-  const isOpen = ["draft", "sent", "partial"].includes(invoice.status);
+  const pending = invoice.pendingPosting === true;
+  const isOpen = !pending && ["draft", "sent", "partial"].includes(invoice.status);
   const canRecordPayment = owner && isOpen && remainingBalance > 0;
 
   // Render template-based HTML or fallback
@@ -403,10 +405,14 @@ function InvoiceDetail({ id, owner }: { id: string; owner: boolean }) {
               {tLedger("issue")}
             </Button>
           )}
-          {owner && invoice.publicId && ["sent", "partial", "paid"].includes(invoice.status) &&
+          {owner && !pending && invoice.publicId && ["sent", "partial", "paid"].includes(invoice.status) &&
             <CustomerDocumentLinks key={invoice.publicId} publicId={invoice.publicId} kind="invoice" focusPrimary={justIssued} />}
         </div>
 
+        {pending && <div role="status" className="space-y-2 rounded-lg border bg-muted p-3 text-sm">
+          <p className="font-medium">{gateway("owner")}</p>
+          {owner && <Button asChild variant="outline" className="min-h-11"><Link href="/dashboard/payments">{gateway("review")}</Link></Button>}
+        </div>}
         <div className="flex flex-wrap gap-2 border-t pt-3">
           <Button variant="outline" onClick={handlePrint}>
             <Printer className="mr-2 h-4 w-4" /> {t("print")}
@@ -455,7 +461,7 @@ function InvoiceDetail({ id, owner }: { id: string; owner: boolean }) {
       </header>
 
       {/* Print styles to preserve backgrounds/colors */}
-      {owner && <div className="print:hidden">
+      {owner && !pending && <div className="print:hidden">
         <InvoiceEmailActions key={id} invoiceId={id} recipient={customer?.email}
           status={invoice.status} remaining={remainingBalance} dueDate={invoice.dueDate} />
       </div>}

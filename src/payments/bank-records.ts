@@ -15,7 +15,7 @@ export async function findRecords(tx: Tx, entry: EntryWithReceipt) {
   const { businessId, currencyCode, direction } = entry;
   const results: { kind: Kind; id: string; label: string; date: string; amount: string | number;
     currencyCode: string; currencyMinorUnit: number }[] = [];
-  if (entry.invoiceId || entry.recordId) return results;
+  if (entry.invoiceId || entry.recordId || entry.allocations.length) return results;
   const outgoing = direction === 'outgoing';
   const date = jakartaDateRange(jakartaDay(entry.date));
   function add(kind: Kind, id: string, label: string, when: Date, amount: bigint, currencyMinorUnit: number) {
@@ -103,7 +103,7 @@ export async function linkRecord(tx: Tx, row: EntryWithReceipt, userId: string, 
     if (prior?.changes && JSON.parse(prior.changes).recordSignature === signature) return rowView(row);
     throw new ConflictException('Versi mutasi berubah. Muat ulang sebelum mencocokkan.');
   }
-  if (row.invoiceId || linking === Boolean(row.recordId)) throw new ConflictException('Periksa status mutasi sebelum melanjutkan.');
+  if (row.invoiceId || row.allocations.length || linking === Boolean(row.recordId)) throw new ConflictException('Periksa status mutasi sebelum melanjutkan.');
   const selected = linking ? (await findRecords(tx, row)).find(r => r.kind === input.kind && r.id === input.id) : null;
   if (linking && !selected) throw new ConflictException('Transaksi tidak lagi cocok atau sudah terhubung dengan mutasi lain.');
   const updated = await tx.bankStatementEntry.update({

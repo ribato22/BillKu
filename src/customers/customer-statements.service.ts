@@ -2,6 +2,7 @@ import { ConflictException, Injectable, NotFoundException } from '@nestjs/common
 import { Prisma } from '@prisma/client';
 import { randomBytes } from 'node:crypto';
 import { getInvoiceBalance, invoiceBalanceSelect } from '../invoices/invoice-balance';
+import { pendingCount } from '../payment-gateway/pending-payment';
 import { PrismaService } from '../prisma/prisma.service';
 import { activeLinkWhere, hasLinkAccess, LinkAccess, linkAccessSelect } from './link-access';
 
@@ -13,6 +14,7 @@ function statementView(link: LinkAccess & { publicId: string }) {
 
 const statementInvoiceFields = {
   ...invoiceBalanceSelect, ...linkAccessSelect, publicId: true, invoiceNumber: true, issueDate: true, dueDate: true, currencyMinorUnit: true,
+  _count: { select: { paymentLinks: pendingCount } },
 } as const;
 type StatementInvoice = Prisma.InvoiceGetPayload<{ select: typeof statementInvoiceFields }>;
 
@@ -38,8 +40,10 @@ function currencyGroups(invoices: StatementInvoice[], businessId: string) {
     let remaining = 0n;
     const rows = entries.map(({ invoice, balance }) => {
       const scale = 10n ** BigInt(currencyMinorUnit - invoice.currencyMinorUnit);
-      remaining += balance.remaining * scale;
+      const pendingPosting = invoice._count.paymentLinks > 0;
+      if (!pendingPosting) remaining += balance.remaining * scale;
       return {
+        ...(pendingPosting && { pendingPosting }),
         publicId: hasLinkAccess(invoice) ? invoice.publicId : null,
         invoiceNumber: invoice.invoiceNumber, issueDate: invoice.issueDate, dueDate: invoice.dueDate,
         total: jsonAmount(invoice.total * scale), totalPaid: jsonAmount(balance.totalPaid * scale),

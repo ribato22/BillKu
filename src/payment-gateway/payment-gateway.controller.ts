@@ -18,7 +18,7 @@ import { CreateGatewayConfigDto, UpdateGatewayConfigDto, CreatePaymentLinkDto } 
 import { PaymentGatewayProvider } from '@prisma/client';
 
 interface AuthRequest extends Request {
-  user: { businessId: string };
+  user: { businessId: string; userId: string };
 }
 
 @Controller()
@@ -65,6 +65,20 @@ export class PaymentGatewayController {
   }
 
   // ============== Payment Link Endpoints ==============
+
+  @Get('payment-gateway/pending')
+  @UseGuards(JwtAuthGuard)
+  @Header('Cache-Control', 'private, no-store')
+  async listPending(@Req() req: AuthRequest) {
+    return { data: await this.paymentGatewayService.listPending(req.user.businessId, req.user.userId) };
+  }
+
+  @Post('payment-gateway/pending/:linkId/retry')
+  @UseGuards(JwtAuthGuard)
+  @HttpCode(200)
+  async retryPending(@Req() req: AuthRequest, @Param('linkId') linkId: string) {
+    return { data: await this.paymentGatewayService.retryPending(req.user.businessId, req.user.userId, linkId) };
+  }
 
   @Post('invoices/:invoiceId/payment-link')
   @UseGuards(JwtAuthGuard)

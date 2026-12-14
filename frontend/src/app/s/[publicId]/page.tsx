@@ -11,6 +11,7 @@ import { formatMinor } from "@/lib/money";
 type MinorAmount = number | string;
 interface OpenInvoice {
   publicId: string | null;
+  pendingPosting?: boolean;
   invoiceNumber: string;
   issueDate: string;
   dueDate: string;
@@ -33,6 +34,7 @@ interface Statement {
 
 function InvoiceGroup({ group }: { group: CurrencyGroup }) {
   const t = useTranslations("customerStatement");
+  const gateway = useTranslations("pendingGateway");
   const locale = useLocale();
   const digits = group.currencyMinorUnit;
   const formatter = new Intl.NumberFormat(locale, {
@@ -53,14 +55,17 @@ function InvoiceGroup({ group }: { group: CurrencyGroup }) {
             ? <Link href={"/i/" + encodeURIComponent(invoice.publicId)} prefetch={false}
                 className="text-primary underline underline-offset-4">{invoice.invoiceNumber}</Link>
             : invoice.invoiceNumber}</h3>
-          <p className="text-sm text-muted-foreground">{t("dueDate", { date: dates.format(new Date(invoice.dueDate)) })}</p>
+          {!invoice.pendingPosting && <p className="text-sm text-muted-foreground">{t("dueDate", { date: dates.format(new Date(invoice.dueDate)) })}</p>}
         </div>
-        <dl className="grid grid-cols-2 gap-3 text-sm sm:grid-cols-4">
+        {invoice.pendingPosting ? <div role="status" className="rounded-lg border bg-muted/50 p-3 text-sm">
+          <p className="font-semibold">{gateway("label")}</p>
+          <p className="mt-1">{gateway("customer")}</p>
+        </div> : <dl className="grid grid-cols-2 gap-3 text-sm sm:grid-cols-4">
           <div><dt className="text-muted-foreground">{t("total")}</dt><dd className="break-all tabular-nums">{money(invoice.total)}</dd></div>
           <div><dt className="text-muted-foreground">{t("paid")}</dt><dd className="break-all tabular-nums">{money(invoice.totalPaid)}</dd></div>
           <div><dt className="text-muted-foreground">{t("credit")}</dt><dd className="break-all tabular-nums">{money(invoice.totalCredited)}</dd></div>
           <div><dt className="text-muted-foreground">{t("remaining")}</dt><dd className="break-all font-semibold tabular-nums">{money(invoice.remaining)}</dd></div>
-        </dl>
+        </dl>}
       </li>)}
     </ul>
   </section>;

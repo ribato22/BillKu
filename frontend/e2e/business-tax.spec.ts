@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { readFile } from "node:fs/promises";
 import { expect, test, type APIRequestContext, type Page } from "@playwright/test";
 
 const viewport = { width: 390, height: 844 };
@@ -30,6 +31,121 @@ async function saveTax(page: Page) {
   ]);
   return result;
 }
+
+async function reportingShop(page: Page) {
+  const { api } = await register(page.request);
+  const customer = await api("POST", "/customers", { name: customerName });
+  async function invoice(issueDate: string, unitPrice: number, options: {
+    currencyCode?: string; draft?: boolean; untaxed?: boolean; discount?: number;
+  } = {}) {
+    const result = await api("POST", "/invoices", {
+      customerId: customer.id, issueDate, dueDate: "2026-05-15", taxEnabled: !options.untaxed, taxRateBps: 1000,
+      currencyCode: options.currencyCode ?? "IDR", items: [{ description: productName, qty: 1, unitPrice }],
+      ...(options.discount && { discountType: "amount", discountValue: options.discount }),
+    });
+    if (!options.draft) await api("PATCH", "/invoices/" + result.id + "/status", { status: "sent" });
+    return result.invoiceNumber as string;
+  }
+  return { api, invoice };
+}
+
+test("mobile VAT preview and CSV use the same WIB boundaries and one currency at a time", async ({ page, context, baseURL }) => {
+  await context.addCookies([{ name: "NEXT_LOCALE", value: "id", url: baseURL! }]);
+  const { invoice } = await reportingShop(page);
+  const first = await invoice("2026-04-09T17:00:00.000Z", 80000, { discount: 10000 });
+  const last = await invoice("2026-04-11T16:59:59.999Z", 20000);
+  const usd = await invoice("2026-04-10", 1250, { currencyCode: "USD" });
+  await invoice("2026-04-09T16:59:59.999Z", 12000);
+  await invoice("2026-04-11T17:00:00.000Z", 22000);
+  await invoice("2026-04-10", 35000, { draft: true });
+  await invoice("2026-04-10", 50000, { untaxed: true });
+  await page.goto(settingsPath);
+  const currency = page.getByRole("combobox", { name: "Mata uang faktur" });
+  const from = page.getByLabel("Tanggal mulai");
+  const to = page.getByLabel("Tanggal akhir");
+  const preview = page.getByRole("region", { name: "Pratinjau PPN" });
+  const download = page.getByRole("button", { name: "Unduh CSV E-Faktur" });
+  async function downloadRows(code: string) {
+    const [file, request] = await Promise.all([
+      page.waitForEvent("download"),
+      page.waitForRequest(req => req.url().includes("/invoices/export/efaktur?")),
+      download.click(),
+    ]);
+    const { searchParams } = new URL(request.url());
+    expect(Object.fromEntries(searchParams)).toEqual({
+      currencyCode: code, from: "2026-04-10", to: "2026-04-11", expectedVersion: expect.stringMatching(/^[a-f0-9]{64}$/),
+    });
+    expect(file.suggestedFilename()).toBe("efaktur-" + code + "-2026-04-10-2026-04-11-WIB.csv");
+    const csv = await readFile(await file.path(), "utf8");
+    return csv.trim().split(/\r?\n/).slice(1).map(row => row.split(",").map(column => column.replace(/^"|"$/g, "")));
+  }
+  await expect(currency).toHaveValue("IDR");
+  await from.fill("2026-04-10");
+  await to.fill("2026-04-11");
+  await expect(preview).toContainText("2026-04-10 – 2026-04-11 WIB");
+  await expect(preview.locator("dd")).toHaveText(["2", /Rp\s?90\.000/, /Rp\s?9\.000/]);
+  expect((await downloadRows("IDR")).map(row => [row[18], row[6], row[10], row[11]])).toEqual([
+    [first, "10/04/2026", "70000", "7000"], [last, "11/04/2026", "20000", "2000"],
+  ]);
+  await currency.selectOption("USD");
+  await expect(preview).toContainText("Tidak ada konversi kurs");
+  await expect(preview.locator("dd")).toHaveText(["1", /US\$\s?12,50/, /US\$\s?1,25/]);
+  expect((await downloadRows("USD")).map(row => [row[18], row[10], row[11]])).toEqual([[usd, "12.50", "1.25"]]);
+  const [details] = await Promise.all([page.waitForEvent("download"), page.getByRole("button", { name: "Unduh CSV terperinci" }).click()]);
+  expect(details.suggestedFilename()).toBe("efaktur-FK-OF-USD-2026-04-10-2026-04-11-WIB.csv");
+  const [fk, of] = (await readFile(await details.path(), "utf8")).trim().split(/\r?\n/).map(row => row.split(","));
+  expect([fk[0], fk[10], fk[11], of[0], of[7], of[8]]).toEqual(["FK", "12.50", "1.25", "OF", "12.50", "1.25"]);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(viewport.width + 1);
+  await to.fill("2026-04-09");
+  await expect(page.getByRole("alert").filter({ hasText: "Tanggal akhir" })).toBeVisible();
+  await expect(preview).toHaveCount(0);
+  await expect(download).toBeDisabled();
+  await from.fill("2026-04-08");
+  await expect(preview).toContainText("Tidak ada faktur");
+  await expect(download).toBeDisabled();
+});
+
+test("mobile VAT download rejects stale and mismatched previews until a fresh review", async ({ page, context, baseURL }) => {
+  await context.addCookies([{ name: "NEXT_LOCALE", value: "en", url: baseURL! }]);
+  const { api, invoice } = await reportingShop(page);
+  await api("PATCH", "/business", { defaultCurrencyCode: "USD" });
+  await invoice("2026-04-10", 2100, { currencyCode: "USD" });
+  await page.goto(settingsPath);
+  await expect(page.getByRole("combobox", { name: "Invoice currency" })).toHaveValue("USD");
+  await page.getByRole("button", { name: "All dates" }).click();
+  const report = page.getByRole("region", { name: "VAT preview" });
+  const download = page.getByRole("button", { name: "Download E-Faktur CSV" });
+  const refresh = page.getByRole("button", { name: "Refresh preview" });
+  await expect(report).toContainText("All dates WIB");
+  await expect(report.locator("dd").last()).toHaveText(/US\$\s?2,10/);
+  await invoice("2026-04-14", 200, { currencyCode: "USD" });
+  const files: string[] = [];
+  page.on("download", file => files.push(file.suggestedFilename()));
+  await download.click();
+  await expect(page.getByRole("alert").filter({ hasText: "Invoice data changed" })).toBeVisible();
+  await expect(download).toBeDisabled();
+  await expect(report).toHaveCount(0);
+  for (const mismatch of ["currency", "period"]) {
+    await page.route("**/api/v1/tax/summary?*", async route => {
+      const response = await route.fetch();
+      const json = await response.json();
+      if (mismatch === "currency") json.data.currencyCode = "IDR";
+      else json.data.summary.period.from = "2026-04-01";
+      await route.fulfill({ response, json });
+    }, { times: 1 });
+    await refresh.click();
+    await expect(page.getByRole("alert").filter({ hasText: "preview could not be verified" })).toBeVisible();
+    await expect(download).toBeDisabled();
+  }
+  await refresh.click();
+  await expect(report.locator("dd").last()).toHaveText(/US\$\s?2,30/);
+  await context.setOffline(true);
+  await expect(download).toBeDisabled();
+  await context.setOffline(false);
+  expect(files).toEqual([]);
+  const [file] = await Promise.all([page.waitForEvent("download"), download.click()]);
+  expect((await readFile(await file.path(), "utf8")).trim().split(/\r?\n/)).toHaveLength(3);
+});
 
 async function createDraft(page: Page, expectedRate: RegExp, expectedTotal: RegExp) {
   await page.goto("/dashboard/invoices/new");

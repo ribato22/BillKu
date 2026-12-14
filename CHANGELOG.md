@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.32.0] - 2026-12-14
+
+- VAT previews and both CSV exports now share issued invoices, currency precision and WIB date boundaries. The export checks for changes since preview and escapes customer and line text.
+- Verified Midtrans payments in closed periods wait for owner review. Reopen the affected months and reverify to post once on the original payment date. Collection and closing through the affected period are paused while the payment is pending.
+- Split an incoming transfer between 2–20 invoices for one customer and currency. Review balances, keep unchanged receipts, and correct or cancel a split with a reason and audit history.
+- Verify a backup before upgrading. Two additive migrations after v1.29.0 preserve existing matches and month locks.
+
 ## [1.29.0] - 2026-12-14
 
 - Owners can correct or cancel a supplier refund or replacement receipt with a reason. Only the difference affects cash or stock. The outstanding claim, stock card and audit trail stay in sync.
