@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.35.0] - 2026-12-14
+
+- Track excess payments as liabilities per customer and currency. Owners can apply a balance to another invoice or record a refund already paid, with a preview, proof and history. Applying credit does not create another cash inflow.
+- Exclude invoices waiting for verified Midtrans payments from collection totals and reminders. Show their pending status and resume collection of any unpaid remainder after posting.
+- Check missed WhatsApp reminders on API startup, sender reconnection and hourly from 09:00 through 17:00 WIB. Recover the latest relevant occurrence up to seven days late and show uncertain deliveries for review.
+- Verify a backup before upgrading. One additive migration after v1.32.0 records balance uses. Existing invoices and payments stay in place.
+
 ## [1.32.0] - 2026-12-14
 
 - VAT previews and both CSV exports now share issued invoices, currency precision and WIB date boundaries. The export checks for changes since preview and escapes customer and line text.

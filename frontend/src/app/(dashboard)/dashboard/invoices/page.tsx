@@ -170,7 +170,7 @@ function InvoiceList({ currency, initialSearch, statusFilter, select }: {
   }
 
   function isOpen(invoice: InvoiceListItem) {
-    return (invoice.status === "sent" || invoice.status === "partial") && invoice.remaining > 0;
+    return !invoice.pendingPosting && (invoice.status === "sent" || invoice.status === "partial") && invoice.remaining > 0;
   }
 
   function daysOverdue(invoice: InvoiceListItem) {
@@ -347,16 +347,18 @@ function InvoiceList({ currency, initialSearch, statusFilter, select }: {
                         {formatMoney(invoice.total, invoice.currencyCode, invoice.currencyMinorUnit)}
                       </TableCell>
                       <TableCell role="cell" className="col-start-2 row-span-2 row-start-1 min-w-0 p-0 text-right whitespace-normal @4xl:p-2">
-                        <span aria-hidden className="block text-xs text-muted-foreground @4xl:hidden">{tl("remaining")}</span>
-                        <span className="break-words text-base font-semibold tabular-nums @4xl:text-sm">{formatMoney(invoice.remaining, invoice.currencyCode, invoice.currencyMinorUnit)}</span>
+                        {invoice.pendingPosting ? <span className="text-sm font-medium">{gateway("label")}</span> : <>
+                          <span aria-hidden className="block text-xs text-muted-foreground @4xl:hidden">{tl("remaining")}</span>
+                          <span className="break-words text-base font-semibold tabular-nums @4xl:text-sm">{formatMoney(invoice.remaining, invoice.currencyCode, invoice.currencyMinorUnit)}</span>
+                        </>}
                       </TableCell>
                       <TableCell role="cell" className="col-span-2 row-start-3 p-0 @4xl:p-2">
                         <div className="flex flex-wrap items-center gap-2 @4xl:flex-col @4xl:items-start @4xl:gap-1">
                           <Badge variant={getStatusVariant(invoice.status)}>
                             {STATUS_LABELS[invoice.status] || invoice.status}
                           </Badge>
-                          {invoice.pendingPosting ? <span className="text-xs font-medium">{gateway("label")}</span> :
-                            lateDays > 0 && <span className="text-xs font-medium text-destructive">{t("lateDays", { days: lateDays })}</span>}
+                          {!invoice.pendingPosting && lateDays > 0 &&
+                            <span className="text-xs font-medium text-destructive">{t("lateDays", { days: lateDays })}</span>}
                           {lateDays === 0 && directPayment &&
                             <span className="text-xs text-muted-foreground @4xl:hidden">{t("dueOn", { date: formatDate(invoice.dueDate) })}</span>}
                         </div>

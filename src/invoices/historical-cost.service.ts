@@ -5,9 +5,9 @@ import { AuditService } from '../audit/audit.service';
 import { assertPeriodOpen } from '../common/period-lock';
 import { documentAmount } from '../payments/payment-receipt';
 import { PrismaService } from '../prisma/prisma.service';
-import { cashProfit } from '../reports/cash-profit';
+import { cashProfit, profitScope } from '../reports/cash-profit';
 import { catalogCurrency } from '../reports/report-currency';
-import { reportDateRange, reportEndExclusive, returnActivity } from '../reports/report-period';
+import { reportDateRange, reportEndExclusive } from '../reports/report-period';
 import { HistoricalCostQuery, PreviewHistoricalCostDto, SaveHistoricalCostDto } from './historical-cost.dto';
 import { costAt, CostedInvoice, historicalCostResource, invoiceMarginFigures, issuedCostSelect, issuedLineCost,
   returnCostSelect } from './invoice-margin';
@@ -159,22 +159,15 @@ export class HistoricalCostService {
     const { page = 1, limit = 30, from, to } = options;
     const { currencyCode } = await catalogCurrency(this.db, businessId, options.currencyCode);
     const date = reportDateRange(from, to);
-    const throughEnd = { ...date, gte: undefined };
+    const activity = profitScope(businessId, currencyCode, date);
     const endExclusive = reportEndExclusive(date);
     const period = from || to;
     const rows = await this.db.invoice.findMany({
       where: {
         ...ownership(businessId, actorId), currencyCode, status: { not: 'draft' },
-        ...(period && { OR: [
-          { payments: { some: { currencyCode, date } } },
-          { salesReturns: { some: { businessId, currencyCode, ...returnActivity(date) } } },
-        ] }),
+        ...(period && activity.where),
       },
-      select: {
-        ...baseSelect,
-        salesReturns: { where: { businessId, currencyCode, createdAt: throughEnd }, select: returnCostSelect },
-        payments: { where: { currencyCode, date: throughEnd }, select: { date: true, amount: true } },
-      },
+      select: { ...baseSelect, ...activity.select },
       orderBy: [{ issueDate: 'desc' }, { id: 'desc' }],
     });
     const missing = rows.flatMap(invoice => {

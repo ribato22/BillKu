@@ -1,5 +1,6 @@
 import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
 import { getInvoiceBalance, invoiceBalanceRelations } from '../invoices/invoice-balance';
+import { pendingCount, requireNoPendingPayment } from '../payment-gateway/pending-payment';
 import { PrismaService } from '../prisma/prisma.service';
 import { currencyScale, reportCurrency } from '../reports/report-currency';
 import { documentAmount as jsonAmount } from '../payments/payment-receipt';
@@ -44,7 +45,7 @@ export class ReceivablesService {
   constructor(private prisma: PrismaService) {}
 
   async getOpenInvoices(businessId: string, currencyCode: string, digits: number) {
-    const invoices = await this.getOpenLedger(businessId, currencyCode, digits);
+    const { invoices } = await this.getOpenLedger(businessId, currencyCode, digits);
     return invoices.map(invoice => ({ ...invoice, remaining: jsonAmount(invoice.remaining) }));
   }
 
@@ -55,14 +56,23 @@ export class ReceivablesService {
       select: {
         id: true, invoiceNumber: true, dueDate: true, total: true, taxAmount: true, currencyMinorUnit: true,
         customer: { select: { id: true, name: true } },
+        paymentLinks: { ...pendingCount, select: { amount: true } },
         businessId: true, customerId: true, currencyCode: true, ...invoiceBalanceRelations,
       },
     });
     const today = jakartaDay(new Date(Date.now()));
-    return invoices.flatMap(invoice => {
+    let pendingAmount = 0n, pendingCountInvoices = 0;
+    const collectible = invoices.flatMap(invoice => {
       const { remaining } = getInvoiceBalance(invoice);
       if (remaining === 0n) return [];
       const scale = currencyScale(invoice.currencyMinorUnit, digits);
+      // Pause collection for the entire document, even for a partial settlement.
+      // Display only the verified amount separately until the owner posts it.
+      if (invoice.paymentLinks.length) {
+        pendingCountInvoices++;
+        for (const link of invoice.paymentLinks) pendingAmount += link.amount * scale;
+        return [];
+      }
       return [{
         id: invoice.id, invoiceNumber: invoice.invoiceNumber, customer: invoice.customer, dueDate: invoice.dueDate,
         total: jsonAmount(invoice.total * scale),
@@ -72,14 +82,17 @@ export class ReceivablesService {
         daysOverdue: Math.max(0, today - jakartaDay(invoice.dueDate)),
       }];
     });
+    return { invoices: collectible, pendingPosting: pendingCountInvoices
+      ? { invoiceCount: pendingCountInvoices, amount: jsonAmount(pendingAmount) } : undefined };
   }
 
   async getSummary(businessId: string, requested?: string) {
     const currency = await reportCurrency(this.prisma, businessId, requested);
-    const [invoices, paidInvoices] = await Promise.all([
+    const [{ invoices, pendingPosting }, paidInvoices] = await Promise.all([
       this.getOpenLedger(businessId, currency.currencyCode, currency.currencyMinorUnit),
       this.prisma.invoice.findMany({
-          where: { businessId, customer: { businessId }, currencyCode: currency.currencyCode, status: 'paid' },
+          where: { businessId, customer: { businessId }, currencyCode: currency.currencyCode, status: 'paid',
+            paymentLinks: { none: pendingCount.where } },
         select: {
           id: true, invoiceNumber: true, businessId: true, customerId: true, currencyCode: true, currencyMinorUnit: true,
           customer: { select: { name: true } }, total: true, ...invoiceBalanceRelations,
@@ -122,6 +135,7 @@ export class ReceivablesService {
     }
 
     return {
+      ...(pendingPosting && { pendingPosting }),
       totalOutstanding: jsonAmount(totalOutstanding),
       totalOverdue: jsonAmount(totalOverdue),
       totalCurrent: jsonAmount(totalOutstanding - totalOverdue),
@@ -142,7 +156,7 @@ export class ReceivablesService {
 
   async getAging(businessId: string, requested?: string, details = false) {
     const currency = await reportCurrency(this.prisma, businessId, requested);
-    const invoices = await this.getOpenLedger(businessId, currency.currencyCode, currency.currencyMinorUnit);
+    const { invoices } = await this.getOpenLedger(businessId, currency.currencyCode, currency.currencyMinorUnit);
 
     const groups = agingBands.map(({ key }) => ({ key, count: 0, totalAmount: 0n, invoices: [] as AgingInvoice[] }));
     for (const { id, invoiceNumber, customer, dueDate, daysOverdue, remaining, invoiceCurrencyMinorUnit } of invoices) {
@@ -166,9 +180,11 @@ export class ReceivablesService {
   async reopen(businessId: string, userId: string, id: string) {
     return this.prisma.$transaction(async tx => {
       const invoice = await tx.invoice.findFirst({
-        where: { id, businessId, business: { userId } }, include: invoiceBalanceRelations,
+        where: { id, businessId, business: { userId } },
+        include: { ...invoiceBalanceRelations, _count: { select: { paymentLinks: pendingCount } } },
       });
       if (!invoice) throw new NotFoundException('Faktur tidak ditemukan.');
+      requireNoPendingPayment(invoice._count.paymentLinks);
       const { totalPaid, totalCredited, remaining } = getInvoiceBalance(invoice);
       const status = totalPaid + totalCredited > 0n ? 'partial' : 'sent';
       if (remaining === 0n) throw new BadRequestException('Faktur telah tertutup oleh pembayaran atau kredit.');

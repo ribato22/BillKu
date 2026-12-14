@@ -18,6 +18,7 @@ export async function returnState(tx: Prisma.TransactionClient, businessId: stri
     where: { id: invoiceId, businessId, business: { userId: actorId }, customer: { businessId } },
     include: {
       _count: { select: { paymentLinks: pendingCount } },
+      balanceUses: invoiceBalanceRelations.balanceUses,
       payments: { select: { amount: true, currencyCode: true, id: true }, orderBy: { id: 'asc' } },
       creditNotes: { where: { ...invoiceBalanceRelations.creditNotes.where, ...(exclude?.creditNoteId && { id: { not: exclude.creditNoteId } }) },
         select: { ...invoiceBalanceRelations.creditNotes.select, id: true }, orderBy: { id: 'asc' } },
@@ -69,7 +70,7 @@ export async function returnState(tx: Prisma.TransactionClient, businessId: stri
     return { id: item.id, description: item.description, gross, cost, qty: item.qty, returned, tracked, allocatedGross, allocatedCost,
       availableQty: item.qty.minus(returned), restockableQty, deliveries };
   });
-  const version = digest([invoiceId, invoice.status, invoice.currencyCode, invoice.total, invoice.payments, invoice.creditNotes,
+  const version = digest([invoiceId, invoice.status, invoice.currencyCode, invoice.total, invoice.payments, invoice.creditNotes, balance.overpaid,
     invoice.salesReturns.map(row => [row.id, row.reversedAt]), lines]);
   const activeReturns = invoice.salesReturns.filter(row => !row.reversedAt && row.id !== exclude?.id);
   return { invoice, version, lines, balance, subtotal, activeReturns };

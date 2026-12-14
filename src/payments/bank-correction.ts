@@ -76,6 +76,7 @@ async function preview(tx: Tx, row: EntryWithReceipt, input: CorrectionInput) {
     throw new ConflictException('Rekonsiliasi saldo lama faktur asal sebelum mengoreksi pembayaran.');
   }
   if (!keep && previous) {
+    if (original.balanceUses.length) throw new ConflictException('Saldo lebih dari pembayaran ini sudah digunakan.');
     const refunds = await tx.salesReturn.aggregate({ where: { businessId: row.businessId, invoiceId: row.invoiceId, reversedAt: null }, _sum: { refundAmount: true } });
     if ((refunds._sum.refundAmount ?? 0n) > getInvoiceBalance(original).totalPaid - previous.amount) {
       throw new ConflictException('Pembayaran asal sudah dipakai untuk pengembalian dana pelanggan.');

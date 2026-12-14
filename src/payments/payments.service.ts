@@ -33,10 +33,12 @@ export class PaymentsService {
       amount: true, currencyCode: true, receiptInvoiceNumber: true, receiptBusinessName: true, receiptCustomerName: true,
       invoice: { select: {
         ...invoiceBalanceSelect, ...receiptPartiesSelect, ...linkAccessSelect, publicId: true, invoiceNumber: true,
+        _count: { select: { paymentLinks: pendingCount } },
         currencyMinorUnit: true, status: true,
       } },
     } as const;
     const active = await this.prisma.payment.findUnique({ where, select: {
+      balanceUse: { select: { id: true } },
       ...select, date: true, method: true, receiptRemainingAfter: true, receiptInvoiceTotal: true,
     } });
     const payment = active ?? await this.prisma.cancelledPayment.findUnique({ where, select: { ...select, cancelledAt: true } });
@@ -52,10 +54,12 @@ export class PaymentsService {
       customerName: payment.receiptCustomerName ?? invoice.customer.name,
       currencyCode: payment.currencyCode, currencyMinorUnit: invoice.currencyMinorUnit,
       currentRemaining: documentAmount(getInvoiceBalance(invoice).remaining),
+      ...(invoice._count.paymentLinks > 0 && { pendingPosting: true }),
     };
     if ('cancelledAt' in payment) return { ...document, status: 'cancelled', cancelledAt: payment.cancelledAt };
     return {
       ...document, date: payment.date, amount: documentAmount(payment.amount), method: payment.method,
+      ...(payment.balanceUse && { fromCustomerBalance: true }),
       invoiceTotal: documentAmount(payment.receiptInvoiceTotal ?? invoice.total),
       remainingAfter: payment.receiptRemainingAfter === null ? null : documentAmount(payment.receiptRemainingAfter),
     };
@@ -68,7 +72,8 @@ export class PaymentsService {
     const where = { invoice: { businessId, customer: { businessId } } };
     const invoice = { select: historyInvoiceSelect };
     const activeQuery = this.prisma.payment.findMany({
-      where, select: { ...paymentViewSelect, invoice }, orderBy: [{ date: 'desc' }, { createdAt: 'desc' }, { id: 'desc' }],
+      where, select: { ...paymentViewSelect, invoice: { select: { ...historyInvoiceSelect, _count: { select: { balanceUses: true } } } } },
+      orderBy: [{ date: 'desc' }, { createdAt: 'desc' }, { id: 'desc' }],
     });
     const [payments, cancellations] = includeCancelled ? await this.prisma.$transaction([
       activeQuery,
@@ -77,9 +82,11 @@ export class PaymentsService {
         ...receiptAccessSelect, cancelledAt: true, cancelledBy: true, cancellationReason: true, invoice,
       } }),
     ]) : [await activeQuery, []];
-    const active = payments.map(p => ({
-      ...paymentView(p), status: 'active', amount: Number(p.amount), invoice: { ...p.invoice, total: Number(p.invoice.total) },
-    }));
+    const active = payments.map(p => {
+      const { _count, ...details } = p.invoice;
+      return { ...paymentView(p), status: 'active', amount: Number(p.amount), invoice: { ...details, total: Number(details.total) },
+        ...(_count.balanceUses ? { canCancel: false } : {}) };
+    });
     if (!cancellations.length) return active;
     const cancelled = cancellations.map(p => ({
       ...paymentView(p), status: 'cancelled', gatewayLinkId: null, amount: Number(p.amount), invoice: { ...p.invoice, total: Number(p.invoice.total) },
@@ -95,6 +102,7 @@ export class PaymentsService {
     // Verify invoice belongs to business
     const invoice = await this.prisma.invoice.findFirst({
       where: { id: invoiceId, businessId, customer: { businessId } },
+      select: { _count: { select: { balanceUses: true } } },
     });
 
     if (!invoice) {
@@ -109,6 +117,7 @@ export class PaymentsService {
 
     return payments.map((p) => ({
       ...paymentView(p),
+      ...(invoice._count.balanceUses ? { canCancel: false } : {}),
       amount: Number(p.amount),
       ...(p.amount > BigInt(Number.MAX_SAFE_INTEGER) && { amountExact: p.amount.toString() }),
     }));
@@ -213,6 +222,9 @@ export class PaymentsService {
     }
     const { idempotencyKey, gatewayLinkId, ...original } = payment;
     requireNoPendingPayment(invoice._count.paymentLinks);
+    if (invoice.balanceUses.length || await tx.customerBalanceUse.findUnique({ where: { targetPaymentId: paymentId }, select: { id: true } })) {
+      throw new ConflictException('Pembayaran terkait saldo pelanggan yang sudah digunakan dan tidak dapat dibatalkan terpisah.');
+    }
     if (await tx.bankAllocation.findUnique({ where: { paymentId }, select: { entryId: true } })) {
       throw new ConflictException('Koreksi pembagian transfer ini melalui Rekonsiliasi Bank.');
     }

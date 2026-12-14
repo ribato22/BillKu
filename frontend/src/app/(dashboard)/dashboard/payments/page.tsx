@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useLocale, useTranslations } from "next-intl";
-import { AlertCircle, Calendar, CreditCard, Download, Landmark, Loader2, MoreHorizontal, Plus, Search, Undo2 } from "lucide-react";
+import { AlertCircle, Calendar, CreditCard, Download, Landmark, Loader2, MoreHorizontal, Plus, Search, Undo2, Wallet } from "lucide-react";
 import { useAuth } from "@/components/auth-provider";
 import { CancelPaymentDialog } from "@/components/cancel-payment-dialog";
 import { CustomerDocumentLinks } from "@/components/customer-document-links";
@@ -15,7 +15,7 @@ import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigge
 import { Input } from "@/components/ui/input";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { formatMoney } from "@/lib/money";
-import { filteredPaymentTotal, jakartaDay, paymentHistoryCsv, readOfflineHistory, readServerHistory, type HistoryPayment } from "@/lib/payment-history";
+import { jakartaDay, paymentHistoryCsv, readOfflineHistory, readServerHistory, summarizePayments, type HistoryPayment } from "@/lib/payment-history";
 import { receiptDate } from "@/lib/receipts";
 import { PendingGateway } from "./pending-gateway";
 
@@ -24,6 +24,7 @@ export default function PaymentsPage() {
   const tr = useTranslations("paymentReceipt");
   const tc = useTranslations("common");
   const reconciliation = useTranslations("bankReconciliation");
+  const balance = useTranslations("customerBalances");
   const locale = useLocale();
   const owner = useAuth().role === "owner";
   const [rows, setRows] = useState<HistoryPayment[]>([]);
@@ -72,9 +73,8 @@ export default function PaymentsPage() {
   const currencies = [...new Set(rows.map(row => row.currencyCode))].sort();
   const currency = currencies.includes(selectedCurrency) ? selectedCurrency : currencies.includes("IDR") ? "IDR" : currencies[0] ?? "IDR";
   const currencyRows = rows.filter(row => row.currencyCode === currency);
-  const active = currencyRows.filter(row => row.status !== "cancelled");
   const month = jakartaDay.format(new Date()).slice(0, 7);
-  const monthly = active.filter(row => jakartaDay.format(new Date(row.date)).startsWith(month));
+  const monthly = currencyRows.filter(row => jakartaDay.format(new Date(row.date)).startsWith(month));
   const invalidRange = Boolean(from && to && from > to);
   const query = search.trim().toLocaleLowerCase(locale);
   const filtered = currencyRows.filter(row => {
@@ -90,7 +90,7 @@ export default function PaymentsPage() {
   function downloadFiltered() {
     const csv = paymentHistoryCsv(filtered, {
       headers: [t("csvDate"), t("invoiceNumber"), tc("customer"), t("method"), t("csvCurrency"), tc("amount"), tc("status"), t("csvReceived")],
-      method: method => tr("methods." + method), active: tc("active"), cancelled: t("cancelled"),
+      method: row => row.fromCustomerBalance ? balance("method") : tr("methods." + row.method), active: tc("active"), cancelled: t("cancelled"),
     });
     const url = URL.createObjectURL(new Blob([csv], { type: "text/csv;charset=utf-8" }));
     const link = document.createElement("a");
@@ -109,6 +109,7 @@ export default function PaymentsPage() {
         <p className="text-sm text-muted-foreground">{t("subtitle")}</p>
       </div>
       {owner && <div className="flex flex-wrap gap-2">
+        <Button variant="outline" asChild><Link href="/dashboard/payments/customer-balances"><Wallet />{balance("title")}</Link></Button>
         <Button variant="outline" asChild><Link href="/dashboard/payments/reconciliation"><Landmark />{reconciliation("title")}</Link></Button>
         <Button asChild><Link href="/dashboard/payments/new"><Plus />{t("addPayment")}</Link></Button>
       </div>}
@@ -124,14 +125,13 @@ export default function PaymentsPage() {
       {source === "offline" && <p role="status" className="rounded-md border p-3 text-sm">{t("offlineHistory")}</p>}
       {currencies.length > 1 && <CurrencyPicker value={currency} options={currencies} onChange={setCurrency} />}
       {rows.length > 0 && <section aria-label={t("totals")} className="grid grid-cols-2 gap-2 sm:gap-4">
-        {[{ label: t("totalPayments"), records: active, Icon: CreditCard }, { label: t("thisMonth"), records: monthly, Icon: Calendar }].map(({ label, records, Icon }) => {
-          const total = records.reduce((sum, row) => sum + row.amount, 0);
-          const money = (amount: number) => formatMoney(amount, currency, currencyRows[0]?.currencyMinorUnit);
+        {[{ label: t("totalPayments"), records: currencyRows, Icon: CreditCard }, { label: t("thisMonth"), records: monthly, Icon: Calendar }].map(({ label, records, Icon }) => {
+          const { count, total, average } = summarizePayments(records, currency);
           return <Card key={label} className="min-w-0 gap-1 p-3 sm:p-4">
             <h2 className="flex items-center gap-2 text-sm text-muted-foreground"><Icon className="hidden size-4 sm:block" />{label}</h2>
-            <p className="break-all text-lg font-semibold tabular-nums sm:text-2xl">{money(total)}</p>
-            <p className="text-xs text-muted-foreground">{t("count", { count: records.length })}</p>
-            {records.length > 0 && <p className="hidden text-xs text-muted-foreground sm:block">{t("average")} · {money(Math.round(total / records.length))}</p>}
+            <p className="break-all text-lg font-semibold tabular-nums sm:text-2xl">{total}</p>
+            <p className="text-xs text-muted-foreground">{t("count", { count })}</p>
+            {average !== null && <p className="hidden text-xs text-muted-foreground sm:block">{t("average")} · {average}</p>}
           </Card>;
         })}
       </section>}
@@ -151,7 +151,7 @@ export default function PaymentsPage() {
       {rows.length > 0 && !invalidRange && <div className="flex flex-wrap items-center justify-between gap-3 border-b pb-3">
         <div>
           <p className="text-sm text-muted-foreground">{t("filteredTotal")}</p>
-          <output aria-label={t("filteredTotal")} className="font-semibold tabular-nums">{filteredPaymentTotal(filtered, currency)}</output>
+          <output aria-label={t("filteredTotal")} className="font-semibold tabular-nums">{summarizePayments(filtered, currency).total}</output>
         </div>
         <Button type="button" variant="outline" disabled={!filtered.length} onClick={downloadFiltered}>
           <Download aria-hidden />{t(source === "offline" ? "downloadLocalCsv" : "downloadCsv")}
@@ -182,7 +182,7 @@ export default function PaymentsPage() {
                   </div>}
                 </TableCell>
                 <TableCell className={cell + " order-3 text-xs text-muted-foreground md:text-sm"}>{receiptDate(row.date, locale)}</TableCell>
-                <TableCell className={cell + " order-4 text-right text-xs md:text-left md:text-sm"}>{tr("methods." + row.method)}</TableCell>
+                <TableCell className={cell + " order-4 text-right text-xs md:text-left md:text-sm"}>{row.fromCustomerBalance ? balance("method") : tr("methods." + row.method)}</TableCell>
                 <TableCell className={cell + " order-2 text-right font-semibold tabular-nums md:text-left" + (cancelled ? " text-muted-foreground line-through" : "")}>
                   {formatMoney(row.amount, row.currencyCode, row.currencyMinorUnit)}
                 </TableCell>
@@ -190,7 +190,7 @@ export default function PaymentsPage() {
                   {row.receiptPublicId && <CustomerDocumentLinks kind="receiptHistory" receipt={{ publicId: row.receiptPublicId, invoiceNumber: row.invoiceNumber, date: row.date, cancelled }} />}
                 </TableCell>
                 <TableCell className={cell + " order-6 col-span-2 md:text-right"}>
-                  {owner && !cancelled && !row.gatewayLinkId && source === "online" && <DropdownMenu>
+                  {owner && !cancelled && !row.gatewayLinkId && !row.fromCustomerBalance && row.canCancel !== false && source === "online" && <DropdownMenu>
                     <DropdownMenuTrigger asChild><Button type="button" variant="ghost" size="sm" aria-label={tc("actions") + " · " + row.invoiceNumber}>
                       <MoreHorizontal /> <span className="md:hidden">{tc("actions")}</span>
                     </Button></DropdownMenuTrigger>

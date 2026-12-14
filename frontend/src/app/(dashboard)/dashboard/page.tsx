@@ -13,6 +13,7 @@ import { calendarDaysPastDue, invoiceListHref, reportJakartaDay } from "@/lib/in
 import { authService } from "@/lib/auth";
 import { useAuth } from "@/components/auth-provider";
 import { PendingGateway } from "./payments/pending-gateway";
+import { ReminderRecovery } from "./reminder-recovery";
 import {
   AreaChart,
   Area,
@@ -64,6 +65,7 @@ interface ChartData extends ReportCurrency {
 }
 
 interface RecentInvoice {
+  pendingPosting?: boolean;
   id: string;
   invoiceNumber: string;
   customer: string;
@@ -108,6 +110,7 @@ function DashboardCurrency() {
 
 function Report({ currency, setCurrency }: { currency: string; setCurrency: (code: string) => void }) {
   const t = useTranslations("dashboard");
+  const gateway = useTranslations("pendingGateway");
   const tc = useTranslations("common");
   const { business, role, isAuthenticated, isLoading: authLoading } = useAuth();
   const [dashboard, setDashboard] = useState<DashboardData | null>(null);
@@ -201,6 +204,7 @@ function Report({ currency, setCurrency }: { currency: string; setCurrency: (cod
         </div>
       </header>
       {role === "owner" && <PendingGateway />}
+      {role === "owner" && <ReminderRecovery />}
 
       {!hasInvoices && <section className="bx-enter-late flex flex-wrap items-center justify-between gap-5 rounded-xl border border-primary/25 bg-secondary/55 p-5 sm:p-7" aria-labelledby="empty-ledger">
         <div className="flex min-w-0 items-start gap-4">
@@ -244,14 +248,14 @@ function Report({ currency, setCurrency }: { currency: string; setCurrency: (cod
             <CardContent>
               {recentInvoices.length === 0 ? <p className="py-4 text-sm text-muted-foreground">{t("noInvoices")}</p> :
                 <ul className="divide-y">{recentInvoices.map(invoice => {
-                  const overdue = (invoice.status === "sent" || invoice.status === "partial") && invoice.total > 0 && calendarDaysPastDue(invoice.dueDate, today) > 0;
+                  const overdue = !invoice.pendingPosting && (invoice.status === "sent" || invoice.status === "partial") && invoice.total > 0 && calendarDaysPastDue(invoice.dueDate, today) > 0;
                   return <li key={invoice.id}>
                     <Link href={`/dashboard/invoices/${encodeURIComponent(invoice.id)}`} className="group flex items-center justify-between gap-3 rounded-sm py-3 hover:bg-muted/40 focus-visible:outline-2 focus-visible:outline-ring">
                       <span className="min-w-0"><span className="block break-all text-sm font-semibold group-hover:text-primary">{invoice.invoiceNumber}</span>
                         <span className="block break-words text-sm text-muted-foreground">{invoice.customer}</span></span>
                       <span className="shrink-0 text-right"><span className="block text-sm font-medium tabular-nums">{formatMoney(invoice.total, invoice.currencyCode, invoice.currencyMinorUnit)}</span>
                         <span className={`inline-block rounded-md px-1.5 py-0.5 text-xs font-medium ${overdue ? "bg-red-100 text-red-800 dark:bg-red-950 dark:text-red-300" : getStatusColor(invoice.status)}`}>
-                          {overdue ? t("overdue") : STATUS_LABELS[invoice.status] || invoice.status}</span></span>
+                          {invoice.pendingPosting ? gateway("label") : overdue ? t("overdue") : STATUS_LABELS[invoice.status] || invoice.status}</span></span>
                     </Link>
                   </li>;
                 })}</ul>}

@@ -103,6 +103,7 @@ export class InvoicesService {
         currency: true,
         items: { include: { product: { omit: { unitCost: true, unitCostCurrencyCode: true, stockValue: true } } } },
         payments: { select: paymentViewSelect },
+        balanceUses: invoiceBalanceRelations.balanceUses,
         creditNotes: {
           select: {
             ...invoiceBalanceRelations.creditNotes.select, id: true, creditNoteNumber: true,
@@ -128,12 +129,12 @@ export class InvoicesService {
     const invoice = await this.prisma.invoice.findFirst({
       where: { id, businessId, customer: { businessId } },
       include: {
+        _count: { select: { paymentLinks: pendingCount } },
         business: true,
         customer: true,
         currency: true,
         items: true,
-        payments: invoiceBalanceRelations.payments,
-        creditNotes: invoiceBalanceRelations.creditNotes,
+        ...invoiceBalanceRelations,
       },
     });
 
@@ -141,6 +142,7 @@ export class InvoicesService {
       throw new NotFoundException('Invoice not found');
     }
 
+    requireNoPendingPayment(invoice._count.paymentLinks);
     return { ...invoice, publicId: hasLinkAccess(invoice) ? invoice.publicId : null, ...getInvoiceBalance(invoice) };
   }
 
@@ -163,7 +165,8 @@ export class InvoicesService {
         ...invoiceBalanceRelations,
         payments: {
           // Keep all payments in the balance, including those with a closed receipt link.
-          select: { ...receiptAccessSelect, amount: true, date: true, method: true, currencyCode: true },
+          select: { ...receiptAccessSelect, amount: true, date: true, method: true, currencyCode: true,
+            balanceUse: { select: { id: true } } },
           orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
         },
         salesReturns: {
@@ -201,6 +204,7 @@ export class InvoicesService {
       business: { name: invoice.business.name, address: invoice.business.address },
       receipts: invoice.payments.filter(p => p.currencyCode === invoice.currencyCode && p.amount > 0n && hasLinkAccess(p, now)).map(p => ({
         publicId: p.receiptPublicId, receiptNumber: receiptNumber(p.receiptPublicId, p.originalReceiptNumber),
+        ...(p.balanceUse && { fromCustomerBalance: true }),
         date: p.date, amount: documentAmount(p.amount), method: p.method,
       })),
       // Closing a proof link does not erase a credit or refund from the customer ledger.
@@ -481,7 +485,7 @@ export class InvoicesService {
   }
 
   private serializeInvoice(invoice: any, includeCreditNotes = false) {
-    const { creditNotes, _count, ...details } = invoice;
+    const { creditNotes, _count, balanceUses, ...details } = invoice;
     const balance = creditNotes && invoice.payments ? getInvoiceBalance(invoice) : null;
     return {
       ...details,
@@ -516,6 +520,7 @@ export class InvoicesService {
       })),
       payments: invoice.payments?.map((p: any) => ({
         ...(p.receiptPublicId ? paymentView(p) : p),
+        ...(balanceUses?.length && p.receiptPublicId ? { canCancel: false } : {}),
         amount: Number(p.amount),
       })),
     };

@@ -25,6 +25,7 @@ interface PaymentLinkData {
   provider: string;
   isSandbox: boolean;
   invoice: {
+    pendingPosting?: boolean;
     accessible?: boolean;
     publicId?: string | null;
     invoiceNumber: string;
@@ -55,7 +56,7 @@ interface PaymentLinkData {
 }
 
 function checkoutUrl(link: PaymentLinkData) {
-  return !link.pendingPosting && link.status === 'ACTIVE' && new Date(link.expiresAt).getTime() > Date.now() ? link.paymentUrl : null;
+  return !link.pendingPosting && !link.invoice.pendingPosting && link.status === 'ACTIVE' && new Date(link.expiresAt).getTime() > Date.now() ? link.paymentUrl : null;
 }
 
 async function readPaymentLink(endpoint: string, signal: AbortSignal, onRetry?: () => void) {
@@ -208,11 +209,12 @@ function PublicPayment({ linkId }: { linkId: string }) {
 
   const isPaid = data.status === 'PAID';
   const isExpired = data.status === 'EXPIRED';
-  const isActive = data.status === 'ACTIVE' && Boolean(data.paymentUrl);
+  const pending = data.pendingPosting || data.invoice.pendingPosting;
+  const isActive = !pending && data.status === 'ACTIVE' && Boolean(data.paymentUrl);
   const invoicePath = data.invoice.publicId ? '/i/' + encodeURIComponent(data.invoice.publicId)
     : data.invoice.accessible === false || isPaid ? null : invoiceOrigin;
   const money = (amount: string) => formatCurrency(amount, data.invoice.currencyCode);
-  const showBalance = !data.pendingPosting && data.invoice.remaining !== undefined &&
+  const showBalance = !pending && data.invoice.remaining !== undefined &&
     !(data.invoice.status === 'paid' && Number(data.invoice.remaining) > 0);
 
   return (
@@ -242,11 +244,14 @@ function PublicPayment({ linkId }: { linkId: string }) {
               {data.paidAt && <p className="text-sm text-muted-foreground">{t('paidOn', { date: formatDate(data.paidAt) })}</p>}
             </div>
           </div>}
-          {isExpired && <div role="status" className="mt-4 flex items-start gap-2">
+          {pending && !data.pendingPosting && <div role="status" className="mt-4 rounded-md bg-muted p-3 text-sm">
+            <p className="font-semibold">{gateway('label')}</p><p>{gateway('customer')}</p>
+          </div>}
+          {!pending && isExpired && <div role="status" className="mt-4 flex items-start gap-2">
             <Clock aria-hidden="true" className="mt-0.5 size-5 shrink-0" />
             <div><p className="font-semibold">{t('linkExpired')}</p><p className="text-sm text-muted-foreground">{t('requestNewLink')}</p></div>
           </div>}
-          {!isPaid && !isExpired && !isActive && <div role="status" className="mt-4 flex items-start gap-2">
+          {!pending && !isPaid && !isExpired && !isActive && <div role="status" className="mt-4 flex items-start gap-2">
             <XCircle aria-hidden="true" className="mt-0.5 size-5 shrink-0" />
             <div><p className="font-semibold">{t('linkInactive')}</p>
               {data.status === 'CANCELLED' && <p className="text-sm text-muted-foreground">{t('linkCancelled')}</p>}
@@ -257,11 +262,11 @@ function PublicPayment({ linkId }: { linkId: string }) {
           </div>}
 
           <dl className="mt-5 space-y-2">
-            <div className="mb-3">
+            {(!pending || isPaid) && <div className="mb-3">
               <dt className="text-sm font-medium text-muted-foreground">{data.pendingPosting ? gateway('received') : bill('linkAmount')}</dt>
               <dd className="break-words text-3xl font-semibold tracking-tight text-primary tabular-nums">{money(data.amount)}</dd>
-            </div>
-            {!data.pendingPosting && Number(data.invoice.totalPaid) > 0 && <div className="flex flex-wrap justify-between gap-x-3 text-sm">
+            </div>}
+            {!pending && Number(data.invoice.totalPaid) > 0 && <div className="flex flex-wrap justify-between gap-x-3 text-sm">
               <dt className="text-muted-foreground">{bill('cash')}</dt><dd className="tabular-nums">{money(data.invoice.totalPaid)}</dd>
             </div>}
             {Number(data.invoice.totalCredited) > 0 && <div className="flex flex-wrap justify-between gap-x-3 text-sm">

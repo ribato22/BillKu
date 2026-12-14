@@ -188,6 +188,7 @@ function InvoiceDetail({ id, owner }: { id: string; owner: boolean }) {
   const tReceipt = useTranslations("paymentReceipt");
   const tInvoice = useTranslations("invoices");
   const gateway = useTranslations("pendingGateway");
+  const balance = useTranslations("customerBalances");
   const printRef = useRef<HTMLDivElement>(null);
   const detailRequest = useRef<AbortController | null>(null);
   const [loading, setLoading] = useState(true);
@@ -376,7 +377,8 @@ function InvoiceDetail({ id, owner }: { id: string; owner: boolean }) {
   const canRecordPayment = owner && isOpen && remainingBalance > 0;
 
   // Render template-based HTML or fallback
-  const renderedInvoiceHtml = templateHtml
+  // Custom templates may instruct the customer to pay the unposted balance.
+  const renderedInvoiceHtml = !pending && templateHtml
     ? interpolateTemplate(templateHtml, invoice, customer)
     : null;
 
@@ -399,7 +401,7 @@ function InvoiceDetail({ id, owner }: { id: string; owner: boolean }) {
               <p className="mt-1 wrap-anywhere text-sm text-muted-foreground">{customer?.name || t("detailTitle")}</p>
             </div>
           </div>
-          {owner && invoice.status === "draft" && Number(invoice.total) > 0 && (
+          {owner && !pending && invoice.status === "draft" && Number(invoice.total) > 0 && (
             <Button size="lg" className="min-h-11 w-full sm:w-auto sm:self-start" disabled={changingStatus} onClick={() => changeStatus("sent")}>
               {changingStatus ? <Loader2 className="animate-spin" /> : <FileCheck2 />}
               {tLedger("issue")}
@@ -414,10 +416,10 @@ function InvoiceDetail({ id, owner }: { id: string; owner: boolean }) {
           {owner && <Button asChild variant="outline" className="min-h-11"><Link href="/dashboard/payments">{gateway("review")}</Link></Button>}
         </div>}
         <div className="flex flex-wrap gap-2 border-t pt-3">
-          <Button variant="outline" onClick={handlePrint}>
+          <Button variant="outline" disabled={pending} onClick={handlePrint}>
             <Printer className="mr-2 h-4 w-4" /> {t("print")}
           </Button>
-          <Button variant="outline" disabled={downloading} onClick={downloadPdf}><Download className="mr-2 h-4 w-4" />{t("downloadPdf")}</Button>
+          <Button variant="outline" disabled={pending || downloading} onClick={downloadPdf}><Download className="mr-2 h-4 w-4" />{t("downloadPdf")}</Button>
           {owner && isOpen && (
             <>
               {invoice.status === "draft" && (
@@ -474,7 +476,8 @@ function InvoiceDetail({ id, owner }: { id: string; owner: boolean }) {
       `}} />
 
       {/* Invoice Content - Printable */}
-      <div ref={printRef} id="printable-area" className="min-w-0 max-w-full overflow-x-auto print:overflow-visible">
+      {pending && <p id="printable-area" className="hidden print:block">{invoice.invoiceNumber} · {gateway("owner")}</p>}
+      <div ref={printRef} id={pending ? undefined : "printable-area"} className="min-w-0 max-w-full overflow-x-auto print:overflow-visible">
         {renderedInvoiceHtml ? (
           /* ── Template-based rendering ── */
           <div style={{ maxWidth: 800, margin: '0 auto' }}>
@@ -625,7 +628,7 @@ function InvoiceDetail({ id, owner }: { id: string; owner: boolean }) {
                     <span>{t("total")}</span>
                     <span style={{ color: '#0f766e' }}>{money(invoice.total)}</span>
                   </div>
-                  {(totalPaid > 0 || totalCredited > 0) && (
+                  {!pending && (totalPaid > 0 || totalCredited > 0) && (
                     <>
                       <div style={{ display: 'flex', justifyContent: 'space-between', padding: '6px 0', fontSize: 13, color: '#16a34a' }}>
                         <span>{t("alreadyPaid")}</span>
@@ -642,7 +645,7 @@ function InvoiceDetail({ id, owner }: { id: string; owner: boolean }) {
               </div>
 
               {/* Bank Details */}
-              {(invoice.business?.bankName || invoice.business?.bankAccountNumber) && (
+              {!pending && (invoice.business?.bankName || invoice.business?.bankAccountNumber) && (
                 <div style={{ marginTop: 32, padding: '20px 24px', background: '#f0fdfa', borderRadius: 10, border: '1px solid #99f6e4' }}>
                   <div style={{ fontSize: 11, textTransform: 'uppercase', letterSpacing: 2, color: '#0f766e', fontWeight: 600, marginBottom: 10 }}>{t("paymentInfo")}</div>
                   <div style={{ display: 'flex', gap: 40, fontSize: 13 }}>
@@ -727,7 +730,12 @@ function InvoiceDetail({ id, owner }: { id: string; owner: boolean }) {
         </CardHeader>
         <CardContent>
           {overpaid > 0 && (
-            <p className="mb-4 font-medium">{t("overpayment", { amount: money(overpaid) })}</p>
+            <div className="mb-4 flex flex-wrap items-center justify-between gap-2 rounded-lg border bg-muted/40 p-3">
+              <p className="font-medium">{t("overpayment", { amount: money(overpaid) })}</p>
+              {owner && <Button asChild variant="outline" className="min-h-11">
+                <Link href={"/dashboard/payments/customer-balances?source=" + encodeURIComponent(id)}>{balance("manage")}</Link>
+              </Button>}
+            </div>
           )}
           {payments.length === 0 ? (
             <div className="text-center py-8 text-muted-foreground">
@@ -746,12 +754,12 @@ function InvoiceDetail({ id, owner }: { id: string; owner: boolean }) {
                 </TableRow>
               </TableHeader>
               <TableBody>
-                {payments.map((payment: { id: string; date: string; method: string; amount: number; note?: string; receiptPublicId?: string | null }) => (
+                {payments.map((payment: { id: string; date: string; method: string; amount: number; note?: string; receiptPublicId?: string | null; fromCustomerBalance?: boolean }) => (
                   <TableRow key={payment.id}>
                     <TableCell>{formatDate(payment.date)}</TableCell>
                     <TableCell>
                       <Badge variant="outline">
-                        {payment.method || "—"}
+                        {payment.fromCustomerBalance ? balance("method") : payment.method || "—"}
                       </Badge>
                     </TableCell>
                     <TableCell className="text-right font-medium text-green-600">

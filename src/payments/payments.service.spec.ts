@@ -7,6 +7,7 @@ import { PrismaService } from '../prisma/prisma.service';
 import { InvoiceNumberingService } from '../invoice-numbering/invoice-numbering.service';
 import { InvoicesService } from '../invoices/invoices.service';
 import { PaymentsService } from './payments.service';
+import { BankReconciliationService } from './bank-reconciliation.service';
 import { CreditNotesService } from '../credit-notes/credit-notes.service';
 import { InvoiceTemplateService } from '../invoices/invoice-template.service';
 import { RemindersService } from '../reminders/reminders.service';
@@ -271,6 +272,40 @@ describe('invoice payments', () => {
     expect(await payments.getSummary(businessId, id)).toMatchObject({
       totalPaid: 1400000, remaining: 0, overpaid: 400000, paymentCount: 2,
     });
+  });
+
+  it('keeps original receipts, exposes only net excess and matches an actual balance refund once', async () => {
+    const source = await draft();
+    const target = await draft(300000);
+    const original = await transfer(source, 1000000);
+    await db.payment.create({ data: { invoiceId: source, date: new Date(date), amount: 400000, currencyCode: 'IDR', method: 'qris' } });
+    const applied = await payments.create(businessId, target, { date, amount: 150000, method: 'other' });
+    const data = { businessId, sourceInvoiceId: source, currencyCode: 'IDR', reason: 'internal reference',
+      actorName: actor.email, date: new Date(date), payloadHash: 'fixture' };
+    await db.customerBalanceUse.create({ data: { ...data, requestId: randomUUID(), amount: 150000, kind: 'apply', targetPaymentId: applied.id } });
+    const refund = await db.customerBalanceUse.create({ data: { ...data, requestId: randomUUID(), amount: 75000, kind: 'refund', method: 'transfer' } });
+    const origin = await invoices.findOne(businessId, source);
+    expect(origin).toMatchObject({ totalPaid: 1175000, overpaid: 175000, remaining: 0 });
+    expect(origin.payments.every((p: { canCancel?: boolean }) => p.canCancel === false)).toBe(true);
+    expect(await invoices.findByPublicId(origin.publicId)).toMatchObject({ overpaid: 175000, remaining: 0 });
+    expect(await payments.findPublicReceipt(original.receiptPublicId)).toMatchObject({ amount: 1000000, currentRemaining: 0 });
+    const receipt = await payments.findPublicReceipt(applied.receiptPublicId);
+    expect(receipt).toMatchObject({ fromCustomerBalance: true, amount: 150000, currentRemaining: 150000 });
+    expect(JSON.stringify(receipt)).not.toContain('internal reference');
+    expect((await payments.findAll(businessId)).find(p => p.id === applied.id))
+      .toMatchObject({ fromCustomerBalance: true, canCancel: false });
+    expect(await payments.findByInvoice(businessId, target)).toMatchObject([{ fromCustomerBalance: true, canCancel: false }]);
+    await expect(payments.cancel(businessId, target, applied.id, actor, null)).rejects.toMatchObject({ status: 409 });
+    await expect(payments.cancel(businessId, source, original.id, actor, null)).rejects.toMatchObject({ status: 409 });
+    const row = await db.bankStatementEntry.create({ data: { businessId, account: 'Bank', accountKey: 'bank', date: new Date(date),
+      reference: randomUUID(), amount: 75000, currencyCode: 'IDR', currencyMinorUnit: 0, direction: 'outgoing', description: 'Pelanggan' } });
+    const bank = new BankReconciliationService(db, payments);
+    const result = await bank.records(businessId, row.id, '', 1, 20);
+    expect(result.data).toMatchObject([{ kind: 'customerRefund', id: refund.id, amount: 75000 }]);
+    const version = (await bank.list(businessId, 1, 20)).data.find(item => item.id === row.id)!.version;
+    await bank.record({ ...actor, businessId }, row.id, { kind: 'customerRefund', id: refund.id, expectedVersion: version });
+    expect((await bank.records(businessId, row.id, '', 1, 20)).data).toEqual([]);
+    expect((await payments.getSummary(businessId, source)).overpaid).toBe(175000);
   });
 
   it('retains a draft referenced by a checkout so delayed receipts can still be matched', async () => {

@@ -10,6 +10,7 @@ import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { Switch } from "@/components/ui/switch";
 import { whatsappService, type ReminderSchedule } from "@/lib/services/whatsapp";
+import { ReminderRecovery } from "../../reminder-recovery";
 
 function ScheduleForm({ initial, onSave, onRemove }: {
   initial?: ReminderSchedule; onSave: (saved: ReminderSchedule) => void; onRemove: () => void;
@@ -74,17 +75,23 @@ export default function RemindersSettingsPage() {
   const [pending, setPending] = useState(true);
   const [failed, setFailed] = useState(false);
   const [creating, setCreating] = useState(false);
-  async function load() {
-    setPending(true); setFailed(false);
-    try { setSchedules(await whatsappService.listSchedules()); }
-    catch { setFailed(true); }
-    finally { setPending(false); }
+  const [revision, setRevision] = useState(0);
+  useEffect(() => {
+    let active = true;
+    void whatsappService.listSchedules()
+      .then(rows => { if (active) setSchedules(rows); })
+      .catch(() => { if (active) setFailed(true); })
+      .finally(() => { if (active) setPending(false); });
+    return () => { active = false; };
+  }, [revision]);
+  function load() {
+    setPending(true); setFailed(false); setRevision(value => value + 1);
   }
-  useEffect(() => { void load(); }, []);
   return <section className="space-y-5">
     <header className="flex flex-wrap items-center justify-between gap-3"><div>
       <h1 className="text-2xl font-bold">{t("title")}</h1><p className="text-muted-foreground">{tl("scheduleInfo")} <Link className="underline" href="/dashboard/settings/whatsapp">WhatsApp</Link></p>
     </div><Button onClick={() => setCreating(true)} disabled={creating || pending || failed}>{t("addSchedule")}</Button></header>
+    {!pending && <ReminderRecovery settings key={schedules.map(s => s.id + "/" + s.triggerDays + "/" + s.isActive).join(",")} />}
     {pending ? <p role="status">{tl("loading")}</p> : failed ? <p role="alert">{tl("loadError")} <Button variant="outline" onClick={load}>{tl("retry")}</Button></p>
       : !schedules.length && !creating && <p className="text-muted-foreground">{t("noSchedules")}</p>}
     {schedules.map(schedule => <ScheduleForm key={schedule.id} initial={schedule}

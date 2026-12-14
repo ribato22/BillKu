@@ -5,6 +5,8 @@ import { join, resolve } from 'node:path';
 import { JwtService } from '@nestjs/jwt';
 import { Test } from '@nestjs/testing';
 import { AuditService } from '../audit/audit.service';
+import { ReceivablesService } from '../receivables/receivables.service';
+import { ReportsService } from '../reports/reports.service';
 import { JwtStrategy } from '../auth/jwt.strategy';
 import { getJwtSecret } from '../auth/session-token';
 import { CreditNotesService } from '../credit-notes/credit-notes.service';
@@ -250,6 +252,7 @@ describe('closed sales periods', () => {
     expect(await invoices.findOne(businessId, id)).toMatchObject({ pendingPosting: true, status: 'partial' });
     expect((await invoices.findAll(businessId)).data).toMatchObject([{ pendingPosting: true }]);
     expect(await payments.getSummary(businessId, id)).toMatchObject({ pendingPosting: true, remaining: 150 });
+    expect(await payments.findPublicReceipt(part.receiptPublicId)).toMatchObject({ pendingPosting: true, remainingAfter: 150 });
     expect((await statement()).groups).toMatchObject([{ remaining: 0, invoices: [
       { pendingPosting: true, invoiceNumber: before.invoiceNumber, totalPaid: 50, remaining: 150 },
     ] }]);
@@ -281,6 +284,8 @@ describe('closed sales periods', () => {
     const payment = await db.payment.findUniqueOrThrow({ where: { gatewayLinkId: linkId } });
     expect(payment).toMatchObject({ method: 'qris', date: new Date(january), amount: 150n, receiptRemainingAfter: 0n });
     expect(await gateway.getPaymentLinkById(linkId)).toMatchObject({ status: 'PAID', receiptPublicId: payment.receiptPublicId });
+    expect(await payments.findPublicReceipt(part.receiptPublicId)).toMatchObject({ currentRemaining: 0, remainingAfter: 150 });
+    expect(await payments.findPublicReceipt(part.receiptPublicId)).not.toHaveProperty('pendingPosting');
     expect(await payments.getSummary(businessId, id)).toMatchObject({ totalPaid: 200, remaining: 0, paymentCount: 2 });
     await close();
     verify.mockClear();
@@ -348,7 +353,9 @@ describe('closed sales periods', () => {
     const statements = new CustomerStatementsService(db);
     const shared = await statements.publish(businessId, customerId, userId);
     const statement = () => statements.publicStatement(shared.publicId);
-    const { gateway, evidence, linkId, verify } = await checkout(id, 75);
+    const { gateway, evidence, linkId, verify, configId } = await checkout(id, 75);
+    const oldLink = await db.paymentLink.create({ data: { invoiceId: id, configId, externalId: randomUUID(),
+      amount: 200, expiresAt: new Date(0), paymentUrl: 'https://example.test/expired' } });
     const module = await Test.createTestingModule({
       controllers: [PaymentGatewayController, WebhookController],
       providers: [JwtStrategy, { provide: PrismaService, useValue: db }, { provide: PaymentGatewayService, useValue: gateway }],
@@ -375,6 +382,23 @@ describe('closed sales periods', () => {
       expect((await statement()).groups).toMatchObject([{ remaining: 200, invoices: [
         { pendingPosting: true, remaining: 200 }, { remaining: 200 },
       ] }]);
+      const debts = new ReceivablesService(db);
+      const reports = new ReportsService(db, debts);
+      const checkTotals = async (amount: number, count: number) => {
+        expect(await debts.getSummary(businessId)).toMatchObject({ totalOutstanding: amount, totalOverdue: amount,
+          overdueCount: count, invoiceCount: count, topDebtors: [{ remainingAmount: amount, invoiceCount: count }] });
+        const groups = await debts.getAging(businessId, 'IDR', true);
+        expect(groups.groups!.flatMap(g => g.invoices)).toHaveLength(count);
+        expect((await reports.getDashboard(businessId))).toMatchObject({ revenue: { outstanding: amount }, invoices: { overdue: count } });
+        expect((await reports.getChartData(businessId)).topDebtors).toMatchObject([{ total: amount }]);
+      };
+      await checkTotals(200, 1);
+      expect(await gateway.getPaymentLinkById(oldLink.id)).toMatchObject({
+        status: 'EXPIRED', paymentUrl: null, invoice: { pendingPosting: true },
+      });
+      expect((await debts.getSummary(businessId)).pendingPosting).toEqual({ invoiceCount: 1, amount: 75 });
+      expect(await debts.getOpenInvoices(businessId, 'IDR', 0)).not.toContainEqual(expect.objectContaining({ id }));
+      expect((await reports.getRecentInvoices(businessId)).find(i => i.id === id)).toMatchObject({ pendingPosting: true });
       expect((await fetch(pending)).status).toBe(401);
       for (const role of ['admin', 'staff'] as const) {
         const member = await db.businessMember.create({ data: { business: { connect: { id: businessId } }, role,
@@ -393,6 +417,10 @@ describe('closed sales periods', () => {
       expect((await post(owner)).status).toBe(200);
       expect(verify).toHaveBeenCalledTimes(2);
       expect(await payments.getSummary(businessId, id)).toMatchObject({ totalPaid: 75, remaining: 125, paymentCount: 1 });
+      await checkTotals(325, 2);
+      expect((await gateway.getPaymentLinkById(oldLink.id)).invoice).not.toHaveProperty('pendingPosting');
+      expect((await debts.getSummary(businessId)).pendingPosting).toBeUndefined();
+      expect((await reports.getRecentInvoices(businessId)).find(i => i.id === id)).not.toHaveProperty('pendingPosting');
       expect((await statement()).groups).toMatchObject([{ remaining: 325, invoices: [
         { totalPaid: 75, remaining: 125 }, { remaining: 200 },
       ] }]);

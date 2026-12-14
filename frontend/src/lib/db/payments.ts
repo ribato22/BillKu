@@ -101,6 +101,7 @@ export const paymentService = {
       if (!payment) return;
 
       if (payment.gatewayLinkId) throw new Error("Pembayaran terkonfirmasi oleh gateway.");
+      if (payment.fromCustomerBalance || payment.canCancel === false) throw new Error("Pembayaran ini sudah terhubung dengan transaksi lain.");
       const invoiceId = payment.invoiceId;
 
       await db.syncQueue.add({

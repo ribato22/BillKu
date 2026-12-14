@@ -103,6 +103,7 @@ async function review(tx: Tx, row: EntryWithReceipt, amounts: Map<string, number
           payment.method !== 'transfer' || payment.currencyCode !== currencyCode || jakartaDay(payment.date) !== jakartaDay(row.date) ||
           payment.amount !== inInvoiceUnits({ ...row, amount: previous.amount }, invoice)) throw stale();
       if (receiptEffect !== 'keep') {
+        if (invoice.balanceUses.length) throw new ConflictException('Saldo lebih dari pembayaran ini sudah digunakan.');
         const refunds = await tx.salesReturn.aggregate({ where: { invoiceId, businessId, reversedAt: null }, _sum: { refundAmount: true } });
         if ((refunds._sum.refundAmount ?? 0n) > balance.totalPaid - payment.amount) {
           throw new ConflictException('Pembayaran ini sudah dipakai untuk pengembalian dana pelanggan.');
