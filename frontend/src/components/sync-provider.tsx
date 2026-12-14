@@ -2,8 +2,11 @@
 
 import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from "react";
 import { liveQuery } from "dexie";
+import { useTranslations } from "next-intl";
+import { toast } from "sonner";
 import { authService } from "@/lib/auth";
 import { getBusinessDb } from "@/lib/db";
+import { refreshProducts } from "@/lib/db/remote-cache";
 import { syncService } from "@/lib/db/sync";
 
 interface SyncContextType {
@@ -17,6 +20,7 @@ interface SyncContextType {
 const SyncContext = createContext<SyncContextType | undefined>(undefined);
 
 export function SyncProvider({ children }: { children: React.ReactNode }) {
+  const t = useTranslations("products");
   const [pendingCount, setPendingCount] = useState(0);
   const [isSyncing, setIsSyncing] = useState(false);
   const [isOnline, setIsOnline] = useState(true);
@@ -41,7 +45,15 @@ export function SyncProvider({ children }: { children: React.ReactNode }) {
         do {
           requested = false;
           const result = await syncService.processQueue();
-          if (active) setLastSyncResult(result);
+          if (active && authService.getCacheScope() === db.cacheScope) {
+            setLastSyncResult(result);
+            if (result.deletedProducts) toast.success(t("deleteSuccess"));
+            for (const name of result.blockedProducts) {
+              toast.error(t("deleteBlocked", { name: name || t("title") }));
+            }
+            // Refresh stock and recover products queued by older versions without a snapshot.
+            if (result.blockedProducts.length) await refreshProducts();
+          }
         } while (requested && canSync());
       } catch (error) {
         console.error("Sync failed:", error);
@@ -82,7 +94,7 @@ export function SyncProvider({ children }: { children: React.ReactNode }) {
       window.removeEventListener("online", updateNetwork);
       window.removeEventListener("offline", updateNetwork);
     };
-  }, []);
+  }, [t]);
 
   return (
     <SyncContext.Provider value={{ pendingCount, isSyncing, isOnline, lastSyncResult, sync }}>

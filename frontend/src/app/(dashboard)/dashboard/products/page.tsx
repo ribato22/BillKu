@@ -1,6 +1,7 @@
 "use client";
 
-import { Suspense, useEffect, useState } from "react";
+import { Suspense, useCallback, useEffect, useState } from "react";
+import { liveQuery } from "dexie";
 import { useSearchParams } from "next/navigation";
 import { MissingProductCosts } from "./missing-product-costs";
 import { useAuth } from "@/components/auth-provider";
@@ -42,7 +43,8 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import { productService } from "@/lib/db/products";
-import type { Product } from "@/lib/db";
+import { getBusinessDb, type Product } from "@/lib/db";
+import { refreshProducts } from "@/lib/db/remote-cache";
 
 export default function ProductsPage() {
   return <Suspense><ProductsView /></Suspense>;
@@ -80,32 +82,29 @@ function ProductCatalog() {
     lowStockAlert: "",
   });
 
+  // Sync may restore a rejected deletion in another tab or after reconnect.
   useEffect(() => {
-    loadProducts();
-  }, []);
+    const subscription = liveQuery(() => searchQuery.trim()
+      ? productService.search(searchQuery)
+      : getBusinessDb().products.orderBy("name").toArray()
+    ).subscribe(setProducts);
+    return () => subscription.unsubscribe();
+  }, [searchQuery]);
 
-  async function loadProducts() {
+  const loadProducts = useCallback(async () => {
     try {
-      setLoading(true);
-      const data = await productService.getAll();
-      setProducts(data);
+      await refreshProducts();
     } catch (error) {
       console.error("Failed to load products:", error);
       toast.error(t("loadError"));
     } finally {
       setLoading(false);
     }
-  }
+  }, [t]);
 
-  async function handleSearch(query: string) {
-    setSearchQuery(query);
-    if (query.trim()) {
-      const results = await productService.search(query);
-      setProducts(results);
-    } else {
-      loadProducts();
-    }
-  }
+  useEffect(() => {
+    void loadProducts();
+  }, [loadProducts]);
 
   function openCreateDialog() {
     setEditingProduct(null);
@@ -191,8 +190,7 @@ function ProductCatalog() {
 
     try {
       await productService.hardDelete(product.id!);
-      toast.success(t("deleteSuccess"));
-      loadProducts();
+      toast.info(t("deleteQueued"));
     } catch (error) {
       console.error("Failed to delete product:", error);
       toast.error(t("deleteError"));
@@ -409,7 +407,10 @@ function ProductCatalog() {
           placeholder={t("searchPlaceholder")}
           className="pl-10"
           value={searchQuery}
-          onChange={(e) => handleSearch(e.target.value)}
+          onChange={(e) => {
+            setSearchQuery(e.target.value);
+            if (!e.target.value.trim()) void loadProducts();
+          }}
         />
       </div>
 

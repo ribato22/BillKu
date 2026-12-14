@@ -14,12 +14,12 @@ import {
 } from '@nestjs/common';
 import { Response } from 'express';
 import { QuotationsService, type QuotationExport } from './quotations.service';
-import { CreateQuotationDto, CreateQuotationRevisionDto, UpdateQuotationDto, PublishQuotationDto, QuotationDecisionDto, SendQuotationDto } from './dto';
+import { CreateQuotationDto, CreateQuotationRevisionDto, UpdateQuotationDto, PublishQuotationDto, ManageQuotationLinkDto, QuotationDecisionDto, SendQuotationDto } from './dto';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { CurrentUser, CurrentUserData, Public } from '../auth/decorators';
 import { PrismaService } from '../prisma/prisma.service';
 import { publicQuotationUrl } from '../invoices/public-invoice-url';
-import { readPublicQuotation, decidePublicQuotation } from './quotation-approval';
+import { readPublicQuotation, decidePublicQuotation, recordQuotationOpen } from './quotation-approval';
 import { AuditService } from '../audit/audit.service';
 import { InvoiceTemplatesService } from '../invoice-templates/invoice-templates.service';
 import { PdfService } from '../pdf/pdf.service';
@@ -78,6 +78,23 @@ export class QuotationsController {
   async publish(@CurrentUser() user: CurrentUserData, @Param('id') id: string, @Body() dto: PublishQuotationDto) {
     const link = await this.quotationsService.publish(user.businessId, id, dto.expectedVersion);
     return { data: { ...link, url: publicQuotationUrl(link.publicId) } };
+  }
+
+  @Get(':id/approval-links')
+  @Header('Cache-Control', 'private, no-store')
+  async listLinks(@CurrentUser() user: CurrentUserData, @Param('id') id: string) {
+    return { data: await this.quotationsService.listLinks(user.businessId, id) };
+  }
+
+  @Post(':id/approval-links/revoke')
+  async revokeLink(@CurrentUser() user: CurrentUserData, @Param('id') id: string, @Body() dto: ManageQuotationLinkDto) {
+    return { data: await this.quotationsService.manageLink(user.businessId, id, user.userId, dto, 'revoke') };
+  }
+
+  @Post(':id/approval-links/regenerate')
+  @Header('Cache-Control', 'private, no-store')
+  async regenerateLink(@CurrentUser() user: CurrentUserData, @Param('id') id: string, @Body() dto: ManageQuotationLinkDto) {
+    return { data: await this.quotationsService.manageLink(user.businessId, id, user.userId, dto, 'regenerate') };
   }
 
   @Patch(':id')
@@ -262,6 +279,14 @@ export class QuotationApprovalsController {
   @Header('Cache-Control', 'private, no-store')
   async find(@Param('publicId') publicId: string) {
     return { data: await readPublicQuotation(this.db, publicId) };
+  }
+
+  @Public()
+  @Post(':publicId/opened')
+  @Header('Cache-Control', 'private, no-store')
+  async opened(@Param('publicId') publicId: string) {
+    await recordQuotationOpen(this.db, publicId);
+    return { recorded: true };
   }
 
   @Public()

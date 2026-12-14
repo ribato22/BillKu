@@ -20,23 +20,27 @@ function snapshotOf(quote: QuotationExport) {
 export async function publishSnapshot(db: Prisma.TransactionClient, quote: QuotationExport) {
   const decision = quote.status === 'accepted' || quote.convertedWithApproval ? 'accepted'
     : quote.status === 'rejected' ? 'rejected' : null;
-  return db.quotationApprovalLink.upsert({
+  const link = await db.quotationApprovalLink.upsert({
     where: { quotationId_contentVersion: { quotationId: quote.id, contentVersion: quote.contentVersion } },
     update: {}, create: {
       publicId: randomBytes(32).toString('base64url'), quotationId: quote.id, contentVersion: quote.contentVersion,
       snapshot: JSON.stringify(snapshotOf(quote)), decision, decidedAt: decision === 'accepted' ? quote.acceptedAt : null,
-    }, select: { publicId: true },
+    }, select: { publicId: true, revokedAt: true },
   });
+  if (link.revokedAt) throw new ConflictException('Tautan telah dicabut. Buat tautan baru sebelum membagikan penawaran.');
+  return { publicId: link.publicId };
 }
+
+const quotationState = {
+  select: { status: true, contentVersion: true, acceptedAt: true, nextRevision: { select: { id: true } } },
+} as const;
 
 async function loadLink(db: Prisma.TransactionClient, publicId: string) {
   if (!/^[\w-]{43}$/.test(publicId)) throw new NotFoundException('Tautan penawaran tidak ditemukan.');
   const link = await db.quotationApprovalLink.findUnique({
-    where: { publicId }, include: {
-      quotation: { select: { status: true, contentVersion: true, acceptedAt: true, nextRevision: { select: { id: true } } } },
-    },
+    where: { publicId }, include: { quotation: quotationState },
   });
-  if (!link) throw new NotFoundException('Tautan penawaran tidak ditemukan.');
+  if (!link || link.revokedAt) throw new NotFoundException('Tautan penawaran tidak ditemukan.');
   return link;
 }
 
@@ -53,6 +57,39 @@ function publicView(link: Awaited<ReturnType<typeof loadLink>>, now: Date) {
 
 export async function readPublicQuotation(db: PrismaService, publicId: string, now = new Date()) {
   return publicView(await loadLink(db, publicId), now);
+}
+
+// Reading a URL (e.g. a messaging app preview) does not count as opening the document.
+export async function recordQuotationOpen(db: PrismaService, publicId: string, now = new Date()) {
+  return db.$transaction(async tx => {
+    const link = await loadLink(tx, publicId);
+    await tx.quotationApprovalLink.update({
+      where: { publicId },
+      data: {
+        firstOpenedAt: link.firstOpenedAt && link.firstOpenedAt < now ? link.firstOpenedAt : now,
+        lastOpenedAt: link.lastOpenedAt && link.lastOpenedAt > now ? link.lastOpenedAt : now,
+      },
+    });
+  });
+}
+
+export async function listQuotationLinks(db: PrismaService, businessId: string, id: string, now = new Date()) {
+  const quote = await db.quotation.findFirst({
+    where: { id, businessId },
+    select: {
+      approvalLinks: { include: { quotation: quotationState }, orderBy: { contentVersion: 'desc' } },
+    },
+  });
+  if (!quote) throw new NotFoundException('Penawaran tidak ditemukan.');
+  return quote.approvalLinks.map(link => {
+    const view = publicView(link, now);
+    return {
+      contentVersion: link.contentVersion, generation: link.generation, createdAt: link.createdAt,
+      revokedAt: link.revokedAt, firstOpenedAt: link.firstOpenedAt, lastOpenedAt: link.lastOpenedAt,
+      decision: view.decision, decisionSource: link.decisionSource, decidedAt: view.decidedAt,
+      archived: view.state === 'archived', state: link.revokedAt ? 'revoked' : view.state,
+    };
+  });
 }
 
 export async function decidePublicQuotation(db: PrismaService, publicId: string, decision: 'accepted' | 'rejected', now = new Date()) {

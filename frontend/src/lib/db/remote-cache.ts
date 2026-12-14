@@ -24,12 +24,30 @@ interface ServerPayment extends ServerRow {
   invoiceId: string; amount: number; date: string; method: Payment["paymentMethod"]; note?: string;
 }
 
-async function fetchRows<T extends ServerRow>(path: string, paginated = true, signal?: AbortSignal): Promise<T[]> {
+// Retry only the catalog read after an import or stock receipt, never the confirmed write.
+async function readPage(endpoint: string, signal?: AbortSignal, retryRead = false) {
+  const read = () => authService.fetchWithAuth(endpoint, { signal, cache: "no-store" });
+  if (!retryRead) return read();
+  const scope = authService.getCacheScope();
+  try {
+    const response = await read();
+    if (![408, 500, 502, 503, 504].includes(response.status)) return response;
+  } catch (error) {
+    if (!(error instanceof TypeError) || signal?.aborted) throw error;
+  }
+  if (navigator.onLine) await new Promise(resolve => setTimeout(resolve, 500));
+  if (!navigator.onLine || signal?.aborted || authService.getCacheScope() !== scope) {
+    throw new Error("Koneksi atau sesi berubah saat memuat daftar.");
+  }
+  return read();
+}
+
+async function fetchRows<T extends ServerRow>(path: string, paginated = true, signal?: AbortSignal, retryRead = false): Promise<T[]> {
   const rows: T[] = [];
   const pageSize = 100;
   for (let page = 1; ; page++) {
     const endpoint = paginated ? `${path}?page=${page}&pageSize=${pageSize}` : path;
-    const response = await authService.fetchWithAuth(endpoint, { signal, cache: "no-store" });
+    const response = await readPage(endpoint, signal, retryRead);
     if (!response.ok) throw new Error(`Gagal memuat ${path} (HTTP ${response.status})`);
     const { data, meta } = await response.json();
     if (!Array.isArray(data) || (paginated && !Number.isFinite(meta?.total))) {
@@ -115,7 +133,7 @@ export function getServerProducts(signal?: AbortSignal) {
 
 export function refreshProducts(requireFresh = false) {
   return refreshCache(async db => {
-    const products = await getServerProducts();
+    const products = await fetchRows<ServerProduct>("/products", true, undefined, requireFresh);
     await db.transaction("rw", db.products, db.idMappings, db.syncQueue, async () => {
       const context = await mergeContext(db);
       await mergeRows<ServerProduct, Product>(db, context, "product", products, (row, local) => ({

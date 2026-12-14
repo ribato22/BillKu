@@ -1,6 +1,6 @@
 import { BadRequestException, ConflictException, Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
-import { CreateQuotationDto, UpdateQuotationDto } from './dto';
+import { CreateQuotationDto, ManageQuotationLinkDto, UpdateQuotationDto } from './dto';
 import { documentMoney } from '../invoices/invoice-money';
 import { lineAmount } from '../invoices/line-amount';
 import { InvoicesService } from '../invoices/invoices.service';
@@ -10,8 +10,8 @@ import { PdfService } from '../pdf/pdf.service';
 import { EmailService } from '../email/email.service';
 import { WhatsAppService } from '../whatsapp/whatsapp.service';
 import { AuditService } from '../audit/audit.service';
-import { createHash } from 'node:crypto';
-import { publishSnapshot } from './quotation-approval';
+import { createHash, randomBytes } from 'node:crypto';
+import { listQuotationLinks, publishSnapshot } from './quotation-approval';
 import { jakartaDateKey } from '../common/jakarta-calendar';
 import { publicQuotationUrl } from '../invoices/public-invoice-url';
 
@@ -45,7 +45,13 @@ export type QuotationExport = Awaited<ReturnType<QuotationsService['findOneForEx
 const revisionLinks = {
   previousRevision: { select: { id: true, quotationNumber: true } },
   nextRevision: { select: { id: true, quotationNumber: true } },
-  approvalLinks: { select: { contentVersion: true, decision: true, decidedAt: true, decisionSource: true }, orderBy: { contentVersion: 'desc' }, take: 1 },
+  approvalLinks: {
+    select: {
+      contentVersion: true, decision: true, decidedAt: true, decisionSource: true, generation: true,
+      revokedAt: true, firstOpenedAt: true, lastOpenedAt: true,
+    },
+    orderBy: { contentVersion: 'desc' }, take: 1,
+  },
 } as const;
 
 @Injectable()
@@ -133,6 +139,41 @@ export class QuotationsService {
       const quote = await this.findOneForExport(businessId, id, tx);
       if (quote.contentVersion !== expectedVersion) throw new ConflictException('Isi penawaran berubah. Tinjau nominal terbaru.');
       return publishSnapshot(tx, quote);
+    });
+  }
+
+  listLinks(businessId: string, id: string) {
+    return listQuotationLinks(this.prisma, businessId, id);
+  }
+
+  async manageLink(businessId: string, id: string, userId: string, dto: ManageQuotationLinkDto, action: 'revoke' | 'regenerate') {
+    return this.prisma.$transaction(async tx => {
+      const link = await tx.quotationApprovalLink.findFirst({
+        where: { quotationId: id, contentVersion: dto.expectedVersion, quotation: { businessId } },
+        include: { quotation: { select: { contentVersion: true, nextRevision: { select: { id: true } } } } },
+      });
+      if (!link) throw new NotFoundException('Tautan penawaran tidak ditemukan.');
+      if (action === 'regenerate' && (link.quotation.contentVersion !== link.contentVersion || link.quotation.nextRevision)) {
+        throw new ConflictException('Tautan versi arsip tidak dapat dibuat ulang.');
+      }
+      if (action === 'revoke' && link.revokedAt) return { revoked: true } as const;
+      const now = new Date();
+      const publicId = action === 'regenerate' ? randomBytes(32).toString('base64url') : null;
+      // Advance the revision on both actions so a stale dialog cannot reactivate a revoked URL.
+      const updated = await tx.quotationApprovalLink.updateMany({
+        where: { publicId: link.publicId, generation: dto.expectedGeneration },
+        data: {
+          generation: { increment: 1 },
+          ...(publicId ? { publicId, createdAt: now, firstOpenedAt: null, lastOpenedAt: null, revokedAt: null } : { revokedAt: now }),
+        },
+      });
+      if (!updated.count) throw new ConflictException('Tautan berubah. Periksa ulang sebelum melanjutkan.');
+      await this.audit.log({
+        businessId, userId, resource: 'quotation', resourceId: id, action,
+        changes: { contentVersion: link.contentVersion, generation: link.generation,
+          firstOpenedAt: link.firstOpenedAt, lastOpenedAt: link.lastOpenedAt, revokedAt: link.revokedAt },
+      }, tx);
+      return publicId ? { publicId, url: publicQuotationUrl(publicId) } : { revoked: true };
     });
   }
 

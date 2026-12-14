@@ -1,0 +1,142 @@
+"use client";
+
+import { useState } from "react";
+import { useLocale, useTranslations } from "next-intl";
+import { PackageCheck } from "lucide-react";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { generateId } from "@/lib/id";
+import { orderMoney, type PurchaseDetail, type ReceiptItem, type SubmitOrder } from "./order";
+
+export function ReviewPurchase({ order, submit, close, saving, error }: {
+  order: PurchaseDetail; submit: SubmitOrder; close: () => void; saving: boolean; error: string;
+}) {
+  const t = useTranslations("purchaseOrders"), common = useTranslations("common");
+  const locale = useLocale();
+  const dates = new Intl.DateTimeFormat(locale, { timeZone: "Asia/Jakarta", dateStyle: "medium" });
+  const times = new Intl.DateTimeFormat(locale, { timeZone: "Asia/Jakarta", dateStyle: "medium", timeStyle: "short" });
+  const [mode, setMode] = useState<"review" | "receive" | "correct" | "cancel">("review");
+  const [quantities, setQuantities] = useState<Record<string, string>>({});
+  const [correction, setCorrection] = useState<ReceiptItem>();
+  const [actual, setActual] = useState("");
+  const [reason, setReason] = useState("");
+  const canReceive = order.status === "draft" || order.status === "sent";
+  const remaining = order.items.filter(item => item.remainingQty > 0);
+  const received = remaining.map(item => ({
+    itemId: item.id, qty: Number(quantities[item.id] || 0), expectedReceivedQty: item.receivedQty,
+    expectedStockProductId: item.product?.trackStock ? item.product.id : null,
+  }));
+  const validReceipt = received.some(row => row.qty > 0) && received.every((row, index) =>
+    Number.isInteger(row.qty) && row.qty >= 0 && row.qty <= remaining[index].remainingQty);
+  const validCorrection = correction && actual !== "" && Number.isInteger(Number(actual))
+    && Number(actual) >= 0 && Number(actual) < correction.actualQty && !!reason.trim();
+  const orderId = order.id, label = order.orderNumber;
+
+  function startCorrection(line: ReceiptItem) {
+    setCorrection(line);
+    setReason("");
+    setActual("");
+    setMode("correct");
+  }
+
+  return <>
+    <DialogHeader className="border-b px-5 py-4 pr-10 text-left">
+      <DialogTitle className="break-words">{mode === "review" ? order.vendorName : t(mode)}</DialogTitle>
+      <DialogDescription>{order.orderNumber} · {t(order.partial ? "partial" : order.status)}</DialogDescription>
+    </DialogHeader>
+    <div key={mode} className="min-h-0 space-y-4 overflow-y-auto px-5 py-4 text-sm">
+      {mode === "review" && <>
+        <div className="flex flex-wrap items-start justify-between gap-2">
+          <div>
+            <p>{t("orderDate")} · {dates.format(new Date(order.orderDate))}</p>
+            {order.expectedDate && <p className="text-muted-foreground">{t("due", { date: dates.format(new Date(order.expectedDate)) })}</p>}
+          </div>
+          <p className="break-all text-lg font-semibold tabular-nums">{orderMoney(order, order.total)}</p>
+        </div>
+        {order.notes && <p className="break-words">{order.notes}</p>}
+        <ul className="divide-y rounded-lg border">
+          {order.items.map(item => <li key={item.id} className="space-y-1 p-3">
+            <p className="break-words font-medium">{item.description}</p>
+            <p className="text-muted-foreground">{item.qty} × {orderMoney(order, item.unitPrice)}</p>
+            {order.status !== "cancelled" && <p>{t("progress", { received: item.receivedQty, ordered: item.qty })}</p>}
+          </li>)}
+        </ul>
+        {order.legacyReceived && <p className="text-muted-foreground">{t("legacy")}</p>}
+        {!!order.history.length && <section className="space-y-3">
+          <h3 className="font-semibold">{t("history")}</h3>
+          {order.history.map(event => <article key={event.id} className="space-y-2 border-l-2 pl-3">
+            <p className="break-words text-xs text-muted-foreground">{times.format(new Date(event.createdAt))} WIB · {event.actorName}</p>
+            {event.items.map(line => <div key={line.id} className="space-y-2">
+              <p className="break-words font-medium">{line.description} · {t("original", { qty: line.qty })}</p>
+              {line.corrections.map(change => <div key={change.id} className="rounded-md bg-muted p-2">
+                <p>{t("adjusted", { from: change.previousQty, to: change.actualQty })}</p>
+                <p className="break-words">{change.reason}</p>
+                <p className="break-words text-xs text-muted-foreground">{times.format(new Date(change.createdAt))} WIB · {change.actorName}</p>
+              </div>)}
+              {line.actualQty > 0 && <Button variant="outline" disabled={saving} onClick={() => startCorrection(line)}>{t("correct")}</Button>}
+            </div>)}
+          </article>)}
+        </section>}
+        {canReceive && order.history.length === 0 && <div className="flex flex-wrap gap-2">
+          {order.status === "draft" && <Button variant="outline" disabled={saving}
+            onClick={() => submit({ orderId, label, status: "sent" })}>{t("markOrdered")}</Button>}
+          <Button variant="ghost" disabled={saving} onClick={() => setMode("cancel")}>{t("cancel")}</Button>
+        </div>}
+      </>}
+      {mode === "cancel" && <p>{t("cancelHint", { vendor: order.vendorName })}</p>}
+      {mode === "receive" && <>
+        <p>{t("receiveHint")}</p>
+        <Button variant="outline" disabled={saving} onClick={() => setQuantities(
+          Object.fromEntries(remaining.map(item => [item.id, String(item.remainingQty)])),
+        )}>{t("fillRemaining")}</Button>
+        {remaining.map(item => <div key={item.id} className="space-y-2 rounded-lg border p-3">
+          <p className="break-words font-medium">{item.description}</p>
+          <p>{t("remaining", { qty: item.remainingQty })} · {orderMoney(order, item.unitPrice)}</p>
+          <label className="block space-y-1.5"><span>{t("receiving")}</span>
+            <Input type="number" className="h-11" inputMode="numeric" min={0} max={item.remainingQty} step={1}
+              placeholder="0" value={quantities[item.id] ?? ""} disabled={saving}
+              onChange={event => setQuantities({ ...quantities, [item.id]: event.target.value })} />
+          </label>
+          <p className="text-muted-foreground">{item.product?.trackStock ? t("stock", {
+            qty: item.product.currentStock, unit: item.product.unit, price: orderMoney(order, item.unitPrice),
+          }) : t("untracked")}</p>
+        </div>)}
+      </>}
+      {mode === "correct" && correction && <>
+        <p className="break-words font-medium">{correction.description} · {t("recorded", { qty: correction.actualQty })}</p>
+        <label className="block space-y-1.5"><span>{t("actual")}</span>
+          <Input className="h-11" type="number" inputMode="numeric" required min={0} max={correction.actualQty - 1}
+            value={actual} disabled={saving} onChange={event => setActual(event.target.value)} />
+        </label>
+        <label className="block space-y-1.5"><span>{t("reason")}</span>
+          <Input className="h-11" required maxLength={300} disabled={saving} value={reason} onChange={event => setReason(event.target.value)} />
+        </label>
+        <p className="text-muted-foreground">{t("correctHint")}</p>
+        {validCorrection && <p role="status" className="rounded-lg bg-muted p-3">
+          {correction.stockDelta ? t("deduct", { qty: correction.actualQty - Number(actual) }) : t("untracked")}
+        </p>}
+      </>}
+    </div>
+    <div className="space-y-2 border-t p-4">
+      {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
+      <DialogFooter className="flex-col sm:flex-row">
+        <Button className="h-11" variant="outline" disabled={saving} onClick={() => mode === "review" ? close() : setMode("review")}>
+          {mode === "review" ? common("close") : common("back")}
+        </Button>
+        {mode === "review" && canReceive && <Button className="h-11" disabled={saving}
+          onClick={() => setMode("receive")}><PackageCheck />{t("receive")}</Button>}
+        {mode === "cancel" && <Button className="h-11" variant="destructive" disabled={saving}
+          onClick={() => submit({ orderId, label, status: "cancelled" })}>{t("cancel")}</Button>}
+        {mode === "receive" && <Button className="h-11" disabled={saving || !validReceipt}
+          onClick={() => submit({ orderId, label, body: { requestId: generateId(), items: received.filter(row => row.qty > 0) } })}>
+          {saving ? common("loading") : t("saveReceipt")}
+        </Button>}
+        {mode === "correct" && correction && <Button className="h-11" disabled={saving || !validCorrection} onClick={() => submit({
+          orderId, label, receiptItemId: correction.id,
+          body: { requestId: generateId(), expectedQty: correction.actualQty, actualQty: Number(actual), reason: reason.trim() },
+        })}>{saving ? common("loading") : t("saveCorrection")}</Button>}
+      </DialogFooter>
+    </div>
+  </>;
+}

@@ -1,6 +1,7 @@
 "use client";
 
-import { use, useEffect, useRef, useState } from "react";
+import { use, useRef, useState } from "react";
+import { PublicDocumentStatus, usePublicDocument } from "@/components/public-document-status";
 import Link from "next/link";
 import { useLocale, useTranslations } from "next-intl";
 import { ArrowRight, Check, CheckCircle2, Clock3, Copy, Landmark, RefreshCw } from "lucide-react";
@@ -72,39 +73,13 @@ function PublicInvoice({ publicId }: { publicId: string }) {
   const p = useTranslations("payLink");
   const statuses = useTranslations("invoices");
   const ledger = useTranslations("billingLedger");
-  const common = useTranslations("common");
   const locale = useLocale();
-  const [invoice, setInvoice] = useState<CustomerInvoice | null>(null);
-  const [error, setError] = useState<"missing" | "failed" | null>(null);
-  const [version, setVersion] = useState(0);
+  const { data: invoice, state, refresh: reload } = usePublicDocument<CustomerInvoice>(
+    API_BASE_URL + "/invoices/public/" + encodeURIComponent(publicId),
+  );
 
-  useEffect(() => {
-    const controller = new AbortController();
-    async function load() {
-      try {
-        const response = await fetch(API_BASE_URL + "/invoices/public/" + encodeURIComponent(publicId), {
-          signal: controller.signal, cache: "no-store", credentials: "omit",
-        });
-        if (response.status === 404) { if (!controller.signal.aborted) setError("missing"); return; }
-        if (!response.ok) throw new Error();
-        const { data } = await response.json();
-        if (!controller.signal.aborted) setInvoice(data);
-      } catch {
-        if (!controller.signal.aborted) setError("failed");
-      }
-    }
-    void load();
-    return () => controller.abort();
-  }, [publicId, version]);
-
-  function reload() { setInvoice(null); setError(null); setVersion(current => current + 1); }
-
-  if (error) return <main className="mx-auto max-w-md space-y-3 px-5 py-16">
-    <h1 className="text-2xl font-semibold">{t(error)}</h1>
-    <p>{t(error === "missing" ? "missingHint" : "failedHint")}</p>
-    {error === "failed" && <Button onClick={reload}>{common("tryAgain")}</Button>}
-  </main>;
-  if (!invoice) return <main role="status" className="p-6 text-center">{common("loading")}</main>;
+  if (!invoice) return <PublicDocumentStatus state={state} retry={reload}
+    missing={t("missing")} missingHint={t("missingHint")} />;
 
   const money = (value: MinorAmount) => formatMoney(value, invoice.currencyCode, invoice.currencyMinorUnit);
   const date = (value: string) => new Intl.DateTimeFormat(locale, { dateStyle: "long", timeZone: "UTC" }).format(new Date(value));

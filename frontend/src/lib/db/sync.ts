@@ -1,18 +1,22 @@
 import { authService } from "../auth";
 import { localInvoiceTax } from "../invoice-tax";
-import { getBusinessDb, withBusinessLock, type SyncQueue } from "./index";
+import { getBusinessDb, withBusinessLock, type Product, type SyncQueue } from "./index";
 
 type BusinessDatabase = ReturnType<typeof getBusinessDb>;
 const entityTables = { customer: "customers", product: "products", invoice: "invoices", payment: "payments" } as const;
 
+class ProductDeletionBlocked extends Error {}
+
 export const syncService = {
-  async processQueue(): Promise<{ success: number; failed: number }> {
+  async processQueue() {
     const db = getBusinessDb();
     // Other tabs for this business share the queue. Take the lock before reading it.
     return withBusinessLock(db.cacheScope, async () => {
       const items = await db.syncQueue.orderBy("createdAt").toArray();
       let success = 0;
       let failed = 0;
+      let deletedProducts = 0;
+      const blockedProducts: string[] = [];
       const failedEntities = new Set<string>();
       for (const item of items) {
         if (authService.getCacheScope() !== db.cacheScope) break;
@@ -32,7 +36,21 @@ export const syncService = {
             }
           });
           success++;
+          if (item.entityType === "product" && item.operation === "delete") deletedProducts++;
         } catch (error) {
+          if (error instanceof ProductDeletionBlocked) {
+            // A later retry must never delete the product after its order closes.
+            const product = item.data as Product | null;
+            await db.transaction("rw", db.syncQueue, db.products, async () => {
+              await db.syncQueue.delete(item.id!);
+              if (product?.id === item.entityId && !(await db.products.get(item.entityId))) {
+                await db.products.put({ ...product, syncStatus: "synced" });
+              }
+            });
+            blockedProducts.push(product?.name ?? "");
+            failed++;
+            continue;
+          }
           await db.syncQueue.update(item.id!, {
             attempts: item.attempts + 1,
             lastError: error instanceof Error ? error.message : "Gagal menyinkronkan data.",
@@ -41,7 +59,7 @@ export const syncService = {
           failedEntities.add(item.entityId);
         }
       }
-      return { success, failed };
+      return { success, failed, deletedProducts, blockedProducts };
     });
   },
 
@@ -210,6 +228,10 @@ export const syncService = {
 
     // The server already accepted this create and the owner subsequently deleted it.
     if (response.status === 410 && operation === 'create' && item.entityType === 'product') return;
+    if (operation === 'delete' && item.entityType === 'product') {
+      if (response.status === 409) throw new ProductDeletionBlocked();
+      if (response.status === 404) return; // A previous delete may have lost its response.
+    }
     if (!response.ok) {
       const errorText = await response.text();
       throw new Error(`API error ${response.status}: ${errorText}`);

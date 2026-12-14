@@ -1,6 +1,7 @@
 "use client";
 
-import { use, useCallback, useEffect, useState } from "react";
+import { use, useEffect } from "react";
+import { PublicDocumentStatus, usePublicDocument } from "@/components/public-document-status";
 import Link from "next/link";
 import { useLocale, useTranslations } from "next-intl";
 import { Button } from "@/components/ui/button";
@@ -70,45 +71,17 @@ export default function StatementPage({ params }: { params: Promise<{ publicId: 
 
 function CustomerStatement({ publicId }: { publicId: string }) {
   const t = useTranslations("customerStatement");
-  const common = useTranslations("common");
-  const [statement, setStatement] = useState<Statement | null>(null);
-  const [error, setError] = useState<"missing" | "failed" | null>(null);
-  const [revision, setRevision] = useState(0);
-  const refresh = useCallback(() => {
-    setStatement(null);
-    setError(null);
-    setRevision(value => value + 1);
-  }, []);
+  const { data: statement, state, refresh } = usePublicDocument<Statement>(
+    API_BASE_URL + "/statements/public/" + encodeURIComponent(publicId),
+  );
   useEffect(() => {
     const onShow = (event: PageTransitionEvent) => { if (event.persisted) refresh(); };
     window.addEventListener("pageshow", onShow);
     return () => window.removeEventListener("pageshow", onShow);
   }, [refresh]);
-  useEffect(() => {
-    const controller = new AbortController();
-    async function load() {
-      try {
-        const response = await fetch(API_BASE_URL + "/statements/public/" + encodeURIComponent(publicId), {
-          credentials: "omit", cache: "no-store", signal: controller.signal,
-        });
-        if (controller.signal.aborted) return;
-        if (response.status === 404) { setError("missing"); return; }
-        if (!response.ok) throw new Error();
-        const { data } = await response.json();
-        if (!controller.signal.aborted) setStatement(data);
-      } catch {
-        if (!controller.signal.aborted) setError("failed");
-      }
-    }
-    void load();
-    return () => controller.abort();
-  }, [publicId, revision]);
 
-  if (error) return <main className="mx-auto max-w-md space-y-3 px-5 py-16">
-    <h1 className="text-2xl font-semibold">{t(error)}</h1>
-    {error === "missing" ? <p>{t("missingHint")}</p> : <Button onClick={refresh}>{common("tryAgain")}</Button>}
-  </main>;
-  if (!statement) return <main role="status" className="p-6 text-center">{common("loading")}</main>;
+  if (!statement) return <PublicDocumentStatus state={state} retry={refresh}
+    missing={t("missing")} missingHint={t("missingHint")} />;
   return <main className="min-h-screen bg-muted/30 px-3 py-6 sm:py-12">
     <article className="mx-auto max-w-3xl space-y-5">
       <header className="flex flex-wrap items-end justify-between gap-4 px-1">

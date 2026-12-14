@@ -1,10 +1,12 @@
 'use client';
 
-import { useCallback, useEffect, useState, use } from 'react';
+import { use, useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
 import Image from 'next/image';
 import { API_BASE_URL } from '@/lib/auth';
 import { Button } from '@/components/ui/button';
+import { PublicDocumentStatus } from '@/components/public-document-status';
+import { readPublicJson, type PublicReadState } from '@/lib/public-read';
 import { checkoutInvoicePath } from '@/lib/checkout-origin';
 import { formatMoney } from '@/lib/money';
 import { receiptPath } from '@/lib/receipts';
@@ -54,6 +56,17 @@ function checkoutUrl(link: PaymentLinkData) {
   return link.status === 'ACTIVE' && new Date(link.expiresAt).getTime() > Date.now() ? link.paymentUrl : null;
 }
 
+async function readPaymentLink(endpoint: string, signal: AbortSignal, onRetry?: () => void) {
+  const result = await readPublicJson<PaymentLinkData>(endpoint, signal, onRetry);
+  if ('error' in result) return result;
+  const link = result.value;
+  if (!link?.business || !link.customer || !Array.isArray(link.invoice?.items)) return { error: 'failed' } as const;
+  if (link.status === 'ACTIVE' && Date.parse(link.expiresAt) <= Date.now()) {
+    return { value: { ...link, status: 'EXPIRED' as const, paymentUrl: null } };
+  }
+  return result;
+}
+
 export default function PaymentPage({
   params,
 }: {
@@ -67,25 +80,19 @@ function PublicPayment({ linkId }: { linkId: string }) {
   const t = useTranslations('payLink');
   const bill = useTranslations('customerInvoice');
   const receipt = useTranslations('paymentReceipt');
+  const read = useTranslations('publicRead');
   const locale = useLocale();
 
   const [data, setData] = useState<PaymentLinkData | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [state, setState] = useState<PublicReadState>('loading');
 
   const [checking, setChecking] = useState(false);
   const [refreshCount, setRefreshCount] = useState(0);
   const [awaiting, setAwaiting] = useState(false);
   const [invoiceOrigin, setInvoiceOrigin] = useState<string | null>(null);
-
-  const loadPaymentLink = useCallback(async (signal?: AbortSignal): Promise<PaymentLinkData> => {
-    const response = await fetch(`${API_BASE_URL}/pay/${encodeURIComponent(linkId)}`, { cache: 'no-store', credentials: 'omit', signal });
-    if (!response.ok) throw new Error(t(response.status === 404 ? 'linkNotFound' : 'generalError'));
-    const link: PaymentLinkData = await response.json();
-    if (link.status === 'ACTIVE' && Date.parse(link.expiresAt) <= Date.now()) {
-      return { ...link, status: 'EXPIRED', paymentUrl: null };
-    }
-    return link;
-  }, [linkId, t]);
+  const checkout = useRef<AbortController | null>(null);
+  const endpoint = `${API_BASE_URL}/pay/${encodeURIComponent(linkId)}`;
 
   useEffect(() => {
     const controller = new AbortController();
@@ -93,25 +100,24 @@ function PublicPayment({ linkId }: { linkId: string }) {
     let timer: ReturnType<typeof setTimeout> | undefined;
     let attempts = 0;
     async function refresh() {
-      try {
-        const result = await loadPaymentLink(controller.signal);
-        if (controller.signal.aborted) return;
-        setInvoiceOrigin(checkoutInvoicePath(linkId));
-        setData(result);
-        setError(null);
-        const waiting = returned && result.status === 'ACTIVE';
-        setAwaiting(waiting);
-        if (waiting && ++attempts < 12) timer = setTimeout(refresh, 5000);
-      } catch (err) {
-        if (!controller.signal.aborted) {
-          setData(null);
-          setError(err instanceof Error ? err.message : t('failedLoadPayment'));
-        }
+      const result = await readPaymentLink(endpoint, controller.signal, () => setState('retrying'));
+      if (controller.signal.aborted) return;
+      if ('error' in result) {
+        setData(null);
+        setState(result.error);
+        return;
       }
+      const link = result.value;
+      setInvoiceOrigin(checkoutInvoicePath(linkId));
+      setData(link);
+      setError(null);
+      const waiting = returned && link.status === 'ACTIVE';
+      setAwaiting(waiting);
+      if (waiting && ++attempts < 12) timer = setTimeout(refresh, 5000);
     }
     void refresh();
-    return () => { controller.abort(); clearTimeout(timer); };
-  }, [linkId, loadPaymentLink, t, refreshCount]);
+    return () => { controller.abort(); clearTimeout(timer); checkout.current?.abort(); };
+  }, [linkId, endpoint, refreshCount]);
 
   const activeExpiry = data?.status === 'ACTIVE' ? data.expiresAt : null;
   useEffect(() => {
@@ -133,9 +139,21 @@ function PublicPayment({ linkId }: { linkId: string }) {
   }, [activeExpiry]);
 
   async function startCheckout() {
+    if (checkout.current) return;
+    const controller = new AbortController();
+    checkout.current = controller;
     setChecking(true);
     try {
-      const current = await loadPaymentLink();
+      const result = await readPaymentLink(endpoint, controller.signal);
+      if (controller.signal.aborted) return;
+      if ('error' in result) {
+        if (result.error === 'missing') {
+          setData(null);
+          setState('missing');
+        } else setError(read(result.error));
+        return;
+      }
+      const current = result.value;
       setData(current);
       setError(null);
       const url = checkoutUrl(current);
@@ -143,6 +161,7 @@ function PublicPayment({ linkId }: { linkId: string }) {
     } catch {
       setError(t('failedLoadPayment'));
     } finally {
+      checkout.current = null;
       setChecking(false);
     }
   }
@@ -176,33 +195,9 @@ function PublicPayment({ linkId }: { linkId: string }) {
     return t('hoursMinutesRemaining', { hours, minutes });
   }
 
-  if (!data && !error) {
-    return (
-      <div className="min-h-screen bg-linear-to-br from-gray-50 to-gray-100 flex items-center justify-center">
-        <div className="text-center">
-          <Loader2 className="h-12 w-12 animate-spin text-primary-600 mx-auto mb-4" />
-          <p className="text-gray-600">{t('loadingPayment')}</p>
-        </div>
-      </div>
-    );
-  }
-
   if (!data) {
-    return (
-      <div className="min-h-screen bg-linear-to-br from-gray-50 to-gray-100 flex items-center justify-center p-4">
-        <div className="bg-white rounded-2xl shadow-xl p-8 max-w-md w-full text-center">
-          <XCircle className="h-16 w-16 text-red-500 mx-auto mb-4" />
-          <h1 className="text-2xl font-bold text-gray-900 mb-2">
-            {t('invalidLink')}
-          </h1>
-          <p className="text-gray-600">
-            {error || t('linkNotFoundOrExpired')}
-          </p>
-          {error !== t('linkNotFound') && <button type="button" className="mt-4 underline"
-            onClick={() => setRefreshCount(n => n + 1)}>{bill('refresh')}</button>}
-        </div>
-      </div>
-    );
+    return <PublicDocumentStatus state={state} missing={t('invalidLink')} missingHint={t('linkNotFound')}
+      retry={() => { setState('loading'); setRefreshCount(n => n + 1); }} />;
   }
 
   const isPaid = data.status === 'PAID';
@@ -271,7 +266,7 @@ function PublicPayment({ linkId }: { linkId: string }) {
 
           <div className="mt-4">
             {isActive && <Button type="button" onClick={startCheckout} disabled={checking} className="min-h-11 w-full">
-              {t('payNow')}{checking ? <Loader2 aria-hidden="true" className="animate-spin" /> : <ExternalLink aria-hidden="true" />}
+              {t('payNow')}{checking ? <Loader2 aria-hidden="true" className="motion-safe:animate-spin" /> : <ExternalLink aria-hidden="true" />}
             </Button>}
             {isPaid && data.receiptPublicId ? <Button asChild className="min-h-11 w-full">
               <Link href={receiptPath(data.receiptPublicId)} prefetch={false}><ReceiptText aria-hidden="true" />{receipt('open')}</Link>

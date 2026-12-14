@@ -25,7 +25,7 @@ import {
 import {
   Plus, Trash2, FileCheck, ArrowRightLeft, Loader2,
   MoreHorizontal, Send, CheckCircle2, XCircle, Clock,
-  Search, FileText, DollarSign, TrendingUp, Mail, MessageCircle,
+  Search, FileText, DollarSign, TrendingUp, Mail, MessageCircle, Link2,
 } from "lucide-react";
 import { toast } from "sonner";
 import { authService } from "@/lib/auth";
@@ -33,6 +33,7 @@ import { useAuth } from "@/components/auth-provider";
 import { useTranslations } from "next-intl";
 import { jakartaDay } from "@/lib/jakarta-date";
 import { ShareApproval } from "./share-approval";
+import { ManageApprovalLinks, type ApprovalLinkSummary } from "./manage-approval-links";
 
 interface QuotationItem {
   description: string;
@@ -51,7 +52,7 @@ interface Quotation {
   convertedInvoiceId?: string;
   contentVersion: number;
   acceptedAt?: string | null;
-  approvalLinks?: { contentVersion: number; decision: string | null; decidedAt: string | null; decisionSource: string | null }[];
+  approvalLinks?: ApprovalLinkSummary[];
   convertedWithApproval?: boolean;
   revisionOfId?: string | null;
   previousRevision?: { id: string; quotationNumber: string } | null;
@@ -152,6 +153,9 @@ export default function QuotationsPage() {
   const [search, setSearch] = useState("");
   const [sendDialogOpen, setSendDialogOpen] = useState(false);
   const [sendingQuotation, setSendingQuotation] = useState<Quotation | null>(null);
+  const [managingLinks, setManagingLinks] = useState<Quotation | null>(null);
+  const latestLink = sendingQuotation?.approvalLinks?.[0];
+  const linkRevoked = latestLink?.revokedAt && latestLink.contentVersion === sendingQuotation?.contentVersion;
   const [formData, setFormData] = useState({
     currencyCode: "IDR",
     customerId: "",
@@ -838,6 +842,11 @@ export default function QuotationsPage() {
                                 <Send className="mr-2 h-4 w-4 text-blue-600" /> {t('sendToCustomer')}
                               </DropdownMenuItem>
                             )}
+                            {!!q.approvalLinks?.length && (
+                              <DropdownMenuItem onClick={() => setManagingLinks(q)}>
+                                <Link2 className="mr-2 h-4 w-4" /> {approval('manage')}
+                              </DropdownMenuItem>
+                            )}
                             {!expired && (q.status === "sent" || q.status === "draft") && (
                               <>
                                 <DropdownMenuItem onClick={() => handleStatusChange(q, "accepted")}>
@@ -902,9 +911,15 @@ export default function QuotationsPage() {
         </DialogContent>
       </Dialog>}
 
+      {managingLinks && <ManageApprovalLinks quotation={managingLinks}
+        onClose={() => { setManagingLinks(null); void loadData(); }} />}
+
       {/* Send Dialog */}
-      <Dialog open={sendDialogOpen} onOpenChange={setSendDialogOpen}>
-        <DialogContent className="sm:max-w-md">
+      <Dialog open={sendDialogOpen} onOpenChange={open => {
+        setSendDialogOpen(open);
+        if (!open) void loadData();
+      }}>
+        <DialogContent className="max-h-[90dvh] overflow-y-auto sm:max-w-md">
           <DialogHeader>
             <DialogTitle>{t('sendDialog.title')}</DialogTitle>
             <DialogDescription>
@@ -930,8 +945,15 @@ export default function QuotationsPage() {
               </div>
 
               {/* Send Methods */}
-              <div className="grid gap-3">
-                <ShareApproval key={sendingQuotation.id + "-" + sendingQuotation.contentVersion} id={sendingQuotation.id} version={sendingQuotation.contentVersion} />
+              {linkRevoked ? <div className="grid gap-3">
+                <p className="text-sm text-muted-foreground">{approval("revokedHint")}</p>
+                <Button type="button" onClick={() => { setSendDialogOpen(false); setManagingLinks(sendingQuotation); }}>
+                  {approval("manage")}
+                </Button>
+              </div> : <div className="grid min-w-0 gap-3">
+                <ShareApproval key={sendingQuotation.id + "-" + sendingQuotation.contentVersion}
+                  id={sendingQuotation.id} version={sendingQuotation.contentVersion}
+                  onConflict={() => { setSendDialogOpen(false); toast.error(approval("linkChanged")); void loadData(); }} />
                 <Button
                   variant="outline"
                   className="h-auto p-4 justify-start gap-4 hover:bg-blue-50 hover:border-blue-300 hover:text-blue-900 dark:hover:bg-blue-950/30 dark:hover:text-blue-100"
@@ -977,7 +999,7 @@ export default function QuotationsPage() {
                     <div className="text-xs text-muted-foreground">{t('sendDialog.viaBoth')}</div>
                   </div>
                 </Button>
-              </div>
+              </div>}
             </div>
           )}
         </DialogContent>

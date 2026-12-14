@@ -1,6 +1,6 @@
-import { Controller, Get, Post, Patch, Delete, Param, Body, Query, UseGuards } from '@nestjs/common';
+import { Controller, Get, Post, Patch, Delete, Param, Body, Query, UseGuards, ParseIntPipe } from '@nestjs/common';
 import { PurchaseOrdersService } from './purchase-orders.service';
-import { CreatePurchaseOrderDto, UpdatePurchaseOrderDto } from './dto';
+import { CorrectPurchaseReceiptDto, CreatePurchaseOrderDto, ReceivePurchaseDto, UpdatePurchaseOrderDto } from './dto';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { CurrentUser, CurrentUserData } from '../auth/decorators';
 
@@ -18,8 +18,8 @@ export class PurchaseOrdersController {
   ) {
     return this.service.findAll(user.businessId, {
       status,
-      page: page ? parseInt(page, 10) : 1,
-      limit: limit ? parseInt(limit, 10) : 20,
+      page: page ? Number(page) : 1,
+      limit: limit ? Number(limit) : 20,
     });
   }
 
@@ -47,7 +47,17 @@ export class PurchaseOrdersController {
   }
 
   @Post(':id/receive')
-  async receiveStock(@CurrentUser() user: CurrentUserData, @Param('id') id: string) {
-    return this.service.receiveStock(user.businessId, id);
+  async receiveStock(@CurrentUser() user: CurrentUserData, @Param('id') id: string, @Body() dto: ReceivePurchaseDto) {
+    const data = await this.service.receiveStock(user.businessId, id, dto);
+    return { data, message: `Purchase Order ${data.orderNumber} received. Stock adjusted for tracked products.` };
+  }
+
+  @Post(':id/receipts/:receiptItemId/corrections')
+  async correctReceipt(
+    @CurrentUser() user: CurrentUserData, @Param('id') id: string,
+    @Param('receiptItemId', ParseIntPipe) receiptItemId: number,
+    @Body() dto: CorrectPurchaseReceiptDto,
+  ) {
+    return { data: await this.service.correctReceipt(user.businessId, id, receiptItemId, dto) };
   }
 }

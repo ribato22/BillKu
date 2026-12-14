@@ -1,23 +1,55 @@
-import { IsString, IsOptional, IsDateString, IsArray, ValidateNested, IsNumber } from 'class-validator';
-import { Type } from 'class-transformer';
+import {
+  ArrayMaxSize, ArrayNotEmpty, IsArray, IsDateString, IsIn, IsInt, IsNotEmpty, IsOptional,
+  IsString, IsUUID, Max, MaxLength, Min, ValidateIf, ValidateNested,
+} from 'class-validator';
+import { Transform, Type } from 'class-transformer';
 
-class PurchaseOrderItemDto {
+// Keep a blank or boolean value from becoming an unintended zero-priced item or a full reversal.
+const originalValue = ({ obj, key }: { obj: Record<string, unknown>; key: string }) => obj[key];
+
+class StockExpectationDto {
+  // Null means the user saw an untracked line. Older clients omit the field.
+  @IsOptional()
+  @Transform(originalValue)
+  @IsString()
+  @IsNotEmpty()
+  expectedStockProductId?: string | null;
+}
+
+export class PurchaseOrderItemDto extends StockExpectationDto {
   @IsOptional()
   @IsString()
+  @IsNotEmpty()
   productId?: string;
 
   @IsString()
+  @MaxLength(500)
   description: string;
 
-  @IsNumber()
+  @Transform(originalValue)
+  @IsInt()
+  @Min(1)
+  @Max(2147483647)
   qty: number;
 
-  @IsNumber()
+  @Transform(originalValue)
+  @IsInt()
+  @Min(0)
+  @Max(Number.MAX_SAFE_INTEGER)
   unitPrice: number;
 }
 
 export class CreatePurchaseOrderDto {
+  @IsOptional()
+  @IsUUID()
+  requestId?: string;
+
+  @IsOptional()
   @IsString()
+  currencyCode?: string;
+
+  @IsString()
+  @MaxLength(200)
   vendorName: string;
 
   @IsOptional()
@@ -28,11 +60,11 @@ export class CreatePurchaseOrderDto {
   @IsString()
   vendorPhone?: string;
 
-  @IsDateString()
+  @IsDateString({ strict: true })
   orderDate: string;
 
   @IsOptional()
-  @IsDateString()
+  @IsDateString({ strict: true })
   expectedDate?: string;
 
   @IsOptional()
@@ -40,6 +72,8 @@ export class CreatePurchaseOrderDto {
   notes?: string;
 
   @IsArray()
+  @ArrayNotEmpty()
+  @ArrayMaxSize(100)
   @ValidateNested({ each: true })
   @Type(() => PurchaseOrderItemDto)
   items: PurchaseOrderItemDto[];
@@ -48,6 +82,7 @@ export class CreatePurchaseOrderDto {
 export class UpdatePurchaseOrderDto {
   @IsOptional()
   @IsString()
+  @MaxLength(200)
   vendorName?: string;
 
   @IsOptional()
@@ -59,8 +94,8 @@ export class UpdatePurchaseOrderDto {
   vendorPhone?: string;
 
   @IsOptional()
-  @IsString()
-  status?: string;
+  @IsIn(['sent', 'cancelled'])
+  status?: 'sent' | 'cancelled';
 
   @IsOptional()
   @IsString()
@@ -68,7 +103,64 @@ export class UpdatePurchaseOrderDto {
 
   @IsOptional()
   @IsArray()
+  @ArrayNotEmpty()
+  @ArrayMaxSize(100)
   @ValidateNested({ each: true })
   @Type(() => PurchaseOrderItemDto)
   items?: PurchaseOrderItemDto[];
+}
+
+export class ReceivePurchaseItemDto extends StockExpectationDto {
+  @IsString()
+  @IsNotEmpty()
+  itemId: string;
+
+  @Transform(originalValue)
+  @IsInt()
+  @Min(1)
+  @Max(2147483647)
+  qty: number;
+
+  @Transform(originalValue)
+  @IsInt()
+  @Min(0)
+  @Max(2147483647)
+  expectedReceivedQty: number;
+}
+
+export class ReceivePurchaseDto {
+  // Empty body remains the original all-at-once API.
+  @ValidateIf(dto => dto.requestId !== undefined || dto.items !== undefined)
+  @IsUUID()
+  requestId?: string;
+
+  @ValidateIf(dto => dto.requestId !== undefined || dto.items !== undefined)
+  @IsArray()
+  @ArrayNotEmpty()
+  @ArrayMaxSize(100)
+  @ValidateNested({ each: true })
+  @Type(() => ReceivePurchaseItemDto)
+  items?: ReceivePurchaseItemDto[];
+}
+
+export class CorrectPurchaseReceiptDto {
+  @IsUUID()
+  requestId: string;
+
+  @Transform(originalValue)
+  @IsInt()
+  @Min(1)
+  @Max(2147483647)
+  expectedQty: number;
+
+  @Transform(originalValue)
+  @IsInt()
+  @Min(0)
+  @Max(2147483647)
+  actualQty: number;
+
+  @Transform(originalValue)
+  @IsString()
+  @MaxLength(500)
+  reason: string;
 }
