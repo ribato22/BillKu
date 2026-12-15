@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.2.0] - 2026-12-15
+
+- Recover an unfinished invoice on the same browser per user and business. Retrying a save after a lost response reuses the original invoice and number.
+- See invoice totals and remaining balances together on the dashboard. Owners can record an installment and return to the same currency.
+- Download invoice and quotation PDFs without signing in through active customer links. The API rechecks the public data before delivering the file.
+- Print payment receipts on A4 or 58 mm and 80 mm thermal rolls. Each receipt distinguishes its payment amount from the current invoice balance.
+- Back up SQLite and verify a restore before updating the API, then the web service. A new table tracks invoice creation requests. Older clients remain compatible.
+
 ## [2.1.0] - 2026-12-15
 
 - Align the Indonesian and English homepages with BillKu v2. The interactive example pairs each installment with its receipt and shows the outstanding invoice balance.

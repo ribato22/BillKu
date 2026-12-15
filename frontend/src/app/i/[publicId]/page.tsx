@@ -2,6 +2,7 @@
 
 import { use, useRef, useState } from "react";
 import { PublicDocumentStatus, usePublicDocument } from "@/components/public-document-status";
+import { PublicPdfButton } from "@/components/public-pdf-button";
 import Link from "next/link";
 import { useLocale, useTranslations } from "next-intl";
 import { ArrowRight, Check, CheckCircle2, Clock3, Copy, Landmark, RefreshCw } from "lucide-react";
@@ -81,9 +82,8 @@ function PublicInvoice({ publicId }: { publicId: string }) {
   const documents = useTranslations("customerLinks");
   const ledger = useTranslations("billingLedger");
   const locale = useLocale();
-  const { data: invoice, state, refresh: reload } = usePublicDocument<CustomerInvoice>(
-    API_BASE_URL + "/invoices/public/" + encodeURIComponent(publicId),
-  );
+  const endpoint = API_BASE_URL + "/invoices/public/" + encodeURIComponent(publicId);
+  const { data: invoice, state, refresh: reload } = usePublicDocument<CustomerInvoice>(endpoint);
 
   if (!invoice) return <PublicDocumentStatus state={state} retry={reload}
     missing={t("missing")} missingHint={t("missingHint")} />;
@@ -108,7 +108,8 @@ function PublicInvoice({ publicId }: { publicId: string }) {
     amounts.push([returns("refund"), refunded.toString()], [returns("netPaid"), (BigInt(invoice.totalPaid) - refunded).toString()]);
   }
 
-  return <CustomerDocument>
+  return <CustomerDocument actions={!pending && !review &&
+    <PublicPdfButton endpoint={endpoint} number={invoice.invoiceNumber} refresh={reload} />}>
       <DocumentHeader business={invoice.business.name} status={!review &&
         <p className={`inline-flex items-center gap-1.5 text-sm font-semibold print:text-black ${settled ? "text-primary" : pending || invoice.status === "partial" ? "text-(--partial)" : "text-muted-foreground"}`}>
           {settled ? <CheckCircle2 aria-hidden="true" size={15} /> : <Clock3 aria-hidden="true" size={15} />}

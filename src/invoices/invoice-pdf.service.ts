@@ -6,12 +6,21 @@ import { InvoiceTemplateService } from './invoice-template.service';
 import { PdfService } from '../pdf/pdf.service';
 import { documentDate } from '../pdf/document';
 import { invoiceAmount, invoiceMoney } from './invoice-money';
+import { requireNoPendingPayment } from '../payment-gateway/pending-payment';
 
 type InvoiceForPdf = Awaited<ReturnType<InvoicesService['findOneForExport']>>;
 
 @Injectable()
 export class InvoicePdfService {
   constructor(private readonly templates: InvoiceTemplatesService, private readonly standard: InvoiceTemplateService, private readonly pdf: PdfService) {}
+
+  renderPublic(read: () => ReturnType<InvoicesService['findByPublicId']>) {
+    return this.pdf.publicDocument(async () => {
+      const invoice = await read();
+      requireNoPendingPayment(invoice.pendingPosting ? 1 : 0);
+      return invoice;
+    }, invoice => ({ html: this.standard.generatePublicHtml(invoice), name: 'invoice-' + invoice.invoiceNumber }));
+  }
 
   async render(invoice: InvoiceForPdf, templateId?: string): Promise<Buffer> {
     const template = templateId

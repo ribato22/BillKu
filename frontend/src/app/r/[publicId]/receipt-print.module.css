@@ -1,0 +1,60 @@
+@page billkuReceiptA4 { size: A4 portrait; }
+/* The printer sets the roll length. A fixed page height can cut a long receipt. */
+@page billkuReceiptRoll { size: auto; margin: 0; }
+
+@media print {
+  /* Name the entire sheet. Switching pages at the wrapper can add a blank sheet. */
+  :global(body):has(.a4) { page: billkuReceiptA4; }
+  :global(body):has(.roll) { page: billkuReceiptRoll; }
+
+  .roll {
+    width: 80mm;
+    max-width: 100%;
+    margin-inline: auto;
+    --edge: 4mm;
+  }
+  .roll[data-paper="58"] { width: 58mm; --edge: 5mm; }
+
+  /* Leave 48 mm or 72 mm for ink, including long identifiers and amounts. */
+  .roll article {
+    padding: 3mm var(--edge);
+    font-size: 9pt;
+    line-height: 1.25;
+    color: black;
+    background: white;
+    overflow-wrap: anywhere;
+  }
+  .roll article :is(header, h1, p, dl, div, dt, dd, footer) {
+    margin-block: 0;
+    font-size: inherit;
+    line-height: inherit;
+    letter-spacing: normal;
+    border-color: black;
+    color: black;
+  }
+  .roll header { padding-bottom: 2mm; break-inside: avoid; }
+  .roll header p:first-child { font-size: 11pt; }
+  .roll article h1 { margin-block: 1mm; }
+  .roll article > dl, .roll article > footer, .roll article > p { margin-top: 2mm; }
+  .roll dl + dl { padding-block: 0; }
+  .roll dl:nth-of-type(2) { padding-block: 2mm; }
+  .roll dl > div { column-gap: 1.5mm; break-inside: avoid; }
+  .roll dl > div + div { margin-top: 1mm; }
+  .roll dl :is(dt, dd) { min-width: 0; max-width: 100%; font-variant-numeric: tabular-nums; }
+  .roll dl:first-of-type dd { margin-left: auto; text-align: right; }
+  .roll dl:first-of-type > div:first-child dd {
+    font-size: 13pt;
+    margin-top: 1mm;
+    text-align: center;
+  }
+  .roll dl svg { display: none; }
+  .roll footer { padding-top: 2mm; }
+  .roll footer span {
+    animation: none;
+    transform: none;
+    color: black;
+    padding: 1.5mm 3mm;
+    font-size: 10pt;
+  }
+  .roll footer p { margin-top: 1mm; font-size: 12pt; }
+}

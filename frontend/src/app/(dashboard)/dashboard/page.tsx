@@ -5,7 +5,7 @@ import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import { useLocale, useTranslations } from "next-intl";
 import { Button } from "@/components/ui/button";
-import { ArrowRight, FilePlus2, Plus, RefreshCw } from "lucide-react";
+import { ArrowRight, FilePlus2, Plus, RefreshCw, Wallet } from "lucide-react";
 import { CurrencyPicker, type ReportCurrency } from "@/components/report-currency";
 import { formatMoney, type MinorAmount } from "@/lib/money";
 import { calendarDaysPastDue, invoiceListHref, reportJakartaDay } from "@/lib/invoice-list";
@@ -68,7 +68,8 @@ interface RecentInvoice {
   id: string;
   invoiceNumber: string;
   customer: string;
-  total: number;
+  total: MinorAmount;
+  remaining: MinorAmount;
   currencyCode: string;
   currencyMinorUnit: number;
   status: string;
@@ -112,6 +113,7 @@ function Report({ currency, setCurrency }: { currency: string; setCurrency: (cod
   const locale = useLocale();
   const invoiceLabels = useTranslations("invoices");
   const receipt = useTranslations("paymentReceipt");
+  const detail = useTranslations("invoiceDetail");
   const gateway = useTranslations("pendingGateway");
   const tc = useTranslations("common");
   const { business, role, isAuthenticated, isLoading: authLoading } = useAuth();
@@ -187,7 +189,8 @@ function Report({ currency, setCurrency }: { currency: string; setCurrency: (cod
   const monthly = chartData.monthlyRevenue.map(row => ({ ...row, plotted: Number(row.revenue) }));
   const hasInvoices = dashboard.invoices.total > 0;
   const firstInvoice = dashboard.customers.total === 0 && (!currency || dashboard.currencyCode === business?.defaultCurrencyCode);
-  const columns = "@2xl:grid-cols-[minmax(0,1.45fr)_1fr_1fr_minmax(0,1.1fr)]";
+  const columns = "grid grid-cols-2 gap-x-3 @4xl:grid-cols-[1.45fr_1fr_1fr_1.15fr_1.15fr]";
+  const row = role === "owner" ? "grid items-center gap-x-3 @4xl:grid-cols-[minmax(0,1fr)_11rem] print:grid-cols-1" : "";
   const statuses = Object.entries(chartData.statusDistribution);
   const maxStatus = Math.max(1, ...statuses.map(([, count]) => count));
 
@@ -259,34 +262,51 @@ function Report({ currency, setCurrency }: { currency: string; setCurrency: (cod
             </div>
           </div>
           {recentInvoices.length === 0 ? <p className="py-4 text-sm text-muted-foreground">{t("noInvoices")}</p> : <>
-            <div aria-hidden className={`mt-2 grid grid-cols-2 gap-3 border-b border-foreground/25 py-2 text-[0.8125rem] font-medium text-muted-foreground ${columns}`}>
-              <span>{invoiceLabels("customer")}</span>
-              <span className="hidden @2xl:block">{invoiceLabels("dueDate")}</span>
-              <span className="hidden @2xl:block">{tc("status")}</span>
-              <span className="text-right">{receipt("total")}</span>
+            <div aria-hidden className={`mt-2 border-b border-foreground/25 py-2 text-[0.8125rem] font-medium text-muted-foreground ${row}`}>
+              <div className={columns}>
+                <span>{invoiceLabels("customer")}</span>
+                <span className="hidden @4xl:block">{invoiceLabels("dueDate")}</span>
+                <span className="hidden @4xl:block">{tc("status")}</span>
+                <span className="hidden text-right @4xl:block">{receipt("total")}</span>
+                <span className="text-right">{detail("remainingBalance")}</span>
+              </div>
             </div>
             <ul className="divide-y border-b border-foreground/25">
               {recentInvoices.map(invoice => {
-                const overdue = !invoice.pendingPosting && (invoice.status === "sent" || invoice.status === "partial") && invoice.total > 0 && calendarDaysPastDue(invoice.dueDate, today) > 0;
+                const issued = ["sent", "partial", "overdue"].includes(invoice.status);
+                const showBalance = !invoice.pendingPosting && (issued || invoice.status === "paid") && invoice.remaining != null;
+                const collectible = showBalance && issued && BigInt(invoice.remaining) > BigInt(0);
+                const review = showBalance && invoice.status === "paid" && BigInt(invoice.remaining) > BigInt(0);
+                const overdue = collectible && calendarDaysPastDue(invoice.dueDate, today) > 0;
+                const payment = new URLSearchParams({ invoiceId: invoice.id, from: "dashboard", currencyCode: invoice.currencyCode });
+                const money = (value: MinorAmount) => formatMoney(value, invoice.currencyCode, invoice.currencyMinorUnit);
                 const due = Date.parse(invoice.dueDate);
                 const date = Number.isFinite(due) ? dates.format(due) : "–";
-                const status = invoice.pendingPosting ? "pending" : overdue ? "overdue" : invoice.status;
-                return <li key={invoice.id}>
+                const status = invoice.pendingPosting ? "pending" : review ? "review" : overdue ? "overdue" : invoice.status;
+                return <li key={invoice.id} className={`${row} py-2`}>
                   <Link href={`/dashboard/invoices/${encodeURIComponent(invoice.id)}`}
-                    className={`group grid grid-cols-2 items-start gap-x-3 gap-y-1 py-3 text-sm wrap-anywhere hover:bg-muted/50 focus-visible:outline-2 focus-visible:outline-ring @2xl:items-center ${columns}`}>
-                    <span className="row-span-2 @2xl:row-span-1">
+                    className={`group min-w-0 items-start gap-y-1 py-1 text-sm wrap-anywhere hover:bg-muted/50 focus-visible:outline-2 focus-visible:outline-ring @4xl:items-center ${columns}`}>
+                    <span className="row-span-3 @4xl:row-span-1">
                       <span className="block font-semibold text-primary underline-offset-4 group-hover:underline">{invoice.customer}</span>
-                      <span className="mt-0.5 block font-mono text-[0.8125rem] text-muted-foreground">{invoice.invoiceNumber}</span>
-                      <span className="mt-1 block text-xs text-muted-foreground @2xl:hidden">{invoiceLabels("dueOn", { date })}</span>
+                      <span id={`recent-${invoice.id}`} className="mt-0.5 block font-mono text-[0.8125rem] text-muted-foreground">{invoice.invoiceNumber}</span>
+                      <span className="mt-1 block text-xs text-muted-foreground @4xl:hidden">{invoiceLabels("dueOn", { date })}</span>
                     </span>
-                    <span className="hidden @2xl:block"><span className="sr-only">{invoiceLabels("dueDate")} </span>{date}</span>
-                    <span className={`text-right text-[0.8125rem] font-semibold @2xl:text-left @2xl:text-sm ${getStatusColor(status)}`}>
-                      {invoice.pendingPosting ? gateway("label") : overdue ? invoiceLabels("overdue") : STATUS_LABELS[invoice.status] || invoice.status}
+                    <span className="hidden @4xl:block"><span className="sr-only">{invoiceLabels("dueDate")} </span>{date}</span>
+                    <span className={`col-start-2 row-start-3 text-right text-[0.8125rem] font-semibold @4xl:col-start-auto @4xl:row-start-auto @4xl:text-left @4xl:text-sm ${getStatusColor(status)}`}>
+                      {invoice.pendingPosting ? gateway("label") : review ? t("checkPayment") : overdue ? invoiceLabels("overdue") : STATUS_LABELS[invoice.status] || invoice.status}
                     </span>
-                    <span className="bk-amount col-start-2 row-start-1 text-right font-semibold @2xl:col-start-auto @2xl:row-start-auto">
-                      <span className="sr-only">{receipt("total")} </span>{formatMoney(invoice.total, invoice.currencyCode, invoice.currencyMinorUnit)}
+                    <span className="bk-amount text-right text-[0.8125rem] text-muted-foreground @4xl:text-sm">
+                      <span className="@4xl:sr-only">{receipt("total")} </span>{money(invoice.total)}
+                    </span>
+                    <span className="bk-amount col-start-2 row-start-1 text-right font-semibold @4xl:col-start-auto @4xl:row-start-auto">
+                      <span className="sr-only">{detail("remainingBalance")} </span>{showBalance ? money(invoice.remaining) : "—"}
                     </span>
                   </Link>
+                  {role === "owner" && collectible && <Button asChild variant="outline" className="min-h-11 w-full print:hidden">
+                    <Link href={"/dashboard/payments/new?" + payment} aria-describedby={`recent-${invoice.id}`}>
+                      <Wallet aria-hidden />{detail("recordPayment")}
+                    </Link>
+                  </Button>}
                 </li>;
               })}
             </ul>

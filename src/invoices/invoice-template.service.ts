@@ -1,11 +1,31 @@
 import { escapeHtml } from '../pdf/escape-html';
-import { documentDate, documentHtml, documentItems } from '../pdf/document';
+import { documentDate, documentHtml, documentItems, publicCurrency, publicDocumentLine } from '../pdf/document';
 import { jakartaDay } from '../common/jakarta-calendar';
 import { Injectable } from '@nestjs/common';
 import type { InvoicesService } from './invoices.service';
 import { invoiceAmount, invoiceMoney } from './invoice-money';
 
 type InvoiceWithRelations = Awaited<ReturnType<InvoicesService['findOneForExport']>>;
+type CustomerInvoice = Awaited<ReturnType<InvoicesService['findByPublicId']>>;
+
+function customerLayout(invoice: CustomerInvoice) {
+  const bank = invoice.bankTransfer;
+  return {
+    invoiceNumber: invoice.invoiceNumber, status: invoice.status, notes: invoice.notes,
+    issueDate: invoice.issueDate, dueDate: invoice.dueDate,
+    customer: { name: invoice.customer.name, address: null, phone: null, email: null },
+    business: {
+      name: invoice.business.name, address: invoice.business.address, phone: null, email: null, logoUrl: null,
+      bankName: bank?.bankName, bankAccountName: bank?.accountName, bankAccountNumber: bank?.accountNumber,
+    },
+    currencyCode: invoice.currencyCode, currencyMinorUnit: invoice.currencyMinorUnit,
+    currency: publicCurrency(invoice.currencyCode, invoice.currencyMinorUnit),
+    items: invoice.items.map(publicDocumentLine), subtotal: BigInt(invoice.subtotal),
+    discountAmount: BigInt(invoice.discountAmount), taxRateBps: null, taxAmount: BigInt(invoice.taxAmount),
+    total: BigInt(invoice.total), totalPaid: BigInt(invoice.totalPaid), totalCredited: BigInt(invoice.totalCredited),
+    remaining: BigInt(invoice.remaining), overpaid: BigInt(invoice.overpaid),
+  };
+}
 
 @Injectable()
 export class InvoiceTemplateService {
@@ -19,6 +39,14 @@ export class InvoiceTemplateService {
   }
 
   generateHtml(invoice: InvoiceWithRelations): string {
+    return this.invoiceHtml(invoice);
+  }
+
+  generatePublicHtml(invoice: CustomerInvoice): string {
+    return this.invoiceHtml(customerLayout(invoice));
+  }
+
+  private invoiceHtml(invoice: InvoiceWithRelations | ReturnType<typeof customerLayout>): string {
     const { business, customer, status, remaining } = invoice;
     const money = (amount: bigint) => escapeHtml(invoiceMoney(invoice, amount));
     const draft = status === 'draft';
@@ -36,11 +64,11 @@ export class InvoiceTemplateService {
 
     const line = (label: string, amount: bigint, style = '') =>
       `<tr class="${style}"><td>${label}</td><td>${amount < 0n ? '-' + money(-amount) : money(amount)}</td></tr>`;
-    const rate = (invoice.taxRateBps / 100).toLocaleString('id-ID', { maximumFractionDigits: 2 });
+    const rate = invoice.taxRateBps === null ? null : (invoice.taxRateBps / 100).toLocaleString('id-ID', { maximumFractionDigits: 2 });
     const totals = [
       line('Subtotal', invoice.subtotal),
       invoice.discountAmount > 0n && line('Diskon', -invoice.discountAmount),
-      invoice.taxAmount > 0n && line(`Pajak (${rate}%)`, invoice.taxAmount),
+      invoice.taxAmount > 0n && line(rate === null ? 'Pajak' : `Pajak (${rate}%)`, invoice.taxAmount),
       line('Total', invoice.total, 'total'),
       !draft && line('Pembayaran diterima', invoice.totalPaid),
       invoice.totalCredited > 0n && line('Nota kredit', invoice.totalCredited),

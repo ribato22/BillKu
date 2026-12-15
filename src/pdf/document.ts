@@ -100,6 +100,17 @@ type DocumentLine = {
   total: bigint;
 };
 
+// Customer links carry the document's saved precision, not today's currency settings.
+export function publicCurrency(code: string, minorUnit: number) {
+  return { symbol: code === 'IDR' ? 'Rp' : code, symbolPosition: code === 'IDR' ? 'prefix' : 'suffix', minorUnit };
+}
+
+export function publicDocumentLine(item: {
+  description: string; qty: string | number; unitPrice: number | string; total: number | string;
+}): DocumentLine {
+  return { description: item.description, qty: item.qty, unitPrice: BigInt(item.unitPrice), total: BigInt(item.total) };
+}
+
 export function documentItems(items: DocumentLine[], format: (amount: bigint) => string): string {
   // The stored line totals may use a previous rounding rule. Never reconstruct them from quantity.
   const rows = items.map((item, index) => `

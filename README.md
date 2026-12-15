@@ -281,7 +281,7 @@ Use a generated `JWT_SECRET` unique to the installation and keep it stable acros
 
 The API includes a command for online SQLite snapshots, checksum verification and recovery into an empty volume. The operator guide covers Railway and Docker Compose. [Panduan cadangan dan pemulihan](docs/pemulihan-cadangan.md)
 
-To use the v2.1.0 API and web images, combine `docker-compose.yaml` with `compose.release.yaml`. The override pins both services to the release and retains the installation’s volumes, ports and environment. Verify a SQLite backup before upgrading. No new SQLite migrations are required after v1.50.0. Upgrade both services for the interactive invoice and receipt example and the new standard invoice and quotation PDFs. Saved templates still take precedence. See the [design guide](frontend/DESIGN.md). [Install or upgrade using the release images](docs/instalasi-mandiri.md#image-docker-v210)
+To use the v2.2.0 API and web images, combine `docker-compose.yaml` with `compose.release.yaml`. Keep your volumes and environment. Verify a SQLite backup before upgrading the API, then update the web service. This release adds a request table to prevent duplicate drafts when a save is retried. The new-invoice form keeps one unfinished entry per user and business in this browser until saved or discarded. Public PDFs use the standard layout and only show information available through the active customer link. [Install or upgrade using the release images](docs/instalasi-mandiri.md#image-docker-v220)
 
 #### Upgrading a v1.1.1 SQLite volume
 

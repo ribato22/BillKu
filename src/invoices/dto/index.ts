@@ -1,6 +1,8 @@
 import {
   IsString,
   IsOptional,
+  IsUUID,
+  ValidateIf,
   IsArray,
   IsDateString,
   IsEnum,
@@ -44,6 +46,10 @@ export class InvoiceItemDto {
 }
 
 export class CreateInvoiceDto {
+  @ValidateIf((_, value) => value !== undefined)
+  @IsUUID('4')
+  clientRequestId?: string;
+
   @IsOptional()
   @IsString()
   @MaxLength(4000)

@@ -24,7 +24,7 @@ export interface RecordedPayment {
 
 export function PaymentConfirmation({ invoiceId, paymentId, initialPayment, returnHref, returnLabel }: {
   invoiceId: string; paymentId: string; initialPayment?: RecordedPayment;
-  returnHref: string; returnLabel: "continueAging" | "continueOverdue" | "viewPayments";
+  returnHref: string; returnLabel: "continueAging" | "continueOverdue" | "continueDashboard" | "viewPayments";
 }) {
   const t = useTranslations("paymentNew");
   const balances = useTranslations("customerBalances");

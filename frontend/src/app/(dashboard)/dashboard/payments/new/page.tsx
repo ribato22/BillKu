@@ -48,6 +48,7 @@ function NewPaymentPageContent() {
   const key = params.get("aging");
   const aging = origin === "receivables" && isAgingKey(key) ? key : null;
   const returnHref = aging ? agingReportHref(aging, currency)
+    : origin === "dashboard" ? "/dashboard?currencyCode=" + currency
     : origin === "overdue" ? invoiceListHref("overdue", currency, search) : "/dashboard/payments";
   if (!business || !user) return null;
   const scope = `${user.id}:${business.id}`;
@@ -56,7 +57,8 @@ function NewPaymentPageContent() {
       saved.payment.invoiceId === preselectedInvoiceId ? saved.payment : undefined;
     return <PaymentConfirmation key={`${scope}:${preselectedInvoiceId}:${paymentId}`}
       invoiceId={preselectedInvoiceId} paymentId={paymentId} initialPayment={initialPayment}
-      returnHref={returnHref} returnLabel={aging ? "continueAging" : origin === "overdue" ? "continueOverdue" : "viewPayments"} />;
+      returnHref={returnHref} returnLabel={aging ? "continueAging" : origin === "dashboard" ? "continueDashboard"
+        : origin === "overdue" ? "continueOverdue" : "viewPayments"} />;
   }
   function openConfirmation(payment: RecordedPayment) {
     setSaved({ scope, payment });
@@ -65,10 +67,10 @@ function NewPaymentPageContent() {
       query.set("from", "receivables");
       query.set("aging", aging);
       query.set("currencyCode", currency);
-    } else if (origin === "overdue") {
-      query.set("from", "overdue");
+    } else if (origin === "overdue" || origin === "dashboard") {
+      query.set("from", origin);
       query.set("currencyCode", currency);
-      if (search) query.set("q", search);
+      if (origin === "overdue" && search) query.set("q", search);
     }
     router.replace("/dashboard/payments/new?" + query.toString());
   }

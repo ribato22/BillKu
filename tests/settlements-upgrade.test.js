@@ -105,6 +105,8 @@ test('upgrade from v1.17 preserves costs, documents and old return settlements w
     const statements = () => db.prepare('SELECT id,account,reference,date,amount,match_version FROM bank_statement_entries ORDER BY id').all();
     const priorStatements = statements();
     migrate('20261215070000_bank_import_batches');
+    migrate('20261215080000_invoice_create_requests');
+    assert.equal(db.prepare('SELECT count(*) n FROM invoice_create_requests').get().n, 0);
     assert.deepEqual(statements(), priorStatements);
     assert.deepEqual(db.prepare(`SELECT s.id,i.account_id,i.revision,i.created_at FROM bank_statement_entries s
       JOIN bank_imports i ON i.id=s.import_id WHERE s.id IN ('s1','s2','s3') ORDER BY s.id`).all().map(Object.values),

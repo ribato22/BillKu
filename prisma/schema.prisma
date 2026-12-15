@@ -166,6 +166,7 @@ model Business {
   customers            Customer[]
   products             Product[]
   invoices             Invoice[]
+  invoiceRequests      InvoiceCreateRequest[]
   reminderTemplates    ReminderTemplate[]
   invoiceNumberRule    InvoiceNumberRule?
   defaultCurrency      Currency @relation(fields: [defaultCurrencyCode], references: [code])
@@ -373,12 +374,25 @@ model Invoice {
   creditNotes       CreditNote[]
   salesReturns      SalesReturn[]
   recurringOccurrence RecurringInvoiceOccurrence?
+  createRequest     InvoiceCreateRequest?
 
   @@unique([businessId, invoiceNumber])
   @@index([businessId, status])
   @@index([businessId, dueDate])
   @@index([customerId])
   @@map("invoices")
+}
+
+model InvoiceCreateRequest {
+  businessId      String  @map("business_id")
+  clientRequestId String  @map("client_request_id")
+  payloadHash     String  @map("payload_hash")
+  invoiceId       String? @unique @map("invoice_id")
+  business        Business @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  invoice         Invoice? @relation(fields: [invoiceId], references: [id], onDelete: SetNull)
+
+  @@id([businessId, clientRequestId])
+  @@map("invoice_create_requests")
 }
 
 model InvoiceItem {
