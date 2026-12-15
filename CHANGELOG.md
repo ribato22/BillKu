@@ -5,7 +5,7 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [2.1.0] - 2026-12-15
 
 - Align the Indonesian and English homepages with BillKu v2. The interactive example pairs each installment with its receipt and shows the outstanding invoice balance.
 - Share an A4 layout, bundled DM Sans and Instrument Serif fonts, and repeated line-item headers across standard invoice and quotation PDFs. Invoices distinguish amounts received, credits, overpayments, and the collectible balance.
