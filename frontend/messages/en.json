@@ -1385,6 +1385,7 @@
     "overdueAmount": "{amount} overdue. Review your supplier payments.",
     "receivedValue": "Value received",
     "paidValue": "Paid",
+    "legacyPayment": "The balance includes an earlier payment of {amount}. Reports use the order date ({date}).",
     "balance": "Balance due",
     "legacyBalance": "Receipts from before payment tracking began are excluded from these balances and payments.",
     "legacyEvent": "This earlier receipt does not affect the balance due.",

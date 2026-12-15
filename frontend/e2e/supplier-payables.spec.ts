@@ -74,6 +74,28 @@ test("supplier balances add historical and current orders with different USD pre
   await expect(group.getByRole("button", { name: new RegExp(legacy.orderNumber) })).toContainText(/US\$\s*7/);
 });
 
+test("historical supplier payments are shown once at the order date without a synthetic installment", async ({ page }) => {
+  const { unpaid } = await shop(page);
+  const order = await unpaid("Pemasok Lama", 500000);
+  // Today's API only creates payments with a full history. Model a migrated total with no payment rows.
+  const previous = { ...order, paidAmount: 200000, netPaidAmount: 200000, legacyPaymentAmount: "200000", remainingAmount: 300000 };
+  await page.route("**/api/v1/purchase-orders/payables", route => route.fulfill({ json: { data: [{
+    currencyCode: "IDR", currencyMinorUnit: 0, remainingAmount: 300000, overdueAmount: 0,
+    pendingRefundAmount: 0, pendingReplacementQty: 0, orders: [previous],
+  }] } }));
+  await page.route("**/api/v1/purchase-orders/" + order.id, route => route.fulfill({ json: { data: previous } }));
+  await page.goto("/dashboard/payables");
+  const row = page.getByRole("button", { name: new RegExp(order.orderNumber) });
+  await expect(row).toContainText(/300\.000.*Pembayaran lama.*200\.000.*1 Jan 2020/);
+  await row.click();
+  const dialog = page.getByRole("dialog");
+  await expect(dialog.getByText(/Pembayaran lama/)).toHaveCount(1);
+  await expect(dialog).toContainText(/Sisa utang.*300\.000.*Pembayaran lama.*200\.000.*tanggal pesanan.*1 Jan 2020/);
+  await expect(dialog.getByRole("button", { name: "Koreksi cicilan" })).toHaveCount(0);
+  await expect(dialog.getByRole("button", { name: "Catat pembayaran" })).toBeEnabled();
+  expect(await dialog.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+});
+
 test("a mobile owner pays a supplier in installments with one entry after a lost response", async ({ page }) => {
   const { api, unpaid, opening, book } = await shop(page);
   const bank = await opening("USD");

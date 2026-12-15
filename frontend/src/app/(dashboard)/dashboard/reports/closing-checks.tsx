@@ -3,8 +3,14 @@ import { useLocale } from "next-intl";
 import { Input } from "@/components/ui/input";
 import { exactMinorUnits, formatMoney, type MinorAmount } from "@/lib/money";
 
+type CashReconciliation = {
+  opening: MinorAmount; openingAdjustments: MinorAmount; netFlow: MinorAmount;
+  expected: MinorAmount; actual: MinorAmount; difference: MinorAmount;
+};
+
 export type ClosingCheck = {
   currencyCode: string; currencyMinorUnit: number;
+  cashReconciliation?: CashReconciliation;
   stock: { id: string; name: string; reason: "history" | "cost" }[];
   accounts: {
     id: string; account: string; kind: "bank" | "cash"; balance: MinorAmount;
@@ -23,8 +29,9 @@ function cashAmount(value: string, digits: number) {
 
 export function reviewCash(checks: ClosingCheck[] | undefined, inputs: Values) {
   const counts: CashCount[] = [];
-  let invalid = false, different = false;
+  let invalid = false, different = false, mismatch = false;
   for (const check of checks ?? []) {
+    if (check.cashReconciliation && BigInt(check.cashReconciliation.difference) !== BigInt(0)) mismatch = true;
     for (const account of check.accounts) {
       if (account.kind !== "cash") continue;
       const amount = cashAmount(inputs[account.id] ?? "", check.currencyMinorUnit);
@@ -34,7 +41,40 @@ export function reviewCash(checks: ClosingCheck[] | undefined, inputs: Values) {
       if (BigInt(amount) !== BigInt(account.balance)) different = true;
     }
   }
-  return { counts, invalid, different };
+  return { counts, invalid, different, mismatch };
+}
+
+function CashComparison({ amounts, currencyCode, money, archived }: {
+  amounts: CashReconciliation; currencyCode: string; money: (amount: MinorAmount) => string; archived?: boolean;
+}) {
+  const id = useLocale() === "id";
+  const t = (indonesian: string, english: string) => id ? indonesian : english;
+  const mismatch = BigInt(amounts.difference) !== BigInt(0);
+  const rows: [string, MinorAmount][] = [
+    [t("Kas akhir bulan lalu", "Previous month-end cash"), amounts.opening],
+    [t("Saldo awal baru", "New opening balances"), amounts.openingAdjustments],
+    [t("Arus kas bersih", "Net cash flow"), amounts.netFlow],
+    [t("Kas yang diharapkan", "Expected cash"), amounts.expected],
+    [t("Kas di Neraca", "Balance sheet cash"), amounts.actual],
+  ];
+  return <div className="tabular-nums">
+    <details open={mismatch}>
+      <summary className={`min-h-11 cursor-pointer py-3 font-medium ${mismatch ? "text-destructive" : "text-muted-foreground"}`}>
+        {mismatch ? t("Selisih kas", "Cash difference") : t("Arus kas sesuai Neraca", "Cash flow matches the balance sheet")}
+        {" · "}{money(mismatch ? amounts.difference : amounts.actual)}
+      </summary>
+      <dl className="divide-y">
+        {rows.map(([label, value]) => <div key={label} className="flex flex-wrap justify-between gap-x-2 py-1.5">
+          <dt className="text-muted-foreground">{label}</dt>
+          <dd className="ml-auto break-all text-right">{money(value)}</dd>
+        </div>)}
+      </dl>
+    </details>
+    {mismatch && !archived && <p role="alert" className="font-medium text-destructive">
+      {t(`Selesaikan selisih ${currencyCode} sebelum tutup buku. Periksa saldo awal dan transaksi bulan ini.`,
+        `Resolve the ${currencyCode} difference before closing. Check opening balances and this month's transactions.`)}
+    </p>}
+  </div>;
 }
 
 type Props = {
@@ -49,7 +89,7 @@ export function ClosingChecks({ checks, archived, acknowledged, unmatched, input
     {t("Arsip lama ini belum memuat pemeriksaan rekening dan stok.", "This older archive has no account and stock checks.")}
   </p> : null;
 
-  const rows = checks.filter(c => c.stock.length || c.accounts.length || c.unassignedCount || BigInt(c.difference));
+  const rows = checks.filter(c => c.cashReconciliation || c.stock.length || c.accounts.length || c.unassignedCount || BigInt(c.difference));
   const hasCash = rows.some(c => c.accounts.some(a => a.kind === "cash"));
   const hasBank = rows.some(c => c.accounts.some(a => a.kind === "bank"));
   const hasAccounts = rows.some(c => c.accounts.length || c.unassignedCount || BigInt(c.difference));
@@ -61,10 +101,11 @@ export function ClosingChecks({ checks, archived, acknowledged, unmatched, input
     {change && hasCash && <p className="text-muted-foreground">{t(
       "Masukkan kas fisik saat akhir bulan jika tersedia. Angka ini hanya untuk pemeriksaan dan tidak mengubah saldo buku.",
       "Optionally enter cash on hand at month-end. Counts are for review only and do not change the book balance.")}</p>}
-    {rows.map(({ currencyCode, currencyMinorUnit, accounts, stock, difference, unassignedBalance, unassignedCount }) => {
+    {rows.map(({ currencyCode, currencyMinorUnit, cashReconciliation, accounts, stock, difference, unassignedBalance, unassignedCount }) => {
       const money = (amount: MinorAmount) => formatMoney(amount, currencyCode, currencyMinorUnit);
       return <div key={currencyCode} className="space-y-2 border-t pt-3">
         <h4 className="font-semibold">{currencyCode}</h4>
+        {cashReconciliation && <CashComparison amounts={cashReconciliation} currencyCode={currencyCode} money={money} archived={archived} />}
         {stock.length > 0 && <div className="space-y-1">
           <p className={warning}>{t("Nilai persediaan belum lengkap", "Inventory valuation is incomplete")}</p>
           <ul className="list-disc space-y-1 pl-4">

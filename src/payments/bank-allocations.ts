@@ -6,7 +6,7 @@ import { assertPeriodOpen } from '../common/period-lock';
 import { getInvoiceBalance } from '../invoices/invoice-balance';
 import { requireNoPendingPayment } from '../payment-gateway/pending-payment';
 import { matchAuditId } from './bank-correction';
-import { allocationExcess, digest, EntryWithReceipt, entryVersion, inInvoiceUnits, Invoice, invoiceSelect, rowView, withReceipt } from './bank-match';
+import { allocationExcess, digest, EntryWithReceipt, entryVersion, inInvoiceUnits, Invoice, invoiceSelect, matchesManualTransfer, rowView, withReceipt } from './bank-match';
 import { documentAmount } from './payment-receipt';
 import type { PaymentsService } from './payments.service';
 
@@ -131,8 +131,7 @@ async function review(tx: Tx, row: EntryWithReceipt, amounts: Map<string, number
     if (excess && !unchanged && (posting <= available || inInvoiceUnits({ ...row, amount: BigInt(applied) }, invoice) !== available)) {
       throw new ConflictException('Lunasi faktur yang dipilih sebelum menyimpan kelebihan transfer sebagai saldo pelanggan.');
     }
-    if (posting && receiptEffect !== 'keep' && invoice.payments.some(p => p.amount === posting && p.currencyCode === currencyCode &&
-        p.method === 'transfer' && !p.gatewayLinkId && !p.bankEntry && !p.bankAllocation && jakartaDay(p.date) === jakartaDay(row.date))) {
+    if (posting && receiptEffect !== 'keep' && invoice.payments.some(p => matchesManualTransfer(row, posting, p))) {
       throw new ConflictException('Ada transfer manual dengan tanggal dan nominal yang sama di ' + invoiceNumber + '. Periksa kuitansi terlebih dahulu.');
     }
     lines.push({ invoiceId, invoiceNumber, customerName: invoice.customer.name, currencyMinorUnit, previousAmount, amount,

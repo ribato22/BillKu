@@ -1,12 +1,15 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import Link from "next/link";
 import { useLocale, useTranslations } from "next-intl";
 import { ArrowLeft } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { CustomerDocumentLinks } from "@/components/customer-document-links";
+import { authService } from "@/lib/auth";
+import { useAuth } from "@/components/auth-provider";
+import { ImportHistory } from "./import-history";
 import ImportForm from "./import-form";
 import MatchDialog from "./match-dialog";
 import CorrectionDialog from "./correction-dialog";
@@ -16,6 +19,13 @@ import AllocationDialog from "./allocation-dialog";
 import { base, money, pageSize, Pagination, useLedgerPage, type BankEntry } from "./reconciliation";
 
 export default function ReconciliationPage() {
+  const { business } = useAuth();
+  return business && <BusinessLedger key={business.id} />;
+}
+
+type Bank = { id: string; account: string; currencyCode: string; date: string };
+
+function BusinessLedger() {
   const t = useTranslations("bankReconciliation");
   const records = useTranslations("bankRecords");
   const split = useTranslations("bankAllocation");
@@ -33,6 +43,25 @@ export default function ReconciliationPage() {
   const [notice, setNotice] = useState("");
   const result = useLedgerPage<BankEntry>(base + "?page=" + page + "&pageSize=" + pageSize + (onlyUnmatched ? "&status=unmatched" : ""), revision);
   const refresh = () => setRevision(v => v + 1);
+  const [banks, setBanks] = useState<Bank[] | null>(null);
+  const [bankError, setBankError] = useState(false);
+  useEffect(() => {
+    const controller = new AbortController();
+    async function load() {
+      const res = await authService.fetchWithAuth(base + "/accounts", { signal: controller.signal, cache: "no-store" });
+      if (!res.ok) throw Error();
+      const { data } = await res.json();
+      if (!Array.isArray(data)) throw Error();
+      if (!controller.signal.aborted) { setBanks(data); setBankError(false); }
+    }
+    void load().catch(() => { if (!controller.signal.aborted) setBankError(true); });
+    return () => controller.abort();
+  }, [revision]);
+  function resetLedger() {
+    setNotice("");
+    setPage(1);
+    refresh();
+  }
   function matched(message: string) {
     setNotice(message);
     setEntry(null);
@@ -49,7 +78,10 @@ export default function ReconciliationPage() {
       <h1 className="text-2xl font-bold tracking-tight">{t("title")}</h1>
       <p className="text-muted-foreground">{t("subtitle")}</p>
     </header>
-    <ImportForm accounts={[...new Set(result?.data.map(row => row.account))]} onImport={() => { setNotice(""); setPage(1); refresh(); }} />
+    {bankError && <p role="alert" className="text-sm text-destructive">{t("loadError")} <Button size="sm" variant="outline"
+      onClick={refresh}>{common("refresh")}</Button></p>}
+    <ImportForm banks={banks} accounts={[...new Set(result?.data.map(row => row.account))]} onImport={resetLedger} />
+    <ImportHistory accounts={banks ?? []} revision={revision} onChange={resetLedger} />
     <section className="space-y-3" aria-labelledby="bank-ledger-title">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <h2 id="bank-ledger-title" tabIndex={-1} className="text-lg font-semibold">{t("ledger")}</h2>

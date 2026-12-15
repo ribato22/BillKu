@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.50.0] - 2026-12-15
+
+- Preserve older supplier payments without individual records when new installments, corrections and returns arrive. Use the order date for undated payments. Monthly closing now compares prior cash, new opening balances and net cash flow with the closing balance sheet in each currency.
+- Reconcile equal installments on the same WIB day at different banks, including split deposits. Reuse existing receipts on the same account or when the account has not been assigned.
+- Choose an existing bank account during CSV import and review possible duplicates across accounts. Owners can inspect, move and cancel eligible imports with a reason. Linked entries and closed periods are protected, and imports with previous matches retain their history.
+- A SQLite migration after v1.47.0 preserves prior statement entries individually because their original upload boundaries are unknown. Verify a backup before upgrading both services.
+
 ## [1.47.0] - 2026-12-15
 
 - Select a cash or bank account for cash purchases, supplier payments, supplier refunds and customer refunds. A partial reversal of a sales refund unwinds the most recent payout first.

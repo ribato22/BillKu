@@ -159,7 +159,8 @@ function Review({ data, current, saving, select, archive, save, close }: {
   const needsReview = warnings.length > 0 || pendingCount > 0 || !!data.reviewRequired || cash.different;
   const ack = needsReview && acknowledgedPending === pendingCount;
   const action = canReopen ? "reopen" : "close";
-  const blocked = (data.pendingGatewayCount ?? 0) > 0;
+  const pendingPayment = (data.pendingGatewayCount ?? 0) > 0;
+  const blocked = pendingPayment || cash.mismatch;
   const valid = canReopen ? !!reason.trim() : canClose && !blocked && !cash.invalid && month < current && (!needsReview || ack);
   return <>
     <div className="min-h-0 space-y-4 overflow-y-auto px-5 py-4 text-sm">
@@ -172,7 +173,7 @@ function Review({ data, current, saving, select, archive, save, close }: {
         {closedThrough && !canReopen && <Button disabled={saving} variant="link" className="min-h-11 px-1"
           onClick={() => select(closedThrough)}>{t("latest", { month: closedThrough })}</Button>}
       </div>
-      {blocked && <div role="alert" className="space-y-2 rounded-lg border border-amber-400/60 bg-amber-50 p-3 dark:bg-amber-950">
+      {pendingPayment && <div role="alert" className="space-y-2 rounded-lg border border-amber-400/60 bg-amber-50 p-3 dark:bg-amber-950">
         <p>{gateway("blocksClose", { count: data.pendingGatewayCount! })}</p>
         <Button asChild className="min-h-11"><Link href="/dashboard/payments">{gateway("review")}</Link></Button>
       </div>}

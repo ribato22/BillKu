@@ -1385,6 +1385,7 @@
     "overdueAmount": "{amount} sudah lewat jatuh tempo. Periksa pembayaran ke pemasok.",
     "receivedValue": "Nilai penerimaan",
     "paidValue": "Sudah dibayar",
+    "legacyPayment": "Pembayaran lama {amount} sudah dihitung. Tanggal mengikuti tanggal pesanan ({date}).",
     "balance": "Sisa utang",
     "legacyBalance": "Penerimaan sebelum fitur pembayaran tersedia dikecualikan dari perhitungan utang dan pembayaran.",
     "legacyEvent": "Penerimaan lama ini tidak memengaruhi saldo utang.",

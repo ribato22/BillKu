@@ -1,0 +1,311 @@
+import { INestApplication, ValidationPipe } from '@nestjs/common';
+import { JwtService } from '@nestjs/jwt';
+import { Test } from '@nestjs/testing';
+import { execFileSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { join, resolve } from 'node:path';
+import { JwtStrategy } from '../auth/jwt.strategy';
+import { getJwtSecret } from '../auth/session-token';
+import { PrismaModule } from '../prisma/prisma.module';
+import { PrismaService } from '../prisma/prisma.service';
+import { cashBook } from '../reports/cash-book';
+import { PaymentsModule } from './payments.module';
+
+describe('reviewing bank imports over HTTP', () => {
+  const jwt = new JwtService({ secret: getJwtSecret() });
+  const day = '2025-02-01';
+  const start = new Date('2025-01-31T17:00:00.000Z');
+  const csv = 'date,reference,description,amount,currency\n2025-02-01,REF1,Kas,100000,IDR';
+  const reason = 'Rekening pada laporan bank salah';
+  const history = '/imports?page=1&pageSize=10';
+  const cancel = { action: 'cancel', revision: 0 };
+  const first = 'BCA Usaha', second = 'BRI';
+  let app: INestApplication, db: PrismaService, directory: string, origin: string;
+  let businessId: string, owner: string, sourceId: string, targetId: string;
+
+  beforeAll(async () => {
+    directory = mkdtempSync(resolve('node_modules', 'billku-bank-imports-'));
+    const datasourceUrl = 'file:' + join(directory, 'test.db').replaceAll('\\', '/');
+    execFileSync(process.execPath, [require.resolve('prisma/build/index.js'), 'migrate', 'deploy'], {
+      env: { ...process.env, DATABASE_URL: datasourceUrl }, stdio: 'pipe',
+    });
+    db = new PrismaService({ datasourceUrl });
+    await db.currency.createMany({ data: [
+      { code: 'IDR', name: 'Rupiah', symbol: 'Rp', minorUnit: 0, symbolPosition: 'prefix' },
+      { code: 'USD', name: 'Dollar', symbol: '$', minorUnit: 2, symbolPosition: 'prefix' },
+    ] });
+    const module = await Test.createTestingModule({ imports: [PrismaModule, PaymentsModule], providers: [JwtStrategy] })
+      .overrideProvider(PrismaService).useValue(db).compile();
+    app = module.createNestApplication();
+    app.useGlobalPipes(new ValidationPipe({ whitelist: true, forbidNonWhitelisted: true, transform: true,
+      transformOptions: { enableImplicitConversion: true } }));
+    await app.listen(0, '127.0.0.1');
+    origin = await app.getUrl() + '/bank-reconciliation';
+  }, 30000);
+  afterAll(async () => {
+    if (app) await app.close();
+    if (db) await db.$disconnect();
+    if (directory) rmSync(directory, { recursive: true, force: true });
+  });
+
+  async function shop() {
+    const business = await db.business.create({ data: {
+      name: 'Warung', user: { create: { email: randomUUID() + '@example.test', passwordHash: 'fixture' } },
+    } });
+    return { businessId: business.id, owner: jwt.sign({
+      sub: business.userId, businessId: business.id, sessionVersion: 0, type: 'access',
+    }) };
+  }
+  async function account(name: string, kind = 'bank', currencyCode = 'IDR', date = start, tenant = businessId) {
+    const item = await db.openingBalance.create({ data: {
+      businessId: tenant, account: name, accountKey: name.toLowerCase(), date, amount: 0, kind,
+      currencyCode, currencyMinorUnit: currencyCode === 'IDR' ? 0 : 2,
+    } });
+    return item.id;
+  }
+  beforeEach(async () => {
+    ({ businessId, owner } = await shop());
+    sourceId = await account(first);
+    targetId = await account(second);
+  });
+
+  async function call(path: string, data?: object, token = owner) {
+    const response = await fetch(origin + path, { method: data ? 'POST' : 'GET', body: data && JSON.stringify(data),
+      headers: { 'Content-Type': 'application/json', ...(token && { Authorization: 'Bearer ' + token }) } });
+    return { status: response.status, body: await response.json() };
+  }
+  async function request(path: string, body?: object) {
+    const result = await call(path, body);
+    expect(result.status).toBe(body ? 201 : 200);
+    return result.body.data;
+  }
+  async function reject(path: string, body: object, token = owner) {
+    expect([400, 404, 409]).toContain((await call(path, body, token)).status);
+  }
+  const source = () => ({ account: first, accountId: sourceId, csv });
+  const move = (accountId = targetId) => ({ action: 'move', accountId, revision: 0 });
+  const previewPath = (id: string) => '/imports/' + id + '/preview';
+  const changePath = (id: string) => '/imports/' + id + '/change';
+  const entries = () => db.bankStatementEntry.findMany({ where: { businessId }, orderBy: { reference: 'asc' } });
+  const close = () => db.business.update({ where: { id: businessId }, data: { closedThrough: '2025-02' } });
+  async function prepare(input: object) {
+    const preview = await request('/preview', input);
+    expect(preview.reviewVersion).toEqual(expect.any(String));
+    return { preview, body: { ...input, requestId: randomUUID(), reviewVersion: preview.reviewVersion } };
+  }
+  async function upload(input: object = source()) {
+    const { body } = await prepare(input);
+    const result = await request('/import', body);
+    const [batch] = await request(history);
+    return { id: batch.id as string, body, batch, result };
+  }
+  async function review(id: string, input: object) {
+    const preview = await request(previewPath(id), input);
+    expect(preview.reviewVersion).toEqual(expect.any(String));
+    return { preview, body: { ...input, requestId: randomUUID(), reason, reviewVersion: preview.reviewVersion } };
+  }
+  async function statements() {
+    const book = await cashBook(db, businessId, { currencyCode: 'IDR', currencyMinorUnit: 0,
+      catalogMinorUnit: 0, assets: { cash: 0 } }, new Date('2025-02-04'));
+    expect(book).toMatchObject({ cash: 0, difference: 0 });
+    return [sourceId, targetId].map(id => book.accounts.find(a => a.id === id)?.statement?.balance);
+  }
+
+  it('offers only the owner’s bank accounts and enforces currency, identity and the effective WIB day', async () => {
+    const other = await shop();
+    const foreignId = await account(first, 'bank', 'IDR', start, other.businessId);
+    const cash = await account('Laci', 'cash');
+    const banks = await request('/accounts');
+    await reject('/import', source());
+    expect(banks).toHaveLength(2);
+    expect(banks).toEqual(expect.arrayContaining([expect.objectContaining({
+      id: sourceId, account: first, currencyCode: 'IDR', date: day,
+    })]));
+    for (const input of [{ accountId: foreignId }, { accountId: cash, account: 'Laci' }, { account: second },
+      { csv: csv.replace(day, '2025-01-31') }, { csv: csv.replace('IDR', 'USD') }]) {
+      await reject('/preview', { ...source(), ...input });
+    }
+    const { preview, body } = await prepare({ ...source(), account: ' bca  usaha ' });
+    expect(preview).toMatchObject({ ready: 1, warnings: [] });
+    expect(await entries()).toEqual([]);
+    await reject('/import', { ...body, csv: csv.replace('100000', '100001') });
+    await reject('/import', { ...body, accountId: targetId, account: second });
+    expect(await request('/import', body)).toMatchObject({ imported: 1, duplicates: 0 });
+    expect(await entries()).toMatchObject([{ accountKey: 'bca usaha', reference: 'REF1' }]);
+    expect(await request(history)).toMatchObject([{ account: first, accountId: sourceId, legacy: false, revision: 0,
+      hasHistory: expect.any(Boolean), blocked: null, cancelledAt: null, changes: [] }]);
+    expect((await call(history, undefined, other.owner)).body.data).toEqual([]);
+  });
+
+  it('resolves older CSV requests by registered name and currency and validates the opening date', async () => {
+    await reject('/import', { account: first, csv: csv.replace(day, '2025-01-31') });
+    await request('/import', { account: first.toUpperCase(), csv });
+    expect(await request(history)).toMatchObject([{ accountId: sourceId, account: first }]);
+  });
+
+  it('protects old entries, skips same-account duplicates, and rechecks cross-account warnings before committing', async () => {
+    const target = { account: second, accountId: targetId, csv };
+    const stale = await prepare(target);
+    const id = randomUUID();
+    await db.bankImport.create({ data: { id, businessId, account: first, accountId: sourceId,
+      entries: { create: { id, businessId, account: first, accountKey: 'bca usaha', reference: 'REF1', date: new Date(day),
+        amount: 100000, description: 'Kas', currencyCode: 'IDR', currencyMinorUnit: 0 } } } });
+    expect(await request(history)).toMatchObject([{ id, legacy: true, accountId: sourceId }]);
+    expect(await request('/preview', source())).toMatchObject({ ready: 0, duplicates: 1 });
+    await reject('/import', { ...stale.body, acceptWarnings: true });
+    const { preview, body } = await prepare(target);
+    expect(preview).toMatchObject({ ready: 1, warnings: [{ account: first, reference: 'REF1' }] });
+    await reject('/import', body);
+    await reject('/import', { ...body, acceptWarnings: 'true' });
+    expect(await entries()).toHaveLength(1);
+    const accepted = { ...body, acceptWarnings: true };
+    expect(await request('/import', accepted)).toMatchObject({ imported: 1 });
+    expect(await request('/import', accepted)).toMatchObject({ imported: 1 });
+    expect(await entries()).toHaveLength(2);
+    await reject(previewPath(id), move());
+    const list = await call('/imports?page=1&pageSize=1');
+    expect(list.body.meta).toMatchObject({ page: 1, pageSize: 1, total: 2 });
+    expect(list.body.data).toHaveLength(1);
+    const third = await account('Mandiri');
+    const movement = await review(id, move(third));
+    expect(movement.preview.warnings).toMatchObject([{ account: second, reference: 'REF1' }]);
+    await reject(changePath(id), movement.body);
+    await request(changePath(id), { ...movement.body, acceptWarnings: true });
+    expect(await db.payment.count({ where: { invoice: { businessId } } })).toBe(0);
+  });
+
+  it('preserves reconciliation history and rejects any prior preview even after a match is unlinked', async () => {
+    const { id } = await upload();
+    const stale = await review(id, move());
+    const [{ id: entryId }] = await entries();
+    const path = '/' + entryId;
+    const customer = await db.customer.create({ data: { businessId, name: 'Lia' } });
+    const invoice = await db.invoice.create({ data: { businessId, customerId: customer.id, invoiceNumber: 'INV-HIS',
+      publicId: randomUUID(), issueDate: start, dueDate: start, currencyCode: 'IDR', currencyMinorUnit: 0, total: 100000, status: 'paid' } });
+    const payment = await db.payment.create({ data: {
+      invoiceId: invoice.id, date: start, currencyCode: 'IDR', amount: 100000, method: 'transfer',
+    } });
+    const match = await request(path + '/confirm', { invoiceId: invoice.id, paymentId: payment.id });
+    const unlink = { mode: 'unlink', expectedVersion: match.version };
+    const preview = await request(path + '/correction/preview', unlink);
+    await request(path + '/correction', { ...unlink, reason, reviewVersion: preview.reviewVersion });
+    expect(await request(history)).toMatchObject([{ hasHistory: true, blocked: null }]);
+    await reject(changePath(id), stale.body);
+    await reject(previewPath(id), cancel);
+    const { body } = await review(id, move());
+    expect(await request(changePath(id), body)).toMatchObject({ id });
+    expect(await entries()).toMatchObject([{ id: entryId, account: second }]);
+    expect(await db.payment.findUnique({ where: { id: payment.id } })).toEqual(payment);
+  });
+
+  it('moves and cancels a whole batch once, including signed debits, without posting money or losing the audit trail', async () => {
+    const mapping = { columns: { date: 'date', reference: 'reference', description: 'description', amount: 'amount', currency: 'currency' },
+      mode: 'signed', dateFormat: 'iso', numberFormat: 'plain', defaultCurrency: 'IDR', includeOutgoing: true };
+    const input = { ...source(), csv: csv + '\n2025-02-02,REF2,Biaya,-2500,IDR', mapping };
+    const { id, body: original, result } = await upload(input);
+    expect(result).toMatchObject({ imported: 2, duplicates: 0 });
+    expect(await statements()).toEqual([97500, 0]);
+    const staleCancel = await review(id, cancel);
+    const { preview, body } = await review(id, move());
+    expect(preview).toMatchObject({ source: first, target: second, count: 2, from: day, to: '2025-02-02', warnings: [],
+      rows: expect.arrayContaining([
+        expect.objectContaining({ reference: 'REF1', direction: 'incoming', amount: 100000 }),
+        expect.objectContaining({ reference: 'REF2', direction: 'outgoing', amount: 2500 }),
+      ]) });
+    expect(await statements()).toEqual([97500, 0]);
+    for (const bad of [{ reason: '  ' }, { reason: true }, { reviewVersion: '0'.repeat(64) }, { revision: true }]) {
+      await reject(changePath(id), { ...body, ...bad });
+    }
+    expect(await request(changePath(id), body)).toMatchObject({ id });
+    expect(await request(changePath(id), body)).toMatchObject({ id });
+    await reject(changePath(id), { ...body, reason: 'Alasan berbeda' });
+    await reject(changePath(id), staleCancel.body);
+    expect(await statements()).toEqual([0, 97500]);
+    expect(await request(history)).toMatchObject([{ id, accountId: targetId, revision: 1, changes: [
+      { action: 'move', source: first, target: second, actorName: expect.any(String), reason },
+    ] }]);
+    const remove = await review(id, { ...cancel, revision: 1 });
+    expect(remove.preview).toMatchObject({ source: second, target: null, count: 2 });
+    expect(await request(changePath(id), remove.body)).toMatchObject({ id });
+    await close();
+    expect(await request(changePath(id), remove.body)).toMatchObject({ id });
+    expect(await request(changePath(id), body)).toMatchObject({ id });
+    expect(await request('/import', original)).toEqual(result);
+    expect(await statements()).toEqual([0, 0]);
+    expect(await entries()).toEqual([]);
+    expect(await request(history)).toMatchObject([{ id, revision: 2, cancelledAt: expect.any(String), changes: expect.arrayContaining([
+      expect.objectContaining({ action: 'cancel', source: second, target: null, reason }),
+      expect.objectContaining({ action: 'move', source: first, target: second, reason }),
+    ]) }]);
+    expect(await db.expense.count({ where: { businessId } })).toBe(0);
+  });
+
+  it('refuses invalid targets and detects both newly closed months and a changed target after preview', async () => {
+    const other = await shop();
+    const foreignId = await account('Asing', 'bank', 'IDR', start, other.businessId);
+    const { id } = await upload();
+    for (const target of [sourceId, foreignId, await account('Laci', 'cash'), await account('Dollar', 'bank', 'USD'),
+      await account('Baru', 'bank', 'IDR', new Date('2025-02-02'))]) await reject(previewPath(id), move(target));
+    await reject(previewPath(id), move(), other.owner);
+    const pending = await review(id, move());
+    await reject(changePath(id), pending.body, other.owner);
+    await db.openingBalance.update({ where: { id: targetId }, data: { account: 'Cabang BRI', accountKey: 'cabang bri' } });
+    await reject(changePath(id), pending.body);
+    const change = await review(id, move());
+    const remove = await review(id, cancel);
+    await close();
+    for (const body of [change.body, remove.body]) await reject(changePath(id), body);
+    for (const input of [move(), cancel]) await reject(previewPath(id), input);
+    expect(await request(history)).toMatchObject([{ id, revision: 0, blocked: 'closed' }]);
+    expect(await statements()).toEqual([100000, 0]);
+  });
+
+  it.each(['invoice', 'reversed', 'split', 'expense'])('blocks the entire batch when one row becomes linked to %s', async kind => {
+    const { id } = await upload({ ...source(), csv: csv + '\n2025-02-02,REF2,Lain,20000,IDR' });
+    const pending = await review(id, move());
+    const removal = await review(id, cancel);
+    const [row] = await entries();
+    if (kind === 'expense') {
+      await db.bankStatementEntry.update({ where: { id: row.id }, data: { recordId: 'exp', recordKind: 'expense' } });
+    } else {
+      const buyer = await db.customer.create({ data: { businessId, name: 'Lia' } });
+      for (const n of kind === 'split' ? [1, 2] : [1]) {
+        const amount = kind === 'split' ? 50000 : 100000;
+        const invoice = await db.invoice.create({ data: { businessId, customerId: buyer.id, invoiceNumber: 'INV-' + n,
+          publicId: randomUUID(), issueDate: start, dueDate: start, currencyCode: 'IDR', currencyMinorUnit: 0, total: amount, status: 'sent' } });
+        const payment = kind === 'reversed' ? null : await db.payment.create({ data: {
+          invoiceId: invoice.id, date: start, currencyCode: 'IDR', amount, method: 'transfer',
+        } });
+        if (kind === 'split') {
+          await db.bankAllocation.create({ data: {
+            entryId: row.id, invoiceId: invoice.id, invoiceNumber: invoice.invoiceNumber, paymentId: payment!.id, amount,
+          } });
+        } else {
+          await db.bankStatementEntry.update({ where: { id: row.id },
+            data: { invoiceId: invoice.id, invoiceNumber: invoice.invoiceNumber, paymentId: payment?.id } });
+        }
+      }
+    }
+    const before = await entries();
+    for (const patch of [pending.body, removal.body]) await reject(changePath(id), patch);
+    for (const patch of [move(), cancel]) await reject(previewPath(id), patch);
+    expect(await request(history)).toMatchObject([{ id, blocked: 'linked', revision: 0, cancelledAt: null }]);
+    expect(await entries()).toEqual(before);
+  });
+
+  it('allows only an authenticated owner to view, import or change batches', async () => {
+    const { id, body } = await upload();
+    const change = await review(id, move());
+    expect((await call(history, undefined, '')).status).toBe(401);
+    for (const role of ['admin', 'staff'] as const) {
+      const member = await db.businessMember.create({ data: { business: { connect: { id: businessId } }, role, acceptedAt: start,
+        user: { create: { email: randomUUID() + '@example.test', passwordHash: 'fixture' } } } });
+      const token = jwt.sign({ sub: member.userId, businessId, membershipId: member.id, sessionVersion: 0, type: 'access' });
+      for (const path of ['/accounts', history]) expect((await call(path, undefined, token)).status).toBe(403);
+      for (const [path, payload] of [['/preview', source()], ['/import', body], [previewPath(id), move()],
+        [changePath(id), change.body]] as const) expect((await call(path, payload, token)).status).toBe(403);
+    }
+    expect(await request(history)).toMatchObject([{ id, revision: 0 }]);
+  });
+});

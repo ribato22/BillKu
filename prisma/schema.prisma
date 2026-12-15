@@ -176,6 +176,7 @@ model Business {
   paymentGatewayConfigs PaymentGatewayConfig[]
   members              BusinessMember[]
   bankEntries          BankStatementEntry[]
+  bankImports          BankImport[]
   recurringInvoices    RecurringInvoice[]
   auditLogs            AuditLog[]
   quotations           Quotation[]
@@ -505,6 +506,7 @@ model CustomerBalanceReversal {
 }
 
 model OpeningBalance {
+  bankImports       BankImport[]
   supplierPayments  SupplierPayment[]
   customerRefunds   CustomerBalanceUse[]
   salesReturns      SalesReturn[]
@@ -577,8 +579,28 @@ model MonthlyClosure {
   @@map("monthly_closures")
 }
 
+// Imports predating batch tracking are represented individually without inventing an import date.
+model BankImport {
+  id            String    @id @default(cuid())
+  businessId    String    @map("business_id")
+  accountId     String?   @map("account_id")
+  account       String
+  createdAt     DateTime? @map("created_at")
+  revision      Int       @default(0)
+  cancelledAt   DateTime? @map("cancelled_at")
+  cancelledSummary String? @map("cancelled_summary")
+  business      Business  @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  bank          OpeningBalance? @relation(fields: [accountId], references: [id], onDelete: SetNull)
+  entries       BankStatementEntry[]
+
+  @@index([businessId, createdAt, id])
+  @@map("bank_imports")
+}
+
 // The matched invoice snapshot survives a payment reversal, preventing accidental rebooking.
 model BankStatementEntry {
+  importId          String? @map("import_id")
+  batch             BankImport? @relation(fields: [importId], references: [id], onDelete: SetNull)
   id                String   @id @default(cuid())
   businessId        String   @map("business_id")
   account           String
@@ -603,6 +625,7 @@ model BankStatementEntry {
   allocations       BankAllocation[]
 
   @@unique([businessId, accountKey, reference])
+  @@index([importId])
   @@unique([businessId, recordKind, recordId])
   @@index([businessId, date, id])
   @@map("bank_statement_entries")

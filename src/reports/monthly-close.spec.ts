@@ -180,6 +180,36 @@ describe('WIB monthly closing', () => {
     expect(archive.reports[1].balanceSheet.assets.cash).toBe(400);
   });
 
+  it('reconciles opening adjustments, cash flows and closing cash in the same units at the WIB cutoff', async () => {
+    const account = { businessId: owner.businessId, kind: 'bank', currencyCode: 'USD', currencyMinorUnit: 2 };
+    await db.openingBalance.createMany({ data: [
+      { ...account, account: 'A', accountKey: 'a', date: new Date('2024-12-31T16:59:59Z'), amount: 350 },
+      { ...account, account: 'B', accountKey: 'b', date: last, amount: 40 },
+      { ...account, account: 'C', accountKey: 'c', date: next, amount: 80 },
+    ] });
+    await db.bankStatementEntry.create({ data: { businessId: owner.businessId, currencyCode: 'USD', currencyMinorUnit: 3,
+      account: 'A', accountKey: 'a', reference: '1', description: 'Cash', amount: 300, date: last } });
+    await expense(15, last, 'USD');
+    await expense(10, next, 'USD');
+    const check = { currencyCode: 'USD', currencyMinorUnit: 3, cashReconciliation: { opening: 3500,
+      openingAdjustments: 400, netFlow: -150, expected: 3750, actual: 3750, difference: 0 } };
+    expect(await preview()).toMatchObject({ canClose: true, checks: expect.arrayContaining([expect.objectContaining(check)]) });
+    const saved = await save({ ...await action(), acknowledgeWarnings: true });
+    expect((await close.archive(owner, saved.id)).checks[1]).toMatchObject(check);
+  });
+
+  it('blocks a discrepant cash flow even when warnings are acknowledged', async () => {
+    const reports = new ReportsService(db, new ReceivablesService(db));
+    const flow = await reports.getCashFlowStatement(owner.businessId, { currencyCode: 'IDR' });
+    jest.spyOn(reports, 'getCashFlowStatement').mockResolvedValue({ ...flow, netCashFlow: 123 });
+    const guarded = new MonthlyCloseService(db, reports);
+    const review = await guarded.preview(owner, month);
+    expect(review).toMatchObject({ canClose: false, checks: [{ cashReconciliation: { difference: -123 } }] });
+    await expect(guarded.save(owner, { ...await action(), expectedVersion: review.version, acknowledgeWarnings: true }))
+      .rejects.toMatchObject({ status: 409 });
+    expect((await preview()).history).toHaveLength(0);
+  });
+
   it('preserves bank discrepancies and invalidates stale confirmations even when unmatched counts stay equal', async () => {
     const { businessId } = owner;
     const account = { businessId, currencyCode: 'IDR', currencyMinorUnit: 0, account: 'Bank', accountKey: 'bank', date: last };

@@ -95,7 +95,11 @@ describe('bank reconciliation over HTTP', () => {
     for(const member of [staff,admin]) expect((await call('/import','POST',{account,csv:header+'\n'+row},member)).status).toBe(403);
     expect((await importRows([row,row])).body.data).toEqual({imported:1,duplicates:1});
     expect((await importRows([row], ' bca-ops ')).body.data).toEqual({imported:0,duplicates:1});
-    expect((await importRows([row],'BRI')).body.data.imported).toBe(1);
+    expect((await importRows([row],'BRI')).status).toBe(409);
+    const other = { account: 'BRI', csv: [header, row].join('\r\n') };
+    const check = (await call('/preview', 'POST', other)).body.data;
+    expect(check.warnings).toEqual([{ reference: 'REF-1', account }]);
+    expect((await call('/import', 'POST', { ...other, reviewVersion: check.reviewVersion, acceptWarnings: true })).body.data.imported).toBe(1);
     expect(await getRow('REF-1')).toMatchObject({status:'unmatched',description:'transfer, "A"',amount:12035,currencyMinorUnit:2});
     expect((await importRows([row.replace('REF-1','NEW'),row.replace('120.35','120.34')])).status).toBe(409);
     expect(await getRow('NEW')).toBeUndefined();
@@ -217,6 +221,32 @@ describe('bank reconciliation over HTTP', () => {
     for (const key of ['amount','method','cancelledBy','cancelledByUserId','cancellationReason','note']) expect(notice).not.toHaveProperty(key);
     expect((await fetch(origin + '/receipts/public/' + 'a'.repeat(32))).status).toBe(404);
   });
+  it('settles equal installments at two banks in either order without duplicating receipts', async () => {
+    const inv = await invoice('TWO-BANKS', 200000n, 'partial');
+    const bank = async (account: string) => db.openingBalance.create({ data: {
+      businessId, currencyCode: 'IDR', currencyMinorUnit: 0, account, accountKey: account.toLowerCase(),
+      kind: 'bank', amount: 0, date,
+    } });
+    const first = await bank('Mandiri One'), second = await bank('Mandiri Two');
+    const paid = await db.payment.create({ data: { invoiceId: inv.id, date, amount: 100000, currencyCode: 'IDR',
+      cashAccountId: first.id, method: 'transfer' } });
+    await importRows(['2026-12-02,TWO-1,TWO-BANKS,100000,IDR'], first.account);
+    await importRows(['2026-12-02,TWO-2,TWO-BANKS,100000,IDR'], second.account);
+    const a = '/' + (await getRow('TWO-1')).id, b = '/' + (await getRow('TWO-2')).id;
+    const candidates = async (path: string) => (await call(path + '/candidates?q=TWO-BANKS')).body.data;
+    expect(await candidates(a)).toMatchObject([{ paymentId: paid.id, kind: 'payment' }]);
+    expect(await candidates(b)).toMatchObject([{ paymentId: null, kind: 'invoice' }]);
+    const input = { invoiceId: inv.id };
+    expect((await call(a + '/confirm', 'POST', input)).status).toBe(409);
+    expect((await call(b + '/confirm', 'POST', { ...input, paymentId: paid.id })).status).toBe(409);
+    for (let i = 0; i < 2; i++) {
+      expect((await call(b + '/confirm', 'POST', input)).body.data.createdPayment).toBe(true);
+    }
+    expect((await call(a + '/confirm', 'POST', { ...input, paymentId: paid.id })).body.data.receiptPublicId).toBe(paid.receiptPublicId);
+    expect(await db.payment.count({ where: { invoiceId: inv.id } })).toBe(2);
+    expect((await db.invoice.findUniqueOrThrow({ where: { id: inv.id } })).status).toBe('paid');
+  });
+
   it('links existing transfers on paid invoices once, and rechecks changed balances',async()=>{
     const paid=await invoice('BANK-PAID',8500n,'paid','USD');
     const existing=await db.payment.create({data:{invoiceId:paid.id,currencyCode:'USD',date,amount:8500n,method:'transfer'}});

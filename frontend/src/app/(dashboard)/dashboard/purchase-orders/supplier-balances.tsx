@@ -8,6 +8,7 @@ import { authService } from "@/lib/auth";
 import { reportUnits, type MinorAmount } from "@/lib/money";
 import { orderMoney, type Purchase } from "./order";
 import { PendingReturns } from "./supplier-returns";
+import { LegacyPayment } from "./supplier-payment";
 
 interface CurrencyGroup {
   currencyCode: string;
@@ -94,6 +95,7 @@ export function SupplierBalances({ open, pending }: { open: (id: string) => void
                   {BigInt(order.remainingAmount) > 0 && <span className={order.overdue ? "block font-medium text-destructive" : "block text-muted-foreground"}>
                     {order.dueDate ? t(order.overdue ? "overdue" : "dueOn", { date: dates.format(new Date(order.dueDate)) }) : t("noDue")}
                   </span>}
+                  <LegacyPayment order={order} dates={dates} />
                   <PendingReturns summary={order} />
                 </span>
                 <ChevronRight aria-hidden className="size-4 shrink-0 text-muted-foreground" />

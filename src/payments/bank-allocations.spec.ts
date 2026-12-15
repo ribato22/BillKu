@@ -319,6 +319,26 @@ describe('one incoming bank transfer split across invoices over HTTP', () => {
     expect(await payments()).toEqual([]);
   });
 
+  it('accepts a split alongside an equal manual payment to a different account, but not the same account', async () => {
+    const a = await invoice('SPLIT-A', 500), b = await invoice('SPLIT-B', 250);
+    const row = await statement();
+    const bank = (account: string) => db.openingBalance.create({ data: {
+      businessId, currencyCode: 'IDR', currencyMinorUnit: 0, account, accountKey: account.toLowerCase(),
+      kind: 'bank', amount: 0, date: startWib,
+    } });
+    const same = await bank('Bank'), other = await bank('Bank Dua');
+    const paid = await db.payment.create({ data: { invoiceId: a.id, amount: 250, currencyCode: 'IDR', date: startWib,
+      method: 'transfer', cashAccountId: same.id } });
+    const lines = [part(a, 250), part(b, 250)];
+    expect((await post(row, { expectedVersion: row.version, allocations: lines }, true)).status).toBe(409);
+    await db.payment.update({ where: { id: paid.id }, data: { cashAccountId: other.id } });
+    const input = await review(row, lines);
+    await save(row, input);
+    await save(row, input);
+    expect(await payments()).toHaveLength(3);
+    expect((await payments()).find(p => p.id === paid.id)).toMatchObject({ cashAccountId: other.id });
+  });
+
   it('rechecks manual transfers and changed balances before posting a split', async () => {
     const a = await invoice('CURRENT-A');
     const b = await invoice('CURRENT-B');

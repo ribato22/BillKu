@@ -9,14 +9,23 @@ import { CashAccountPicker } from "@/components/cash-account-picker";
 import { generateId } from "@/lib/id";
 import { jakartaDay } from "@/lib/jakarta-date";
 import { toMinorUnits } from "@/lib/money";
-import { orderMoney, type Installment, type PurchaseDetail, type SubmitOrder } from "./order";
+import { orderMoney, type Installment, type Purchase, type PurchaseDetail, type SubmitOrder } from "./order";
+
+export function LegacyPayment({ order, dates }: { order: Purchase; dates: Intl.DateTimeFormat }) {
+  const t = useTranslations("purchaseOrders");
+  if (order.legacyPaymentAmount == null || BigInt(order.legacyPaymentAmount) <= BigInt(0)) return null;
+  return <span className="block text-xs text-muted-foreground tabular-nums wrap-anywhere">
+    {t("legacyPayment", { amount: orderMoney(order, order.legacyPaymentAmount), date: dates.format(new Date(order.orderDate)) })}
+  </span>;
+}
 
 export function SupplierLedger({ order, correct, saving }: {
   order: PurchaseDetail; correct: (payment: Installment) => void; saving: boolean;
 }) {
   const t = useTranslations("purchaseOrders");
   const dates = new Intl.DateTimeFormat(useLocale(), { timeZone: "Asia/Jakarta", dateStyle: "medium" });
-  const hasActivity = BigInt(order.receivedAmount ?? 0) > 0 || !!order.payments?.length || !!order.returns?.length;
+  const hasActivity = BigInt(order.receivedAmount ?? 0) > 0 || BigInt(order.legacyPaymentAmount ?? 0) > 0 ||
+    !!order.payments?.length || !!order.returns?.length;
   const entries = new Map(order.payments?.map(entry => [entry.id, entry]));
   if (order.status === "cancelled") return null;
   return <section className="space-y-3 rounded-lg bg-muted/60 p-3">
@@ -44,6 +53,7 @@ export function SupplierLedger({ order, correct, saving }: {
         <dt>{t("balance")}</dt><dd className="break-all">{orderMoney(order, order.remainingAmount)}</dd>
       </div>
     </dl>}
+    <LegacyPayment order={order} dates={dates} />
     {!!order.payments?.length && <div className="space-y-2 border-t pt-3">
       <h4 className="font-medium">{t("paymentHistory")}</h4>
       <ul className="divide-y">
