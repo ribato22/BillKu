@@ -14,7 +14,7 @@ async function register(page: Page, businessName: string) {
   const result = await page.request.post("/api/v1/auth/register", { data: { ...credentials, businessName } });
   expect(result.ok()).toBe(true);
   const { data } = await result.json();
-  return { credentials, businessId: data.business.id, headers: { Authorization: "Bearer " + data.accessToken } };
+  return { credentials, businessName, headers: { Authorization: "Bearer " + data.accessToken } };
 }
 
 test("an incomplete invoice survives offline edits and reloads only for its business", async ({ page, context }) => {
@@ -33,13 +33,12 @@ test("an incomplete invoice survives offline edits and reloads only for its busi
   await notes.fill("Termin khusus Studio Pagi");
   await context.setOffline(false);
 
-  async function reloadAs(businessId: string) {
-    const me = page.waitForResponse(response => response.url().endsWith("/api/v1/auth/me"));
+  async function reloadAs(businessName: string) {
     await page.reload();
-    expect((await (await me).json()).data.business.id).toBe(businessId);
+    await expect(page.locator("header")).toContainText(businessName);
     await expect(page.getByRole("button", { name: "Tambah Item" })).toBeEnabled();
   }
-  await reloadAs(first.businessId);
+  await reloadAs(first.businessName);
   await expect(notes).toHaveValue("Termin khusus Studio Pagi");
   await expect(page.locator("#issueDate")).toHaveValue("2026-12-06");
   await expect(page.locator("#dueDate")).toHaveValue("2026-12-23");
@@ -47,12 +46,12 @@ test("an incomplete invoice survives offline edits and reloads only for its busi
 
   // Change the authenticated cookie while keeping the same tab and browser storage.
   const second = await register(page, "Studio Sore");
-  await reloadAs(second.businessId);
+  await reloadAs(second.businessName);
   await expect(notes).toHaveValue("");
   await expect(page.getByRole("spinbutton")).toHaveCount(0);
   await notes.fill("Tagihan Studio Sore");
   expect((await page.request.post("/api/v1/auth/login", { data: first.credentials })).ok()).toBe(true);
-  await reloadAs(first.businessId);
+  await reloadAs(first.businessName);
   await expect(notes).toHaveValue("Termin khusus Studio Pagi");
   await expect(page.getByRole("spinbutton")).toHaveValue("2.5");
   expect(creates).toBe(0);
@@ -93,9 +92,11 @@ test("a restored priced line keeps its original units and blocks the catalog aft
   await expect(row).toContainText(/Rp\s?250\.000/);
   const change = await page.request.patch("/api/v1/business", { headers, data: { defaultCurrencyCode: "USD" } });
   expect(change.ok()).toBe(true);
-  const profile = page.waitForResponse(response => response.url().endsWith("/api/v1/business"));
+  const profile = await page.request.get("/api/v1/business", { headers });
+  expect(profile.ok()).toBe(true);
+  expect((await profile.json()).data.defaultCurrency.code).toBe("USD");
   await page.reload();
-  expect((await (await profile).json()).data.defaultCurrency.code).toBe("USD");
+  await expect(page.getByRole("alert").filter({ hasText: "Harga lama tetap dalam IDR" })).toBeVisible();
   await expect(picker).toBeDisabled();
   await expect(row).toContainText(/Rp\s?125\.000/);
   await expect(row).toContainText(/Rp\s?250\.000/);
