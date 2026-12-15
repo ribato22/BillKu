@@ -1,6 +1,7 @@
 import {
   Controller,
   Get,
+  Header,
   Post,
   Patch,
   Delete,
@@ -31,9 +32,12 @@ export class RecurringController {
     return { data };
   }
 
-  /**
-   * GET /recurring-invoices/:id — Get detail
-   */
+  @Get('creation-attempts/:key')
+  @Header('Cache-Control', 'private, no-store')
+  async creationAttempt(@CurrentUser() user: CurrentUserData, @Param('key') key: string) {
+    return { data: await this.recurringService.creationAttempt(user.businessId, key) };
+  }
+
   @Get(':id')
   async findOne(
     @CurrentUser() user: CurrentUserData,
@@ -51,6 +55,7 @@ export class RecurringController {
     @CurrentUser() user: CurrentUserData,
     @Body()
     body: {
+      clientRequestId?: string;
       customerId: string;
       frequency: RecurringFrequency;
       nextDueDate: string;
@@ -58,6 +63,8 @@ export class RecurringController {
       currencyCode?: string;
       taxEnabled?: boolean;
       taxRateBps?: number;
+      discountType?: 'amount' | 'percent';
+      discountValue?: number;
       items: {
         productId?: string;
         description: string;
@@ -66,15 +73,7 @@ export class RecurringController {
       }[];
     },
   ) {
-    const data = await this.recurringService.create(user.businessId, body);
-    await this.auditService.log({
-      businessId: user.businessId,
-      userId: user.userId,
-      action: 'create',
-      resource: 'recurring-invoice',
-      resourceId: data.id,
-      changes: { frequency: body.frequency, customerId: body.customerId },
-    });
+    const data = await this.recurringService.create(user.businessId, body, user.userId);
     return { data };
   }
 

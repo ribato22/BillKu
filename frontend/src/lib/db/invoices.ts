@@ -1,5 +1,17 @@
 import { getBusinessDb, generateId, type Invoice } from "./index";
-import { localInvoiceTax, taxInMinorUnits } from "../invoice-tax";
+import { invoiceDiscount } from "../invoice-discount";
+import { localInvoiceTax, taxInMinorUnits, type InvoiceTax } from "../invoice-tax";
+
+function localTotals(subtotal: number, data: Pick<Invoice, "discountType" | "discountValue">, rate: InvoiceTax) {
+  // Queue entries already hold fixed discounts in minor units.
+  const discount = invoiceDiscount({ type: data.discountType ?? "percent", value: String(data.discountValue ?? 0) }, subtotal, 0);
+  if (!discount || (discount.discountValue && !data.discountType)) throw new Error("Periksa diskon draf sebelum menyinkronkan.");
+  const taxable = subtotal - discount.discountAmount;
+  const tax = rate.taxEnabled ? taxInMinorUnits(taxable, rate.taxRateBps) : 0;
+  const total = taxable + tax;
+  if (!Number.isSafeInteger(total)) throw new Error("Nominal draf terlalu besar.");
+  return { subtotal, discountAmount: discount.discountAmount, tax, total };
+}
 
 export const invoiceService = {
   // Get all invoices
@@ -53,6 +65,7 @@ export const invoiceService = {
       | "id"
       | "invoiceNumber"
       | "subtotal"
+      | "discountAmount"
       | "tax"
       | "total"
       | "createdAt"
@@ -68,17 +81,13 @@ export const invoiceService = {
       // Calculate totals
       const subtotal = data.items.reduce((sum, item) => sum + item.total, 0);
       const rate = localInvoiceTax(data);
-      const tax = rate.taxEnabled ? taxInMinorUnits(subtotal, rate.taxRateBps) : 0;
-      const total = subtotal + tax;
 
       const invoice: Invoice = {
         ...data,
         ...rate,
         id: generateId(),
         invoiceNumber,
-        subtotal,
-        tax,
-        total,
+        ...localTotals(subtotal, data, rate),
         createdAt: now,
         updatedAt: now,
         syncStatus: "pending",
@@ -113,27 +122,18 @@ export const invoiceService = {
       const existing = await db.invoices.get(id);
       if (!existing) return undefined;
 
-      // Recalculate if items changed
-      let subtotal = existing.subtotal;
-      let tax = existing.tax;
-      let total = existing.total;
-
+      const changes = { ...existing, ...data };
       const changedRate = data.taxRate !== undefined || data.taxRateBps !== undefined || data.taxEnabled !== undefined;
-      let rate;
-      if (data.items || changedRate) {
-        if (data.items) subtotal = data.items.reduce((sum, item) => sum + item.total, 0);
-        rate = data.taxRate !== undefined && data.taxRateBps === undefined
-          ? localInvoiceTax(data) : localInvoiceTax({ ...existing, ...data });
-        tax = rate.taxEnabled ? taxInMinorUnits(subtotal, rate.taxRateBps) : 0;
-        total = subtotal + tax;
-      }
+      const changedDiscount = data.discountType !== undefined || data.discountValue !== undefined;
+      const subtotal = data.items?.reduce((sum, item) => sum + item.total, 0) ?? existing.subtotal;
+      const rate = data.items || changedRate || changedDiscount
+        ? localInvoiceTax(data.taxRate !== undefined && data.taxRateBps === undefined ? data : changes)
+        : undefined;
 
       const updateData = {
         ...data,
         ...rate,
-        subtotal,
-        tax,
-        total,
+        ...(rate && localTotals(subtotal, changes, rate)),
         updatedAt: now,
         syncStatus: "pending" as const,
       };

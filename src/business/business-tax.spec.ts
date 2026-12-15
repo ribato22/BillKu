@@ -104,6 +104,12 @@ describe('business VAT preferences over HTTP', () => {
       .toMatchObject({ taxId: null, defaultTaxEnabled: false, defaultTaxRateBps: 0 });
   });
 
+  it('rejects a percentage over 100 even when rounding would hide it and rejects a missing unit', async () => {
+    const a = await shop();
+    expect((await draft(a, 1, { discountType: 'percent', discountValue: 101 })).status).toBe(400);
+    expect((await draft(a, 5, { discountValue: 1 })).status).toBe(400);
+  });
+
   it('preserves legacy profile identifiers and permits international tax IDs on the generic profile API', async () => {
     const old = await shop('Indonesia', 'OLD-MERCHANT-ID');
     expect((await patch(old.owner, { name: 'New name', taxId: 'OLD-MERCHANT-ID', defaultTaxRateBps: 725 })).data)

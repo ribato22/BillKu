@@ -14,6 +14,10 @@ function snapshotOf(quote: QuotationExport) {
     items: quote.items.map(item => ({
       description: item.description, qty: item.qty.toString(), unitPrice: item.unitPrice.toString(), total: item.total.toString(),
     })),
+    ...(quote.discountAmount > 0n || quote.taxAmount > 0n ? {
+      subtotal: quote.subtotal.toString(), discountAmount: quote.discountAmount.toString(),
+      taxAmount: quote.taxAmount.toString(), taxRateBps: quote.taxEnabled ? quote.taxRateBps : 0,
+    } : {}),
     total: quote.total.toString(),
   };
 }

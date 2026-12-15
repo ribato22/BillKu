@@ -281,7 +281,7 @@ Use a generated `JWT_SECRET` unique to the installation and keep it stable acros
 
 The API includes a command for online SQLite snapshots, checksum verification and recovery into an empty volume. The operator guide covers Railway and Docker Compose. [Panduan cadangan dan pemulihan](docs/pemulihan-cadangan.md)
 
-To use the v2.5.0 API and web images, combine `docker-compose.yaml` with `compose.release.yaml`. Keep your volumes and environment. Verify a SQLite backup before updating the API, then the web service. There is no schema change from v2.2.0. Refresh open tabs for draft revision checks. Reopen Payments in the same browser, account and business to check interrupted payments. Do not clear site storage until unconfirmed payments and local edits are resolved. [Install or upgrade using the release images](docs/instalasi-mandiri.md#image-docker-v250)
+To use the v2.8.0 API and web images, combine `docker-compose.yaml` with `compose.release.yaml`. Keep your volumes and environment. Verify a SQLite backup before updating the API, then the web service. The API applies two additive migrations for pricing and retry tracking. Reload older tabs before working with new prices. Reopen Payments in the same browser, account and business to check interrupted payments. Reopen Quotations or Recurring invoices to check a save before retrying. Keep browser storage until unconfirmed actions and local edits are resolved. [Install or upgrade using the release images](docs/instalasi-mandiri.md#image-docker-v280)
 
 #### Upgrading a v1.1.1 SQLite volume
 

@@ -25,7 +25,9 @@ import { generateId } from "@/lib/id";
 import { formatMoney, lineTotal } from "@/lib/money";
 import { useAuth } from "@/components/auth-provider";
 import { useInvoiceDefaults } from "@/components/use-invoice-defaults";
+import { InvoiceDiscountField } from "@/components/invoice-discount-field";
 import { InvoiceTaxField } from "@/components/invoice-tax-field";
+import { emptyDiscount, invoiceDiscount } from "@/lib/invoice-discount";
 import { percentFromBps, percentToBps, taxInMinorUnits } from "@/lib/invoice-tax";
 
 import { useLocalDraft } from "./local-draft";
@@ -45,8 +47,9 @@ function NewInvoiceForm({ businessId, storageKey }: { businessId: string; storag
   const { result, retry } = useInvoiceDefaults(businessId);
   const { draft, status, write } = useLocalDraft(storageKey);
   const { customer, issueDate, dueDate, notes, overrideRate, unconfirmed } = draft;
-  const hasLines = draft.items.some(item => item.productId);
-  const defaults = (unconfirmed || hasLines ? draft.defaults : null) ?? result?.data;
+  const discountInput = draft.discount ?? emptyDiscount;
+  const hasPrices = draft.items.some(item => item.productId) || (discountInput.type === "amount" && discountInput.value !== "");
+  const defaults = (unconfirmed || hasPrices ? draft.defaults : null) ?? result?.data;
   const currency = defaults?.currency ?? null;
   const currentCurrency = result?.data?.currency;
   const currencyChanged = !unconfirmed && currency && currentCurrency &&
@@ -92,23 +95,17 @@ function NewInvoiceForm({ businessId, storageKey }: { businessId: string; storag
     edit({ items: draft.items.filter(item => item.tempId !== tempId) });
   }
 
-  function calculateSubtotal(): number {
-    return items.reduce((sum, item) => sum + item.total, 0);
-  }
-
-  function calculateTax(): number {
-    return rateBps !== null ? taxInMinorUnits(calculateSubtotal(), enabled ? rateBps : 0) : NaN;
-  }
-
-  function calculateTotal(): number {
-    return calculateSubtotal() + calculateTax();
-  }
+  const subtotal = items.reduce((sum, item) => sum + item.total, 0);
+  const discount = invoiceDiscount(discountInput, subtotal, currency?.minorUnit ?? 0);
+  const taxable = discount ? subtotal - discount.discountAmount : NaN;
+  const taxAmount = rateBps !== null ? taxInMinorUnits(taxable, enabled ? rateBps : 0) : NaN;
+  const total = taxable + taxAmount;
 
   const canSave = !loading && !conflict && !currencyChanged && status !== "changed" && result?.data && !result.offline &&
-    rateBps !== null && Number.isSafeInteger(calculateTotal());
+    rateBps !== null && Number.isSafeInteger(total);
 
   async function handleSubmit() {
-    if (sending.current || !canSave || !currency || !defaults) return;
+    if (sending.current || !canSave || !currency || !defaults || !discount) return;
     if (!customer) {
       toast.error(t("selectCustomer"));
       return;
@@ -145,6 +142,8 @@ function NewInvoiceForm({ businessId, storageKey }: { businessId: string; storag
         notes,
         taxEnabled: enabled,
         taxRateBps: rateBps,
+        // Keep the original payload hash when retrying a pre-discount draft.
+        ...(discount.discountValue > 0 && { discountType: discount.discountType, discountValue: discount.discountValue }),
         items: items.map((item) => ({
           productId: item.productId,
           description: item.description,
@@ -353,25 +352,28 @@ function NewInvoiceForm({ businessId, storageKey }: { businessId: string; storag
             <CardContent className="space-y-4">
               <div className="flex justify-between">
                 <span className="text-muted-foreground">{t("subtotal")}</span>
-                <span>{formatCurrency(calculateSubtotal())}</span>
+                <span>{formatCurrency(subtotal)}</span>
               </div>
 
-              <fieldset disabled={locked} className="min-w-0">
+              <fieldset disabled={locked} className="min-w-0 space-y-4">
+                {currency && <InvoiceDiscountField value={discountInput} onChange={discount => edit({ discount })}
+                  currencyCode={currency.code} invalid={Number.isSafeInteger(subtotal) && !discount}
+                  amount={formatCurrency(discount?.discountAmount ?? NaN)} />}
                 <InvoiceTaxField value={taxInput} onChange={overrideRate => edit({ overrideRate })} invalid={overrideRate !== null && rateBps === null}
-                  amount={formatCurrency(calculateTax())} />
+                  amount={formatCurrency(taxAmount)} />
               </fieldset>
               {!result ? <p role="status" className="text-sm text-muted-foreground">{tax("loading")}</p> :
                 !result.data ? <div className="space-y-1">
                   <p role="alert" className="text-sm">{tax("loadError")}</p>
                   <Button type="button" variant="outline" onClick={retry}>{common("tryAgain")}</Button>
                 </div> : result.offline && <p role="status" className="text-sm text-muted-foreground">{tax("offlineInvoice")}</p>}
-              {defaults && rateBps !== null && !Number.isSafeInteger(calculateTotal()) &&
+              {defaults && rateBps !== null && (discount || !Number.isSafeInteger(subtotal)) && !Number.isSafeInteger(total) &&
                 <p role="alert" className="text-sm text-destructive">{tax("amountTooLarge")}</p>}
 
               <div className="border-t pt-4 flex justify-between font-bold text-lg">
                 <span>Total</span>
                 <span className="text-primary">
-                  {formatCurrency(calculateTotal())}
+                  {formatCurrency(total)}
                 </span>
               </div>
 

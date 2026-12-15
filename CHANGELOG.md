@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.8.0] - 2026-12-15
+
+- Set a whole percentage or a fixed discount on invoices, quotations and recurring schedules. Preview tax on the discounted subtotal. Approval, PDF and invoice conversion use the agreed amounts.
+- Retain invoice discounts through offline sync. Keep existing quotations and recurring schedules on their stored terms when business defaults change.
+- Recover a new quotation or schedule in the same browser, account and business after a lost reply. Retry a missing document only on request. Preserve payment recovery when the page reloads during confirmation.
+- Refresh customer invoices on return from a banking app or browser history. Hide payment and transfer details during verification and after settlement, revocation or a failed check.
+- Verify a SQLite backup, deploy the API with both additive migrations, then update the web service and reload open tabs. Keep browser storage until outstanding attempts are resolved.
+
 ## [2.5.0] - 2026-12-15
 
 - Recover interrupted manual payments on the same browser. BillKu checks the original reference, opens the existing receipt, or restores the form for an explicit retry. A status check never posts money.

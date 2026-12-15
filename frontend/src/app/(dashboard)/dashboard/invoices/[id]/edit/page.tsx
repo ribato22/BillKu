@@ -26,12 +26,15 @@ import { useBusinessCurrency, type InvoiceCurrency } from "@/components/use-busi
 import { InvoiceCatalogPicker, type CatalogProduct } from "@/components/invoice-catalog-picker";
 import { authService } from "@/lib/auth";
 import { generateId } from "@/lib/id";
+import { InvoiceDiscountField } from "@/components/invoice-discount-field";
 import { InvoiceTaxField } from "@/components/invoice-tax-field";
+import { discountFromStored, discountInputSchema, emptyDiscount, invoiceDiscount } from "@/lib/invoice-discount";
 import { percentFromBps, percentToBps, taxInMinorUnits } from "@/lib/invoice-tax";
 
 const fieldsSchema = z.object({
   customer: z.object({ id: z.string(), name: z.string() }).nullable(),
   issueDate: z.string(), dueDate: z.string(), notes: z.string(), overrideRate: z.string().nullable(),
+  discount: discountInputSchema.optional(),
   items: z.array(z.object({
     tempId: z.string(), productId: z.string(), description: z.string(), qty: z.string(),
     priceInput: z.string(), manualPrice: z.boolean().optional(), unitPrice: z.int().nonnegative(), total: z.int().nonnegative(),
@@ -92,8 +95,8 @@ function EditDraft({ id, storageKey }: { id: string; storageKey: string }) {
   const router = useRouter();
   const catalog = useBusinessCurrency();
   const [currency, setCurrency] = useState<InvoiceCurrency | null>(null);
-  const [discount, setDiscount] = useState<{ type?: string; value: number }>({ value: 0 });
-  const tDetail = useTranslations("invoiceDetail");
+  const [originalDiscount, setOriginalDiscount] = useState(emptyDiscount);
+  const discountInput = fields.discount ?? originalDiscount;
   const separatePrices = !!currency && !!catalog && (currency.code !== catalog.code || currency.minorUnit !== catalog.minorUnit);
   const formatPrice = (amount: number) => currency && Number.isSafeInteger(amount) ? formatMoney(amount, currency.code, currency.minorUnit) : "—";
   const [loading, setLoading] = useState(true);
@@ -134,7 +137,7 @@ function EditDraft({ id, storageKey }: { id: string; storageKey: string }) {
         const invoiceData = invoiceRaw.data || invoiceRaw;
 
         setCurrency({ code: invoiceData.currencyCode, minorUnit: invoiceData.currencyMinorUnit });
-        setDiscount({ type: invoiceData.discountType, value: invoiceData.discountValue ?? 0 });
+        setOriginalDiscount(discountFromStored(invoiceData.discountType, invoiceData.discountValue, invoiceData.currencyMinorUnit));
 
         const version = invoiceData.updatedAt;
         if (!version || !Number.isFinite(Date.parse(version))) throw new Error("Missing draft revision");
@@ -229,25 +232,14 @@ function EditDraft({ id, storageKey }: { id: string; storageKey: string }) {
     edit({ items: items.filter((item) => item.tempId !== tempId) });
   }
 
-  function calculateSubtotal(): number {
-    return items.reduce((sum, item, index) => sum + amountFor(item, index), 0);
-  }
-
-  function calculateDiscount(): number {
-    if (discount.type === "percent") return taxInMinorUnits(calculateSubtotal(), discount.value * 100);
-    return discount.type === "amount" ? discount.value : 0;
-  }
-
-  function calculateTax(): number {
-    return rateBps === null ? NaN : taxInMinorUnits(calculateSubtotal() - calculateDiscount(), rateBps);
-  }
-
-  function calculateTotal(): number {
-    return calculateSubtotal() - calculateDiscount() + calculateTax();
-  }
+  const subtotal = items.reduce((sum, item, index) => sum + amountFor(item, index), 0);
+  const discount = invoiceDiscount(discountInput, subtotal, currency?.minorUnit ?? 0);
+  const taxable = discount ? subtotal - discount.discountAmount : NaN;
+  const taxAmount = rateBps === null ? NaN : taxInMinorUnits(taxable, rateBps);
+  const total = taxable + taxAmount;
 
   async function handleSubmit() {
-    if (readOnly || saving || !currency || !catalog || rateBps === null || !Number.isSafeInteger(calculateTotal())) return;
+    if (readOnly || saving || !currency || !catalog || !discount || rateBps === null || !Number.isSafeInteger(total)) return;
     if (incompletePrice) {
       toast.error(t("completeAllItems"));
       return;
@@ -283,6 +275,7 @@ function EditDraft({ id, storageKey }: { id: string; storageKey: string }) {
         dueDate,
         notes,
         ...(overrideRate !== null && { taxEnabled: rateBps > 0, taxRateBps: rateBps }),
+        ...(fields.discount && { discountType: discount.discountType, discountValue: discount.discountValue }),
         ...(replacingItems && { items: items.map((item) => ({
           productId: item.productId || undefined,
           description: item.description,
@@ -501,24 +494,21 @@ function EditDraft({ id, storageKey }: { id: string; storageKey: string }) {
             <CardContent className="space-y-4">
               <div className="flex justify-between">
                 <span className="text-muted-foreground">{t("subtotal")}</span>
-                <span>{formatPrice(calculateSubtotal())}</span>
+                <span>{formatPrice(subtotal)}</span>
               </div>
 
-              {calculateDiscount() > 0 && (
-                <div className="flex justify-between">
-                  <span className="text-muted-foreground">{tDetail("discount")}</span>
-                  <span>−{formatPrice(calculateDiscount())}</span>
-                </div>
-              )}
+              {currency && <InvoiceDiscountField value={discountInput} onChange={discount => edit({ discount })}
+                currencyCode={currency.code} invalid={Number.isSafeInteger(subtotal) && !discount}
+                amount={formatPrice(discount?.discountAmount ?? NaN)} />}
               <InvoiceTaxField value={overrideRate ?? percentFromBps(invoiceRateBps)} onChange={value => edit({ overrideRate: value })}
-                invalid={rateBps === null} amount={formatPrice(calculateTax())} />
-              {rateBps !== null && !Number.isSafeInteger(calculateTotal()) &&
+                invalid={rateBps === null} amount={formatPrice(taxAmount)} />
+              {rateBps !== null && (discount || !Number.isSafeInteger(subtotal)) && !Number.isSafeInteger(total) &&
                 <p role="alert" className="text-sm text-destructive">{tax("amountTooLarge")}</p>}
 
               <div className="border-t pt-4 flex justify-between font-bold text-lg">
                 <span>Total</span>
                 <span className="text-primary">
-                  {formatPrice(calculateTotal())}
+                  {formatPrice(total)}
                 </span>
               </div>
 
@@ -526,7 +516,7 @@ function EditDraft({ id, storageKey }: { id: string; storageKey: string }) {
                 className="min-h-11 w-full"
                 size="lg"
                 onClick={handleSubmit}
-                disabled={saving || !!incompletePrice || !currency || !catalog || rateBps === null || !Number.isSafeInteger(calculateTotal())}
+                disabled={saving || !!incompletePrice || !currency || !catalog || rateBps === null || !Number.isSafeInteger(total)}
                 aria-busy={saving}
               >
                 <Save className="mr-2 h-4 w-4" />

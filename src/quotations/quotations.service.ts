@@ -3,8 +3,9 @@ import { PrismaService } from '../prisma/prisma.service';
 import { CreateQuotationDto, ManageQuotationLinkDto, UpdateQuotationDto } from './dto';
 import { documentMoney } from '../invoices/invoice-money';
 import { lineAmount } from '../invoices/line-amount';
+import { documentTotals } from '../invoices/document-totals';
 import { InvoicesService } from '../invoices/invoices.service';
-import { Prisma, QuotationItem } from '@prisma/client';
+import { Prisma, Quotation, QuotationItem } from '@prisma/client';
 import { escapeHtml } from '../pdf/escape-html';
 import { documentDate, documentHtml, documentItems, publicCurrency, publicDocumentLine } from '../pdf/document';
 import { uploadedLogo } from '../pdf/business-logo';
@@ -15,32 +16,51 @@ import { AuditService } from '../audit/audit.service';
 import { createHash, randomBytes } from 'node:crypto';
 import { listQuotationLinks, publishSnapshot, readPublicQuotation } from './quotation-approval';
 import { jakartaDateKey } from '../common/jakarta-calendar';
+import { createDocumentOnce, documentAttempt } from '../common/document-request';
 import { publicQuotationUrl } from '../invoices/public-invoice-url';
 
-function quotationLineTotal(item: Pick<QuotationItem, 'qty' | 'unitPrice' | 'total'>): bigint {
+type PricedLine = Pick<QuotationItem, 'unitPrice' | 'total'> & { qty: number | Prisma.Decimal };
+
+function quotationLineTotal(item: PricedLine): bigint {
   // Earlier quotations were displayed and agreed using this rounding rule.
   return item.total ?? BigInt(Math.round(Number(item.qty) * Number(item.unitPrice)));
 }
 
 function newQuotationItems(items: CreateQuotationDto['items']) {
-  let subtotal = 0n;
-  return items.map(item => {
-    const total = lineAmount(item.qty, item.unitPrice);
-    subtotal += total;
-    if (subtotal > BigInt(Number.MAX_SAFE_INTEGER)) throw new BadRequestException('Quotation amount is too large');
-    return {
-      productId: item.productId || null, description: item.description,
-      qty: item.qty, unitPrice: BigInt(item.unitPrice), total,
-    };
-  });
+  return items.map(item => ({
+    productId: item.productId || null, description: item.description,
+    qty: item.qty, unitPrice: BigInt(item.unitPrice), total: lineAmount(item.qty, item.unitPrice),
+  }));
+}
+
+type Pricing = Pick<Quotation, 'discountType' | 'discountValue' | 'taxEnabled' | 'taxRateBps'>;
+
+function pricingOf(dto: CreateQuotationDto | UpdateQuotationDto, prior?: Quotation): Pricing {
+  if (prior && dto.currencyCode && dto.currencyCode !== prior.currencyCode &&
+      prior.discountType === 'amount' && prior.discountValue > 0 && dto.discountValue === undefined) {
+    throw new BadRequestException('Isi diskon dalam mata uang yang baru.');
+  }
+  return {
+    discountType: dto.discountType ?? prior?.discountType ?? null,
+    discountValue: dto.discountValue ?? prior?.discountValue ?? 0,
+    taxEnabled: dto.taxEnabled ?? prior?.taxEnabled ?? false,
+    taxRateBps: dto.taxRateBps ?? prior?.taxRateBps ?? 0,
+  };
+}
+
+function quotationTotals(items: PricedLine[], pricing: Pricing) {
+  const subtotal = items.reduce((sum, item) => sum + quotationLineTotal(item), 0n);
+  return documentTotals(Number(subtotal), pricing.taxEnabled, pricing.taxRateBps, pricing.discountType, pricing.discountValue);
 }
 
 // Bind a replay to the exact submitted terms, even if the resulting draft is edited later.
-function revisionIdFor(sourceId: string, requestId: string, dto: CreateQuotationDto) {
+function quotationTerms(dto: CreateQuotationDto) {
   const items = dto.items.map(item => [item.productId ?? null, item.description, item.qty, item.unitPrice]);
-  const terms = [sourceId, requestId, dto.customerId, new Date(dto.issueDate).toISOString(), new Date(dto.validUntil).toISOString(),
+  const terms = [dto.customerId, new Date(dto.issueDate).toISOString(), new Date(dto.validUntil).toISOString(),
     dto.currencyCode ?? null, dto.notes ?? '', items];
-  return createHash('sha256').update(JSON.stringify(terms)).digest('hex');
+  // Omitted pricing preserves the original request hash across an upgrade.
+  const pricing = [dto.discountType, dto.discountValue, dto.taxEnabled, dto.taxRateBps];
+  return pricing.some(v => v !== undefined) ? [...terms, pricing] : terms;
 }
 
 export type QuotationExport = Awaited<ReturnType<QuotationsService['findOneForExport']>>;
@@ -55,7 +75,21 @@ function customerLayout(snapshot: Awaited<ReturnType<typeof readPublicQuotation>
     currencyCode: snapshot.currencyCode, currency: publicCurrency(snapshot.currencyCode, snapshot.currencyMinorUnit),
     issueDate: new Date(snapshot.issueDate), validUntil: new Date(snapshot.validUntil),
     items: snapshot.items.map(publicDocumentLine), total: BigInt(snapshot.total),
+    subtotal: BigInt(snapshot.subtotal ?? snapshot.total), discountAmount: BigInt(snapshot.discountAmount ?? 0),
+    taxRateBps: snapshot.taxRateBps ?? 0, taxAmount: BigInt(snapshot.taxAmount ?? 0),
   };
+}
+
+function adjustmentLines(quote: QuotationExport | ReturnType<typeof customerLayout>) {
+  const { format } = documentMoney(quote.currency);
+  const lines: [string, string][] = [];
+  if (quote.discountAmount > 0n || quote.taxAmount > 0n) lines.push(['Subtotal', format(quote.subtotal)]);
+  if (quote.discountAmount > 0n) lines.push(['Diskon', '-' + format(quote.discountAmount)]);
+  if (quote.taxAmount > 0n) {
+    const rate = (quote.taxRateBps / 100).toLocaleString('id-ID', { maximumFractionDigits: 2 });
+    lines.push([`Pajak (${rate}%)`, format(quote.taxAmount)]);
+  }
+  return lines;
 }
 
 const revisionLinks = {
@@ -146,8 +180,11 @@ export class QuotationsService {
     const currency = await db.currency.findUnique({ where: { code: quotation.currencyCode } });
     if (!currency) throw new BadRequestException('Unknown quotation currency');
     const items = quotation.items.map(item => ({ ...item, total: quotationLineTotal(item) }));
-    const total = items.reduce((sum, item) => sum + item.total, 0n);
-    return { ...quotation, currency, items, total };
+    const totals = quotationTotals(items, quotation);
+    return {
+      ...quotation, currency, items, subtotal: BigInt(totals.subtotal), discountAmount: BigInt(totals.discountAmount),
+      taxAmount: BigInt(totals.taxAmount), total: BigInt(totals.total),
+    };
   }
 
   async publish(businessId: string, id: string, expectedVersion: number) {
@@ -211,10 +248,15 @@ export class QuotationsService {
     }
   }
 
-  async create(businessId: string, dto: CreateQuotationDto, revision?: { sourceId: string; requestId: string; userId?: string }) {
-    const revisionId = revision && revisionIdFor(revision.sourceId, revision.requestId, dto);
-    const result = await this.prisma.$transaction(async tx => {
-      let sourceCurrency: string | undefined;
+  creationAttempt(businessId: string, key: string) {
+    return documentAttempt(this.prisma, businessId, 'quotation', key);
+  }
+
+  async create(businessId: string, dto: CreateQuotationDto, revision?: { sourceId: string; requestId: string; userId?: string }, userId?: string) {
+    const payload = quotationTerms(dto);
+    const revisionId = revision && createHash('sha256').update(JSON.stringify([revision.sourceId, revision.requestId, ...payload])).digest('hex');
+    const create = async (tx: Prisma.TransactionClient) => {
+      let previous: Quotation | undefined;
       if (revision) {
         const source = await tx.quotation.findFirst({
           where: { id: revision.sourceId, businessId }, include: { nextRevision: { select: { id: true } } },
@@ -227,16 +269,19 @@ export class QuotationsService {
           });
         }
         if (source.status !== 'accepted' || source.convertedInvoiceId) throw new ConflictException('Hanya penawaran yang sudah disetujui dan belum dikonversi yang dapat direvisi.');
-        sourceCurrency = source.currencyCode;
+        previous = source;
       }
       await this.checkReferences(tx, businessId, dto.customerId, dto.items);
       const issueDate = new Date(dto.issueDate);
       const quotationNumber = await this.generateNumber(tx, businessId, issueDate);
-      const currencyCode = dto.currencyCode ?? sourceCurrency ?? (await tx.business.findUniqueOrThrow({
+      const currencyCode = dto.currencyCode ?? previous?.currencyCode ?? (await tx.business.findUniqueOrThrow({
         where: { id: businessId }, select: { defaultCurrencyCode: true },
       })).defaultCurrencyCode;
       if (!await tx.currency.findUnique({ where: { code: currencyCode } })) throw new BadRequestException('Unknown quotation currency');
 
+      const pricing = pricingOf(dto, previous);
+      const items = newQuotationItems(dto.items);
+      quotationTotals(items, pricing);
       const created = await tx.quotation.create({
         data: {
           ...(revision && { id: revisionId, revisionOfId: revision.sourceId }),
@@ -247,9 +292,8 @@ export class QuotationsService {
           validUntil: new Date(dto.validUntil),
           notes: dto.notes,
           currencyCode,
-          items: {
-            create: newQuotationItems(dto.items),
-          },
+          ...pricing,
+          items: { create: items },
         },
         include: { ...revisionLinks, items: true, customer: true },
       });
@@ -257,9 +301,22 @@ export class QuotationsService {
         businessId, userId: revision.userId, action: 'revise', resource: 'quotation', resourceId: created.id,
         changes: { previousQuotationId: revision.sourceId },
       }, tx);
+      if (!revision && userId) await this.audit.log({
+        businessId, userId, action: 'create', resource: 'quotation', resourceId: created.id,
+      }, tx);
       return created;
-    }).catch(async error => {
-      if (!revision || !(error instanceof Prisma.PrismaClientKnownRequestError) || error.code !== 'P2002') throw error;
+    };
+
+    if (!revision) {
+      const result = await createDocumentOnce(this.prisma, {
+        businessId, kind: 'quotation', clientRequestId: dto.clientRequestId, payload,
+      }, create, (tx, id) => tx.quotation.findFirst({
+        where: { id, businessId, customer: { businessId } }, include: { ...revisionLinks, items: true, customer: true },
+      }));
+      return this.serializeQuotation(result);
+    }
+    const result = await this.prisma.$transaction(create).catch(async error => {
+      if (!(error instanceof Prisma.PrismaClientKnownRequestError) || error.code !== 'P2002') throw error;
       const prior = await this.prisma.quotation.findFirst({
         where: { id: revisionId, businessId, revisionOfId: revision.sourceId }, include: { ...revisionLinks, items: true, customer: true },
       });
@@ -304,11 +361,13 @@ export class QuotationsService {
       if (dto.currencyCode && !await tx.currency.findUnique({ where: { code: dto.currencyCode } })) throw new BadRequestException('Unknown quotation currency');
       if (dto.currencyCode && dto.currencyCode !== existing.currencyCode && !dto.items) throw new BadRequestException('Isi harga tiap item dalam mata uang yang baru.');
       await this.checkReferences(tx, businessId, dto.customerId, dto.items);
-      // If items provided, replace them
-      if (dto.items) {
+      const pricing = pricingOf(dto, existing);
+      const replacement = dto.items && newQuotationItems(dto.items);
+      quotationTotals(replacement ?? existing.items, pricing);
+      if (replacement) {
         await tx.quotationItem.deleteMany({ where: { quotationId: id } });
         await tx.quotationItem.createMany({
-          data: newQuotationItems(dto.items).map(item => ({ ...item, quotationId: id })),
+          data: replacement.map(item => ({ ...item, quotationId: id })),
         });
       }
 
@@ -320,6 +379,7 @@ export class QuotationsService {
           ...(dto.validUntil && { validUntil: new Date(dto.validUntil) }),
           ...(dto.notes !== undefined && { notes: dto.notes }),
           ...(dto.currencyCode && { currencyCode: dto.currencyCode }),
+          ...pricing,
           ...(editing && { contentVersion: { increment: 1 }, status: 'draft' as const }),
           ...(dto.status && { status: dto.status as 'draft' | 'sent' | 'accepted' | 'rejected' }),
           ...(status === 'accepted' && { acceptedAt: new Date() }),
@@ -420,6 +480,7 @@ export class QuotationsService {
             `${i + 1}. ${item.description}\n   ${item.qty} x ${money.format(item.unitPrice)} = *${money.format(item.total)}*`,
         )
         .join('\n\n') +
+      adjustmentLines(quotation).map(([label, amount]) => `\n${label}: ${amount}`).join('') +
       `\n\n*Total: ${money.format(quotation.total)}*\n` +
       `Berlaku s/d: ${documentDate(quotation.validUntil)}\n` +
       (quotation.notes ? `\nCatatan: ${quotation.notes}\n` : '') +
@@ -516,8 +577,9 @@ export class QuotationsService {
       const now = new Date();
       const invoice = await this.invoices.createWithinTransaction(tx, businessId, {
         customerId: quote.customerId, notes: quote.notes ?? undefined, currencyCode: quote.currencyCode, issueDate: now.toISOString(),
-        // Quote line prices are the agreed total; conversion must not introduce an additional charge.
-        taxEnabled: false,
+        // Convert using the agreed terms, independently of the business's current defaults.
+        discountType: quote.discountType ?? undefined, discountValue: quote.discountValue,
+        taxEnabled: quote.taxEnabled, taxRateBps: quote.taxRateBps,
         dueDate: new Date(now.getTime() + 30 * 86400000).toISOString(),
         items: quote.items.map(item => ({
           productId: item.productId ?? undefined, description: item.description, qty: Number(item.qty), unitPrice: Number(item.unitPrice),
@@ -536,10 +598,12 @@ export class QuotationsService {
   /**
    * Serialize quotation to convert BigInt fields to Numbers
    */
-  private serializeQuotation(quotation: any) {
+  private serializeQuotation<T extends Quotation & { items: (QuotationItem & { product?: { price: bigint } | null })[] }>(quotation: T) {
+    const { items, ...document } = quotation;
     return {
-      ...quotation,
-      items: quotation.items?.map((item: any) => ({
+      ...document,
+      ...quotationTotals(items, quotation),
+      items: items.map(item => ({
         ...item,
         unitPrice: Number(item.unitPrice),
         total: Number(quotationLineTotal(item)),
@@ -602,13 +666,15 @@ export class QuotationsService {
         </section>
         ${documentItems(quotation.items, money.format)}
         <table class="totals"><tbody>
+          ${adjustmentLines(quotation).map(([label, amount]) =>
+            `<tr><td>${escapeHtml(label)}</td><td>${escapeHtml(amount)}</td></tr>`).join('')}
           <tr class="total"><td>Total</td><td>${escapeHtml(money.format(quotation.total))}</td></tr>
         </tbody></table>
         ${quotation.notes ? `<section class="notes"><h2>Catatan</h2><p>${escapeHtml(quotation.notes)}</p></section>` : ''}
         <div class="keep">
           ${'label' in quotation ? '' : `<section class="notes">
             <h2>Syarat dan ketentuan</h2>
-            <p>Harga sudah termasuk pajak kecuali disebutkan lain. Penawaran ini berlaku sampai tanggal yang tertera di atas. Pembayaran sesuai kesepakatan bersama.</p>
+            <p>Penawaran ini berlaku sampai tanggal yang tertera di atas. Pembayaran sesuai kesepakatan bersama.</p>
           </section>`}
           <div class="signatures">
             <div>Hormat kami<p>${escapeHtml(business.name)}</p></div>
@@ -633,6 +699,10 @@ export class QuotationsService {
             <td style="padding:10px;border:1px solid #ddd"><strong>No. Penawaran</strong></td>
             <td style="padding:10px;border:1px solid #ddd">${escapeHtml(quotation.quotationNumber)}</td>
           </tr>
+          ${adjustmentLines(quotation).map(([label, amount]) => `<tr>
+            <td style="padding:10px;border:1px solid #ddd">${escapeHtml(label)}</td>
+            <td style="padding:10px;border:1px solid #ddd">${escapeHtml(amount)}</td>
+          </tr>`).join('')}
           <tr>
             <td style="padding:10px;border:1px solid #ddd"><strong>Total</strong></td>
             <td style="padding:10px;border:1px solid #ddd;color:#2563eb;font-weight:bold">${money.format(quotation.total)}</td>

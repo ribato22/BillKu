@@ -1,5 +1,5 @@
-import { IsString, IsOptional, IsDateString, IsArray, ValidateNested, IsNumber, IsInt, Min, IsIn, ArrayMinSize, Max, Matches, IsUUID } from 'class-validator';
-import { Type } from 'class-transformer';
+import { IsString, IsOptional, IsDateString, IsArray, ValidateNested, IsNumber, IsInt, Min, IsIn, ArrayMinSize, Max, Matches, IsUUID, IsBoolean, ValidateIf } from 'class-validator';
+import { Transform, Type } from 'class-transformer';
 
 export class QuotationItemDto {
   @IsOptional()
@@ -19,7 +19,30 @@ export class QuotationItemDto {
   unitPrice!: number;
 }
 
-export class CreateQuotationDto {
+class QuotationPricingDto {
+  @ValidateIf((_, value) => value !== undefined)
+  @IsIn(['percent', 'amount'])
+  discountType?: 'percent' | 'amount';
+
+  @ValidateIf((_, value) => value !== undefined)
+  @IsInt()
+  @Min(0)
+  @Max(2147483647)
+  discountValue?: number;
+
+  @ValidateIf((_, value) => value !== undefined)
+  @Transform(({ obj, key }) => obj[key] === 'false' ? false : obj[key] === 'true' ? true : obj[key])
+  @IsBoolean()
+  taxEnabled?: boolean;
+
+  @ValidateIf((_, value) => value !== undefined)
+  @IsInt()
+  @Min(0)
+  @Max(10000)
+  taxRateBps?: number;
+}
+
+class QuotationTermsDto extends QuotationPricingDto {
   @IsString()
   customerId!: string;
 
@@ -45,7 +68,13 @@ export class CreateQuotationDto {
   items!: QuotationItemDto[];
 }
 
-export class CreateQuotationRevisionDto extends CreateQuotationDto {
+export class CreateQuotationDto extends QuotationTermsDto {
+  @ValidateIf((_, value) => value !== undefined)
+  @IsUUID('4')
+  clientRequestId?: string;
+}
+
+export class CreateQuotationRevisionDto extends QuotationTermsDto {
   @IsUUID('4')
   requestId!: string;
 }
@@ -74,7 +103,7 @@ export class QuotationDecisionDto {
   decision!: 'accepted' | 'rejected';
 }
 
-export class UpdateQuotationDto {
+export class UpdateQuotationDto extends QuotationPricingDto {
   @IsOptional()
   @IsInt()
   @Min(0)
