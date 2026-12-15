@@ -12,11 +12,13 @@ import {
 import { assertStockExpectation, correctPurchase, receivePurchase } from './purchase-receipts';
 import { pendingReturn, recordPurchaseReturn, returnVersion, settlePurchaseReturn, settlementState } from './purchase-returns';
 import { correctSettlement } from './settlement-correction';
+import { legacyPayment } from './supplier-history';
 import { applyReceiptAmount, correctInstallment, paymentHistory, purchaseDay, recordInstallment, supplierPayments } from './supplier-payments';
 
 const listFields = {
   items: { orderBy: { id: 'asc' } },
-  returns: { where: { settledAt: null }, select: { mode: true, qty: true, refundAmount: true, settledAt: true,
+  payments: { select: { amount: true, kind: true } },
+  returns: { select: { mode: true, qty: true, refundAmount: true, settledAt: true,
     settlements: { select: { qty: true, amount: true } } } },
   _count: { select: { receipts: true } },
 } satisfies Prisma.PurchaseOrderInclude;
@@ -48,13 +50,14 @@ const detailFields = {
   },
 } satisfies Prisma.PurchaseOrderInclude;
 
-function orderSummary({ _count, returns, ...order }: Prisma.PurchaseOrderGetPayload<{ include: typeof listFields }>) {
+function orderSummary({ _count, returns, payments, ...order }: Prisma.PurchaseOrderGetPayload<{ include: typeof listFields }>) {
   const remaining = order.receivedAmount - order.paidAmount;
   const pending = returns.filter(row => !row.settledAt).map(pendingReturn);
   const refunds = pending.reduce((sum, row) => sum + row.remainingRefundAmount, 0n);
   return {
     ...order, subtotal: documentAmount(order.subtotal), taxAmount: documentAmount(order.taxAmount), total: documentAmount(order.total),
     receivedAmount: documentAmount(order.receivedAmount), paidAmount: documentAmount(order.paidAmount),
+    legacyPaymentAmount: documentAmount(legacyPayment({ paidAmount: order.paidAmount, payments, returns })),
     netPaidAmount: documentAmount(order.paidAmount + refunds), pendingRefundAmount: documentAmount(refunds),
     pendingReplacementQty: pending.reduce((sum, row) => sum + row.remainingReplacementQty, 0),
     remainingAmount: documentAmount(remaining),
@@ -72,7 +75,7 @@ async function orderDetail(tx: Prisma.TransactionClient, businessId: string, id:
   const order = await tx.purchaseOrder.findFirst({ where: { id, businessId }, include: detailFields });
   if (!order) throw new NotFoundException('Pesanan pembelian tidak ditemukan.');
   const { receipts, payments, ...base } = order;
-  const summary = orderSummary(base);
+  const summary = orderSummary({ ...base, payments });
   const items = summary.items.map((item, index) => {
     const product = order.items[index].product;
     return {

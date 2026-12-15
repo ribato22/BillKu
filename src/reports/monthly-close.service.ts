@@ -7,6 +7,8 @@ import { PrismaService } from '../prisma/prisma.service';
 import { ReportsService } from './reports.service';
 import { reportDateRange, reportEndExclusive } from './report-period';
 import { cashBook } from './cash-book';
+import { currencyScale } from './report-currency';
+import { documentAmount } from '../payments/payment-receipt';
 import type { StockIssue } from './historical-inventory';
 
 type Tx = Prisma.TransactionClient;
@@ -53,6 +55,7 @@ export class MonthlyCloseService {
       (!closedThrough || closedThrough === previous.toISOString().slice(0, 7));
     const canReopen = closedThrough === month;
     const through = reportDateRange(undefined, to);
+    const priorDay = new Date(Date.parse(from) - 86400000).toISOString().slice(0, 10);
     const [invoices, expenses, orders, openings, stock, draftCount, unmatchedCount, pendingGatewayCount] = await Promise.all([
       tx.invoice.groupBy({ by: ['currencyCode'], where: { businessId, status: { not: 'draft' } } }),
       tx.expense.groupBy({ by: ['currencyCode'], where: { businessId } }),
@@ -84,6 +87,21 @@ export class MonthlyCloseService {
       const stockIssues: StockIssue[] = [];
       const balanceSheet = await this.reports.getBalanceSheet(businessId, currencyCode, asOf, tx, stockIssues);
       const book = await cashBook(tx, businessId, balanceSheet, reportEndExclusive(reportDateRange(undefined, asOf))!);
+      // Opening balances effective this month are not operating cash movements.
+      // Compare in the book's units, which may include extra statement precision.
+      let cashReconciliation;
+      if (month < today.slice(0, 7)) {
+        const prior = priorDay.startsWith('0') ? null : await this.reports.getBalanceSheet(businessId, currencyCode, priorDay, tx);
+        const scale = (amount: string | number, digits: number) => BigInt(amount) * currencyScale(digits, book.currencyMinorUnit);
+        const opening = prior ? scale(prior.assets.cash, prior.currencyMinorUnit) : 0n;
+        const openingAdjustments = scale(balanceSheet.openingCash, balanceSheet.currencyMinorUnit)
+          - (prior ? scale(prior.openingCash, prior.currencyMinorUnit) : 0n);
+        const netFlow = scale(cashFlow.netCashFlow, cashFlow.currencyMinorUnit);
+        const expected = opening + openingAdjustments + netFlow;
+        const difference = BigInt(book.cash) - expected;
+        cashReconciliation = { opening: documentAmount(opening), openingAdjustments: documentAmount(openingAdjustments),
+          netFlow: documentAmount(netFlow), expected: documentAmount(expected), actual: book.cash, difference: documentAmount(difference) };
+      }
       const accounts = book.accounts.map(row => ({
         id: row.id, account: row.account, kind: row.kind, balance: row.book.balance,
         ...(row.statement?.count && { statementBalance: row.statement.balance }),
@@ -94,13 +112,15 @@ export class MonthlyCloseService {
           accounts.some(a => a.statementBalance !== undefined && BigInt(a.statementBalance) !== BigInt(a.balance))) {
         reviewRequired = true;
       }
-      checks.push({ currencyCode, currencyMinorUnit: book.currencyMinorUnit, accounts,
+      checks.push({ currencyCode, currencyMinorUnit: book.currencyMinorUnit, accounts, cashReconciliation,
         stock: stockIssues.sort((a, b) => a.id.localeCompare(b.id)), unassignedCount,
         unassignedBalance: book.unassigned.balance, difference: book.difference });
       reports.push({ currencyCode, currencyMinorUnit: profitLoss.currencyMinorUnit, profitLoss, cashFlow, ledger, balanceSheet });
     }
     const snapshot = { month, reports, missingCostCount, draftCount, unmatchedCount, pendingGatewayCount, checks, reviewRequired };
-    return { ...snapshot, closedThrough, canClose: canClose && !pendingGatewayCount, canReopen, version: hash([businessId, closingRevision, snapshot]) };
+    const inconsistent = checks.some(c => BigInt(c.cashReconciliation?.difference ?? 0) !== 0n);
+    return { ...snapshot, closedThrough, canClose: canClose && !pendingGatewayCount && !inconsistent,
+      canReopen, version: hash([businessId, closingRevision, snapshot]) };
   }
 
   async preview(user: CurrentUserData, month: string) {
@@ -153,6 +173,9 @@ export class MonthlyCloseService {
       const reviewed = await this.review(tx, businessId, business, month);
       if (expectedVersion !== reviewed.version) throw new ConflictException('Data berubah. Tinjau ulang laporan sebelum melanjutkan.');
       const closing = action === 'close';
+      if (closing && reviewed.checks.some(c => BigInt(c.cashReconciliation?.difference ?? 0) !== 0n)) {
+        throw new ConflictException('Periksa selisih antara Arus Kas dan Neraca sebelum menutup bulan ini.');
+      }
       if (closing && reviewed.pendingGatewayCount) {
         throw new ConflictException('Selesaikan pembayaran Midtrans yang tertunda sebelum menutup bulan ini.');
       }

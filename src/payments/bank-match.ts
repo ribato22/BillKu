@@ -82,6 +82,14 @@ function hasInvoiceNumber(row: BankStatementEntry, number: string) {
   return pattern.test(row.description) || pattern.test(row.reference);
 }
 
+// An unassigned transfer may still be this deposit. An explicit account at
+// another bank cannot be this deposit, even with the same amount and WIB day.
+export function matchesManualTransfer(row: BankStatementEntry, amount: bigint, p: Invoice['payments'][number]) {
+  return p.currencyCode === row.currencyCode && p.amount === amount && p.method === 'transfer' &&
+    !p.gatewayLinkId && !p.bankEntry && !p.bankAllocation && jakartaDay(p.date) === jakartaDay(row.date) &&
+    (!p.cashAccount || (p.cashAccount.kind === 'bank' && p.cashAccount.accountKey === row.accountKey));
+}
+
 export function choices(row: BankStatementEntry, invoice: Invoice, includeExcess = false): Candidate[] {
   const amount = inInvoiceUnits(row, invoice);
   if (amount === null || invoice.status === 'draft') return [];
@@ -89,11 +97,8 @@ export function choices(row: BankStatementEntry, invoice: Invoice, includeExcess
   const common = { id: invoice.id, invoiceNumber: invoice.invoiceNumber, customerName: invoice.customer.name,
     remaining: documentAmount(remaining),
     currencyCode: invoice.currencyCode, currencyMinorUnit: invoice.currencyMinorUnit };
-  const day = jakartaDay(row.date);
-  const existing = invoice.payments.filter(p => p.currencyCode === row.currencyCode && p.amount === amount &&
-    p.method === 'transfer' && !p.gatewayLinkId && !p.bankEntry && !p.bankAllocation && jakartaDay(p.date) === day);
-  if (existing.length) return existing.filter(p => !p.cashAccount ||
-    (p.cashAccount.kind === 'bank' && p.cashAccount.accountKey === row.accountKey)).map(p => ({ ...common, kind: 'payment', reason: 'recorded',
+  const existing = invoice.payments.filter(p => matchesManualTransfer(row, amount, p));
+  if (existing.length) return existing.map(p => ({ ...common, kind: 'payment', reason: 'recorded',
     paymentId: p.id, receiptNumber: receiptNumber(p.receiptPublicId, p.originalReceiptNumber) }));
   if (invoice.paymentLinks.length || invoice.status === 'paid' || remaining <= 0n || amount > BigInt(Number.MAX_SAFE_INTEGER)) return [];
   if (amount > remaining) {

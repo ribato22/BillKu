@@ -98,6 +98,17 @@ test('upgrade from v1.17 preserves costs, documents and old return settlements w
         VALUES ('tr','legacy-business','before','hash','a','b','IDR',300000,CURRENT_TIMESTAMP,'legacy-user');`);
     migrate('20261215050000_refund_accounts');
     migrate('20261215060000_transfer_revisions');
+    db.exec(`INSERT INTO bank_statement_entries(id,business_id,account,account_key,reference,description,date,amount,currency_code,currency_minor_unit,match_version)
+      VALUES ('s1','legacy-business','A','a','1','Satu',CURRENT_TIMESTAMP,250000,'IDR',0,3),
+             ('s2','legacy-business','A','a','2','Dua',CURRENT_TIMESTAMP,120000,'IDR',0,0),
+             ('s3','legacy-business','B','b','3','Tiga',CURRENT_TIMESTAMP,10000,'IDR',0,0);`);
+    const statements = () => db.prepare('SELECT id,account,reference,date,amount,match_version FROM bank_statement_entries ORDER BY id').all();
+    const priorStatements = statements();
+    migrate('20261215070000_bank_import_batches');
+    assert.deepEqual(statements(), priorStatements);
+    assert.deepEqual(db.prepare(`SELECT s.id,i.account_id,i.revision,i.created_at FROM bank_statement_entries s
+      JOIN bank_imports i ON i.id=s.import_id WHERE s.id IN ('s1','s2','s3') ORDER BY s.id`).all().map(Object.values),
+      [['s1','a',0,null],['s2','a',0,null],['s3',null,0,null]]);
     assert.deepEqual({ ...db.prepare('SELECT amount,revision,cancelled_at FROM internal_transfers WHERE id=?').get('tr') },
       { amount: 300000, revision: 0, cancelled_at: null });
     for (const table of ['payments', 'expenses', 'supplier_payments', 'sales_returns', 'customer_balance_uses']) {

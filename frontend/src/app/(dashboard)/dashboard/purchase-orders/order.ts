@@ -14,6 +14,7 @@ export interface Purchase {
   dueDate: string | null;
   receivedAmount: MinorAmount;
   paidAmount: MinorAmount;
+  legacyPaymentAmount?: MinorAmount;
   netPaidAmount: MinorAmount;
   pendingRefundAmount: MinorAmount;
   pendingReplacementQty: number;

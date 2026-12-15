@@ -1,6 +1,7 @@
 import type { Prisma } from '@prisma/client';
 import { jakartaDateKey, jakartaDay } from '../common/jakarta-calendar';
 import { refundPortions } from '../invoices/refund-portions';
+import { legacyPayment } from '../purchase-orders/supplier-history';
 import { documentAmount } from '../payments/payment-receipt';
 import { currencyScale } from './report-currency';
 
@@ -27,7 +28,7 @@ export async function cashBook(tx: Prisma.TransactionClient, businessId: string,
     tx.expense.findMany({ where: { ...where, date },
       select: { id: true, date: true, cashAccountId: true, description: true, amount: true, transferFee: { select: { id: true } } } }),
     tx.purchaseOrder.findMany({ where, select: { id: true, orderNumber: true, currencyMinorUnit: true, orderDate: true,
-      paidAmount: true, legacyCashAccountId: true, _count: { select: { payments: true } }, payments: { where: { date },
+      paidAmount: true, legacyCashAccountId: true, returns: { select: { refundAmount: true } }, payments: {
         select: { id: true, date: true, amount: true, cashAccountId: true, correctsPaymentId: true, requestId: true, kind: true } } } }),
     tx.salesReturn.findMany({ where: { ...where, invoice, createdAt: date, refundAmount: { gt: 0n } },
       select: { id: true, invoiceId: true, cashAccountId: true, returnNumber: true, replacementId: true, refundAmount: true, createdAt: true, reversedAt: true,
@@ -103,12 +104,14 @@ export async function cashBook(tx: Prisma.TransactionClient, businessId: string,
     for (const r of revised) corrections.set(r.requestId, r.settlement.requestId);
   }
   for (const order of suppliers) {
-    if (!order._count.payments && order.paidAmount && order.orderDate < end) {
-      add('legacyPurchase', order.id, order.orderDate, -scaled(order.paidAmount, order.currencyMinorUnit), order.orderNumber, order.legacyCashAccountId);
+    const legacy = legacyPayment(order);
+    if (legacy && order.orderDate < end) {
+      add('legacyPurchase', order.id, order.orderDate, -scaled(legacy, order.currencyMinorUnit), order.orderNumber, order.legacyCashAccountId);
     }
     const paymentIds = new Map(order.payments.map(p => [p.requestId, p.id]));
     const originals = new Map(order.payments.map(p => [p.id, p]));
     for (const p of order.payments) {
+      if (p.date >= end) continue;
       const link = p.correctsPaymentId ?? paymentIds.get(corrections.get(p.requestId) ?? '') ?? p.id;
       const original = originals.get(link);
       const kind = original?.kind === 'supplier_refund' ? 'supplierRefund' : 'supplierPayment';

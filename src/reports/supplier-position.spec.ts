@@ -104,6 +104,27 @@ describe('historical supplier position at the end of a Jakarta business day', ()
     expect(await position(1)).toMatchObject({ supplierPayments: 320n, supplierPayables: 730n, supplierAdvances: 0n });
   });
 
+  it('keeps the paid and received portions from a partial legacy order when a later delivery is corrected', async () => {
+    const now = jest.spyOn(Date, 'now').mockReturnValue(midnight);
+    const order = await service.create(businessId, {
+      vendorName: 'Pabrik', orderDate: '2025-01-01', paymentTerms: 'cash',
+      items: [{ productId, description: 'Buku', qty: 10, unitPrice: 50 }],
+    });
+    await db.purchaseOrder.update({ where: { id: order.id }, data: { status: 'sent', receivedAmount: 200, paidAmount: 200,
+      items: { update: { where: { id: order.items[0].id }, data: { receivedQty: 4 } } } } });
+    const received = await service.receiveStock(businessId, order.id, { requestId: randomUUID(), items: [
+      { itemId: order.items[0].id, qty: 6, expectedReceivedQty: 4 },
+    ] });
+    expect(received).toMatchObject({ receivedAmount: 500, paidAmount: 500, legacyPaymentAmount: 200 });
+    now.mockReturnValue(midnight + day);
+    await service.correctReceipt(businessId, order.id, Number(received.history[0].items[0].id), {
+      expectedQty: 6, actualQty: 5, requestId: randomUUID(), reason: 'Salah hitung',
+    });
+    for (const [offset, paid] of [200n, 500n, 450n].entries()) {
+      expect(await position(offset)).toMatchObject({ supplierPayments: paid, supplierPayables: 0n, supplierAdvances: 0n });
+    }
+  });
+
   async function claimFor(mode: 'refund' | 'replacement') {
     const receipt = await receive(mode === 'refund' ? 'credit' : 'cash');
     const order = mode === 'refund' ? await service.paySupplier(businessId, receipt.id, {

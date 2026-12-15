@@ -291,12 +291,16 @@ async function business(page: Page) {
   return { api, invoice };
 }
 
-async function upload(page: Page, account: string, csv: string) {
+async function upload(page: Page, account: string, csv: string, confirmOtherAccount = false) {
   await page.getByLabel(/nama rekening|account name/i).fill(account);
   await page.getByLabel(/berkas csv|csv file/i).setInputFiles({
     name: "mutasi.csv", mimeType: "text/csv", buffer: Buffer.from(csv),
   });
   await page.getByRole("button", { name: /pratinjau mutasi|preview transactions/i }).click();
+  if (confirmOtherAccount) {
+    await expect(page.getByRole("button", { name: importButton })).toBeDisabled();
+    await page.getByRole("checkbox", { name: /saya sudah memeriksa.*rekening|I checked.*accounts/i }).check();
+  }
   const completed = page.waitForResponse(r => r.url().endsWith(base + "/import") && r.request().method() === "POST");
   await page.getByRole("button", { name: importButton }).click();
   const response = await completed;
@@ -814,7 +818,7 @@ test("a bank entry links a manually recorded transfer on a paid invoice without 
   const publicInvoice = await api("GET", "/invoices/public/" + settled.publicId);
   expect(publicInvoice).toMatchObject({ remaining: 0, totalPaid: 175000 });
   expect(publicInvoice.receipts.map((r: { publicId: string }) => r.publicId)).toEqual([payment.receiptPublicId]);
-  expect(await upload(page, "Bank C", csv)).toMatchObject({ imported: 1, duplicates: 0 });
+  expect(await upload(page, "Bank C", csv, true)).toMatchObject({ imported: 1, duplicates: 0 });
   expect(await api("GET", base)).toHaveLength(2);
   expect(await api("GET", "/invoices/" + settled.id + "/payments")).toHaveLength(1);
 });

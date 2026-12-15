@@ -1,8 +1,9 @@
 import { Body, Controller, Get, Header, Param, Post, Query, UseGuards } from '@nestjs/common';
-import { ArrayMaxSize, IsArray, IsBoolean, IsIn, IsInt, IsNotEmpty, IsObject, IsOptional, IsString, MaxLength, Min, ValidateNested } from 'class-validator';
+import { ArrayMaxSize, IsArray, IsBoolean, IsIn, IsInt, IsNotEmpty, IsObject, IsOptional, IsUUID, Matches, IsString, MaxLength, Min, ValidateNested } from 'class-validator';
 import { Transform, Type } from 'class-transformer';
 import { CurrentUser, CurrentUserData } from '../auth/decorators';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
+import { ImportChange, ConfirmImportChange } from './bank-imports';
 import { BankReconciliationService } from './bank-reconciliation.service';
 import type { CorrectionInput, CorrectionMode } from './bank-correction';
 import { type BankMapping, inspectBankCsv } from './bank-csv';
@@ -15,6 +16,11 @@ class BankFileDto {
 class ImportBankCsvDto extends BankFileDto {
   @IsString() @IsNotEmpty() @MaxLength(80)
   account!: string;
+
+  @IsOptional() @IsString() @MaxLength(128) accountId?: string;
+  @IsOptional() @IsUUID() requestId?: string;
+  @IsOptional() @Matches(/^[a-f0-9]{64}$/) reviewVersion?: string;
+  @IsOptional() @Transform(({ obj }) => obj.acceptWarnings) @IsBoolean() acceptWarnings?: boolean;
 
   @IsOptional() @IsObject()
   mapping?: BankMapping;
@@ -80,9 +86,31 @@ class UnlinkRecordDto {
 export class BankReconciliationController {
   constructor(private bank: BankReconciliationService) {}
 
+  @Get('accounts')
+  @Header('Cache-Control', 'private, no-store')
+  async accounts(@CurrentUser() user: CurrentUserData) {
+    return { data: await this.bank.accounts(user) };
+  }
+
+  @Get('imports')
+  @Header('Cache-Control', 'private, no-store')
+  imports(@CurrentUser() user: CurrentUserData, @Query('page') page = '1', @Query('pageSize') size = '10') {
+    return this.bank.imports(user, Number(page), Number(size));
+  }
+
+  @Post('imports/:id/preview')
+  async reviewImport(@CurrentUser() user: CurrentUserData, @Param('id') id: string, @Body() dto: ImportChange) {
+    return { data: await this.bank.changeImport(user, id, dto) };
+  }
+
+  @Post('imports/:id/change')
+  async changeImport(@CurrentUser() user: CurrentUserData, @Param('id') id: string, @Body() dto: ConfirmImportChange) {
+    return { data: await this.bank.changeImport(user, id, dto, dto) };
+  }
+
   @Post('import')
   async importCsv(@CurrentUser() user: CurrentUserData, @Body() dto: ImportBankCsvDto) {
-    return { data: await this.bank.importCsv(user.businessId, user.userId, dto.account, dto.csv, dto.mapping, false, dto.references) };
+    return { data: await this.bank.importCsv(user.businessId, user.userId, dto.account, dto.csv, dto.mapping, false, dto.references, dto) };
   }
 
   @Post('columns')
@@ -92,7 +120,7 @@ export class BankReconciliationController {
 
   @Post('preview')
   async preview(@CurrentUser() user: CurrentUserData, @Body() dto: ImportBankCsvDto) {
-    return { data: await this.bank.importCsv(user.businessId, user.userId, dto.account, dto.csv, dto.mapping, true, dto.references) };
+    return { data: await this.bank.importCsv(user.businessId, user.userId, dto.account, dto.csv, dto.mapping, true, dto.references, dto) };
   }
 
   @Get()

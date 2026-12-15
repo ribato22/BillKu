@@ -8,6 +8,7 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { authService } from "@/lib/auth";
+import { generateId } from "@/lib/id";
 import { base, money } from "./reconciliation";
 
 const fields = ["date", "reference", "description", "amount", "credit", "debit", "direction", "currency"] as const;
@@ -21,12 +22,16 @@ interface Mapping {
   includeOutgoing?: boolean;
 }
 type Sheet = { csv: string; headers: string[]; mapping: Mapping };
-type Preview = { ready: number; duplicates: number; excluded: number; rows: {
+type Bank = { id: string; account: string; currencyCode: string; date: string };
+type Preview = { ready: number; duplicates: number; excluded: number; reviewVersion: string;
+  warnings: { reference: string; account: string }[]; rows: {
   line: number; date: string; reference: string; description: string; referenceEditable: boolean; amount: number; currencyCode: string; currencyMinorUnit: number;
   status: "new" | "duplicate" | "outgoing" | "noReference" | "zero";
   direction: "incoming" | "outgoing";
 }[] };
 type Imported = { imported: number; duplicates: number; excluded: number };
+type Stage = "idle" | "busy" | "retry";
+class ImportRejected extends Error {}
 const example = "date,reference,description,amount,currency\r\n2026-12-01,TRX-1042,INV-1042,250000,IDR\r\n2026-12-02,TRX-1043,PO-1043,-100000,IDR\r\n";
 const selectStyle = "h-10 w-full min-w-0 rounded-md border bg-background px-2 text-sm";
 
@@ -35,8 +40,8 @@ async function post<T>(action: string, body: object, signal?: AbortSignal): Prom
   if (!response.ok) {
     const issue = await response.json().catch(() => null);
     const message = issue?.message;
-    if (response.status === 400 || response.status === 409 || response.status === 422) {
-      throw new Error(Array.isArray(message) ? message.join(" ") : typeof message === "string" ? message : "");
+    if ([400, 403, 404, 409, 422].includes(response.status)) {
+      throw new ImportRejected(Array.isArray(message) ? message.join(" ") : typeof message === "string" ? message : "");
     }
     throw new Error("");
   }
@@ -60,59 +65,86 @@ function storedMapping(key: string | null, sheet: Sheet): Mapping | null {
   } catch { return null; }
 }
 
-function MappingForm({ sheet, account, storageKey, busy, setBusy, onImported }: {
-  sheet: Sheet; account: string; storageKey: string | null; busy: boolean; setBusy: (busy: boolean) => void; onImported: (value: Imported) => void;
+function MappingForm({ sheet, account, selected, business, storageKey, stage, setStage, onImported }: {
+  sheet: Sheet; account: string; selected?: Bank; business: string; storageKey: string;
+  stage: Stage; setStage: (stage: Stage) => void; onImported: (value: Imported) => void;
 }) {
   const t = useTranslations("bankCsv");
   const bank = useTranslations("bankReconciliation");
   const locale = useLocale();
+  const id = locale === "id";
+  const busy = stage === "busy";
+  const retry = stage === "retry";
   const [saved] = useState(() => storedMapping(storageKey, sheet));
-  const [mapping, setMapping] = useState<Mapping>(saved ?? { ...sheet.mapping, includeOutgoing: true });
+  const [mapping, setMapping] = useState<Mapping>(() => {
+    const initial = saved ?? { ...sheet.mapping, includeOutgoing: true };
+    return selected ? { ...initial, defaultCurrency: selected.currencyCode } : initial;
+  });
   const [preview, setPreview] = useState<Preview | null>(null);
   const [references, setReferences] = useState<Record<string, string>>({});
   const [needsReview, setNeedsReview] = useState(false);
+  const [accepted, setAccepted] = useState(false);
   const [error, setError] = useState("");
   const lock = useRef(false);
+  const pending = useRef<object | null>(null);
+  const submitImport = preview && !needsReview;
+  const warnings = submitImport ? preview.warnings : [];
   const selectedFields: Field[] = ["date", "reference", "description", ...(mapping.mode === "split" ? ["credit", "debit"] as const : ["amount", "direction"] as const), "currency"];
   const canPreview = Boolean(mapping.columns.date && (mapping.mode === "split"
     ? mapping.columns.credit || (mapping.includeOutgoing && mapping.columns.debit) : mapping.columns.amount)
     && (mapping.columns.currency || /^[A-Z]{3}$/.test(mapping.defaultCurrency)));
+  const canSubmit = canPreview && (!submitImport || (preview.ready + preview.duplicates > 0 && (!warnings.length || accepted)));
 
   function edit(next: Mapping) {
     setPreview(null);
+    setAccepted(false);
     setNeedsReview(false);
     setReferences({});
     setError("");
     setMapping(next);
   }
   async function submit() {
-    if (!canPreview || lock.current) return;
+    if (!canSubmit || lock.current || business !== authService.getBusinessId()) return;
     lock.current = true;
-    setBusy(true);
+    setStage("busy");
     setError("");
-    const body = { account, csv: sheet.csv, mapping, references: Object.fromEntries(Object.entries(references).filter(([,ref]) => ref.trim())) };
+    const body = { account, accountId: selected?.id, csv: sheet.csv, mapping,
+      references: Object.fromEntries(Object.entries(references).filter(([,ref]) => ref.trim())) };
     try {
-      if (!preview || needsReview) {
-        setPreview(await post<Preview>("preview", body));
+      if (!submitImport) {
+        const result = await post<Preview>("preview", body);
+        if (!result?.reviewVersion || !Array.isArray(result.warnings)) throw new Error();
+        setPreview(result);
+        setAccepted(false);
         setNeedsReview(false);
       } else {
-        const done = await post<Imported>("import", body);
-        if (storageKey) {
-          try { localStorage.setItem(storageKey, JSON.stringify(mapping)); } catch { /* Optional device preference. */ }
-        }
+        // Keep the exact request in this document only until the server acknowledges it.
+        pending.current ??= { ...body, requestId: generateId(), reviewVersion: preview.reviewVersion,
+          ...(warnings.length > 0 && { acceptWarnings: true }) };
+        const done = await post<Imported>("import", pending.current);
+        if (!Number.isInteger(done?.imported) || !Number.isInteger(done?.duplicates)) throw new Error();
+        pending.current = null;
+        try { localStorage.setItem(storageKey, JSON.stringify(mapping)); } catch { /* Optional device preference. */ }
         onImported(done);
       }
     } catch (e) {
-      setError(e instanceof Error && e.message ? e.message : preview && !needsReview ? bank("importError") : t("previewError"));
-      setNeedsReview(true);
+      if (e instanceof ImportRejected) pending.current = null;
+      if (pending.current) {
+        setError(id ? "Hasil impor belum diketahui. Periksa permintaan yang sama untuk menghindari duplikat."
+          : "Import status unknown. Retry the same request to avoid duplicates.");
+      } else {
+        setError(e instanceof ImportRejected && e.message ? e.message : t("previewError"));
+        setAccepted(false);
+        if (submitImport) setPreview(null);
+      }
     } finally {
       lock.current = false;
-      setBusy(false);
+      setStage(pending.current ? "retry" : "idle");
     }
   }
 
   return <form className="space-y-4" onSubmit={e => { e.preventDefault(); void submit(); }}>
-    <fieldset disabled={busy} className="space-y-3">
+    <fieldset disabled={busy || retry} className="space-y-3">
       <legend className="font-medium">{t("mapping")}</legend>
       <p className="text-sm text-muted-foreground">{t(saved ? "reused" : "remember")}</p>
       <label className="flex min-h-11 cursor-pointer items-center gap-2 text-sm font-medium">
@@ -132,7 +164,7 @@ function MappingForm({ sheet, account, storageKey, busy, setBusy, onImported }: 
             {sheet.headers.map(header => <option key={header} value={header}>{header}</option>)}
           </select>
         </label>)}
-        {!mapping.columns.currency && <label className="space-y-1 text-sm">{t("defaultCurrency")}<Input maxLength={3} required
+        {!mapping.columns.currency && <label className="space-y-1 text-sm">{t("defaultCurrency")}<Input maxLength={3} required readOnly={!!selected}
           value={mapping.defaultCurrency} onChange={e => edit({ ...mapping, defaultCurrency: e.target.value.toUpperCase() })} /></label>}
         <label className="space-y-1 text-sm">{t("dateFormat")}<select className={selectStyle} value={mapping.dateFormat}
           onChange={e => edit({ ...mapping, dateFormat: e.target.value as Mapping["dateFormat"] })}>
@@ -148,6 +180,7 @@ function MappingForm({ sheet, account, storageKey, busy, setBusy, onImported }: 
     {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
     {preview && <section aria-label={t("preview")} className="space-y-2">
       <h3 className="font-medium">{t("preview")}</h3>
+      <p className="break-all text-sm font-medium">{account}{selected && " · " + selected.currencyCode}</p>
       <p className="text-sm">{t("counts", { ready: preview.ready, duplicates: preview.duplicates, excluded: preview.excluded })}</p>
       <ul className="max-h-80 divide-y overflow-auto rounded-lg border text-sm">{preview.rows.map(row => <li key={row.line}
         className="grid gap-1 px-3 py-2 sm:grid-cols-[1fr_1fr_auto]">
@@ -157,34 +190,56 @@ function MappingForm({ sheet, account, storageKey, busy, setBusy, onImported }: 
           bank(row.direction === "outgoing" || row.status === "outgoing" ? "outgoing" : "incoming") + " · "}
           {money(row.amount, row, locale)}</strong><span>{t("statuses." + row.status)}</span>
         {row.referenceEditable && <label className="space-y-1 sm:col-span-3">{t("manualReference", { line: row.line })}
-          <Input maxLength={128} autoComplete="off" disabled={busy} value={references[row.line] ?? ""} onChange={e => {
-            setReferences({ ...references, [row.line]: e.target.value }); setNeedsReview(true); setError("");
+          <Input maxLength={128} autoComplete="off" disabled={busy || retry} value={references[row.line] ?? ""} onChange={e => {
+            setReferences({ ...references, [row.line]: e.target.value }); setNeedsReview(true); setAccepted(false); setError("");
           }} /></label>}
       </li>)}</ul>
+      {warnings.length > 0 && <div className="space-y-2 rounded-lg border border-amber-400 bg-amber-50 p-3 text-sm text-amber-950 dark:bg-amber-950 dark:text-amber-50">
+        <p className="font-medium">{id ? "Potensi duplikat di rekening lain" : "Possible duplicates in other accounts"}</p>
+        <ul className="max-h-36 space-y-1 overflow-auto break-all">{warnings.map((warning, index) =>
+          <li key={index}>{warning.reference} · {warning.account}</li>)}</ul>
+        <label className="flex min-h-11 cursor-pointer items-center gap-2">
+          <input type="checkbox" className="size-5 shrink-0 accent-primary" disabled={busy || retry} checked={accepted}
+            onChange={e => setAccepted(e.target.checked)} />
+          {id ? "Saya sudah memeriksa kedua rekening. Mutasi ini memang berbeda."
+            : "I checked both accounts. These are separate transactions."}
+        </label>
+      </div>}
     </section>}
     {preview && needsReview && <p role="status" className="text-sm">{t("reviewChanges")}</p>}
-    <Button type="submit" disabled={busy || !canPreview || Boolean(preview && !needsReview && !preview.ready && !preview.duplicates)}>
-      {preview && !needsReview ? bank(busy ? "importing" : "import") : t("preview")}
+    <Button type="submit" className="min-h-11" disabled={busy || !canSubmit}>
+      {retry ? (id ? "Periksa hasil impor" : "Check import result") : submitImport ? bank(busy ? "importing" : "import") : t("preview")}
     </Button>
   </form>;
 }
 
-export default function ImportForm({ accounts, onImport }: { accounts: string[]; onImport: () => void }) {
+type ImportProps = { accounts: string[]; banks: Bank[] | null; onImport: () => void };
+
+export default function ImportForm(props: ImportProps) {
+  const business = authService.getBusinessId();
+  return business && <StatementUpload key={business} business={business} {...props} />;
+}
+
+function StatementUpload({ accounts, banks, business, onImport }: ImportProps & { business: string }) {
   const bank = useTranslations("bankReconciliation");
   const t = useTranslations("bankCsv");
-  const [account, setAccount] = useState("");
+  const id = useLocale() === "id";
+  const [entered, setEntered] = useState("");
+  const [accountId, setAccountId] = useState("");
   const [file, setFile] = useState<File | null>(null);
   const [sheet, setSheet] = useState<Sheet | null>(null);
   const [error, setError] = useState("");
   const [result, setResult] = useState<Imported | null>(null);
-  const [busy, setBusy] = useState(false);
+  const [stage, setStage] = useState<Stage>("idle");
+  const locked = stage !== "idle" || !banks;
   const picker = useRef<HTMLInputElement>(null);
-  const business = authService.getBusinessId();
+  const selected = banks?.find(item => item.id === accountId);
+  const account = banks?.length === 0 ? entered : selected?.account ?? "";
   const normalized = account.trim().normalize("NFKC").replace(/\s+/g, " ").toLowerCase();
-  const storageKey = business && normalized ? "billku:bank-csv:" + JSON.stringify([business, normalized]) : null;
+  const storageKey = "billku:bank-csv:" + JSON.stringify(selected ? [business, "bank", selected.id] : [business, normalized]);
 
   useEffect(() => {
-    if (!file) return;
+    if (!file || business !== authService.getBusinessId()) return;
     const controller = new AbortController();
     async function readFile(source: File) {
       try {
@@ -193,6 +248,7 @@ export default function ImportForm({ accounts, onImport }: { accounts: string[];
         try { csv = new TextDecoder("utf-8", { fatal: true }).decode(await source.arrayBuffer()); }
         catch { throw new Error(bank("fileEncoding")); }
         if (csv.length > 60000) throw new Error(bank("fileSize"));
+        if (controller.signal.aborted || business !== authService.getBusinessId()) return;
         const data = await post<Omit<Sheet, "csv">>("columns", { csv }, controller.signal);
         if (!controller.signal.aborted) setSheet({ ...data, csv });
       } catch (e) {
@@ -201,19 +257,29 @@ export default function ImportForm({ accounts, onImport }: { accounts: string[];
     }
     void readFile(file);
     return () => controller.abort();
-  }, [file, bank, t]);
+  }, [file, bank, t, business]);
 
   return <Card><CardHeader><CardTitle>{bank("importTitle")}</CardTitle></CardHeader><CardContent className="space-y-5">
     <div className="grid gap-3 sm:grid-cols-2">
       <div className="min-w-0 space-y-1.5">
         <Label htmlFor="bank-account">{bank("account")}</Label>
-        <Input id="bank-account" required disabled={busy} maxLength={80} list="bank-account-options" autoComplete="off" value={account}
-          onChange={e => { setAccount(e.target.value); setResult(null); }} placeholder={bank("accountExample")} />
-        <datalist id="bank-account-options">{accounts.map(name => <option key={name} value={name} />)}</datalist>
+        {banks?.length === 0 ? <>
+          <Input id="bank-account" required disabled={locked} maxLength={80} list="bank-account-options" autoComplete="off" value={entered}
+            onChange={e => { setEntered(e.target.value); setResult(null); }} placeholder={bank("accountExample")} />
+          <datalist id="bank-account-options">{accounts.map(name => <option key={name} value={name} />)}</datalist>
+          <p className="text-xs text-muted-foreground">{bank("accountHint")}</p>
+        </> : <>
+          <select id="bank-account" className={selectStyle} required disabled={locked} value={selected?.id ?? ""}
+            onChange={e => { setAccountId(e.target.value); setResult(null); }}>
+            <option value="">{!banks ? bank("loading") : id ? "Pilih rekening Buku kas" : "Choose a cash book account"}</option>
+            {banks?.map(item => <option key={item.id} value={item.id}>{item.account} · {item.currencyCode}</option>)}
+          </select>
+          {selected && <p className="text-xs text-muted-foreground">{id ? "Berlaku sejak " : "Active from "}{selected.date} WIB</p>}
+        </>}
       </div>
       <div className="min-w-0 space-y-1.5">
         <Label htmlFor="statement-csv">{bank("file")}</Label>
-        <Input id="statement-csv" ref={picker} disabled={busy} type="file" accept=".csv,text/csv" onChange={e => {
+        <Input id="statement-csv" ref={picker} disabled={locked} type="file" accept=".csv,text/csv" onChange={e => {
           setFile(e.target.files?.[0] ?? null); setSheet(null); setResult(null); setError("");
         }} />
       </div>
@@ -225,7 +291,8 @@ export default function ImportForm({ accounts, onImport }: { accounts: string[];
     </details>
     {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
     {file && !error && !sheet && <p role="status" className="text-sm">{t("reading")}</p>}
-    {file && sheet && account.trim() && <MappingForm key={storageKey ?? normalized} sheet={sheet} account={account.trim()} storageKey={storageKey} busy={busy} setBusy={setBusy}
+    {file && sheet && account.trim() && <MappingForm key={JSON.stringify([account, selected])} sheet={sheet} selected={selected}
+      business={business} account={account.trim()} storageKey={storageKey} stage={stage} setStage={setStage}
       onImported={value => { setResult(value); setFile(null); setSheet(null); if (picker.current) picker.current.value = ""; onImport(); }} />}
     {result && <p role="status" className="text-sm">{bank("importResult", result)} {result.excluded > 0 && t("excluded", { count: result.excluded })}</p>}
   </CardContent></Card>;

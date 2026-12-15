@@ -5,6 +5,7 @@ import { join, resolve } from 'node:path';
 import { PrismaService } from '../prisma/prisma.service';
 import { ReceivablesService } from '../receivables/receivables.service';
 import { ReportsService } from './reports.service';
+import { cashBook } from './cash-book';
 import { AuditService } from '../audit/audit.service';
 import { ProductsService } from '../products/products.service';
 import { PurchaseOrdersService } from '../purchase-orders/purchase-orders.service';
@@ -46,6 +47,7 @@ describe('receivables across reports', () => {
 
   beforeEach(async () => {
     await db.purchaseOrder.deleteMany();
+    await db.openingBalance.deleteMany();
     await db.creditNote.deleteMany();
     await db.invoice.deleteMany();
     await db.product.deleteMany();
@@ -69,6 +71,87 @@ describe('receivables across reports', () => {
       payments: payment ? { create: { amount: payment, date: new Date(), currencyCode: 'IDR', method: 'transfer' } } : undefined,
     } });
   }
+
+  it('keeps an older cash payment in its original account and month after a new installment, correction and cancellation', async () => {
+    const purchases = new PurchaseOrdersService(db);
+    const orderDate = new Date('2025-01-31T16:59:59.999Z');
+    const account = await db.openingBalance.create({ data: { businessId, currencyCode: 'IDR', currencyMinorUnit: 0,
+      kind: 'cash', account: 'Laci', accountKey: 'laci', date: orderDate, amount: 500000 } });
+    const order = await db.purchaseOrder.create({ data: { businessId, vendorName: 'Lama', orderNumber: 'PO-LAMA',
+      orderDate, paymentTerms: 'credit', status: 'received', receivedAmount: 500000, paidAmount: 200000,
+      legacyCashAccountId: account.id } });
+    const check = async (to: string, paid: number) => {
+      const sheet = await reports.getBalanceSheet(businessId, 'IDR', to);
+      expect(sheet).toMatchObject({ assets: { cash: 500000 - paid }, liabilities: { supplierPayables: 500000 - paid },
+        supplierPayments: paid });
+      const book = await cashBook(db, businessId, sheet, new Date(new Date(sheet.asOf).getTime() + 1));
+      expect(book).toMatchObject({ difference: 0, accounts: [{ book: { balance: 300000, entries: [
+        { id: order.id, kind: 'legacyPurchase', date: '2025-01-31', amount: -200000 },
+      ] } }], unassigned: { balance: 200000 - paid } });
+      expect(await reports.getCashFlowStatement(businessId, { to })).toMatchObject({ netCashFlow: -paid });
+      expect((await reports.getGeneralLedger(businessId, { to })).summary.balance).toBe(500000 - paid);
+    };
+    await check('2025-01-31', 200000);
+    const input = { date: '2025-02-01', amount: 100000, expectedRemainingAmount: 300000, requestId: crypto.randomUUID() };
+    const paid = await purchases.paySupplier(businessId, order.id, input);
+    await purchases.paySupplier(businessId, order.id, input);
+    expect(paid).toMatchObject({ remainingAmount: 200000, legacyPaymentAmount: 200000 });
+    expect(await purchases.payables(businessId)).toMatchObject([
+      { remainingAmount: 200000, orders: [{ id: order.id, legacyPaymentAmount: 200000 }] },
+    ]);
+    await check('2025-01-31', 200000);
+    await check('2025-02-01', 300000);
+    const installment = paid.payments.find(p => p.kind === 'installment')!;
+    for (const [expectedRevision, expectedRemainingAmount, actualAmount, date] of [
+      [0, 200000, 75000, '2025-02-02'], [1, 225000, 0, '2025-02-03'],
+    ] as const) {
+      await purchases.correctSupplierPayment(businessId, order.id, installment.id, {
+        requestId: crypto.randomUUID(), reason: 'Cek ulang', expectedRevision, expectedRemainingAmount, actualAmount, date,
+      });
+    }
+    await check('2025-01-31', 200000);
+    await check('2025-02-01', 300000);
+    await check('2025-02-02', 275000);
+    await check('2025-02-03', 200000);
+    expect(await reports.getCashFlowStatement(businessId, { from: '2025-02-01' })).toMatchObject({
+      netCashFlow: 0, operatingActivities: { outflows: { transactionCount: 3 } },
+    });
+    const ledger = await reports.getGeneralLedger(businessId, { to: '2025-01-31' });
+    expect(ledger.entries.filter(p => p.type === 'SUPPLIER_PAYMENT')).toMatchObject([
+      { reference: 'PO-LAMA', date: orderDate.toISOString(), debit: 200000, description: expect.stringContaining('tanggal pesanan') },
+    ]);
+    expect(await db.supplierPayment.count({ where: { purchaseOrderId: order.id } })).toBe(3);
+  });
+
+  it('preserves an undated supplier payout through a refund claim and its partial settlement', async () => {
+    const purchases = new PurchaseOrdersService(db);
+    const order = await purchases.create(businessId, {
+      vendorName: 'Toko', orderDate: '2025-01-01', paymentTerms: 'credit',
+      items: [{ description: 'Kain', qty: 5, unitPrice: 100000 }],
+    });
+    const received = await purchases.receiveStock(businessId, order.id);
+    await db.purchaseOrder.update({ where: { id: order.id }, data: { paidAmount: 200000 } });
+    const paid = await purchases.paySupplier(businessId, order.id, {
+      requestId: crypto.randomUUID(), amount: 100000, expectedRemainingAmount: 300000,
+    });
+    const line = paid.history[0].items[0];
+    const returned = await purchases.returnPurchase(businessId, received.id, Number(line.id), {
+      mode: 'refund', qty: 3, requestId: crypto.randomUUID(), reason: 'Rusak', expectedVersion: line.returnVersion,
+    });
+    expect(returned).toMatchObject({ legacyPaymentAmount: 200000, pendingRefundAmount: 100000 });
+    expect(await reports.getBalanceSheet(businessId)).toMatchObject({ supplierPayments: 300000,
+      assets: { cash: -300000, supplierRefundsDue: 100000 }, liabilities: { supplierPayables: 0 } });
+    const claim = returned.returns[0];
+    const refunded = await purchases.settleReturn(businessId, order.id, claim.id, {
+      requestId: crypto.randomUUID(), amount: 40000, date: jakartaDateKey(new Date()),
+      expectedVersion: claim.settlementVersion, refundMethod: 'cash',
+    });
+    expect(refunded).toMatchObject({ legacyPaymentAmount: 200000, pendingRefundAmount: 60000 });
+    expect(await reports.getBalanceSheet(businessId)).toMatchObject({ supplierPayments: 260000,
+      assets: { cash: -260000, supplierRefundsDue: 60000 }, liabilities: { supplierPayables: 0 } });
+    expect(await reports.getCashFlowStatement(businessId)).toMatchObject({ netCashFlow: -260000,
+      operatingActivities: { outflows: { supplierPayments: 300000 }, inflows: { supplierRefunds: 40000 } } });
+  });
 
   it('recognizes supplier debt on receipt, then counts a retried installment once in the correct currency and WIB month', async () => {
     const service = new PurchaseOrdersService(db);

@@ -11,11 +11,32 @@ import { documentAmount } from '../payments/payment-receipt';
 import { balanceProofNumber } from '../payments/customer-balance-proof';
 import { balanceSheet } from './balance-sheet';
 import type { StockIssue } from './historical-inventory';
-import { isSupplierRefund } from './supplier-position';
+import { isSupplierRefund, legacyPayment } from '../purchase-orders/supplier-history';
 import { cashProfit, profitScope } from './cash-profit';
 import { issuedCostSelect } from '../invoices/invoice-margin';
 
 interface Period { from?: string; to?: string; currencyCode?: string }
+
+function supplierOrders(db: Prisma.TransactionClient, businessId: string, currencyCode: string, date: ReturnType<typeof dateRange>) {
+  return db.purchaseOrder.findMany({
+    where: { businessId, currencyCode, OR: [{ orderDate: date }, { payments: { some: { date } } }] },
+    select: { orderNumber: true, orderDate: true, vendorName: true, currencyMinorUnit: true, paidAmount: true,
+      returns: { select: { refundAmount: true } },
+      payments: { orderBy: [{ date: 'desc' }, { createdAt: 'desc' }, { id: 'desc' }],
+        select: { date: true, amount: true, kind: true, note: true } } },
+  });
+}
+
+function supplierMovements(orders: Awaited<ReturnType<typeof supplierOrders>>, period: ReturnType<typeof dateRange>) {
+  return orders.flatMap(order => {
+    const rows = order.payments.filter(row => inPeriod(row.date, period));
+    const amount = legacyPayment(order);
+    if (amount && inPeriod(order.orderDate, period)) {
+      rows.push({ date: order.orderDate, amount, kind: 'legacy', note: null });
+    }
+    return rows.map(row => ({ ...row, purchaseOrder: order }));
+  });
+}
 
 const refundSelect = { createdAt: true, reversedAt: true, refundAmount: true } as const;
 
@@ -347,12 +368,10 @@ export class ReportsService {
       db.expense.findMany({
         where: { businessId, currencyCode, date: dateFilter }, select: { amount: true, date: true, categoryType: true },
       }),
-      db.supplierPayment.findMany({
-        where: { purchaseOrder: { businessId, currencyCode }, date: dateFilter },
-        select: { amount: true, date: true, kind: true, purchaseOrder: { select: { currencyMinorUnit: true } } },
-      }),
+      supplierOrders(db, businessId, currencyCode, dateFilter),
     ] as const;
-    const [payments, refunds, creditRefunds, expenses, supplierPayments] = tx ? await Promise.all(queries) : await this.prisma.$transaction([...queries]);
+    const [payments, refunds, creditRefunds, expenses, orders] = tx ? await Promise.all(queries) : await this.prisma.$transaction([...queries]);
+    const supplierPayments = supplierMovements(orders, dateFilter);
     const monthly = new Map<string, { inflow: bigint; outflow: bigint }>();
     function group(rows: { date: Date; amount: bigint; category: string }[], side: 'inflow' | 'outflow') {
       const totals = new Map<string, bigint>();
@@ -544,13 +563,8 @@ export class ReportsService {
       });
     });
 
-    const settlements = await db.supplierPayment.findMany({
-      where: { purchaseOrder: { businessId, currencyCode }, date: dateFilter },
-      orderBy: [{ date: 'desc' }, { createdAt: 'desc' }, { id: 'desc' }],
-      select: { date: true, amount: true, kind: true, note: true,
-        purchaseOrder: { select: { orderNumber: true, vendorName: true, currencyMinorUnit: true } } },
-    });
-    for (const row of settlements) {
+    const orders = await supplierOrders(db, businessId, currencyCode, dateFilter);
+    for (const row of supplierMovements(orders, dateFilter)) {
       const amount = row.amount * currencyScale(row.purchaseOrder.currencyMinorUnit, currencyMinorUnit);
       if (isSupplierRefund(row.kind)) {
         const changed = row.kind === 'supplier_refund_correction';
@@ -564,7 +578,8 @@ export class ReportsService {
       }
       const correction = row.kind === 'installment_correction';
       const reversal = row.amount < 0n;
-      const description = row.kind === 'installment_cancellation' ? 'Pembatalan cicilan ke '
+      const description = row.kind === 'legacy' ? 'Pembayaran lama (menggunakan tanggal pesanan) ke '
+        : row.kind === 'installment_cancellation' ? 'Pembatalan cicilan ke '
         : correction ? 'Koreksi cicilan ke ' : reversal ? 'Koreksi pembayaran ke ' : 'Pembayaran ke ';
       entries.push({
         date: row.date, reference: row.purchaseOrder.orderNumber,

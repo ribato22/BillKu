@@ -1,9 +1,13 @@
 import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
-import { jakartaDateRange, jakartaDay } from '../common/jakarta-calendar';
+import { isUUID } from 'class-validator';
+import { assertPeriodOpen } from '../common/period-lock';
+import { accountKey as keyFor, bankFor, bankOwner, changeConflict, changeImport, importHistory, importWarnings, requireReview,
+  type ConfirmImportChange, type ImportChange, type Item } from './bank-imports';
+import { jakartaDateKey, jakartaDateRange, jakartaDay } from '../common/jakarta-calendar';
 import { PrismaService } from '../prisma/prisma.service';
 import { type BankMapping, minorAmount, parseBankCsv } from './bank-csv';
-import { choices, entryVersion, invoiceSelect, inInvoiceUnits, rank, rowView, withReceipt } from './bank-match';
+import { choices, digest, entryVersion, invoiceSelect, inInvoiceUnits, rank, rowView, withReceipt } from './bank-match';
 import { correctBankEntry, CorrectionInput, matchAuditId } from './bank-correction';
 import type { CurrentUserData } from '../auth/decorators';
 import { PaymentsService } from './payments.service';
@@ -22,21 +26,71 @@ function pageOptions(page: number, pageSize: number) {
 export class BankReconciliationService {
   constructor(private prisma: PrismaService, private payments: PaymentsService) {}
 
-  async importCsv(businessId: string, userId: string, account: string, csv: string, mapping?: BankMapping, previewOnly = false, references?: Record<string,string>) {
+  async accounts(user: CurrentUserData) {
+    return this.prisma.$transaction(async tx => {
+      await bankOwner(tx, user);
+      const rows = await tx.openingBalance.findMany({ where: { businessId: user.businessId, kind: 'bank' },
+        orderBy: [{ accountKey: 'asc' }, { currencyCode: 'asc' }],
+        select: { id: true, account: true, currencyCode: true, date: true } });
+      return rows.map(row => ({ ...row, date: jakartaDateKey(row.date) }));
+    });
+  }
+
+  imports(user: CurrentUserData, page: number, pageSize: number) {
+    pageOptions(page, pageSize);
+    return this.prisma.$transaction(tx => importHistory(tx, user, page, pageSize));
+  }
+
+  changeImport(user: CurrentUserData, id: string, input: ImportChange, confirm?: ConfirmImportChange) {
+    return this.prisma.$transaction(tx => changeImport(tx, user, id, input, confirm), { timeout: 30000 });
+  }
+
+  async importCsv(businessId: string, userId: string, account: string, csv: string, mapping?: BankMapping, previewOnly = false,
+    references?: Record<string, string>, options: { accountId?: string; reviewVersion?: string; requestId?: string; acceptWarnings?: boolean } = {}) {
     if (typeof account !== 'string' || !account.trim() || account.length > 80 || /[\u0000-\u001f]/.test(account)) {
       throw new BadRequestException('Isi nama rekening yang sama pada setiap impor (maksimal 80 karakter).');
     }
     account = account.trim();
-    const accountKey = account.normalize('NFKC').replace(/\s+/g, ' ').toLowerCase();
+    const accountKey = keyFor(account);
     const rows = parseBankCsv(csv, mapping, references);
+    const { accountId, requestId, reviewVersion, acceptWarnings } = options;
+    if (requestId !== undefined && !isUUID(requestId)) throw new BadRequestException('Referensi impor tidak valid.');
+    if (!previewOnly && accountId !== undefined && (!requestId || !reviewVersion)) {
+      throw new BadRequestException('Tinjau mutasi dan sertakan referensi impor sebelum menyimpan.');
+    }
+    const auditId = !previewOnly && requestId ? 'import:' + businessId + ':' + requestId.toLowerCase() : undefined;
+    const payloadHash = digest([accountKey, accountId, csv, mapping, references, reviewVersion, acceptWarnings]);
     return this.prisma.$transaction(async tx => {
+      await bankOwner(tx, { businessId, userId });
+      if (auditId) {
+        const prior = await tx.auditLog.findUnique({ where: { id: auditId } });
+        if (prior) {
+          const saved = prior.changes && JSON.parse(prior.changes);
+          if (prior.businessId !== businessId || !saved || saved.payloadHash !== payloadHash) throw changeConflict();
+          return saved.result;
+        }
+      }
+      const included = rows.filter(r => !r.excluded).map(r => ({ date: new Date(r.date), currencyCode: r.currency }));
+      // Older clients identify an account by name. Resolve only an unambiguous
+      // name and currency, retaining imports for previously unregistered banks.
+      const codes = [...new Set(included.map(r => r.currencyCode))];
+      const knownBanks = accountId === undefined && codes.length ? await tx.openingBalance.findMany({
+        where: { businessId, accountKey, kind: 'bank', currencyCode: { in: codes } },
+      }) : [];
+      const known = codes.length === 1 ? knownBanks[0] : undefined;
+      const bank = accountId !== undefined ? await bankFor(tx, businessId, accountId, included) : known;
+      if (included.some(r => knownBanks.some(a => r.currencyCode === a.currencyCode && jakartaDateKey(r.date) < jakartaDateKey(a.date)))) {
+        throw new BadRequestException('Tanggal mutasi mendahului saldo awal rekening.');
+      }
+      if (bank && bank.accountKey !== accountKey) throw new BadRequestException('Nama rekening bank tidak sesuai.');
+      if (bank) account = bank.account;
       const currencies = await tx.currency.findMany({ where: { code: { in: rows.map(r => r.currency) } }, select: { code: true, minorUnit: true } });
       const precision = new Map(currencies.map(c => [c.code, c.minorUnit]));
       const existing = await tx.bankStatementEntry.findMany({
         where: { businessId, accountKey, reference: { in: rows.map(r => r.reference) } },
       });
       const seen = new Map<string, Prisma.BankStatementEntryCreateManyInput>(existing.map(r => [r.reference, r]));
-      const pending: Prisma.BankStatementEntryCreateManyInput[] = [];
+      const pending: (Prisma.BankStatementEntryCreateManyInput & Item)[] = [];
       const preview = [];
       let duplicates = 0;
       for (const row of rows) {
@@ -60,14 +114,26 @@ export class BankReconciliationService {
           pending.push(record);
         }
       }
-      if (previewOnly) return { rows: preview, ready: pending.length, duplicates, excluded: rows.length - pending.length - duplicates };
+      const warnings = await importWarnings(tx, businessId, accountKey, pending);
+      const version = digest([businessId, accountKey, accountId, bank?.id, bank?.version, preview, warnings,
+        existing.map(r => r.id).sort()]);
+      const excluded = rows.length - pending.length - duplicates;
+      if (previewOnly) return { rows: preview, ready: pending.length, duplicates, excluded, warnings, reviewVersion: version };
+      if (reviewVersion !== undefined || warnings.length) requireReview(options, version, warnings);
+      const result = { imported: pending.length, duplicates, ...(mapping && { excluded }) };
+      let batchId;
       if (pending.length) {
-        await tx.bankStatementEntry.createMany({ data: pending });
-        await tx.auditLog.create({ data: { businessId, userId, action: 'import', resource: 'bank-reconciliation', resourceId: businessId,
-          changes: JSON.stringify({ imported: pending.length }) } });
+        await assertPeriodOpen(tx, businessId, ...pending.map(r => r.date));
+        const batch = await tx.bankImport.create({ data: { businessId, account, accountId: bank?.id, createdAt: new Date() } });
+        batchId = batch.id;
+        await tx.bankStatementEntry.createMany({ data: pending.map(r => ({ ...r, importId: batch.id })) });
       }
-      return { imported: pending.length, duplicates, ...(mapping && { excluded: rows.length - pending.length - duplicates }) };
-    });
+      if (auditId || pending.length) {
+        await tx.auditLog.create({ data: { id: auditId, businessId, userId, action: 'import', resource: 'bank-import',
+          resourceId: batchId ?? businessId, changes: JSON.stringify({ payloadHash, result, account, warnings }) } });
+      }
+      return result;
+    }, { timeout: 30000 });
   }
 
   async list(businessId: string, page: number, pageSize: number, status?: string) {

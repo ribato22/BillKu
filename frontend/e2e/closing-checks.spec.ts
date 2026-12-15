@@ -34,6 +34,11 @@ test("a physical cash count requires fresh consent and survives a lost close res
   const lock = dialog.getByRole("button", { name: "Kunci " + month });
   const consent = dialog.getByRole("checkbox");
   await expect(input).toHaveValue("");
+  const totals = checks.locator("details").filter({ hasText: /Arus kas sesuai Neraca.*123,45/ });
+  await expect(totals).toHaveCount(1);
+  await totals.locator("summary").click();
+  await expect(totals).toContainText(/Saldo awal baru.*123,45/);
+  await totals.locator("summary").click();
   await expect(lock).toBeEnabled();
   await input.fill("123,456");
   await expect(input).toHaveAttribute("aria-invalid", "true");
@@ -70,19 +75,57 @@ test("a physical cash count requires fresh consent and survives a lost close res
   const archive = dialog.getByRole("button", { name: "Lihat arsip" });
   await archive.click();
   await expect(checks).toContainText("Pemilik menyetujui penutupan dengan catatan");
+  await expect(totals).toHaveCount(1);
   await expect(checks).toContainText(/Saldo buku.*123,45.*Kas fisik.*123,43/);
   await expect(checks.getByRole("textbox")).toHaveCount(0);
   const state = await api("reports/monthly-close?month=" + month);
   expect(state.history).toHaveLength(1);
   const path = "reports/monthly-close/" + state.history[0].id;
   const previous = await api(path);
+  for (const check of previous.checks) delete check.cashReconciliation;
+  await page.route("**/api/v1/" + path, route => route.fulfill({ json: { data: previous } }));
+  await dialog.getByRole("button", { name: "Kembali" }).click();
+  await archive.click();
+  await expect(checks).toContainText(/Kas fisik.*123,43/);
+  await expect(checks).not.toContainText("Arus kas sesuai Neraca");
   delete previous.checks;
   delete previous.acknowledged;
-  await page.route("**/api/v1/" + path, route => route.fulfill({ json: { data: previous } }));
   await dialog.getByRole("button", { name: "Kembali" }).click();
   await archive.click();
   await expect(dialog).toContainText("Arsip lama ini belum memuat pemeriksaan rekening dan stok");
   await expect(dialog).not.toContainText("123,43");
+});
+
+test("one inconsistent currency blocks the close and explains the difference without rounding", async ({ page, baseURL }) => {
+  const api = await setup(page, baseURL!, "en");
+  await api("reports/opening-balances", {
+    requestId: randomUUID(), account: "USD Bank", kind: "bank", date, currencyCode: "USD", amount: 200,
+  });
+  await page.route("**" + endpoint + "?*", async route => {
+    const response = await route.fetch();
+    const body = await response.json();
+    const check = body.data.checks.find((row: { currencyCode: string }) => row.currencyCode === "USD");
+    check.cashReconciliation = {
+      opening: "9007199254740993", openingAdjustments: 200, netFlow: -100,
+      expected: "9007199254741093", actual: "9007199254741092", difference: "-1",
+    };
+    body.data.canClose = true;
+    body.data.reviewRequired = true;
+    await route.fulfill({ response, json: body });
+  });
+  await page.goto("/dashboard/reports/balance-sheet");
+  await page.getByRole("button", { name: "Close books", exact: true }).click();
+  const dialog = page.getByRole("dialog");
+  const checks = dialog.getByRole("region", { name: "Month-end checks" });
+  await expect(checks).toContainText("Cash flow matches the balance sheet");
+  await expect(checks.getByRole("alert")).toContainText("Resolve the USD difference before closing");
+  const mismatch = checks.locator("details").filter({ hasText: "Cash difference" });
+  await expect(mismatch).toContainText(/Cash difference.*-US\$\s?0,01/);
+  await expect(mismatch.getByText(/90\.071\.992\.547\.410,93/)).toBeVisible();
+  await expect(mismatch.getByText(/90\.071\.992\.547\.410,92/)).toBeVisible();
+  await expect(dialog.getByRole("checkbox")).toHaveCount(0);
+  await expect(dialog.getByRole("button", { name: "Lock " + month, exact: true })).toBeDisabled();
+  expect(await dialog.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
 });
 
 test("mobile review links unmatched bank entries and incomplete stock to their repair screens", async ({ page, baseURL }) => {
