@@ -625,7 +625,7 @@
       "selfHost": "Pasang di server sendiri",
       "selfHostDetails": "Pasang dengan Docker Compose. Anda mengelola server, data usaha, dan cadangannya.",
       "online": "Gunakan BillKu online",
-      "onlineDetails": "Daftarkan usaha di server BillKu secara gratis. Selama masa pilot, akses bisa terhenti jika kuota bulanan habis.",
+      "onlineDetails": "Gratis selama pilot. Akses bisa terhenti jika kuota bulanan habis.",
       "registerHere": "Daftarkan usaha di sini",
       "registerHereDetails": "Buat akun di server ini untuk mengirim faktur pertama Anda.",
       "cta": "Daftar",
@@ -666,11 +666,17 @@
     },
     "example": {
       "caption": "Contoh faktur interaktif",
+      "customer": "Pelanggan",
+      "thanks": "Terima kasih",
+      "receipt": "Kuitansi",
+      "stamp": "Diterima",
+      "firstPayment": "Cicilan pertama",
+      "finalPayment": "Pelunasan",
       "invoice": "Faktur",
       "lineItem": "Jasa desain",
       "received": "Pembayaran diterima",
       "balance": "Sisa tagihan",
-      "switchLabel": "Simulasikan pembayaran",
+      "switchLabel": "Coba simulasi pembayaran",
       "paid": "Lunas",
       "partial": "Cicilan"
     }

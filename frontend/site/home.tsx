@@ -16,7 +16,7 @@ type HomeProps = Awaited<ReturnType<typeof homeProps>>["props"];
 export function Home({ locale, messages }: HomeProps) {
   const english = locale === "en";
   const languageControl = (
-    <Button variant="ghost" size="sm" className="min-h-10 px-2" asChild>
+    <Button variant="ghost" size="sm" className="min-h-11 px-2" asChild>
       <a href={english ? "/" : "/en/"} hrefLang={english ? "id" : "en"}
         aria-label={english ? "Read in Indonesian" : "Baca dalam bahasa Inggris"}>
         <Globe size={16} aria-hidden />{english ? "ID" : "EN"}

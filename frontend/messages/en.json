@@ -620,12 +620,12 @@
   "landing": {
     "hero": {
       "title": "Track invoices",
-      "titleHighlight": "through to payment.",
+      "titleHighlight": "until paid.",
       "subtitle": "Send invoices from your phone and record each installment. Customers can open a link to see their receipt and remaining balance.",
       "selfHost": "Install on your own server",
       "selfHostDetails": "Install with Docker Compose. You manage the server, your business records, and their backups.",
       "online": "Use BillKu online",
-      "onlineDetails": "Register your business on BillKu’s server for free. During the pilot, access may pause if the monthly quota runs out.",
+      "onlineDetails": "Free during the pilot. Access may pause if the monthly quota runs out.",
       "registerHere": "Register your business here",
       "registerHereDetails": "Create an account on this server to send your first invoice.",
       "cta": "Sign up",
@@ -666,6 +666,12 @@
     },
     "example": {
       "caption": "Interactive invoice example",
+      "customer": "Customer",
+      "thanks": "Thank you",
+      "receipt": "Receipt",
+      "stamp": "Received",
+      "firstPayment": "First installment",
+      "finalPayment": "Final payment",
       "invoice": "Invoice",
       "lineItem": "Design services",
       "received": "Payments received",

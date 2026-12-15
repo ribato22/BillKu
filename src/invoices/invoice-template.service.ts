@@ -1,4 +1,6 @@
-import { escapeHtml } from "../pdf/escape-html";
+import { escapeHtml } from '../pdf/escape-html';
+import { documentDate, documentHtml, documentItems } from '../pdf/document';
+import { jakartaDay } from '../common/jakarta-calendar';
 import { Injectable } from '@nestjs/common';
 import type { InvoicesService } from './invoices.service';
 import { invoiceAmount, invoiceMoney } from './invoice-money';
@@ -13,175 +15,84 @@ export class InvoiceTemplateService {
     ];
     return '<table style="margin-left:auto;width:300px">' + entries.map(([label, amount]) =>
       '<tr><td style="padding:5px 0">' + label + '</td><td style="text-align:right">' +
-      invoiceMoney(invoice, amount) + '</td></tr>').join('') + '</table>';
-  }
-
-  formatDate(date: Date): string {
-    return date.toLocaleDateString('id-ID', {
-      year: 'numeric',
-      month: 'long',
-      day: 'numeric',
-    });
+      escapeHtml(invoiceMoney(invoice, amount)) + '</td></tr>').join('') + '</table>';
   }
 
   generateHtml(invoice: InvoiceWithRelations): string {
-    const overdue = ['sent', 'partial'].includes(invoice.status) && invoice.remaining > 0n &&
-      invoice.dueDate < new Date(new Date().setHours(0, 0, 0, 0));
-    const itemsHtml = invoice.items
-      .map(
-        (item, index) => `
-        <tr style="background:${index % 2 === 1 ? '#f8fafc' : '#ffffff'}">
-          <td style="padding:10px 12px;border-bottom:1px solid #f1f5f9;font-size:13px;color:#94a3b8">${index + 1}</td>
-          <td style="padding:10px 12px;border-bottom:1px solid #f1f5f9;font-size:13px;font-weight:500">${escapeHtml(item.description)}</td>
-          <td style="padding:10px 12px;border-bottom:1px solid #f1f5f9;font-size:13px;text-align:center">${item.qty.toString()}</td>
-          <td style="padding:10px 12px;border-bottom:1px solid #f1f5f9;font-size:13px;text-align:right">${invoiceMoney(invoice, item.unitPrice)}</td>
-          <td style="padding:10px 12px;border-bottom:1px solid #f1f5f9;font-size:13px;text-align:right;font-weight:600">${invoiceMoney(invoice, item.total)}</td>
-        </tr>
-      `,
-      )
-      .join('');
+    const { business, customer, status, remaining } = invoice;
+    const money = (amount: bigint) => escapeHtml(invoiceMoney(invoice, amount));
+    const draft = status === 'draft';
+    // A legacy manual settlement can still have an unmatched amount. Mirror the public invoice.
+    const review = status === 'paid' && remaining > 0n;
+    const collectible = !draft && status !== 'paid' && remaining > 0n;
+    const overdue = collectible && jakartaDay(invoice.dueDate) < jakartaDay(new Date());
+    const statusLabel = { draft: 'Draf', sent: 'Diterbitkan', partial: 'Dibayar sebagian', paid: 'Lunas' }[status];
+    const tone = overdue ? 'late' : status === 'partial' ? 'partial' : status === 'paid' ? 'settled' : '';
+    const highlight = review
+      ? '<p>Penjual telah menandai faktur ini lunas. Hubungi penjual untuk rincian pembayarannya.</p>'
+      : `<div><h2>${draft ? 'Total draf' : 'Sisa tagihan'}</h2>
+           <strong>${money(draft ? invoice.total : remaining)}</strong></div>
+         <b class="${tone}">${statusLabel}${overdue ? ' · Terlambat' : ''}</b>`;
 
-    const logoHtml = invoice.business.logoUrl
-      ? `<img src="${escapeHtml(invoice.business.logoUrl)}" alt="Logo" style="height:56px;width:56px;object-fit:contain;border-radius:8px;background:#fff;padding:4px;margin-right:12px" />`
+    const line = (label: string, amount: bigint, style = '') =>
+      `<tr class="${style}"><td>${label}</td><td>${amount < 0n ? '-' + money(-amount) : money(amount)}</td></tr>`;
+    const rate = (invoice.taxRateBps / 100).toLocaleString('id-ID', { maximumFractionDigits: 2 });
+    const totals = [
+      line('Subtotal', invoice.subtotal),
+      invoice.discountAmount > 0n && line('Diskon', -invoice.discountAmount),
+      invoice.taxAmount > 0n && line(`Pajak (${rate}%)`, invoice.taxAmount),
+      line('Total', invoice.total, 'total'),
+      !draft && line('Pembayaran diterima', invoice.totalPaid),
+      invoice.totalCredited > 0n && line('Nota kredit', invoice.totalCredited),
+      !draft && !review && line('Sisa tagihan', remaining, 'balance'),
+      invoice.overpaid > 0n && line('Kelebihan bayar', invoice.overpaid),
+    ].filter(Boolean).join('');
+
+    const bank = collectible && business.bankName && business.bankAccountNumber
+      ? `<section class="notes">
+          <h2>Transfer bank</h2>
+          <p>${escapeHtml(business.bankName)} · <strong>${escapeHtml(business.bankAccountNumber)}</strong>${
+            business.bankAccountName ? ' · a.n. ' + escapeHtml(business.bankAccountName) : ''
+          }</p>
+        </section>`
       : '';
 
-    const bankHtml = invoice.business.bankName || invoice.business.bankAccountNumber
-      ? `<div style="margin-top:32px;padding:20px 24px;background:#f0fdfa;border-radius:10px;border:1px solid #99f6e4">
-          <div style="font-size:11px;text-transform:uppercase;letter-spacing:2px;color:#0f766e;font-weight:600;margin-bottom:10px">Informasi Pembayaran</div>
-          <table style="width:100%"><tr>
-            ${invoice.business.bankName ? `<td style="font-size:13px;padding-right:40px"><div style="color:#6b7280;margin-bottom:2px">Bank</div><div style="font-weight:600">${escapeHtml(invoice.business.bankName)}</div></td>` : ''}
-            ${invoice.business.bankAccountNumber ? `<td style="font-size:13px;padding-right:40px"><div style="color:#6b7280;margin-bottom:2px">No. Rekening</div><div style="font-weight:600">${escapeHtml(invoice.business.bankAccountNumber)}</div></td>` : ''}
-            ${invoice.business.bankAccountName ? `<td style="font-size:13px"><div style="color:#6b7280;margin-bottom:2px">Atas Nama</div><div style="font-weight:600">${escapeHtml(invoice.business.bankAccountName)}</div></td>` : ''}
-          </tr></table>
-        </div>`
-      : '';
-
-    return `
-<!DOCTYPE html>
-<html lang="id">
-<head>
-  <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Invoice ${escapeHtml(invoice.invoiceNumber)}</title>
-  <style>
-    * { margin: 0; padding: 0; box-sizing: border-box; }
-    body { font-family: 'Segoe UI', 'Helvetica Neue', Arial, sans-serif; color: #1f2937; line-height: 1.6; }
-    @media print { * { print-color-adjust: exact !important; -webkit-print-color-adjust: exact !important; } }
-  </style>
-</head>
-<body>
-  <div style="max-width:800px;margin:0 auto">
-    <!-- Header -->
-    <div style="background:linear-gradient(135deg,#0f766e 0%,#14b8a6 100%);padding:32px 40px;border-radius:12px 12px 0 0">
-      <table style="width:100%"><tr>
-        <td style="vertical-align:middle">
-          <div style="font-size:11px;text-transform:uppercase;letter-spacing:3px;color:#ffffff;opacity:0.8;margin-bottom:4px">Invoice</div>
-          <div style="font-size:26px;font-weight:700;color:#ffffff;letter-spacing:-0.5px">${escapeHtml(invoice.invoiceNumber)}</div>
-        </td>
-        <td style="text-align:right;vertical-align:middle">
-          <table style="margin-left:auto"><tr>
-            ${logoHtml ? `<td style="vertical-align:middle">${logoHtml}</td>` : ''}
-            <td style="vertical-align:middle">
-              <div style="font-size:20px;font-weight:700;color:#ffffff">${escapeHtml(invoice.business.name)}</div>
-              ${invoice.business.address ? `<div style="font-size:12px;color:#ffffff;opacity:0.8;margin-top:2px">${escapeHtml(invoice.business.address)}</div>` : ''}
-            </td>
-          </tr></table>
-        </td>
-      </tr></table>
-    </div>
-
-    <!-- Body -->
-    <div style="background:#ffffff;border:1px solid #e5e7eb;border-top:none;border-radius:0 0 12px 12px;padding:32px 40px">
-      <!-- Customer & Dates -->
-      <table style="width:100%;margin-bottom:32px"><tr>
-        <td style="vertical-align:top;width:50%">
-          <div style="font-size:11px;text-transform:uppercase;letter-spacing:2px;color:#6b7280;margin-bottom:8px">Ditagihkan Kepada</div>
-          <div style="font-size:18px;font-weight:600;margin-bottom:4px">${escapeHtml(invoice.customer.name)}</div>
-          ${invoice.customer.address ? `<div style="font-size:13px;color:#6b7280">${escapeHtml(invoice.customer.address)}</div>` : ''}
-          ${invoice.customer.phone ? `<div style="font-size:13px;color:#6b7280">${escapeHtml(invoice.customer.phone)}</div>` : ''}
-          ${invoice.customer.email ? `<div style="font-size:13px;color:#6b7280">${escapeHtml(invoice.customer.email)}</div>` : ''}
-        </td>
-        <td style="text-align:right;vertical-align:top;width:50%">
-          <div style="margin-bottom:12px">
-            <span style="display:inline-block;padding:4px 14px;border-radius:20px;font-size:12px;font-weight:600;text-transform:uppercase;background:${invoice.status === 'paid' ? '#d1fae5' : overdue ? '#fee2e2' : invoice.status === 'sent' ? '#dbeafe' : '#e5e7eb'};color:${invoice.status === 'paid' ? '#047857' : overdue ? '#dc2626' : invoice.status === 'sent' ? '#1d4ed8' : '#4b5563'}">${invoice.status}</span>
+    return documentHtml({
+      title: 'Faktur',
+      number: invoice.invoiceNumber,
+      businessName: business.name,
+      businessAddress: business.address,
+      businessPhone: business.phone,
+      businessEmail: business.email,
+      logoUrl: business.logoUrl,
+      body: `
+        <section class="parties">
+          <div>
+            <h2>Ditagihkan kepada</h2>
+            <h3>${escapeHtml(customer.name)}</h3>
+            ${customer.address ? `<p>${escapeHtml(customer.address)}</p>` : ''}
+            ${customer.phone ? `<p>${escapeHtml(customer.phone)}</p>` : ''}
+            ${customer.email ? `<p>${escapeHtml(customer.email)}</p>` : ''}
           </div>
-          <div style="font-size:13px;color:#6b7280">
-            <div style="margin-bottom:4px">Tanggal: <strong style="color:#1f2937">${this.formatDate(invoice.issueDate)}</strong></div>
-            <div>Jatuh Tempo: <strong style="color:#dc2626">${this.formatDate(invoice.dueDate)}</strong></div>
+          <dl>
+            <div><dt>Tanggal terbit</dt><dd>${documentDate(invoice.issueDate)}</dd></div>
+            <div><dt>Jatuh tempo</dt><dd>${documentDate(invoice.dueDate)}</dd></div>
+            <div><dt>Mata uang</dt><dd>${escapeHtml(invoice.currencyCode)}</dd></div>
+          </dl>
+        </section>
+        <section class="highlight">${highlight}</section>
+        ${documentItems(invoice.items, amount => invoiceMoney(invoice, amount))}
+        <table class="totals"><tbody>${totals}</tbody></table>
+        ${bank}
+        ${invoice.notes ? `<section class="notes"><h2>Catatan</h2><p>${escapeHtml(invoice.notes)}</p></section>` : ''}
+        <div class="keep">
+          <div class="signatures">
+            <div>Penerima<p>Tanda tangan dan nama</p></div>
+            <div>Hormat kami<p>${escapeHtml(business.name)}</p></div>
           </div>
-        </td>
-      </tr></table>
-
-      <!-- Items Table -->
-      <table style="width:100%;border-collapse:collapse;margin-bottom:24px">
-        <thead>
-          <tr style="background:#f1f5f9">
-            <th style="padding:10px 12px;text-align:left;font-size:11px;text-transform:uppercase;letter-spacing:1px;color:#64748b;font-weight:600;border-bottom:2px solid #e2e8f0">#</th>
-            <th style="padding:10px 12px;text-align:left;font-size:11px;text-transform:uppercase;letter-spacing:1px;color:#64748b;font-weight:600;border-bottom:2px solid #e2e8f0">Deskripsi</th>
-            <th style="padding:10px 12px;text-align:center;font-size:11px;text-transform:uppercase;letter-spacing:1px;color:#64748b;font-weight:600;border-bottom:2px solid #e2e8f0">Qty</th>
-            <th style="padding:10px 12px;text-align:right;font-size:11px;text-transform:uppercase;letter-spacing:1px;color:#64748b;font-weight:600;border-bottom:2px solid #e2e8f0">Harga Satuan</th>
-            <th style="padding:10px 12px;text-align:right;font-size:11px;text-transform:uppercase;letter-spacing:1px;color:#64748b;font-weight:600;border-bottom:2px solid #e2e8f0">Jumlah</th>
-          </tr>
-        </thead>
-        <tbody>
-          ${itemsHtml}
-        </tbody>
-      </table>
-
-      <!-- Totals -->
-      <table style="margin-left:auto;width:300px">
-        <tr>
-          <td style="padding:6px 0;font-size:13px;color:#6b7280">Subtotal</td>
-          <td style="padding:6px 0;font-size:13px;text-align:right;color:#1f2937">${invoiceMoney(invoice, invoice.subtotal)}</td>
-        </tr>
-        ${Number(invoice.discountAmount) > 0 ? `
-        <tr>
-          <td style="padding:6px 0;font-size:13px;color:#16a34a">Diskon</td>
-          <td style="padding:6px 0;font-size:13px;text-align:right;color:#16a34a">-${invoiceMoney(invoice, invoice.discountAmount)}</td>
-        </tr>` : ''}
-        ${Number(invoice.taxAmount) > 0 ? `
-        <tr>
-          <td style="padding:6px 0;font-size:13px;color:#6b7280">Pajak (${Number(invoice.taxRateBps) / 100}%)</td>
-          <td style="padding:6px 0;font-size:13px;text-align:right;color:#1f2937">${invoiceMoney(invoice, invoice.taxAmount)}</td>
-        </tr>` : ''}
-        <tr>
-          <td style="padding:12px 0;font-size:18px;font-weight:700;border-top:2px solid #0f766e">Total</td>
-          <td style="padding:12px 0;font-size:18px;font-weight:700;text-align:right;border-top:2px solid #0f766e;color:#0f766e">${invoiceMoney(invoice, invoice.total)}</td>
-        </tr>
-      </table>
-
-      ${this.settlementHtml(invoice)}
-      ${bankHtml}
-
-      ${invoice.notes ? `
-      <div style="margin-top:24px;padding:16px 20px;background:#fefce8;border-radius:8px;border:1px solid #fde68a">
-        <div style="font-size:12px;font-weight:600;color:#92400e;margin-bottom:4px">Catatan</div>
-        <div style="font-size:13px;color:#78350f">${escapeHtml(invoice.notes)}</div>
-      </div>` : ''}
-
-      <!-- Signature Area -->
-      <table style="width:100%;margin-top:48px"><tr>
-        <td style="width:40%;text-align:center;vertical-align:top">
-          <div style="font-size:12px;color:#6b7280;margin-bottom:64px">Penerima</div>
-          <div style="border-top:1px solid #d1d5db;padding-top:8px;font-size:13px">Tanda Tangan & Nama</div>
-        </td>
-        <td style="width:20%"></td>
-        <td style="width:40%;text-align:center;vertical-align:top">
-          <div style="font-size:12px;color:#6b7280;margin-bottom:64px">Hormat Kami,</div>
-          <div style="border-top:1px solid #d1d5db;padding-top:8px;font-size:13px;font-weight:600">${escapeHtml(invoice.business.name)}</div>
-        </td>
-      </tr></table>
-
-      <!-- Footer -->
-      <div style="margin-top:40px;padding-top:20px;border-top:1px solid #e5e7eb;text-align:center">
-        <p style="font-size:12px;color:#9ca3af">Terima kasih atas kepercayaan Anda.</p>
-        <p style="font-size:11px;color:#d1d5db;margin-top:4px">Invoice ini dibuat secara digital oleh BillKu Ã¢â‚¬Â¢ billku.id</p>
-      </div>
-    </div>
-  </div>
-</body>
-</html>
-    `;
+          <footer><span>Terima kasih atas kepercayaan Anda.</span><span>${escapeHtml(invoice.invoiceNumber)} · billku.id</span></footer>
+        </div>`,
+    });
   }
 
   generateCsv(invoice: InvoiceWithRelations): string {

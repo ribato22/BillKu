@@ -14,6 +14,7 @@ import { readPublicQuotation, decidePublicQuotation, recordQuotationOpen } from 
 import { readInvoiceMargin } from '../invoices/invoice-margin';
 import { PaymentsService } from '../payments/payments.service';
 import { CreditNotesService } from '../credit-notes/credit-notes.service';
+import { PdfService } from '../pdf/pdf.service';
 
 jest.mock('../whatsapp/whatsapp.service', () => ({ WhatsAppService: class {} }));
 
@@ -54,6 +55,37 @@ describe('invoice issuance', () => {
     customerId, issueDate: '2025-12-03', validUntil: '2099-12-25', currencyCode: 'USD', items: [item],
   });
 
+  it('prints the offer in the shared document layout and preserves placeholders in owner templates', async () => {
+    const offer = await quotes.create(businessId, {
+      customerId, issueDate: '2026-12-01', validUntil: '2026-12-31', currencyCode: 'USD',
+      items: [{ description: 'Print <A5>', unitPrice: 1250, qty: 2.5 }], notes: 'A & B\nTanda tangan',
+    });
+    const exported = await quotes.findOneForExport(businessId, offer.id);
+    const html = quotes.getQuotationHtml(exported);
+    expect(html).toContain('<h1>Penawaran</h1>');
+    expect(html).toContain('Print &lt;A5&gt;');
+    expect(html).toContain('A &amp; B\nTanda tangan');
+    expect(html).toMatch(/Berlaku sampai[\s\S]*31 Desember 2026/);
+    expect(html).toContain('USD31,25');
+    expect(html).not.toMatch(/Sisa tagihan|Jatuh tempo|Lunas/);
+
+    const pdf = new PdfService();
+    jest.spyOn(pdf, 'generatePdf').mockImplementation(async body => Buffer.from(body));
+    const template = '<div class="invoice">{{businessLogo}}<h2>INVOICE</h2><p>{{invoiceNumber}} / Jatuh Tempo {{dueDate}}</p>' +
+      '<p>{{notes}}</p>{{#items}}<b>{{description}} {{currencySymbol}} {{total}}</b>{{/items}}</div>';
+    const templates = { getDefault: jest.fn().mockResolvedValue({ htmlBody: template }) };
+    const controller = new QuotationsController(quotes, null!, templates as any, pdf);
+    const send = jest.fn();
+    await controller.downloadPdf({ businessId } as any, offer.id, undefined, { set: jest.fn(), send } as any);
+    const custom = send.mock.calls[0][0].toString();
+    expect(custom).toContain('<div class="invoice"><h2>PENAWARAN</h2>');
+    expect(custom).toContain(exported.quotationNumber);
+    expect(custom).toContain('Berlaku Sampai 31 Desember 2026');
+    expect(custom).toContain('<b>Print &lt;A5&gt; USD31,25</b>');
+    expect(custom).toContain('A &amp; B');
+    expect(custom).not.toContain('{{');
+  });
+
   it.each(['sent', 'accepted'] as const)('preserves the amount of a legacy %s quotation in exports and conversion', async status => {
     const date = new Date('2026-01-01');
     const offer = await db.quotation.create({ data: {
@@ -71,7 +103,7 @@ describe('invoice issuance', () => {
   });
 
   it('rounds each new or replaced quotation line before totaling, exporting and converting it', async () => {
-    const data = { customerId, issueDate: '2026-12-07', validUntil: '2026-12-14', currencyCode: 'IDR' };
+    const data = { customerId, issueDate: '2026-12-07', validUntil: '2026-12-13T17:00:00Z', currencyCode: 'IDR' };
     const line = { description: 'Fabric', qty: 1.15, unitPrice: 50 };
     const offer = await quotes.create(businessId, { ...data, items: [line] });
     expect(offer.items[0].total).toBe(58);
@@ -99,6 +131,9 @@ describe('invoice issuance', () => {
     expect(await delivery.sendViaBoth(businessId, offer.id)).toMatchObject({ email: { success: true }, whatsapp: { success: true } });
     expect(email.send.mock.calls[0][0].html).toContain('IDR116<');
     const caption: string = whatsapp.sendDocument.mock.calls[0][4];
+    for (const body of [html, email.send.mock.calls[0][0].html, caption]) {
+      expect(body).toContain('14 Desember 2026');
+    }
     expect(caption.match(/= \*IDR58\*/g)).toHaveLength(2);
     expect(caption).toContain('Total: IDR116');
     await expect(quotes.update(businessId, offer.id, { items: [line, { ...line, qty: 1, unitPrice: Number.MAX_SAFE_INTEGER }] }))
@@ -406,7 +441,7 @@ describe('invoice issuance', () => {
     expect(q.currencyCode).toBe('USD');
     const html = quotes.getQuotationHtml(await quotes.findOneForExport(businessId, q.id));
     expect(html).toContain('USD37,50');
-    expect(html).not.toContain('Rp');
+    expect(html.split('<body>')[1]).not.toContain('Rp');
     const recurringService = new RecurringService(db, invoices, new AuditService(db));
     const recurring = await recurringService.create(businessId, {
       customerId, frequency: 'monthly', nextDueDate: now, items: [catalogLine],
