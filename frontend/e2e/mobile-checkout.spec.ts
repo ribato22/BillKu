@@ -66,6 +66,15 @@ for (const scenario of [
 
 test.use({ viewport: { width: 390, height: 844 } });
 
+test("printing a sandbox checkout retains the simulation label", async ({ page }) => {
+  await serveCheckout(page, "paid");
+  await page.goto(checkoutPath);
+  const notice = page.getByText(/sandbox/i);
+  await expect(notice).toBeVisible();
+  await page.emulateMedia({ media: "print" });
+  await expect(notice).toBeVisible({ timeout: 2000 });
+});
+
 test("a settled checkout shows the matching receipt in the first viewport", async ({ page }) => {
   await serveCheckout(page, "paid");
   await page.goto(checkoutPath);

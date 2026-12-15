@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.0] - 2026-12-15
+
+- Introduce a ledger-style dashboard, a searchable sidebar with clearer active sections, and light and dark themes selectable from the business menu.
+- Put the outstanding amount and next action first on mobile invoices and checkout. Keep the sandbox label when printing a simulated checkout.
+- Distinguish each payment from the current balance on receipt-style proofs. An earlier installment keeps its received stamp when a later payment settles the invoice.
+- Update transaction, inventory and financial report layouts with aligned figures and more legible totals.
+- Web-only upgrade from v1.53.1. No API contract changes, new database migrations or changes to existing custom invoice templates.
+
 ## [1.53.1] - 2026-12-15
 
 - The web proxy waits for the API to wake up before forwarding requests. Only the anonymous health check is retried. Concurrent requests can share that check, with no polling when idle.
