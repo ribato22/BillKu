@@ -28,10 +28,17 @@ for (const result of ["settled", "replaced", "revoked", "offline"] as const) {
     await page.context().addCookies([{ name: "NEXT_LOCALE", value: "id", url: baseURL! }]);
     let release!: () => void;
     const wait = new Promise<void>(resolve => { release = resolve; });
-    const methods: string[] = [];
+    let returning = false;
+    const initial: string[] = [];
+    const resumed: string[] = [];
     await page.route("**/api/v1/invoices/public/resume", async route => {
-      methods.push(route.request().method());
-      if (methods.length === 1) return route.fulfill({ json: { data: invoice } });
+      // In development React may cancel and restart the initial read on mount.
+      // Only the simulated return from the bank changes the server's response.
+      if (!returning) {
+        initial.push(route.request().method());
+        return route.fulfill({ json: { data: invoice } });
+      }
+      resumed.push(route.request().method());
       await wait;
       if (result === "revoked") return route.fulfill({ status: 404, json: {} });
       if (result === "offline") return route.fulfill({ status: 503, json: {} });
@@ -50,9 +57,11 @@ for (const result of ["settled", "replaced", "revoked", "offline"] as const) {
     await expect(payment).toHaveAttribute("href", "/pay/checkout-old");
     await expect(account).toHaveValue("111222");
     await expect(balance).toHaveText(/750\.000/);
+    expect(new Set(initial)).toEqual(new Set(["GET"]));
+    returning = true;
     await reopen(page, result === "replaced" || result === "revoked");
     try {
-      await expect.poll(() => methods.length, { timeout: 5000 }).toBe(2);
+      await expect.poll(() => resumed, { timeout: 5000 }).toEqual(["GET"]);
       await expect(payment).toHaveCount(0);
       await expect(copy).toHaveCount(0);
       await expect(account).toHaveCount(0);
@@ -73,6 +82,6 @@ for (const result of ["settled", "replaced", "revoked", "offline"] as const) {
       await expect(payment).toHaveCount(0);
       await expect(copy).toHaveCount(0);
     }
-    expect(methods).toEqual(result === "offline" ? ["GET", "GET", "GET", "GET"] : ["GET", "GET"]);
+    expect(resumed).toEqual(result === "offline" ? ["GET", "GET", "GET"] : ["GET"]);
   });
 }
