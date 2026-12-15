@@ -102,7 +102,7 @@ describe('WIB monthly closing', () => {
     const stale = await action();
     await db.openingBalance.update({ where: { id: start.id }, data: { amount: 250 } });
     await expect(save(stale)).rejects.toMatchObject({ status: 409 });
-    const saved = await save(await action());
+    const saved = await save({ ...await action(), bankBalances: [{ accountId: start.id, amount: '250' }] });
     const read = () => close.archive(owner, saved.id);
     const reports = (await read()).reports;
     expect(reports).toMatchObject([
@@ -178,6 +178,43 @@ describe('WIB monthly closing', () => {
     expect(archive).toMatchObject({ reviewRequired: true, acknowledged: true });
     expect(archive.checks[1].accounts).toMatchObject([{ balance: 400, actual: '398' }]);
     expect(archive.reports[1].balanceSheet.assets.cash).toBe(400);
+  });
+
+  it('requires acknowledgement for missing or differing bank balances and archives the independent comparison', async () => {
+    const bank = await db.openingBalance.create({ data: { businessId: owner.businessId, kind: 'bank',
+      account: 'Bank', accountKey: 'bank', currencyCode: 'IDR', currencyMinorUnit: 0, amount: 500000, date: last } });
+    const request = await action();
+    const bankBalances = [{ accountId: bank.id, amount: '493500' }];
+    await expect(save(request)).rejects.toMatchObject({ status: 409 });
+    await expect(save({ ...request, bankBalances })).rejects.toMatchObject({ status: 409 });
+    const body = { ...request, bankBalances, acknowledgeWarnings: true };
+    const saved = await save(body);
+    expect(await save(body)).toEqual(saved);
+    await expect(save({ ...body, bankBalances: [] })).rejects.toMatchObject({ status: 409 });
+    expect(await close.archive(owner, saved.id)).toMatchObject({ reviewRequired: true, acknowledged: true,
+      checks: [{ bankVerification: true, accounts: [{ balance: 500000, actual: '493500' }] }] });
+    expect(await db.expense.count({ where: { businessId: owner.businessId } })).toBe(0);
+    await save(await action(month, true));
+    const verified = await save({ ...await action(), bankBalances: [{ accountId: bank.id, amount: '500000' }] });
+    expect(await close.archive(owner, verified.id)).toMatchObject({ reviewRequired: false });
+    expect(await close.archive(owner, saved.id)).toMatchObject({ checks: [{ accounts: [{ actual: '493500' }] }] });
+  });
+
+  it('keeps bank balances signed and distinct from physical cash, other owners and future accounts', async () => {
+    const data = { businessId: owner.businessId, kind: 'bank', account: 'USD', accountKey: 'usd',
+      currencyCode: 'USD', currencyMinorUnit: 2, amount: 200, date: last };
+    const bank = await db.openingBalance.create({ data });
+    const cash = await db.openingBalance.create({ data: { ...data, kind: 'cash', accountKey: 'cash', account: 'Cash' } });
+    const foreign = await db.openingBalance.create({ data: { ...data, businessId: (await business()).businessId } });
+    const future = await db.openingBalance.create({ data: { ...data, date: next, accountKey: 'other', account: 'Other' } });
+    const request = { ...await action(), acknowledgeWarnings: true };
+    const row = { accountId: bank.id, amount: '-28' };
+    for (const bankBalances of [[row, row], ...[cash, foreign, future].map(a => [{ ...row, accountId: a.id }]),
+      ...['1.00', '-0', '003', '2e1', ''].map(amount => [{ ...row, amount }])]) {
+      await expect(save({ ...request, bankBalances })).rejects.toMatchObject({ status: 400 });
+    }
+    const saved = await save({ ...request, bankBalances: [row] });
+    expect((await close.archive(owner, saved.id)).checks[1].accounts).toContainEqual(expect.objectContaining({ actual: '-28' }));
   });
 
   it('reconciles opening adjustments, cash flows and closing cash in the same units at the WIB cutoff', async () => {

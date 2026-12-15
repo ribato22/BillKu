@@ -1,0 +1,114 @@
+import { randomUUID } from "node:crypto";
+import { expect, test, type Page } from "@playwright/test";
+
+test.use({ viewport: { width: 360, height: 690 }, timezoneId: "America/Los_Angeles" });
+
+const date = "2025-02-01";
+const screen = "/dashboard/payments/reconciliation";
+const base = "/api/v1/bank-reconciliation";
+async function setup(page: Page, baseURL: string, duplicate = false) {
+  await page.context().addCookies([{ name: "NEXT_LOCALE", value: "id", url: baseURL }]);
+  const signup = await page.request.post("/api/v1/auth/register", { data: {
+    email: randomUUID() + "@example.test", password: "Expense-test-153", businessName: "Warung Biaya",
+  } });
+  expect(signup.ok()).toBeTruthy();
+  const headers = { Authorization: "Bearer " + (await signup.json()).data.accessToken };
+  const api = async (path: string, data?: object) => {
+    const response = await page.request.fetch(path, { method: data ? "POST" : "GET", headers, data });
+    expect(response.ok(), path + " " + response.status()).toBeTruthy();
+    return (await response.json()).data;
+  };
+  const book = "/api/v1/reports/opening-balances";
+  const expenses = "/api/v1/expenses";
+  const csv = "date,reference,description,amount,currency\n" + date + ",FEE-1,Biaya admin,-6500,IDR\n" +
+    date + ",IN-2,Transfer,50000,IDR";
+  const { mapping } = await api(base + "/columns", { csv });
+  async function upload(account: string) {
+    const { id } = await api(book, { requestId: randomUUID(), kind: "bank", currencyCode: "IDR", account, date, amount: 100000 });
+    const input = { account, accountId: id, csv, mapping: { ...mapping, includeOutgoing: true } };
+    const { reviewVersion } = await api(base + "/preview", input);
+    await api(base + "/import", { ...input, reviewVersion, requestId: randomUUID(), acceptWarnings: true });
+    return id;
+  }
+  const accountId = await upload("Bank A");
+  if (duplicate) await upload("Bank B");
+  await page.goto(screen + "?accountId=" + accountId);
+  const row = page.getByRole("region", { name: "FEE-1", exact: true });
+  const create = row.getByRole("button", { name: "Catat pengeluaran" });
+  const dialog = page.getByRole("dialog");
+  const button = (name: string) => dialog.getByRole("button", { name, exact: true });
+  const recorded = () => api(expenses);
+  const manual = () => api(expenses, { date, amount: 6500, categoryType: "operational",
+    cashAccountId: accountId, description: "Biaya manual", currencyCode: "IDR", idempotencyKey: randomUUID() });
+  const balances = () => api(book + "?currencyCode=IDR");
+  return { row, create, dialog, button, recorded, manual, accountId, balances };
+}
+
+test("a mobile owner can confirm an expense once after the server reply is lost", async ({ page, baseURL }) => {
+  const { row, create, dialog, button, recorded, accountId, balances } = await setup(page, baseURL!);
+  await expect(page.getByRole("region", { name: "IN-2", exact: true })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Catat pengeluaran", exact: true })).toHaveCount(1);
+  await create.click();
+  await expect(dialog).toContainText(/Bank A.*WIB.*FEE-1/);
+  await expect(dialog).toContainText(/6\.500/);
+  const description = dialog.getByLabel("Deskripsi");
+  await expect(description).toHaveValue("Biaya admin");
+  await description.fill("  ");
+  await expect(button("Tinjau pengeluaran")).toBeDisabled();
+  await description.fill(" Biaya bulanan ");
+  await dialog.getByLabel("Kategori").selectOption("other");
+  await button("Tinjau pengeluaran").click();
+  const save = button("Simpan dan cocokkan");
+  await expect(save).toBeInViewport({ ratio: 1 });
+  expect(await dialog.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+  expect(await recorded()).toEqual([]);
+  const path = "**" + base + "/*/expense";
+  let first: unknown;
+  await page.route(path, async route => {
+    first = route.request().postDataJSON();
+    const committed = await route.fetch();
+    expect(committed.ok()).toBe(true);
+    await committed.dispose();
+    await route.abort("connectionreset");
+  }, { times: 1 });
+  await save.click();
+  await expect(dialog.getByRole("alert")).toContainText("belum diketahui");
+  await expect(description).toHaveAttribute("readonly", "");
+  const replay = page.waitForRequest(path);
+  await button("Periksa hasil").click();
+  expect((await replay).postDataJSON()).toEqual(first);
+  await expect(row).toContainText("Pengeluaran · Biaya bulanan");
+  await expect(create).toHaveCount(0);
+  expect(await recorded()).toMatchObject([{ amount: "6500", cashAccountId: accountId, description: "Biaya bulanan", categoryType: "other" }]);
+  expect(await balances()).toMatchObject({ accounts: [{ id: accountId, book: { balance: 93500 } }] });
+});
+
+test("an existing debit is matched instead of creating a second expense", async ({ page, baseURL }) => {
+  const { row, create, button, dialog, manual, recorded } = await setup(page, baseURL!);
+  await manual();
+  await create.click();
+  await button("Tinjau pengeluaran").click();
+  await expect(dialog).toContainText("Ada catatan");
+  await expect(button("Simpan dan cocokkan")).toHaveCount(0);
+  await button("Pilih catatan").click();
+  await dialog.getByRole("radio", { name: /Biaya manual/ }).check();
+  await button("Tautkan catatan").click();
+  await expect(row).toContainText("Pengeluaran · Biaya manual");
+  expect(await recorded()).toHaveLength(1);
+});
+
+test("cross-account warnings require consent and an expense created during review invalidates confirmation", async ({ page, baseURL }) => {
+  const { create, button, dialog, manual, recorded } = await setup(page, baseURL!, true);
+  await create.click();
+  await button("Tinjau pengeluaran").click();
+  const save = button("Simpan dan cocokkan");
+  await expect(save).toBeDisabled();
+  await dialog.getByRole("checkbox", { name: /rekening lain/ }).check();
+  await expect(save).toBeEnabled();
+  await manual();
+  await save.click();
+  await expect(dialog.getByRole("alert")).toBeVisible();
+  await button("Muat ulang mutasi").click();
+  await expect(create).toBeVisible();
+  expect(await recorded()).toHaveLength(1);
+});

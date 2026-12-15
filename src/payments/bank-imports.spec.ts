@@ -84,6 +84,159 @@ describe('reviewing bank imports over HTTP', () => {
     expect([400, 404, 409]).toContain((await call(path, body, token)).status);
   }
   const source = () => ({ account: first, accountId: sourceId, csv });
+
+  async function debit(changes: Partial<{ account: string; accountKey: string; businessId: string;
+    currencyCode: string; currencyMinorUnit: number; amount: number; direction: string }> = {}) {
+    const row = await db.bankStatementEntry.create({ data: { businessId, account: first, accountKey: first.toLowerCase(),
+      date: start, currencyCode: 'IDR', currencyMinorUnit: 0, description: 'Biaya admin', amount: 6500,
+      reference: 'MONTHLY', direction: 'outgoing', ...changes } });
+    const [entry] = await request('?q=monthly');
+    const input = { categoryType: 'operational', description: ' Biaya admin ', expectedVersion: entry.version };
+    const path = '/' + row.id + '/expense';
+    const check = async () => {
+      const info = await request(path + '/preview', input);
+      return { info, confirm: { ...input, requestId: randomUUID(), reviewVersion: info.reviewVersion } };
+    };
+    return { id: row.id, path, input, check };
+  }
+
+  it('creates one expense from an outgoing entry, persists its bank, and replays only the original request', async () => {
+    const { id, path, check } = await debit();
+    const { info, confirm } = await check();
+    expect(info).toMatchObject({ existingCount: 0, possibleDuplicate: false, accountRegistered: true });
+    expect(await db.expense.count({ where: { businessId } })).toBe(0);
+    const result = await request(path, confirm);
+    expect(result).toMatchObject({ id, recordKind: 'expense', status: 'matched', recordLabel: 'Biaya admin' });
+    expect(await request(path, confirm)).toEqual(result);
+    await reject(path, { ...confirm, requestId: randomUUID() });
+    await reject(path, { ...confirm, categoryType: 'salary' });
+    expect(await db.expense.findMany({ where: { businessId } })).toMatchObject([{ id: result.recordId,
+      date: start, categoryType: 'operational', description: 'Biaya admin', amount: 6500n, cashAccountId: sourceId }]);
+    const book = await cashBook(db, businessId, { currencyCode: 'IDR', currencyMinorUnit: 0,
+      catalogMinorUnit: 0, assets: { cash: -6500 } }, new Date('2025-02-04'));
+    expect(book.difference).toBe(0);
+    expect(book.accounts.find(a => a.id === sourceId)).toMatchObject({
+      book: { balance: -6500 }, statement: { balance: -6500, unmatched: 0 } });
+    expect(await db.auditLog.count({ where: { businessId, resource: 'expense', resourceId: result.recordId } })).toBe(1);
+    await request('/' + id + '/unlink-record', { expectedVersion: result.version, reason });
+    await reject(path, confirm);
+    const [unlinked] = await request('?q=monthly');
+    const review = { ...confirm, expectedVersion: unlinked.version, requestId: randomUUID() };
+    const { requestId, reviewVersion, ...input } = review;
+    const recheck = await request(path + '/preview', input);
+    expect(recheck.existingCount).toBe(1);
+    await reject(path, { ...input, requestId, reviewVersion: recheck.reviewVersion, acceptWarnings: true });
+    expect(await db.expense.count({ where: { businessId } })).toBe(1);
+  });
+
+  it('refuses a stale, foreign, or closed expense without posting partial records', async () => {
+    const { path, check, input } = await debit();
+    const { confirm } = await check();
+    await reject(path, confirm, (await shop()).owner);
+    await reject(path, { ...confirm, categoryType: 'other' });
+    await reject(path, { ...confirm, amount: 1 });
+    await reject(path + '/preview', { ...input, categoryType: 'not-valid' });
+    await reject(path + '/preview', { ...input, description: '  ' });
+    await close();
+    await reject(path, confirm);
+    await reject(path + '/preview', input);
+    expect(await db.expense.count({ where: { businessId } })).toBe(0);
+    expect((await entries())[0].recordId).toBeNull();
+  });
+
+  it('requires a new preview after a possible duplicate or matching expense appears', async () => {
+    const { path, check } = await debit();
+    const { confirm } = await check();
+    await db.bankStatementEntry.create({ data: { businessId, account: second, accountKey: 'bri', date: start, description: 'Bank',
+      currencyCode: 'IDR', currencyMinorUnit: 0, amount: 6500, direction: 'outgoing', reference: 'MONTHLY' } });
+    await reject(path, { ...confirm, acceptWarnings: true });
+    const fresh = await check();
+    expect(fresh.info.possibleDuplicate).toBe(true);
+    await reject(path, fresh.confirm);
+    await db.expense.create({ data: { businessId, date: start, description: 'Already recorded', currencyCode: 'IDR',
+      amount: 6500, categoryType: 'operational' } });
+    await reject(path, { ...fresh.confirm, acceptWarnings: true });
+    expect((await check()).info.existingCount).toBe(1);
+  });
+
+  it.each([6500, 100000, 106500])('protects a transfer or its fee before pairing the outgoing amount %i', async amount => {
+    const { path, input, check } = await debit({ amount });
+    const { confirm } = await check();
+    const transfer = await db.internalTransfer.create({ data: { businessId, sourceId, targetId, currencyCode: 'IDR',
+      amount: 100000, fee: 6500, date: start, actorId: 'owner', requestId: randomUUID(), payloadHash: 'fixture' } });
+    expect((await call(path, confirm)).status).toBe(409);
+    expect((await call(path + '/preview', input)).body.message).toMatch(/transfer internal/);
+    await db.internalTransfer.update({ where: { id: transfer.id }, data: { cancelledAt: new Date() } });
+    expect((await check()).info.existingCount).toBe(0);
+    expect(await db.expense.count({ where: { businessId } })).toBe(0);
+  });
+
+  it('keeps the source expense identifiable after unlinking and moving the bank import', async () => {
+    const batch = await db.bankImport.create({ data: { businessId, account: first, accountId: sourceId } });
+    const { id, path, check, input } = await debit();
+    await db.bankStatementEntry.update({ where: { id }, data: { importId: batch.id } });
+    const result = await request(path, (await check()).confirm);
+    await request('/' + id + '/unlink-record', { expectedVersion: result.version, reason });
+    const { body } = await review(batch.id, move());
+    await request(changePath(batch.id), body);
+    const [moved] = await request('?q=monthly');
+    expect(moved.account).toBe(second);
+    const response = await call(path + '/preview', { ...input, expectedVersion: moved.version });
+    expect(response.status).toBe(409);
+    expect(response.body.message).toMatch(/masih ada/);
+    expect(await db.expense.count({ where: { businessId } })).toBe(1);
+  });
+
+  it('converts older statement precision exactly and accepts a reviewed unregistered bank', async () => {
+    const { path, check } = await debit({ currencyCode: 'USD', currencyMinorUnit: 3, amount: 12500 });
+    const { info, confirm } = await check();
+    expect(info.accountRegistered).toBe(false);
+    await request(path, confirm);
+    expect(await db.expense.findMany({ where: { businessId } })).toMatchObject([{ currencyCode: 'USD', amount: 1250n, cashAccountId: null }]);
+    await close();
+    expect(await request(path, confirm)).toMatchObject({ status: 'matched' });
+  });
+
+  it.each([{ direction: 'incoming' }, { currencyMinorUnit: 2, amount: 6501 }])('rejects invalid outgoing postings %j', async changes => {
+    const { path, input } = await debit(changes);
+    await reject(path + '/preview', input);
+  });
+
+  it('filters within WIB days, paginates and identifies duplicates even outside the selected account', async () => {
+    const base = { businessId, account: first, accountKey: first.toLowerCase(), date: start, description: 'Admin Bank',
+      reference: 'APR-1', currencyCode: 'IDR', currencyMinorUnit: 0, amount: 6500, direction: 'outgoing' };
+    const outside = await shop();
+    await db.bankStatementEntry.createMany({ data: [
+      base,
+      { ...base, account: second, accountKey: 'bri', amount: 650000, currencyMinorUnit: 2, description: 'Biaya' },
+      { ...base, reference: 'APR-2', date: new Date(start.getTime() + 86399999), recordKind: 'expense', recordId: 'linked' },
+      { ...base, reference: 'APR-2', account: second, accountKey: 'bri', direction: 'incoming' },
+      { ...base, reference: 'APR-3', date: new Date(start.getTime() + 86400000) },
+      { ...base, reference: 'APR-4', date: new Date(start.getTime() - 1) },
+      { ...base, reference: 'APR-5', currencyCode: 'USD' },
+      { ...base, reference: 'APR-2', account: second, accountKey: 'bri', businessId: outside.businessId },
+    ] });
+    const query = '?accountId=' + sourceId + '&from=' + day + '&to=' + day + '&amount=6500.00&direction=outgoing&q=admin';
+    const res = await call(query + '&pageSize=1');
+    expect(res.body.data[0].possibleDuplicate).toBeFalsy();
+    expect(res.body).toMatchObject({ data: [{ reference: 'APR-2', date: day }],
+      meta: { total: 2, unmatched: 1 } });
+    for (const suffix of ['&page=2&pageSize=1', '&status=unmatched', '&duplicates=true']) {
+      expect(await request(query + suffix)).toMatchObject([{ reference: 'APR-1', possibleDuplicate: true, date: day }]);
+    }
+    expect(await request('?duplicates=true&q=APR-1')).toHaveLength(2);
+    expect(await request('?amount=65')).toEqual([]);
+    expect((await call(query, undefined, outside.owner)).status).toBe(404);
+    for (const invalid of ['from=2025-02-29', 'to=2025-01-01&from=2025-01-02', 'amount=2e3', 'amount=0',
+      'direction=all', 'duplicates=yes', 'q=a&q=b']) expect((await call('?' + invalid)).status).toBe(400);
+  });
+
+  it('treats a decimal search as major units without rounding fractional amounts', async () => {
+    await db.bankStatementEntry.create({ data: { businessId, account: first, accountKey: first.toLowerCase(),
+      date: start, description: 'USD', reference: 'WIRE', amount: 1250, currencyCode: 'USD', currencyMinorUnit: 2 } });
+    expect(await request('?q=wir&amount=12.5')).toMatchObject([{ reference: 'WIRE' }]);
+    expect(await request('?amount=12.501')).toEqual([]);
+  });
   const move = (accountId = targetId) => ({ action: 'move', accountId, revision: 0 });
   const previewPath = (id: string) => '/imports/' + id + '/preview';
   const changePath = (id: string) => '/imports/' + id + '/change';

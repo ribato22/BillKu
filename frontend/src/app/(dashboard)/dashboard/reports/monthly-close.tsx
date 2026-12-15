@@ -21,6 +21,7 @@ type Action = "close" | "reopen";
 interface Attempt {
   month: string; action: Action; expectedVersion: string; acknowledgeWarnings: boolean; requestId: string; reason?: string;
   cashCounts?: CashCount[];
+  bankBalances?: CashCount[];
 }
 const warningKeys = ["missingCostCount", "draftCount", "unmatchedCount"] as const;
 interface Snapshot {
@@ -156,7 +157,7 @@ function Review({ data, current, saving, select, archive, save, close }: {
   const next = closedThrough && monthOffset(closedThrough, 1);
   const cash = reviewCash(data.checks, cashInputs);
   const warnings = warningKeys.filter(key => data[key] > 0);
-  const needsReview = warnings.length > 0 || pendingCount > 0 || !!data.reviewRequired || cash.different;
+  const needsReview = warnings.length > 0 || pendingCount > 0 || !!data.reviewRequired || cash.different || cash.bankDifferent || cash.bankMissing;
   const ack = needsReview && acknowledgedPending === pendingCount;
   const action = canReopen ? "reopen" : "close";
   const pendingPayment = (data.pendingGatewayCount ?? 0) > 0;
@@ -177,7 +178,7 @@ function Review({ data, current, saving, select, archive, save, close }: {
         <p>{gateway("blocksClose", { count: data.pendingGatewayCount! })}</p>
         <Button asChild className="min-h-11"><Link href="/dashboard/payments">{gateway("review")}</Link></Button>
       </div>}
-      <ClosingChecks checks={data.checks} inputs={cashInputs} unmatched={data.unmatchedCount} saving={saving} close={close}
+      <ClosingChecks month={month} checks={data.checks} inputs={cashInputs} unmatched={data.unmatchedCount} saving={saving} close={close}
         change={canClose && !blocked ? (id, value) => {
           setCashInputs(values => ({ ...values, [id]: value }));
           setAcknowledgedPending(null);
@@ -190,6 +191,9 @@ function Review({ data, current, saving, select, archive, save, close }: {
           {data.reviewRequired && !warnings.length && <li>{locale === "id"
             ? "Periksa catatan rekening dan persediaan di atas." : "Review the account and inventory checks above."}</li>}
           {cash.different && <li>{locale === "id" ? "Kas fisik berbeda dari saldo buku." : "Cash on hand differs from the book balance."}</li>}
+          {cash.bankMissing && <li>{locale === "id" ? "Ada saldo bank yang belum diverifikasi." : "Some bank balances are unverified."}</li>}
+          {cash.bankDifferent && <li>{locale === "id" ? "Saldo akhir bank berbeda dari buku atau mutasi impor."
+            : "A bank ending balance differs from the book or imported balance."}</li>}
           {pendingCount > 0 && <li>{t("pending", { count: pendingCount })}</li>}
         </ul>
         <label className="flex min-h-11 cursor-pointer items-start gap-2 pt-1 font-medium">
@@ -222,6 +226,7 @@ function Review({ data, current, saving, select, archive, save, close }: {
         disabled={!isOnline || saving || !valid} onClick={() => save({
           action, month, requestId: generateId(), expectedVersion: data.version, acknowledgeWarnings: ack,
           ...(!canReopen && cash.counts.length > 0 && { cashCounts: cash.counts }),
+          ...(!canReopen && cash.bankBalances.length > 0 && { bankBalances: cash.bankBalances }),
           ...(canReopen && { reason: reason.trim() }),
         })}>{saving ? common("loading") : t(canReopen ? "confirmReopen" : "confirmClose", { month })}</Button>}
     </DialogFooter>

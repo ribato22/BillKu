@@ -1,7 +1,8 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { Suspense, useEffect, useState } from "react";
 import Link from "next/link";
+import { useSearchParams } from "next/navigation";
 import { useLocale, useTranslations } from "next-intl";
 import { ArrowLeft } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
@@ -10,22 +11,25 @@ import { CustomerDocumentLinks } from "@/components/customer-document-links";
 import { authService } from "@/lib/auth";
 import { useAuth } from "@/components/auth-provider";
 import { ImportHistory } from "./import-history";
+import { LedgerFilters, type Filters } from "./ledger-filters";
 import ImportForm from "./import-form";
 import MatchDialog from "./match-dialog";
 import CorrectionDialog from "./correction-dialog";
 import MatchHistory from "./match-history";
 import RecordDialog from "./record-dialog";
+import ExpenseDialog from "./expense-dialog";
 import AllocationDialog from "./allocation-dialog";
 import { base, money, pageSize, Pagination, useLedgerPage, type BankEntry } from "./reconciliation";
 
 export default function ReconciliationPage() {
   const { business } = useAuth();
-  return business && <BusinessLedger key={business.id} />;
+  return business && <Suspense fallback={null}><BusinessLedger key={business.id} /></Suspense>;
 }
 
 type Bank = { id: string; account: string; currencyCode: string; date: string };
 
 function BusinessLedger() {
+  const { role } = useAuth();
   const t = useTranslations("bankReconciliation");
   const records = useTranslations("bankRecords");
   const split = useTranslations("bankAllocation");
@@ -35,13 +39,44 @@ function BusinessLedger() {
   const locale = useLocale();
   const [page, setPage] = useState(1);
   const [onlyUnmatched, setOnlyUnmatched] = useState(false);
+  const params = useSearchParams();
+  const [filters, setFilters] = useState<Filters>(() => {
+    const initial: Filters = {};
+    for (const field of ["accountId", "from", "to"] as const) {
+      const value = params.get(field);
+      if (value) initial[field] = value;
+    }
+    return initial;
+  });
+  const filtered = Object.keys(filters).length > 0;
   const [revision, setRevision] = useState(0);
   const [entry, setEntry] = useState<BankEntry | null>(null);
   const [correction, setCorrection] = useState<BankEntry | null>(null);
   const [record, setRecord] = useState<BankEntry | null>(null);
+  const [expense, setExpense] = useState<BankEntry | null>(null);
   const [allocation, setAllocation] = useState<BankEntry | null>(null);
   const [notice, setNotice] = useState("");
-  const result = useLedgerPage<BankEntry>(base + "?page=" + page + "&pageSize=" + pageSize + (onlyUnmatched ? "&status=unmatched" : ""), revision);
+  const query = new URLSearchParams({ page: String(page), pageSize: String(pageSize), ...filters });
+  if (onlyUnmatched) query.set("status", "unmatched");
+  const result = useLedgerPage<BankEntry & { possibleDuplicate?: boolean }>(base + "?" + query, revision);
+  const t2 = (id: string, en: string) => locale === "id" ? id : en;
+  useEffect(() => {
+    if (params.has("accountId")) document.getElementById("bank-ledger-title")?.scrollIntoView();
+  }, [params]);
+  function applyFilters(next: Filters) {
+    setFilters(next);
+    setPage(1);
+    setNotice("");
+    if (!Object.keys(next).length) setOnlyUnmatched(false);
+    // Keep amounts and free-text references out of browser history.
+    const link = new URL(window.location.href);
+    for (const field of ["accountId", "from", "to"] as const) {
+      const value = next[field];
+      if (value) link.searchParams.set(field, value);
+      else link.searchParams.delete(field);
+    }
+    if (link.href !== window.location.href) window.history.replaceState(null, "", link);
+  }
   const refresh = () => setRevision(v => v + 1);
   const [banks, setBanks] = useState<Bank[] | null>(null);
   const [bankError, setBankError] = useState(false);
@@ -66,6 +101,7 @@ function BusinessLedger() {
     setNotice(message);
     setEntry(null);
     setRecord(null);
+    setExpense(null);
     setAllocation(null);
     if (onlyUnmatched && result?.data.length === 1 && page > 1) setPage(page - 1);
     refresh();
@@ -84,11 +120,14 @@ function BusinessLedger() {
     <ImportHistory accounts={banks ?? []} revision={revision} onChange={resetLedger} />
     <section className="space-y-3" aria-labelledby="bank-ledger-title">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <h2 id="bank-ledger-title" tabIndex={-1} className="text-lg font-semibold">{t("ledger")}</h2>
+        <h2 id="bank-ledger-title" tabIndex={-1} className="scroll-mt-20 text-lg font-semibold">{t("ledger")}</h2>
         <Button variant="outline" size="sm" onClick={refresh}>{common("refresh")}</Button>
       </div>
+      <LedgerFilters banks={banks} filters={filters} apply={applyFilters} />
       <div className="flex flex-wrap items-center justify-between gap-2 text-sm">
-        {result?.unmatched !== undefined && <p>{t("pendingCount", { count: result.unmatched })}</p>}
+        {result?.unmatched !== undefined && <p aria-live="polite">{filtered
+          ? t2(`${result.unmatched} mutasi belum dicocokkan dalam hasil filter.`, `${result.unmatched} unmatched in these results.`)
+          : t("pendingCount", { count: result.unmatched })}</p>}
         <label className="flex cursor-pointer items-center gap-2">
           <input type="checkbox" checked={onlyUnmatched} className="size-4 accent-primary"
             onChange={event => { setOnlyUnmatched(event.target.checked); setPage(1); }} />{t("onlyUnmatched")}
@@ -97,7 +136,9 @@ function BusinessLedger() {
       {notice && <p role="status" className="text-sm">{notice}</p>}
       {!result ? <p role="status" className="text-sm text-muted-foreground">{t("loading")}</p> :
         result.error ? <p role="alert" className="text-sm text-destructive">{t("loadError")}</p> :
-        !result.total ? <p className="rounded-md border border-dashed p-5 text-sm text-muted-foreground">{t(onlyUnmatched ? "emptyPending" : "empty")}</p> :
+        !result.total ? <p className="rounded-md border border-dashed p-5 text-sm text-muted-foreground">{filtered
+          ? t2("Tidak ada mutasi yang sesuai. Coba ubah filter.", "No matching entries. Try changing the filters.")
+          : t(onlyUnmatched ? "emptyPending" : "empty")}</p> :
         <div className="divide-y rounded-lg border bg-card text-card-foreground">
           {result.data.map(row => <section key={row.id} aria-label={row.reference}
             className="grid min-w-0 gap-3 px-4 py-4 sm:grid-cols-[minmax(0,1fr)_auto]">
@@ -105,6 +146,9 @@ function BusinessLedger() {
               <div className="flex flex-wrap items-center gap-2">
                 <h3 className="break-all font-medium">{row.reference}</h3>
                 <Badge variant={row.status === "unmatched" ? "outline" : "secondary"}>{t(row.status)}</Badge>
+                {row.possibleDuplicate && <Badge variant="outline" className="border-amber-400 text-amber-800 dark:text-amber-300">
+                  {t2("Potensi duplikat", "Possible duplicate")}
+                </Badge>}
               </div>
               <p className="break-words text-sm text-muted-foreground">{row.account} · <time dateTime={row.date}>{dates.format(new Date(row.date))}</time></p>
               {row.description && <p className="break-words text-sm">{row.description}</p>}
@@ -143,6 +187,10 @@ function BusinessLedger() {
                 <Button type="button" variant="outline" className="min-h-11" onClick={() => { setNotice(""); setRecord(row); }}>
                   {records(row.recordKind ? "unlink" : "select")}
                 </Button>}
+              {role === "owner" && row.version && row.direction === "outgoing" && row.status === "unmatched" &&
+                <Button type="button" className="min-h-11" onClick={() => { setNotice(""); setExpense(row); }}>
+                  {t2("Catat pengeluaran", "Record expense")}
+                </Button>}
               {row.receiptPublicId && row.status === "matched" && <CustomerDocumentLinks publicId={row.receiptPublicId} kind="receipt" />}
               {row.status !== "unmatched" && row.direction !== "outgoing" && !row.recordKind && !row.allocations?.length && row.version &&
                 <Button id={"bank-action-" + row.id} type="button" variant="outline" className="min-h-11" onClick={() => { setNotice(""); setCorrection(row); }}>{correct("title")}</Button>}
@@ -154,6 +202,10 @@ function BusinessLedger() {
     {entry && <MatchDialog key={entry.id} entry={entry} onClose={() => setEntry(null)} onRefresh={refresh}
       onStale={() => { setNotice(t("changed")); setEntry(null); refresh(); }}
       onMatched={existing => matched(t(existing ? "linked" : "posted"))} />}
+    {expense && role === "owner" && <ExpenseDialog entry={expense} onClose={() => setExpense(null)}
+      onMatch={() => { setExpense(null); setRecord(expense); }}
+      onSaved={() => matched(t2("Pengeluaran dicatat dan mutasi dicocokkan.", "Expense recorded and statement entry matched."))}
+      onReload={() => { setExpense(null); setNotice(correct("checkLedger")); refresh(); }} />}
     {record && <RecordDialog entry={record} onClose={() => setRecord(null)}
       onSaved={() => matched(records(record.recordKind ? "unlinked" : "linked"))}
       onReload={() => { setRecord(null); setNotice(correct("checkLedger")); refresh(); }} />}

@@ -5,6 +5,8 @@ import { CurrentUser, CurrentUserData } from '../auth/decorators';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { ImportChange, ConfirmImportChange } from './bank-imports';
 import { BankReconciliationService } from './bank-reconciliation.service';
+import type { BankFilters } from './bank-filters';
+import { BankExpenseInput, ConfirmBankExpense } from './bank-expense';
 import type { CorrectionInput, CorrectionMode } from './bank-correction';
 import { type BankMapping, inspectBankCsv } from './bank-csv';
 
@@ -124,8 +126,10 @@ export class BankReconciliationController {
   }
 
   @Get()
-  list(@CurrentUser() user: CurrentUserData, @Query('page') page = '1', @Query('pageSize') size = '20', @Query('status') status?: string) {
-    return this.bank.list(user.businessId, Number(page), Number(size), status);
+  @Header('Cache-Control', 'private, no-store')
+  list(@CurrentUser() user: CurrentUserData, @Query() filters: BankFilters,
+    @Query('page') page = '1', @Query('pageSize') size = '20', @Query('status') status?: string) {
+    return this.bank.list(user.businessId, Number(page), Number(size), status, filters);
   }
 
   @Get(':id/candidates')
@@ -165,6 +169,16 @@ export class BankReconciliationController {
   records(@CurrentUser() user: CurrentUserData, @Param('id') id: string, @Query('q') q = '',
     @Query('page') page = '1', @Query('pageSize') size = '20') {
     return this.bank.records(user.businessId, id, q, Number(page), Number(size));
+  }
+
+  @Post(':id/expense/preview')
+  async reviewExpense(@CurrentUser() user: CurrentUserData, @Param('id') id: string, @Body() dto: BankExpenseInput) {
+    return { data: await this.bank.expense(user, id, dto) };
+  }
+
+  @Post(':id/expense')
+  async createExpense(@CurrentUser() user: CurrentUserData, @Param('id') id: string, @Body() dto: ConfirmBankExpense) {
+    return { data: await this.bank.expense(user, id, dto, dto) };
   }
 
   @Post(':id/record')
