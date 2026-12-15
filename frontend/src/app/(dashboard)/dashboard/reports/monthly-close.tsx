@@ -43,19 +43,19 @@ function readPending(key: string): Attempt | null {
   } catch { return null; }
 }
 
-export function MonthlyClose() {
+export function MonthlyClose({ initialMonth }: { initialMonth?: string }) {
   const { role, business, user } = useAuth();
   if (role !== "owner" || !business || !user) return null;
   const key = ["monthly-close", business.id, user.id].join(":");
-  return <MonthControl key={key} storageKey={key} />;
+  return <MonthControl key={key} storageKey={key} initialMonth={initialMonth} />;
 }
 
-function MonthControl({ storageKey }: { storageKey: string }) {
+function MonthControl({ storageKey, initialMonth }: { storageKey: string; initialMonth?: string }) {
   const t = useTranslations("monthlyClose"), common = useTranslations("common");
   const locale = useLocale();
   const { isOnline } = useSync();
   const current = jakartaDay.format(new Date()).slice(0, 7);
-  const [month, setMonth] = useState(() => monthOffset(current, -1));
+  const [month, setMonth] = useState(() => initialMonth || monthOffset(current, -1));
   const [open, setOpen] = useState(false);
   const [archive, setArchive] = useState("");
   const [pending, setPending] = useState(() => readPending(storageKey));
@@ -225,7 +225,7 @@ function Archive({ snapshot, id, back }: { snapshot: Snapshot; id: string; back:
     <div className="min-h-0 space-y-3 overflow-y-auto p-5 text-sm">
       <p className="font-semibold">{snapshot.month} WIB</p>
       <p className="break-words">{dates.format(new Date(snapshot.createdAt))} WIB · {snapshot.actorName}</p>
-      <MonthFigures reports={snapshot.reports} />
+      <MonthFigures reports={snapshot.reports} archived />
     </div>
     <DialogFooter className="flex-row justify-end gap-2 border-t p-4">
       <Button className="h-11" variant="outline" onClick={back}>{common("back")}</Button>

@@ -77,8 +77,10 @@ describe('WIB monthly closing', () => {
     const report = await close.archive(owner, first.id);
     expect(report.reports).toMatchObject([
       { currencyCode: 'IDR', profitLoss: { totalExpenses: 125, netProfit: -125 }, cashFlow: { netCashFlow: -125 },
+        balanceSheet: { asOf: last.toISOString(), assets: { cash: -125 } },
         ledger: { summary: { totalDebit: 125, transactionCount: 1 }, entries: [{ debit: 125 }] } },
-      { currencyCode: 'USD', currencyMinorUnit: 2, profitLoss: { netProfit: -201 }, cashFlow: { netCashFlow: -201 } },
+      { currencyCode: 'USD', currencyMinorUnit: 2, profitLoss: { netProfit: -201 }, cashFlow: { netCashFlow: -201 },
+        balanceSheet: { asOf: last.toISOString(), assets: { cash: -201 } } },
     ]);
     const other = await business();
     await expect(close.archive(other, first.id)).rejects.toMatchObject({ status: 404 });
@@ -87,6 +89,105 @@ describe('WIB monthly closing', () => {
     expect((await preview('2025-02')).reports[0].profitLoss.netProfit).toBe(-75);
     await expect(save({ ...request, month: '2025-02' })).rejects.toMatchObject({ status: 409 });
     expect(await db.auditLog.count({ where: { businessId: owner.businessId, resource: 'monthly-close' } })).toBe(1);
+  });
+
+  it('keeps the month-end receivable despite a later settlement and archives opening-only currencies', async () => {
+    const { businessId } = owner;
+    const buyer = await db.customer.create({ data: { businessId, name: 'Pembeli' } });
+    const invoice = await db.invoice.create({ data: { businessId, customerId: buyer.id, invoiceNumber: 'INV-FEB', publicId: randomUUID(),
+      issueDate: last, dueDate: next, currencyCode: 'IDR', currencyMinorUnit: 0, total: 1000000, taxAmount: 100000, status: 'paid',
+      payments: { create: { amount: 1000000, currencyCode: 'IDR', method: 'transfer', date: next } } } });
+    const start = await db.openingBalance.create({ data: { businessId, currencyCode: 'USD', currencyMinorUnit: 2, amount: 200,
+      date: last, account: 'Bank', accountKey: 'bank', kind: 'bank' } });
+    const stale = await action();
+    await db.openingBalance.update({ where: { id: start.id }, data: { amount: 250 } });
+    await expect(save(stale)).rejects.toMatchObject({ status: 409 });
+    const saved = await save(await action());
+    const read = () => close.archive(owner, saved.id);
+    const reports = (await read()).reports;
+    expect(reports).toMatchObject([
+      { balanceSheet: { asOf: last.toISOString(), assets: { cash: 0, receivables: 1000000 }, tax: { collected: 0, outstanding: 100000 },
+        invoiceCounts: { paid: 0, outstanding: 1 } } },
+      { currencyCode: 'USD', balanceSheet: { assets: { cash: 250 }, openingCash: 250 } },
+    ]);
+    await expense(100, next);
+    const service = new ReportsService(db, new ReceivablesService(db));
+    expect(await service.getBalanceSheet(businessId, 'IDR', '2025-02-01')).toMatchObject({
+      assets: { cash: 999900, receivables: 0 }, tax: { collected: 100000, outstanding: 0 }, invoiceCounts: { paid: 1, outstanding: 0 },
+    });
+    for (const invalid of ['2025-02-29', '2025-02-01T00:00:00Z', '2099-12-01', '']) {
+      await expect(service.getBalanceSheet(businessId, 'IDR', invalid)).rejects.toMatchObject({ status: 400 });
+    }
+    await save(await action(month, true));
+    await db.invoice.update({ where: { id: invoice.id }, data: { total: 1100000 } });
+    expect((await read()).reports).toEqual(reports);
+  });
+
+  it('keeps future cash entries out of today and includes currencies held only in stock at closing', async () => {
+    await expense(100, new Date('2099-03-02'));
+    const { businessId } = owner;
+    const product = await db.product.create({ data: { businessId, name: 'Biji kopi', createdAt: last, trackStock: true,
+      currentStock: 0, unitCost: 202n, unitCostCurrencyCode: 'USD' } });
+    await db.stockMovement.create({ data: { businessId, productId: product.id, kind: 'opening', createdAt: last, currencyCode: 'USD',
+      previousStock: 0, delta: 2, currentStock: 2, stockValue: '405', unitCost: 203n } });
+    await db.stockMovement.create({ data: { businessId, productId: product.id, kind: 'delivery', createdAt: next, currencyCode: 'USD',
+      previousStock: 2, delta: -2, currentStock: 0, stockValue: '0', unitCost: 203n } });
+    const service = new ReportsService(db, new ReceivablesService(db));
+    const current = await service.getBalanceSheet(businessId);
+    expect(current.assets.cash).toBe(0);
+    expect(current).toEqual(await service.getBalanceSheet(businessId, 'IDR', jakartaDateKey(new Date())));
+    const archived = await close.archive(owner, (await save(await action())).id);
+    expect(archived.reports).toMatchObject([
+      { currencyCode: 'IDR', balanceSheet: { assets: { cash: 0 } } },
+      { currencyCode: 'USD', balanceSheet: { assets: { inventory: 405 }, inventoryValuation: { historyIncomplete: false } } },
+    ]);
+  });
+
+  it('distinguishes later settlements from legacy paid flags without evidence', async () => {
+    const { businessId } = owner;
+    const { id: customerId } = await db.customer.create({ data: { businessId, name: 'Pembeli' } });
+    const tomorrow = new Date(Date.now() + 86_400_000);
+    for (const kind of ['legacy', 'payment', 'credit']) {
+      const invoice = await db.invoice.create({ data: {
+        businessId, customerId, invoiceNumber: kind, publicId: randomUUID(), issueDate: last, dueDate: next,
+        currencyCode: 'IDR', currencyMinorUnit: 0, total: 400, status: 'paid',
+        payments: kind === 'payment' ? { create: { date: tomorrow, amount: 400, currencyCode: 'IDR', method: 'cash' } } : undefined,
+      } });
+      if (kind === 'credit') await db.creditNote.create({ data: {
+        businessId, customerId, invoiceId: invoice.id, currencyCode: 'IDR', issueDate: last, appliedAt: next,
+        status: 'applied', appliedAmount: 400, creditNoteNumber: 'CREDIT',
+      } });
+    }
+    const service = new ReportsService(db, new ReceivablesService(db));
+    expect((await service.getBalanceSheet(businessId, 'IDR', '2025-01-31')).assets).toMatchObject({ cash: 0, receivables: 800 });
+    expect((await service.getBalanceSheet(businessId)).assets).toMatchObject({ cash: 0, receivables: 400 });
+  });
+
+  it('uses dated credits, advances, refunded balances and return reversals at the WIB cutoff', async () => {
+    const { businessId } = owner;
+    const buyer = await db.customer.create({ data: { businessId, name: 'Customer' } });
+    const create = (total: number, issueDate: Date, paid: number) => db.invoice.create({ data: {
+      businessId, customerId: buyer.id, invoiceNumber: randomUUID(), publicId: randomUUID(),
+      issueDate, dueDate: next, currencyCode: 'IDR', currencyMinorUnit: 0, total, status: paid >= total ? 'paid' : 'partial',
+      payments: { create: { date: last, amount: paid, currencyCode: 'IDR', method: 'cash' } },
+    } });
+    const sale = await create(1000, last, 200);
+    const extra = await create(500, last, 600);
+    await create(900, next, 90);
+    await db.creditNote.create({ data: { businessId, customerId: buyer.id, invoiceId: sale.id, currencyCode: 'IDR',
+      issueDate: last, appliedAt: last, cancelledAt: next, status: 'cancelled', appliedAmount: 300, creditNoteNumber: 'N-1' } });
+    await db.salesReturn.create({ data: { businessId, invoiceId: sale.id, currencyCode: 'IDR', requestId: randomUUID(),
+      payloadHash: 'x', publicId: randomUUID(), returnNumber: 'R-1', createdAt: last, reversedAt: next, total: 50,
+      creditAmount: 0, refundAmount: 50, remainingAfter: 500, actorId: owner.userId, reason: 'Retur barang' } });
+    await db.customerBalanceUse.create({ data: { businessId, requestId: randomUUID(), payloadHash: 'test', sourceInvoiceId: extra.id,
+      kind: 'refund', amount: 80, currencyCode: 'IDR', date: next, reason: 'Refund', actorName: 'Owner', method: 'cash' } });
+    const service = new ReportsService(db, new ReceivablesService(db));
+    expect(await service.getBalanceSheet(businessId, 'IDR', '2025-01-31')).toMatchObject({
+      assets: { cash: 840, receivables: 500 }, customerRefunds: 50, liabilities: { customerBalances: 190 },
+    });
+    expect(await service.getBalanceSheet(businessId, 'IDR', '2025-02-01')).toMatchObject({
+      assets: { cash: 810, receivables: 1610 }, customerRefunds: 80, liabilities: { customerBalances: 20 },
+    });
   });
 
   it('invalidates stale previews, including close/reopen cycles, and preserves older snapshots', async () => {

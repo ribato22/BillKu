@@ -18,6 +18,7 @@ export interface BankAllocation {
   invoiceId: string;
   invoiceNumber: string;
   amount: number;
+  excess?: number;
   receiptNumber: string;
   receiptPublicId: string | null;
 }
@@ -26,6 +27,8 @@ export interface AllocationEffect {
   invoiceNumber: string;
   previousAmount: number;
   amount: number;
+  excess?: number;
+  previousExcess?: number;
   receiptEffect: "keep" | "create" | "replace" | "cancel";
 }
 

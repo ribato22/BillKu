@@ -127,7 +127,7 @@ export class BankReconciliationService {
         ...(term ? [{ OR: [{ invoiceNumber: { contains: term } }, { customer: { name: { contains: term } } }] }] : []),
       ] }, select: invoiceSelect,
     });
-    const candidates = invoices.flatMap(invoice => choices(entry, invoice, includeExcess && !correction)).filter(c => correction !== 'relink' || c.kind === 'payment')
+    const candidates = invoices.flatMap(invoice => choices(entry, invoice, includeExcess && correction !== 'relink')).filter(c => correction !== 'relink' || c.kind === 'payment')
       .sort((a, b) => Number(!!a.excess) - Number(!!b.excess) || rank[a.reason] - rank[b.reason] ||
       a.invoiceNumber.localeCompare(b.invoiceNumber) || (a.paymentId ?? '').localeCompare(b.paymentId ?? ''));
     return { data: candidates.slice(skip, skip + take), meta: { total: candidates.length, page, pageSize } };

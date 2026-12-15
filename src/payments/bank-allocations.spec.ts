@@ -170,6 +170,94 @@ describe('one incoming bank transfer split across invoices over HTTP', () => {
     ]);
   });
 
+  it('posts one explicit surplus, preserves its receipt on unrelated corrections and removes unused credit on reversal', async () => {
+    const a = await invoice('EX-A', 600000);
+    const b = await invoice('EX-B', 700000);
+    const c = await invoice('EX-C', 700000);
+    const row = await statement('1500000');
+    const input = { expectedVersion: row.version, allocations: [part(a, 600000), part(b, 700000)], excessInvoiceId: a.id };
+    const preview = await post(row, input, true);
+    expect(preview.status).toBe(201);
+    expect(preview.body.data.lines).toEqual(expect.arrayContaining([
+      expect.objectContaining({ invoiceId: a.id, amount: 800000, excess: 200000, remainingAfter: 0 }),
+      expect.objectContaining({ invoiceId: b.id, amount: 700000, remainingAfter: 0 }),
+    ]));
+    const confirm = { ...input, reviewVersion: preview.body.data.reviewVersion };
+    expect((await post(row, { ...confirm, excessInvoiceId: b.id })).status).toBe(409);
+    expect(await payments()).toHaveLength(0);
+    const [matched, replay] = await Promise.all([save(row, confirm), save(row, confirm)]);
+    expect(replay).toEqual(matched);
+    const first = allocation(matched, a);
+    expect(first).toMatchObject({ amount: 800000, excess: 200000 });
+    expect(await receipt(first)).toMatchObject({ amount: 800000, excessAmount: 200000, remainingAfter: 0 });
+    expect((await call('/reports/balance-sheet')).body.data).toMatchObject({
+      assets: { cash: 1500000 }, liabilities: { customerBalances: 200000 },
+    });
+    const edit = { expectedVersion: matched.version, allocations: [part(a, 600000), part(c, 700000)], excessInvoiceId: a.id };
+    const reviewed = (await post(matched, edit, true)).body.data;
+    expect(reviewed.lines).toContainEqual(expect.objectContaining({
+      invoiceId: a.id, previousExcess: 200000, excess: 200000, receiptEffect: 'keep',
+    }));
+    const corrected = await save(matched, { ...edit, reviewVersion: reviewed.reviewVersion, reason: 'Perbaiki faktur kedua' });
+    expect(allocation(corrected, a)).toEqual(first);
+    expect(await receipt(allocation(matched, b))).toMatchObject({ status: 'cancelled' });
+    expect(await payments()).toHaveLength(2);
+    const undo = await review(corrected, [], 'Batalkan penerimaan');
+    await save(corrected, undo);
+    expect(await receipt(first)).toMatchObject({ status: 'cancelled', currentRemaining: 600000 });
+    expect(await db.cancelledPayment.findUnique({ where: { receiptPublicId: first.receiptPublicId } }))
+      .toMatchObject({ receiptExcessAmount: 200000n });
+    expect(await payments()).toHaveLength(0);
+    expect((await call('/reports/balance-sheet')).body.data).toMatchObject({
+      assets: { cash: 0 }, liabilities: { customerBalances: 0 },
+    });
+    const history = (await call(base + '/' + row.id + '/history')).body.data;
+    expect(history[0].lines).toContainEqual(expect.objectContaining({ invoiceNumber: 'EX-A', previousExcess: 200000 }));
+  });
+
+  it('requires a fully covered, explicitly selected invoice and blocks corrections after credit use', async () => {
+    const a = await invoice('CREDIT-A', 100);
+    const b = await invoice('CREDIT-B', 300);
+    const c = await invoice('CREDIT-C', 500);
+    const row = await statement();
+    const split = { expectedVersion: row.version, allocations: [part(a, 100), part(b, 300)] };
+    for (const excessInvoiceId of [undefined, null, c.id, true, [a.id]]) {
+      expect((await post(row, { ...split, excessInvoiceId }, true)).status).toBe(400);
+    }
+    expect((await post(row, { ...split, allocations: [], excessInvoiceId: a.id }, true)).status).toBe(400);
+    expect((await post(row, { ...split, allocations: [part(a, 99), part(b, 300)], excessInvoiceId: a.id }, true)).status).toBe(409);
+    const matched = await save(row, await review(row, [part(a, 100), part(c, 400)]));
+    const edit = { ...split, expectedVersion: matched.version, excessInvoiceId: b.id };
+    const reviewed = (await post(matched, edit, true)).body.data;
+    const corrected = await save(matched, { ...edit, reviewVersion: reviewed.reviewVersion, reason: 'Pilih faktur B' });
+    expect(allocation(corrected, a)).toEqual(allocation(matched, a));
+    expect(await receipt(allocation(corrected, b))).toMatchObject({ amount: 400, excessAmount: 100 });
+    const undo = await review(corrected, [], 'Batalkan');
+    await db.customerBalanceUse.create({ data: { businessId, sourceInvoiceId: b.id, kind: 'refund', amount: 25,
+      currencyCode: 'IDR', date: startWib, requestId: randomUUID(), payloadHash: 'test', reason: 'Refund', actorName: 'Owner', method: 'cash' } });
+    expect((await post(corrected, undo)).status).toBe(409);
+    expect(await payments()).toHaveLength(2);
+    expect((await call('/reports/balance-sheet')).body.data.liabilities.customerBalances).toBe(75);
+  });
+
+  it('keeps surplus in bank units and refuses a fractional posting or a stale review', async () => {
+    const old = await invoice('EX-USD-OLD', 12, { currencyCode: 'USD' });
+    const cents = await invoice('EX-USD-NEW', 250, { currencyCode: 'USD', currencyMinorUnit: 2 });
+    const row = await statement('15.50', 'USD');
+    const input = { expectedVersion: row.version, allocations: [part(old, 1200), part(cents, 250)], excessInvoiceId: old.id };
+    expect((await post(row, { ...input, allocations: [part(old, 1200), part(cents, 249)] }, true)).status).toBe(409);
+    const reviewed = (await post(row, input, true)).body.data;
+    expect(reviewed.lines).toContainEqual(expect.objectContaining({ invoiceId: old.id, amount: 1300, excess: 100, posting: 13 }));
+    const changed = await db.payment.create({ data: { invoiceId: old.id, amount: 1, currencyCode: 'USD', date: startWib, method: 'cash' } });
+    expect((await post(row, { ...input, reviewVersion: reviewed.reviewVersion })).status).toBe(409);
+    expect(await payments()).toEqual([changed]);
+    const updated = { ...input, allocations: [part(old, 1100), part(cents, 250)] };
+    const check = (await post(row, updated, true)).body.data;
+    const matched = await save(row, { ...updated, reviewVersion: check.reviewVersion });
+    expect(allocation(matched, old)).toMatchObject({ amount: 1300, excess: 200 });
+    expect(await receipt(allocation(matched, old))).toMatchObject({ amount: 13, excessAmount: 2 });
+  });
+
   it('uses statement minor units for candidate capacity and exact historical conversions', async () => {
     const old = await invoice('USD-OLD', 12, { currencyCode: 'USD' });
     const cents = await invoice('USD-NEW', 275, { currencyCode: 'USD', currencyMinorUnit: 2 });

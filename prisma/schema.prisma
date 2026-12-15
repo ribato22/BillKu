@@ -134,6 +134,7 @@ model Business {
   closedThrough        String?  @map("closed_through")
   closingRevision      Int      @default(0) @map("closing_revision")
   monthlyClosures      MonthlyClosure[]
+  openingBalances      OpeningBalance[]
   userId               String   @unique @map("user_id")
   name                 String
   email                String?  @map("email")
@@ -496,6 +497,23 @@ model CustomerBalanceReversal {
   @@unique([businessId, originalRequestId])
   @@index([sourceInvoiceId])
   @@map("customer_balance_reversals")
+}
+
+model OpeningBalance {
+  id                String   @id @default(cuid())
+  businessId        String   @map("business_id")
+  kind              String
+  account           String
+  accountKey        String   @map("account_key")
+  currencyCode      String   @map("currency_code")
+  currencyMinorUnit Int      @map("currency_minor_unit")
+  amount            BigInt
+  date              DateTime
+  version           Int      @default(1)
+  business          Business @relation(fields: [businessId], references: [id], onDelete: Cascade)
+
+  @@unique([businessId, currencyCode, kind, accountKey])
+  @@map("opening_balances")
 }
 
 model MonthlyClosure {

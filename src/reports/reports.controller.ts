@@ -16,6 +16,7 @@ import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { CurrentUser, CurrentUserData } from '../auth/decorators';
 import { IsBoolean, IsIn, IsOptional, IsString, IsUUID, Matches, MaxLength } from 'class-validator';
 import { MonthlyCloseService, type CloseRequest } from './monthly-close.service';
+import { OpeningBalancesService, OpeningInput } from './opening-balances.service';
 
 class SaveClosureDto implements CloseRequest {
   @IsIn(['close', 'reopen']) action!: 'close' | 'reopen';
@@ -29,7 +30,19 @@ class SaveClosureDto implements CloseRequest {
 @Controller('reports')
 @UseGuards(JwtAuthGuard)
 export class ReportsController {
-  constructor(private readonly reportsService: ReportsService, private readonly closing: MonthlyCloseService) {}
+  constructor(private readonly reportsService: ReportsService, private readonly closing: MonthlyCloseService,
+    private readonly openings: OpeningBalancesService) {}
+
+  @Get('opening-balances')
+  @Header('Cache-Control', 'private, no-store')
+  async openingBalances(@CurrentUser() user: CurrentUserData, @Query('currencyCode') code?: string) {
+    return { data: await this.openings.list(user, code) };
+  }
+
+  @Post('opening-balances')
+  async saveOpening(@CurrentUser() user: CurrentUserData, @Body() dto: OpeningInput) {
+    return { data: await this.openings.save(user, dto) };
+  }
 
   @Get('monthly-close')
   @Header('Cache-Control', 'private, no-store')
@@ -169,8 +182,10 @@ export class ReportsController {
    * Simplified balance sheet
    */
   @Get('balance-sheet')
-  async getBalanceSheet(@CurrentUser() user: CurrentUserData, @Query('currencyCode') currency?: string) {
-    const data = await this.reportsService.getBalanceSheet(user.businessId, currency);
+  @Header('Cache-Control', 'private, no-store')
+  async getBalanceSheet(@CurrentUser() user: CurrentUserData, @Query('currencyCode') currency?: string,
+    @Query('asOf') asOf?: string) {
+    const data = await this.reportsService.getBalanceSheet(user.businessId, currency, asOf);
     return { data };
   }
 

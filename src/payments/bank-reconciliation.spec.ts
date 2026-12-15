@@ -914,7 +914,9 @@ describe('bank reconciliation over HTTP', () => {
     const payments = app.get(PaymentsService);
     expect(await payments.getSummary(businessId, inv.id)).toMatchObject({ overpaid: 400000, remaining: 0 });
     const move = { mode: 'move', expectedVersion: matched.version, invoiceId: target.id };
-    expect((await call(path + '/candidates?q=MORE-SMALL&correction=move&includeExcess=true')).body.data).toEqual([]);
+    expect((await call(path + '/candidates?q=MORE-SMALL&correction=move')).body.data).toEqual([]);
+    expect((await call(path + '/candidates?q=MORE-SMALL&correction=move&includeExcess=true')).body.data)
+      .toMatchObject([{ id: smaller.id, excess: 600000 }]);
     expect((await call(path + '/correction/preview', 'POST', { ...move, invoiceId: smaller.id })).status).toBe(409);
     const checked = await review(path, move);
     expect(checked.view.source).toMatchObject({ remainingBefore: 0, remainingAfter: 1000000, excessBefore: 400000, excessAfter: 0 });
@@ -924,6 +926,34 @@ describe('bank reconciliation over HTTP', () => {
     expect(await getRow('MORE-REF')).toEqual(matched);
     expect(await payments.getSummary(businessId, inv.id)).toMatchObject({ overpaid: 300000, remaining: 0 });
     expect(await db.payment.count({ where: { invoiceId: target.id } })).toBe(0);
+  });
+
+  it('moves an incoming payment onto a smaller debt with reviewed credit and just one active receipt', async () => {
+    const from = await invoice('MOVE-LARGE', 1500000n);
+    const target = await invoice('MOVE-LESS', 1000000n);
+    const { path, matched } = await bankEntry('MOVE-CREDIT', from.id, undefined, 1400000);
+    const move = { mode: 'move', expectedVersion: matched.version, invoiceId: target.id, saveExcess: true, expectedRemaining: 1000000 };
+    for (const patch of [{ saveExcess: 'true' }, { expectedRemaining: undefined }, { paymentId: 'other' }, { expectedRemaining: 1 }]) {
+      expect([400,409]).toContain((await call(path + '/correction/preview', 'POST', { ...move, ...patch })).status);
+    }
+    const checked = await review(path, move);
+    expect(checked.view).toMatchObject({
+      source: { remainingAfter: 1500000, receiptEffect: 'cancel' },
+      target: { remainingBefore: 1000000, remainingAfter: 0, excessAfter: 400000, customerName: 'Buyer MOVE-LESS' },
+    });
+    const commit = () => call(path + '/correction', 'POST', checked.request);
+    await db.invoice.update({ where: { id: target.id }, data: { total: 900000n } });
+    expect((await commit()).status).toBe(409);
+    expect((await getRow('MOVE-CREDIT')).receiptPublicId).toBe(matched.receiptPublicId);
+    await db.invoice.update({ where: { id: target.id }, data: { total: 1000000n } });
+    const posted = await commit();
+    expect(posted.status).toBe(201);
+    expect((await commit()).body).toEqual(posted.body);
+    expect((await receipt(matched.receiptPublicId)).status).toBe('cancelled');
+    expect(await receipt(posted.body.data.receiptPublicId)).toMatchObject({ amount: 1400000, excessAmount: 400000, currentRemaining: 0 });
+    expect(await db.payment.findMany({ where: { invoiceId: { in: [from.id, target.id] } } }))
+      .toMatchObject([{ invoiceId: target.id, amount: 1400000n, receiptExcessAmount: 400000n }]);
+    expect((await call(path + '/correction', 'POST', { ...checked.request, saveExcess: false, expectedRemaining: undefined })).status).toBe(409);
   });
 
   it('rechecks previewed balances and invoice units, and links an existing transfer instead of creating a second receipt', async () => {

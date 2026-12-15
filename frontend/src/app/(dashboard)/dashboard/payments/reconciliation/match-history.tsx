@@ -14,6 +14,8 @@ interface MatchEvent {
   actorEmail: string;
   action: "match" | "move" | "relink" | "unlink" | "correct" | "allocate" | "reallocate" | "unallocate";
   lines?: AllocationEffect[];
+  excess?: number;
+  currencyMinorUnit?: number;
   sourceInvoiceNumber: string | null;
   targetInvoiceNumber: string | null;
   sourceRecordLabel?: string | null;
@@ -72,6 +74,9 @@ function HistoryContent({ entry }: { entry: BankEntry }) {
               {event.lines?.map(line => <div key={line.invoiceNumber} className="min-w-0 space-y-0.5 break-words">
                 <dt className="font-medium">{line.invoiceNumber}</dt>
                 <dd className="tabular-nums">{money(line.previousAmount, entry, locale)} → {money(line.amount, entry, locale)}</dd>
+                {!!(line.previousExcess || line.excess) && <dd className="tabular-nums">
+                  {locale === "id" ? "Saldo pelanggan" : "Customer credit"} · {money(line.previousExcess ?? 0, entry, locale)} → {money(line.excess ?? 0, entry, locale)}
+                </dd>}
                 <dd className="text-xs text-muted-foreground">{t("receipt." + line.receiptEffect)}</dd>
               </div>)}
               {event.sourceRecordLabel ? <div className="min-w-0">
@@ -84,6 +89,12 @@ function HistoryContent({ entry }: { entry: BankEntry }) {
                 <dd className="break-words font-medium">{event.targetRecordLabel}</dd>
               </div> : (event.targetInvoiceNumber || event.targetReceiptEffect || ["match", "move", "relink"].includes(event.action)) &&
                 <InvoiceChange label={t("target")} number={event.targetInvoiceNumber} receipt={event.targetReceiptEffect} />}
+              {!!event.excess && event.currencyMinorUnit != null && <div className="min-w-0 sm:col-span-2">
+                <dt className="text-xs text-muted-foreground">{locale === "id" ? "Tambahan saldo pelanggan" : "Added customer credit"}</dt>
+                <dd className="break-words font-medium tabular-nums">{money(event.excess, {
+                  currencyCode: entry.currencyCode, currencyMinorUnit: event.currencyMinorUnit,
+                }, locale)}</dd>
+              </div>}
               {event.reason && <div className="min-w-0 sm:col-span-2"><dt className="text-xs text-muted-foreground">{t("reason")}</dt>
                 <dd className="whitespace-pre-wrap break-words">{event.reason}</dd></div>}
             </dl>

@@ -45,21 +45,25 @@ export class MonthlyCloseService {
     const { closedThrough, closingRevision, defaultCurrencyCode } = business;
     const previous = new Date(from);
     previous.setUTCMonth(previous.getUTCMonth() - 1);
-    const canClose = month < jakartaDateKey(new Date()).slice(0, 7) &&
+    const today = jakartaDateKey(new Date());
+    const canClose = month < today.slice(0, 7) &&
       (!closedThrough || closedThrough === previous.toISOString().slice(0, 7));
     const canReopen = closedThrough === month;
     const through = reportDateRange(undefined, to);
-    const [invoices, expenses, orders, draftCount, unmatchedCount, pendingGatewayCount] = await Promise.all([
+    const [invoices, expenses, orders, openings, stock, draftCount, unmatchedCount, pendingGatewayCount] = await Promise.all([
       tx.invoice.groupBy({ by: ['currencyCode'], where: { businessId, status: { not: 'draft' } } }),
       tx.expense.groupBy({ by: ['currencyCode'], where: { businessId } }),
       tx.purchaseOrder.groupBy({ by: ['currencyCode'], where: { businessId } }),
+      tx.openingBalance.groupBy({ by: ['currencyCode'], where: { businessId, date: through } }),
+      tx.stockMovement.groupBy({ by: ['currencyCode'], where: { businessId, currencyCode: { not: null }, currentStock: { gt: 0 } } }),
       tx.invoice.count({ where: { businessId, status: 'draft', issueDate: through } }),
       tx.bankStatementEntry.count({ where: { businessId, invoiceId: null, recordId: null, allocations: { none: {} }, date: through } }),
       tx.pendingGatewayPayment.count({ where: { processedAt: null, link: { invoice: { businessId } },
         OR: [{ paidAt: through }, { link: { invoice: { status: 'draft',
           OR: [{ issueDate: through }, { payments: { some: { date: through } } }] } } }] } }),
     ]);
-    const currencies = new Set([defaultCurrencyCode, ...[...invoices, ...expenses, ...orders].map(r => r.currencyCode)]);
+    const currencies = new Set([defaultCurrencyCode, ...[...invoices, ...expenses, ...orders, ...openings].map(r => r.currencyCode)]);
+    for (const { currencyCode } of stock) if (currencyCode) currencies.add(currencyCode);
     const reports = [];
     let missingCostCount = 0;
     for (const currencyCode of [...currencies].sort()) {
@@ -70,7 +74,9 @@ export class MonthlyCloseService {
       // The very first close also locks older entries which might need a cost backfill.
       const checked = !closedThrough ? await this.reports.getProfitLoss(businessId, { to, currencyCode }, tx) : profitLoss;
       missingCostCount += Math.max(checked.missingCostCount, profitLoss.missingCostCount);
-      reports.push({ currencyCode, currencyMinorUnit: profitLoss.currencyMinorUnit, profitLoss, cashFlow, ledger });
+      // Keep the archived position and its preview hash fixed at month-end WIB.
+      const balanceSheet = await this.reports.getBalanceSheet(businessId, currencyCode, to > today ? today : to, tx);
+      reports.push({ currencyCode, currencyMinorUnit: profitLoss.currencyMinorUnit, profitLoss, cashFlow, ledger, balanceSheet });
     }
     const snapshot = { month, reports, missingCostCount, draftCount, unmatchedCount, pendingGatewayCount };
     return { ...snapshot, closedThrough, canClose: canClose && !pendingGatewayCount, canReopen, version: hash([businessId, closingRevision, snapshot]) };

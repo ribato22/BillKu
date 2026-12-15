@@ -1776,7 +1776,7 @@
       "reviewProductCosts": "Lengkapi harga perolehan di katalog",
       "costBasis": "Nilai persediaan memakai rata-rata tertimbang sebelum harga per unit dibulatkan.",
       "inventoryCurrency": "Mata uang utama usaha adalah {currency}. Belum ada stok dengan harga perolehan dalam mata uang yang dipilih.",
-      "cashScope": "Kas dan arus kas mencakup pembayaran faktur, pengembalian dana pelanggan, pengeluaran, dan pembayaran pemasok. Penjualan kasir (POS) belum termasuk.",
+      "cashScope": "Kas mencakup saldo awal, pembayaran faktur, pengembalian dana, pengeluaran, dan pembayaran pemasok. Penjualan kasir (POS) belum termasuk.",
       "basisUnavailable": "Dasar perhitungan stok belum tersedia dari server.",
       "title": "Neraca",
       "subtitle": "Laporan neraca / posisi keuangan",

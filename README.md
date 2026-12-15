@@ -62,7 +62,8 @@ The public pilot stores business records on BillKu's server. It runs on Railway 
 ### 📊 Financial Reporting
 - Real-time dashboard with KPI widgets
 - Cash-basis Profit & Loss with historical cost of goods sold, gross and net margins and incomplete cost warnings
-- Balance sheet
+- Balance sheets for today or a selected WIB date, with prior month comparison and per-currency snapshots in new month-end archives. A warning identifies incomplete inventory history.
+- Opening cash and bank balances by account, currency and effective date. Compare book cash with actual funds and each bank statement with imported movements. Enter only starting funds that are not already recorded.
 - Cash flow statement
 - General ledger
 - Receivables aging report
@@ -90,7 +91,7 @@ The public pilot stores business records on BillKu's server. It runs on Railway 
 - **WhatsApp** — Send invoices and payment reminders automatically
 - **Payment gateway** — Midtrans Snap checkout for IDR invoices.
 - **Late settlements** — Owners can reopen closed periods and reverify queued Midtrans payments before posting the original dates and issuing receipts.
-- **Bank reconciliation** — Split one incoming transfer across 2–20 issued invoices for one customer in the same currency. Preview balances and receipt changes before saving or correcting a split.
+- **Bank reconciliation** — Split one incoming transfer across 2–20 issued invoices for one customer in the same currency. Assign a surplus to one fully covered invoice with explicit consent. Moving a transfer to a smaller debt also requires consent to save the excess. Review the balances and receipt changes before confirming.
 - **E-commerce** — Tokopedia, Shopee, Lazada, Bukalapak marketplace sync
 - **Email** — SMTP-based notifications
 - **PDF** — Server-side PDF generation via Puppeteer
@@ -280,7 +281,7 @@ Use a generated `JWT_SECRET` unique to the installation and keep it stable acros
 
 The API includes a command for online SQLite snapshots, checksum verification and recovery into an empty volume. The operator guide covers Railway and Docker Compose. [Panduan cadangan dan pemulihan](docs/pemulihan-cadangan.md)
 
-To use the v1.38.0 API and web images, combine `docker-compose.yaml` with `compose.release.yaml`. The override pins both services to the release and retains the installation's volumes, ports and environment. Verify a SQLite backup before upgrading. Three migrations after v1.35.0 add receipt splits, balance reversal history and Midtrans verification metadata. [Install or upgrade using the release images](docs/instalasi-mandiri.md#image-docker-v1380)
+To use the v1.41.0 API and web images, combine `docker-compose.yaml` with `compose.release.yaml`. The override pins both services to the release and retains the installation's volumes, ports and environment. Verify a SQLite backup before upgrading. One migration after v1.38.0 adds opening balances. [Install or upgrade using the release images](docs/instalasi-mandiri.md#image-docker-v1410)
 
 #### Upgrading a v1.1.1 SQLite volume
 

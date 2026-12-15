@@ -25,7 +25,7 @@ export default function CandidatePicker({ path, correction, disabled, selected, 
   }, [query]);
   const params = new URLSearchParams({ q: search, page: String(page), pageSize: String(pageSize) });
   if (correction) params.set("correction", correction);
-  else params.set("includeExcess", "true");
+  if (correction !== "relink") params.set("includeExcess", "true");
   const result = useLedgerPage<Candidate>(path + "/candidates?" + params, revision);
   const list = search === query.trim() ? result : null;
 

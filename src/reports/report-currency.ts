@@ -27,11 +27,12 @@ export function currencyScale(from: number, to: number) {
 export async function reportCurrency(db: Prisma.TransactionClient, businessId: string, requested?: string) {
   const scope = await catalogCurrency(db, businessId, requested);
   const where = { businessId, currencyCode: scope.currencyCode };
-  const [sales, purchases] = await Promise.all([
+  const [sales, purchases, openings] = await Promise.all([
     db.invoice.aggregate({ where: { ...where, customer: { businessId } }, _max: { currencyMinorUnit: true } }),
     db.purchaseOrder.aggregate({ where, _max: { currencyMinorUnit: true } }),
+    db.openingBalance.aggregate({ where, _max: { currencyMinorUnit: true } }),
   ]);
   const currencyMinorUnit = Math.max(scope.currencyMinorUnit,
-    sales._max.currencyMinorUnit ?? 0, purchases._max.currencyMinorUnit ?? 0);
+    sales._max.currencyMinorUnit ?? 0, purchases._max.currencyMinorUnit ?? 0, openings._max.currencyMinorUnit ?? 0);
   return { ...scope, catalogMinorUnit: scope.currencyMinorUnit, currencyMinorUnit };
 }

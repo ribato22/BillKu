@@ -45,8 +45,9 @@ export async function bankHistory(tx: Prisma.TransactionClient, businessId: stri
     return {
       ...event,
       action: allocated ? mode : isMatch ? 'match' : mode === 'move' || mode === 'unlink' || mode === 'relink' ? mode : 'correct',
-      ...(allocated && Array.isArray(details.lines) && { lines: details.lines.map(({ invoiceNumber, previousAmount, amount, receiptEffect }) =>
-        ({ invoiceNumber, previousAmount, amount, receiptEffect })) }),
+      ...(allocated && Array.isArray(details.lines) && { lines: details.lines.map(({ invoiceNumber, previousAmount, amount, receiptEffect, excess, previousExcess }) =>
+        ({ invoiceNumber, previousAmount, amount, receiptEffect, ...(excess && { excess }), ...(previousExcess && { previousExcess }) })) }),
+      ...(typeof details.excess === 'number' && { excess: details.excess, currencyMinorUnit: details.currencyMinorUnit }),
       ...(typeof details.sourceRecordLabel === 'string' && { sourceRecordLabel: details.sourceRecordLabel }),
       ...(typeof details.recordLabel === 'string' && { targetRecordLabel: details.recordLabel }),
       sourceInvoiceNumber: isMatch ? null : numberFor(details.sourceInvoiceNumber, details.sourceInvoiceId),

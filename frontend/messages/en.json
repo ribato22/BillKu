@@ -1776,7 +1776,7 @@
       "reviewProductCosts": "Update costs in the product catalog",
       "costBasis": "Inventory value uses the weighted average cost, before rounding the displayed unit cost.",
       "inventoryCurrency": "The business uses {currency}. No stock has a recorded cost in the selected currency.",
-      "cashScope": "Cash and cash flow include invoice payments, customer refunds, expenses and supplier payments. POS sales are excluded.",
+      "cashScope": "Cash includes opening balances, invoice payments, refunds, expenses and supplier payments. POS sales are excluded.",
       "basisUnavailable": "The server has not provided an inventory valuation basis.",
       "title": "Balance Sheet",
       "subtitle": "Financial position report",

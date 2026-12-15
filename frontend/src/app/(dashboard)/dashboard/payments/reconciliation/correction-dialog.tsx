@@ -9,6 +9,7 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
 import { authService } from "@/lib/auth";
+import { refreshReminderLedger } from "@/lib/db/remote-cache";
 import CandidatePicker from "./candidate-picker";
 import { base, money, type BankEntry, type Candidate } from "./reconciliation";
 
@@ -16,7 +17,7 @@ type Mode = "unlink" | "relink" | "move";
 type Impact = {
   invoiceId: string; invoiceNumber: string; currencyCode: string; currencyMinorUnit: number;
   remainingBefore: number | string; remainingAfter: number | string;
-  excessBefore?: number | string; excessAfter?: number | string;
+  excessBefore?: number | string; excessAfter?: number | string; customerName?: string;
   receiptPublicId: string | null; receiptEffect: "keep" | "cancel" | "cancelled" | "create";
 };
 type Review = { source: Impact; target: Impact | null; reviewVersion: string };
@@ -30,6 +31,7 @@ function InvoiceImpact({ side, target, saved, receiptId }: {
   return <section className="min-w-0 space-y-2 rounded-md border p-3 text-sm" aria-label={t(target ? "target" : "source")}>
     <h3 className="text-muted-foreground">{t(target ? "target" : "source")}</h3>
     <p className="break-all font-semibold">{side.invoiceNumber}</p>
+    {side.customerName && <p className="break-words">{side.customerName}</p>}
     <dl className="space-y-1">
       <div className="flex flex-wrap justify-between gap-x-3"><dt>{t("before")}</dt><dd className="break-all tabular-nums">{money(side.remainingBefore, side, locale)}</dd></div>
       <div className="flex flex-wrap justify-between gap-x-3"><dt>{t("after")}</dt><dd className="break-all font-semibold tabular-nums">{money(side.remainingAfter, side, locale)}</dd></div>
@@ -54,6 +56,7 @@ export default function CorrectionDialog({ entry, onClose, onReload, onSaved }: 
   const linked = entry.status === "matched" && !entry.createdPayment;
   const [mode, setMode] = useState<Mode | null>(linked ? null : "move");
   const [chosen, setChosen] = useState<Candidate | null>(null);
+  const [saveExcess, setSaveExcess] = useState(false);
   const [reason, setReason] = useState("");
   const [review, setReview] = useState<Review | null>(null);
   const [saved, setSaved] = useState<BankEntry | null>(null);
@@ -63,13 +66,21 @@ export default function CorrectionDialog({ entry, onClose, onReload, onSaved }: 
   const titleRef = useRef<HTMLHeadingElement>(null);
   const alertRef = useRef<HTMLParagraphElement>(null);
   const reviewHeading = useRef<HTMLHeadingElement>(null);
+  const creditHeading = useRef<HTMLHeadingElement>(null);
   const blocked = problem === "stale" || problem === "denied";
-  const canReview = mode && (mode === "unlink" || chosen) && reason.trim();
+  const canReview = mode && (mode === "unlink" || chosen) && reason.trim() && (!chosen?.excess || saveExcess);
+
+  function select(item: Candidate | null) {
+    setChosen(item);
+    setSaveExcess(false);
+    setProblem(null);
+  }
 
   useEffect(() => {
     if (review) reviewHeading.current?.focus();
   }, [review, saved]);
   useEffect(() => { if (problem) alertRef.current?.focus(); }, [problem]);
+  useEffect(() => { if (chosen?.excess) creditHeading.current?.focus(); }, [chosen]);
 
   async function submit() {
     if (inFlight.current || blocked || !canReview || saved) return;
@@ -79,6 +90,7 @@ export default function CorrectionDialog({ entry, onClose, onReload, onSaved }: 
     try {
       const body = { mode, expectedVersion: entry.version, reason: reason.trim(),
         ...(chosen && { invoiceId: chosen.id, ...(chosen.paymentId && { paymentId: chosen.paymentId }) }),
+        ...(chosen?.excess && { saveExcess: true, expectedRemaining: chosen.remaining }),
         ...(review && { reviewVersion: review.reviewVersion }),
       };
       const response = await authService.fetchWithAuth(path + (review ? "/correction" : "/correction/preview"), {
@@ -90,6 +102,7 @@ export default function CorrectionDialog({ entry, onClose, onReload, onSaved }: 
       const { data } = await response.json();
       if (review) {
         if (!data || data.id !== entry.id) throw new Error();
+        void refreshReminderLedger().catch(() => {});
         setSaved(data);
         onSaved();
       } else {
@@ -143,13 +156,25 @@ export default function CorrectionDialog({ entry, onClose, onReload, onSaved }: 
               {(["unlink", "relink", "move"] as const).map(value => <label key={value}
                 className="flex cursor-pointer items-start gap-3 rounded-md border p-3 has-checked:border-primary has-checked:bg-accent/40">
                 <input type="radio" name="bank-correction-mode" aria-label={t(value)} aria-describedby={"bank-" + value + "-hint"} checked={mode === value}
-                  className="mt-1 accent-primary" onChange={() => { setMode(value); setChosen(null); setProblem(null); }} />
+                  className="mt-1 accent-primary" onChange={() => { setMode(value); select(null); }} />
                 <span className="min-w-0 space-y-1 text-sm"><span className="block font-medium">{t(value)}</span>
                   <span id={"bank-" + value + "-hint"} className="block text-muted-foreground">{t(value + "Hint")}</span></span>
               </label>)}
             </fieldset>}
             {mode && mode !== "unlink" && <CandidatePicker key={mode} path={path} correction={mode} selected={chosen}
-              disabled={busy || blocked} onSelect={item => { setChosen(item); setProblem(null); }} />}
+              disabled={busy || blocked} onSelect={select} />}
+            {chosen?.excess ? <section className="space-y-2 break-words rounded-lg border p-3 text-sm">
+              <h3 className="font-semibold outline-none" ref={creditHeading} tabIndex={-1}>
+                {chosen.invoiceNumber} · {chosen.customerName}
+              </h3>
+              <p>{locale === "id" ? "Pelunasan faktur" : "Applied to invoice"} · {money(chosen.remaining, chosen, locale)}</p>
+              <label className="flex min-h-11 cursor-pointer items-start gap-3 font-medium">
+                <input type="checkbox" className="mt-0.5 size-5 shrink-0 accent-primary" checked={saveExcess}
+                  disabled={busy || blocked} onChange={event => setSaveExcess(event.target.checked)} />
+                <span>{locale === "id" ? "Simpan kelebihan" : "Save the excess of"} {money(chosen.excess, chosen, locale)}{" "}
+                  {locale === "id" ? "sebagai saldo pelanggan ini." : "as credit for this customer."}</span>
+              </label>
+            </section> : null}
             {mode && <div className="space-y-1.5">
               <Label htmlFor="bank-correction-reason">{t("reason")}</Label>
               <Textarea id="bank-correction-reason" required maxLength={500} value={reason} disabled={busy || blocked}
@@ -176,7 +201,7 @@ export default function CorrectionDialog({ entry, onClose, onReload, onSaved }: 
           {saved ? <Button type="button" className="min-h-11" onClick={onClose}>{t("done")}</Button> :
             <>
               {review && !problem && !busy
-                ? <Button type="button" className="min-h-11" variant="outline" onClick={() => { setReview(null); setChosen(null); }}>{t("edit")}</Button>
+                ? <Button type="button" className="min-h-11" variant="outline" onClick={() => { setReview(null); select(null); }}>{t("edit")}</Button>
                 : <Button type="button" className="min-h-11" variant="outline" disabled={busy} onClick={close}>{common("cancel")}</Button>}
               {problem === "stale" ? <Button type="button" className="min-h-11" onClick={onReload}>{t("reload")}</Button> :
                 problem !== "denied" && <Button type="submit" className="min-h-11" disabled={!canReview || busy}>

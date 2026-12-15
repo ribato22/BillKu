@@ -30,6 +30,7 @@ export default function AllocationDialog({ entry, onClose, onSaved, onReload }: 
   const candidates = path + "/allocation-candidates";
   const initial = useLedgerPage<Choice>(candidates + "?q=&page=1&pageSize=" + pageSize, 0);
   const [changes, setChanges] = useState<Selected[] | null>(null);
+  const [excessInvoiceId, setExcessInvoiceId] = useState<string | null>(null);
   const [cancel, setCancel] = useState(false);
   const [reason, setReason] = useState("");
   const [review, setReview] = useState<Review | null>(null);
@@ -44,14 +45,24 @@ export default function AllocationDialog({ entry, onClose, onSaved, onReload }: 
   const unavailable = previous.filter(line => !initial?.current?.some(c => c.invoiceId === line.invoiceId));
   const selected = changes ?? previous.flatMap(line => {
     const choice = initial?.current?.find(c => c.invoiceId === line.invoiceId);
-    return choice ? [{ ...choice, input: inputFor(line.amount, entry.currencyMinorUnit) }] : [];
+    return choice ? [{ ...choice, input: inputFor(line.amount - (line.excess ?? 0), entry.currencyMinorUnit) }] : [];
   });
   const rows = selected.map(line => ({ invoiceId: line.invoiceId, ...checkedAmount(line, entry) }));
   const left = rows.reduce((sum, row) => sum - BigInt(row.amount), BigInt(entry.amount));
-  const changed = previous.length !== rows.length || rows.some(row =>
-    !previous.some(line => line.invoiceId === row.invoiceId && line.amount === row.amount));
+  const unassigned = left > 0 && rows.length >= 2 && !rows.some(row => row.error);
+  const eligible = unassigned ? selected.filter((line, index) => {
+    const applied = rows[index].amount;
+    // A later credit use can change today's capacity. The original receipt can still be kept intact.
+    const kept = previous.some(p => p.invoiceId === line.invoiceId && p.excess === Number(left) && p.amount === applied + p.excess);
+    return kept || (line.canReceiveExcess && BigInt(applied) === BigInt(line.available) && left % BigInt(line.step) === BigInt(0));
+  }) : [];
+  const credit = eligible.find(line => line.invoiceId === excessInvoiceId);
+  const changed = previous.length !== rows.length || rows.some(row => {
+    const excess = row.invoiceId === credit?.invoiceId ? Number(left) : 0;
+    return !previous.some(line => line.invoiceId === row.invoiceId && line.amount === row.amount + excess && (line.excess ?? 0) === excess);
+  });
   const valid = !!initial && !initial.error && (!correcting || !!reason.trim()) && (cancel ? correcting :
-    !unavailable.length && changed && rows.length >= 2 && rows.length <= 20 && !rows.some(row => row.error) && left === BigInt(0));
+    !unavailable.length && changed && rows.length >= 2 && rows.length <= 20 && !rows.some(row => row.error) && (left === BigInt(0) || !!credit));
   const reload = problem?.reload || initial?.error;
   const currency = (value: number | string) => money(value, entry, locale);
   const close = problem?.uncertain || reload ? onReload : onClose;
@@ -66,7 +77,7 @@ export default function AllocationDialog({ entry, onClose, onSaved, onReload }: 
     if (!valid || sending.current || !navigator.onLine || reload) return;
     const commit = !!review;
     const allocations = cancel ? [] : rows.map(({ invoiceId, amount }) => ({ invoiceId, amount }));
-    const body = { expectedVersion: entry.version, allocations, ...(review && {
+    const body = { expectedVersion: entry.version, allocations, ...(!cancel && credit && { excessInvoiceId: credit.invoiceId }), ...(review && {
       reviewVersion: review.reviewVersion, ...(correcting && { reason: reason.trim() }),
     }) };
     sending.current = true;
@@ -120,6 +131,16 @@ export default function AllocationDialog({ entry, onClose, onSaved, onReload }: 
                 <h3 className="font-semibold">{line.invoiceNumber} · {line.customerName}</h3>
                 <p className="font-medium tabular-nums">{currency(line.previousAmount)} → {currency(line.amount)}</p>
                 <dl className="space-y-1 tabular-nums">
+                  {!!(line.previousExcess || line.excess) && <>
+                    <div className="flex flex-wrap justify-between gap-x-2">
+                      <dt>{locale === "id" ? "Untuk faktur" : "Applied to invoice"}</dt>
+                      <dd>{currency(line.previousAmount - (line.previousExcess ?? 0))} → {currency(line.amount - (line.excess ?? 0))}</dd>
+                    </div>
+                    <div className="flex flex-wrap justify-between gap-x-2 font-medium text-primary">
+                      <dt>{locale === "id" ? "Saldo pelanggan" : "Customer credit"}</dt>
+                      <dd>{currency(line.previousExcess ?? 0)} → {currency(line.excess ?? 0)}</dd>
+                    </div>
+                  </>}
                   <div className="flex flex-wrap justify-between gap-x-2"><dt>{correct("before")}</dt><dd>{money(line.remainingBefore, unit, locale)}</dd></div>
                   <div className="flex flex-wrap justify-between gap-x-2"><dt>{correct("after")}</dt><dd>{money(line.remainingAfter, unit, locale)}</dd></div>
                 </dl>
@@ -130,7 +151,7 @@ export default function AllocationDialog({ entry, onClose, onSaved, onReload }: 
             {correcting && <fieldset className="min-w-0 space-y-2" disabled={busy}>
               <label className="flex min-h-11 items-center gap-2 font-medium">
                 <input className="size-5 shrink-0 accent-primary" type="checkbox" checked={cancel}
-                  onChange={event => { setCancel(event.target.checked); setProblem(null); }} />{t("cancelAll")}
+                  onChange={event => { setCancel(event.target.checked); setExcessInvoiceId(null); setProblem(null); }} />{t("cancelAll")}
               </label>
               {cancel && <p>{t("cancelHint")}</p>}
               <label className="grid gap-1.5 font-medium">{correct("reason")}
@@ -140,14 +161,21 @@ export default function AllocationDialog({ entry, onClose, onSaved, onReload }: 
             {!!unavailable.length && <p role="alert" className="break-words text-destructive">
               {t("unavailable", { numbers: unavailable.map(line => line.invoiceNumber).join(", ") })}
             </p>}
-            {!cancel && <AllocationEditor entry={entry} selected={selected} change={value => { setChanges(value); setProblem(null); }}
+            {!cancel && <AllocationEditor entry={entry} selected={selected} change={value => {
+              setChanges(value); setExcessInvoiceId(null); setProblem(null);
+            }} eligible={eligible} excessInvoiceId={excessInvoiceId} onExcess={value => { setExcessInvoiceId(value); setProblem(null); }}
               disabled={busy || !!reload} left={left} first={initial} path={candidates} />}
           </>}
       </div>
       <div className="space-y-2 border-t p-4 text-sm">
         {!review && !cancel && !reload && initial && <p role="status" className="break-words font-medium tabular-nums">
-          {t(left < 0 ? "excess" : "left", { amount: currency(String(left < 0 ? -left : left)) })}
+          {credit ? <>{locale === "id" ? "Saldo pelanggan" : "Customer credit"} · {currency(String(left))} · {credit.invoiceNumber}</> :
+            t(left < 0 ? "excess" : "left", { amount: currency(String(left < 0 ? -left : left)) })}
           {rows.length < 2 && " · " + t("minimum")}
+          {unassigned && !eligible.length && <span className="block text-xs font-normal text-muted-foreground">
+            {locale === "id" ? "Bagi seluruh transfer atau lunasi satu faktur dengan presisi yang sesuai untuk menyimpan saldo." :
+              "Allocate the full transfer or fully cover an invoice with compatible precision to save credit."}
+          </span>}
         </p>}
         {!isOnline && <p>{t("offline")}</p>}
         {problem && <p role="alert" tabIndex={-1} ref={alert} className="max-h-[18dvh] overflow-y-auto break-words text-destructive">{problem.text}</p>}
