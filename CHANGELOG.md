@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.53.1] - 2026-12-15
+
+- The web proxy waits for the API to wake up before forwarding requests. Only the anonymous health check is retried. Concurrent requests can share that check, with no polling when idle.
+- If the API is still unavailable after the bounded wait, the web service returns a non-cacheable 503 with a retry hint. Application errors and authentication responses pass through unchanged.
+- Web-only update from v1.53.0. No database changes. The standalone web server uses the configured backend origin for both readiness and forwarding.
+
 ## [1.53.0] - 2026-12-15
 
 - Compare each bank's actual ending balance with the account book and imported statements at month-end. Missing or different balances require review. Closing archives the comparison without posting adjustments.

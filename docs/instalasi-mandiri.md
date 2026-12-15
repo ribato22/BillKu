@@ -38,11 +38,11 @@ Setelah layanan siap, buka [pendaftaran di komputer ini](http://localhost:4001/r
 
 Anda bisa menjalankan pemasang lagi dari folder yang sama. Simpan `.env` beserta kunci sesi di tempat privat. Jika membawa volume dari BillKu v1.1.1, ikuti [prosedur peningkatan versi](https://github.com/ribato22/BillKu#upgrading-a-v111-sqlite-volume) lebih dahulu.
 
-## Image Docker v1.53.0
+## Image Docker v1.53.1
 
-Untuk memakai image siap pakai di server Linux AMD64, gunakan berkas Compose dari tag `v1.53.0`. Untuk **instalasi baru**, ambil tag dengan `git clone --branch v1.53.0 https://github.com/ribato22/BillKu.git`, masuk ke folder `BillKu`, lalu salin `.env.example` menjadi `.env`. Ganti `JWT_SECRET` di dalamnya dengan nilai acak privat, misalnya 32 byte yang dibuat oleh pengelola kata sandi. Untuk server dengan HTTPS, atur juga `FRONTEND_URL` dan `COOKIE_SECURE=true`.
+Untuk memakai image siap pakai di server Linux AMD64, gunakan berkas Compose dari tag `v1.53.1`. Untuk **instalasi baru**, ambil tag dengan `git clone --branch v1.53.1 https://github.com/ribato22/BillKu.git`, masuk ke folder `BillKu`, lalu salin `.env.example` menjadi `.env`. Ganti `JWT_SECRET` di dalamnya dengan nilai acak privat, misalnya 32 byte yang dibuat oleh pengelola kata sandi. Untuk server dengan HTTPS, atur juga `FRONTEND_URL` dan `COOKIE_SECURE=true`.
 
-Jika sudah menggunakan **v1.2.0 hingga v1.50.0**, [buat cadangan SQLite dan uji pemulihannya](pemulihan-cadangan.md) terlebih dahulu. Simpan salinan di luar volume aplikasi. Di folder instalasi yang sama, jalankan `git fetch origin tag v1.53.0` lalu `git switch --detach v1.53.0`. Pertahankan berkas `.env` dan volume. Jalankan kedua perintah Compose di bawah untuk memperbarui API dan web.
+Jika sudah menggunakan **v1.2.0 hingga v1.53.0**, [buat cadangan SQLite dan uji pemulihannya](pemulihan-cadangan.md) terlebih dahulu. Simpan salinan di luar volume aplikasi. Di folder instalasi yang sama, jalankan `git fetch origin tag v1.53.1` lalu `git switch --detach v1.53.1`. Pertahankan berkas `.env` dan volume. Jalankan kedua perintah Compose di bawah untuk memperbarui API dan web.
 
 Pembaruan dari v1.50.0 tidak memerlukan migrasi baru. Arsip tutup buku yang sudah ada tetap tersimpan dalam format asal.
 
@@ -120,7 +120,7 @@ Jika memakai API kasir, sertakan `requestId` berupa UUID baru di setiap penjuala
 
 Pembaruan dari v1.12.1 atau sebelumnya juga menerapkan migrasi penerimaan pembelian dan pengelolaan tautan penawaran. Pesanan lama yang sudah diterima tidak menambah stok lagi. Waktu buka pertama dan terakhir hanya menunjukkan bahwa tautan diakses. Siapa pun yang memiliki tautan aktif dapat membukanya.
 
-Jika API sedang tidur, halaman faktur, kuitansi, rekap pelanggan, penawaran dan pembayaran mencoba memuat ulang data secara otomatis. Jika server masih belum siap, pelanggan dapat mencoba lagi. BillKu hanya mengulang pembacaan data.
+Web memeriksa kesiapan API melalui `GET /health` saat ada permintaan setelah jeda. Pemeriksaan dilakukan ke server yang ditentukan oleh `BACKEND_URL` saat web dijalankan. Pastikan jalur tersebut bisa dijangkau dari layanan web. Permintaan yang bersamaan dapat berbagi pemeriksaan ini. Web menunggu hingga sekitar 10 detik sebelum memberi HTTP 503 jika API belum siap. Selama menunggu, hanya pemeriksaan kesiapan yang diulang. Web tidak mengirim ulang transaksi atau membangunkan API secara berkala saat tidak digunakan.
 
 Sejak v1.12.1, API memakai satu koneksi SQLite secara bawaan agar transaksi bersamaan dapat menunggu giliran pada server satu CPU.
 
@@ -139,7 +139,7 @@ docker compose -f docker-compose.yaml -f compose.release.yaml pull api frontend
 docker compose -f docker-compose.yaml -f compose.release.yaml up -d --no-build --wait
 ```
 
-Buka `/register` di alamat web instalasi. Kedua image menggunakan tag `v1.53.0`. Web menghubungi layanan `api` di jaringan Compose pada port 4000.
+Buka `/register` di alamat web instalasi. Kedua image menggunakan tag `v1.53.1`. Web menghubungi layanan `api` di jaringan Compose pada port 4000.
 
 ## Upgrade dari v1.1.1 ke v1.2.0
 
