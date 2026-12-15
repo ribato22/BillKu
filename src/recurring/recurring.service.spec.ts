@@ -20,6 +20,7 @@ describe('recurring invoice ownership', () => {
   const invoiceCreate = jest.fn();
   const service = new RecurringService(
     { recurringInvoice: repository,
+      $transaction<T>(work: (client: unknown) => Promise<T>) { return work(this); },
       business: { findUniqueOrThrow: async () => ({ defaultCurrencyCode: "USD" }) },
       currency: { findUnique: async ({ where }: { where: { code: string } }) => where.code === "USD" ? { code: "USD" } : null },
     } as unknown as PrismaService,

@@ -106,6 +106,23 @@ test('upgrade from v1.17 preserves costs, documents and old return settlements w
     const priorStatements = statements();
     migrate('20261215070000_bank_import_batches');
     migrate('20261215080000_invoice_create_requests');
+    db.exec(`INSERT INTO quotations(id,business_id,customer_id,quotation_number,status,issue_date,valid_until,updated_at)
+      VALUES ('legacy-q','legacy-business','legacy-customer','QUO-1','accepted',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP);
+      INSERT INTO recurring_invoices(id,business_id,customer_id,frequency,next_due_date,tax_enabled,tax_rate_bps,updated_at)
+      VALUES ('legacy-r','legacy-business','legacy-customer','monthly',CURRENT_TIMESTAMP,1,1125,CURRENT_TIMESTAMP)`);
+    migrate('20261215090000_document_pricing');
+    migrate('20261215100000_document_requests');
+    assert.equal(db.prepare('SELECT count(*) n FROM document_create_requests').get().n, 0);
+    db.exec(`INSERT INTO document_create_requests (business_id,kind,client_request_id,payload_hash,quotation_id)
+      VALUES ('legacy-business','quotation','test','snapshot','legacy-q');
+      INSERT INTO document_create_requests (business_id,kind,client_request_id,payload_hash,recurring_id)
+      VALUES ('legacy-business','recurring','test','snapshot','legacy-r')`);
+    assert.throws(() => db.exec(`INSERT INTO document_create_requests (business_id,kind,client_request_id,payload_hash)
+      VALUES ('legacy-business','quotation','test','different')`), /UNIQUE/);
+    assert.deepEqual(Object.values(db.prepare('SELECT status, discount_type, discount_value, tax_enabled, tax_rate_bps FROM quotations WHERE id=?').get('legacy-q')),
+      ['accepted',null,0,0,0]);
+    assert.deepEqual(Object.values(db.prepare('SELECT discount_type, discount_value, tax_enabled, tax_rate_bps FROM recurring_invoices WHERE id=?').get('legacy-r')),
+      [null,0,1,1125]);
     assert.equal(db.prepare('SELECT count(*) n FROM invoice_create_requests').get().n, 0);
     assert.deepEqual(statements(), priorStatements);
     assert.deepEqual(db.prepare(`SELECT s.id,i.account_id,i.revision,i.created_at FROM bank_statement_entries s

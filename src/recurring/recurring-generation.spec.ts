@@ -41,6 +41,58 @@ describe('recurring invoice generation', () => {
   const nextDate = async (id: string) =>
     (await db.recurringInvoice.findUniqueOrThrow({ where: { id } })).nextDueDate.toISOString().slice(0, 10);
 
+  it('reuses the original schedule after a lost response even after its first period advances', async () => {
+    const input = { clientRequestId: crypto.randomUUID(), customerId, nextDueDate: '2027-04-01',
+      frequency: 'monthly' as const, discountType: 'amount' as const, discountValue: 50,
+      items: [{ description: 'Maintenance', qty: 1, unitPrice: 500 }] };
+    const [first, second] = await Promise.all([recurring.create(businessId, input, userId), recurring.create(businessId, input, userId)]);
+    expect(second.id).toBe(first.id);
+    expect(await db.auditLog.count({ where: { businessId, resourceId: first.id, action: 'create' } })).toBe(1);
+    expect(await recurring.creationAttempt(businessId, input.clientRequestId)).toEqual({ state: 'recorded', id: first.id });
+    expect(await recurring.creationAttempt('another-business', input.clientRequestId)).toEqual({ state: 'missing' });
+    const draft = await recurring.generateInvoice(first.id, businessId, input.nextDueDate, userId);
+    expect(draft.total).toBe(450);
+    const replay = await recurring.create(businessId, { ...input, clientRequestId: input.clientRequestId.toUpperCase() });
+    expect(replay.id).toBe(first.id);
+    expect(await nextDate(first.id)).toBe('2027-05-01');
+    await expect(recurring.create(businessId, { ...input, discountValue: 25 })).rejects.toMatchObject({ status: 409 });
+    expect(await db.recurringInvoice.count({ where: { businessId } })).toBe(1);
+    expect(await db.invoice.count({ where: { businessId } })).toBe(1);
+    const intentional = await recurring.create(businessId, { ...input, clientRequestId: crypto.randomUUID() });
+    expect(intentional.id).not.toBe(first.id);
+    await recurring.delete(first.id, businessId);
+    expect(await recurring.create(businessId, input)).toMatchObject({ id: first.id, isActive: false });
+  });
+
+  it('copies the approved price and tax into every period even after the business defaults change', async () => {
+    const terms = {
+      customerId, nextDueDate: '2027-01-03', frequency: 'monthly' as const,
+      taxEnabled: true, taxRateBps: 1100, discountType: 'percent' as const, discountValue: 10,
+      items: [{ description: 'Langganan', qty: 1.5, unitPrice: 667 }],
+    };
+    const template = await recurring.create(businessId, terms);
+    await db.business.update({ where: { id: businessId }, data: { defaultTaxEnabled: true, defaultTaxRateBps: 600 } });
+    for (const date of ['2027-01-03', '2027-02-03']) {
+      const draft = await recurring.generateInvoice(template.id, businessId, date, userId);
+      expect(draft).toMatchObject({ subtotal: 1001, discountAmount: 100, taxAmount: 99, total: 1000 });
+    }
+    const free = { ...terms, discountType: 'amount' as const, discountValue: 1001 };
+    const fixed = await recurring.create(businessId, free);
+    expect(await recurring.generateInvoice(fixed.id, businessId, terms.nextDueDate, userId))
+      .toMatchObject({ discountAmount: 1001, taxAmount: 0, total: 0 });
+  });
+
+  it('rejects unusable discounts before scheduling the first draft', async () => {
+    const input = { customerId, nextDueDate: '2027-02-11', frequency: 'monthly' as const,
+      items: [{ description: 'Unit', unitPrice: 1 }] };
+    for (const fields of [{ discountType: 'amount', discountValue: 2 }, { discountType: 'percent', discountValue: 101 },
+      { discountType: 'percent', discountValue: 0.5 }, { discountValue: 1 }, { taxEnabled: true, taxRateBps: -1 }] as const) {
+      const data = { ...input, ...fields };
+      await expect(recurring.create(businessId, data)).rejects.toMatchObject({ status: 400 });
+    }
+    expect(await db.recurringInvoice.count({ where: { businessId } })).toBe(0);
+  });
+
   it('shares a single draft and number between two manual submissions, cron and an old-client retry', async () => {
     const date = '2027-01-31';
     const template = await create(date);

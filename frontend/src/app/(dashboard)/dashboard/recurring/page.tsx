@@ -11,13 +11,17 @@ import {
   CalendarClock,
   X,
 } from "lucide-react";
-import { useBusinessCurrency } from "@/components/use-business-currency";
+import { useAuth } from "@/components/auth-provider";
+import { useInvoiceDefaults } from "@/components/use-invoice-defaults";
+import { documentPricing, DocumentPricing, PricingBreakdown, type DocumentAmounts } from "@/components/document-pricing";
+import { CreationNotice, useDocumentCreation } from "@/components/document-creation";
 import { formatMoney, lineTotal, toMinorUnits } from "@/lib/money";
-import { taxInMinorUnits } from "@/lib/invoice-tax";
+import { percentFromBps } from "@/lib/invoice-tax";
+import { emptyDiscount } from "@/lib/invoice-discount";
 import { authService } from "@/lib/auth";
 import { productService } from "@/lib/db/products";
 import { getServerCustomers } from "@/lib/db/remote-cache";
-import { useTranslations } from "next-intl";
+import { useLocale, useTranslations } from "next-intl";
 
 interface RecurringItem {
   id: string;
@@ -28,12 +32,10 @@ interface RecurringItem {
   product?: { id: string; name: string } | null;
 }
 
-interface RecurringInvoice {
+interface RecurringInvoice extends DocumentAmounts {
   id: string;
   frequency: string;
   currencyCode: string;
-  taxEnabled: boolean;
-  taxRateBps: number;
   nextDueDate: string;
   dueDayOffset: number;
   isActive: boolean;
@@ -72,14 +74,28 @@ function formatDate(date: string): string {
 }
 
 export default function RecurringInvoicesPage() {
-  const currency = useBusinessCurrency();
+  const { business, user } = useAuth();
+  if (!business || !user) return null;
+  return <RecurringInvoices key={user.id + ":" + business.id} businessId={business.id} />;
+}
+
+function RecurringInvoices({ businessId }: { businessId: string }) {
+  const { result, retry } = useInvoiceDefaults(businessId);
+  const current = result?.data;
+  const [defaults, setDefaults] = useState<typeof current>(null);
+  const currency = defaults?.currency;
+  const changed = !!(defaults && current && (defaults.currency.code !== current.currency.code ||
+    defaults.currency.minorUnit !== current.currency.minorUnit || defaults.taxEnabled !== current.taxEnabled ||
+    defaults.taxRateBps !== current.taxRateBps));
+  const verified = !!current && !result?.offline && !changed;
+  const en = useLocale() === "en";
   const t = useTranslations('recurring');
   const tc = useTranslations('common');
   const [recurring, setRecurring] = useState<RecurringInvoice[]>([]);
   const [customers, setCustomers] = useState<Customer[]>([]);
   const [products, setProducts] = useState<ProductOption[]>([]);
   const [loading, setLoading] = useState(true);
-  const [showForm, setShowForm] = useState(false);
+  const [revision, setRevision] = useState(0);
   const [error, setError] = useState<string | null>(null);
   const [success, setSuccess] = useState<string | null>(null);
 
@@ -93,69 +109,97 @@ export default function RecurringInvoicesPage() {
   >([{ description: "", qty: 1, unitPrice: "0" }]);
   const [submitting, setSubmitting] = useState(false);
   const [generating, setGenerating] = useState(false);
+  const [discount, setDiscount] = useState(emptyDiscount);
+  const [rateOverride, setRateOverride] = useState<string | null>(null);
+  const rate = rateOverride ?? (defaults ? percentFromBps(defaults.taxEnabled ? defaults.taxRateBps : 0) : "");
+  const subtotal = currency ? formItems.reduce((sum, item) =>
+    sum + lineTotal(item.qty, toMinorUnits(item.unitPrice, currency.minorUnit)), 0) : NaN;
+  const pricing = documentPricing(subtotal, currency?.minorUnit ?? 0, discount, rate);
 
-  const fetchData = async () => {
+  const refresh = () => {
     setLoading(true);
-    try {
-      const [recurRes, customers, products] = await Promise.all([
-        authService.fetchWithAuth("/recurring-invoices"),
-        getServerCustomers(),
-        productService.getActiveServerProducts(),
-      ]);
-
-      if (recurRes.ok) {
-        const d = await recurRes.json();
-        setRecurring(d.data);
-      }
-      setCustomers(customers);
-      setProducts(products);
-    } catch {
-      setError(t('loadError'));
-    } finally {
-      setLoading(false);
-    }
+    setRevision(n => n + 1);
   };
+  const creation = useDocumentCreation("recurring-invoices", refresh);
 
   useEffect(() => {
-    fetchData();
-  }, []);
+    const controller = new AbortController();
+    const { signal } = controller;
+    async function load() {
+      try {
+        const [response, customers, products] = await Promise.all([
+          authService.fetchWithAuth("/recurring-invoices", { signal, cache: "no-store" }),
+          getServerCustomers(),
+          productService.getActiveServerProducts(),
+        ]);
+        if (!response.ok) throw new Error("Templates unavailable");
+        const { data } = await response.json();
+        if (signal.aborted) return;
+        setRecurring(data);
+        setCustomers(customers);
+        setProducts(products);
+      } catch {
+        if (!signal.aborted) setError(t('loadError'));
+      } finally {
+        if (!signal.aborted) setLoading(false);
+      }
+    }
+    void load();
+    return () => controller.abort();
+  }, [revision, t]);
+
+  function openForm() {
+    if (!current) return;
+    // Prices and fixed discounts use the minor unit shown when the form opened.
+    // Refresh independently so a reconnect cannot reinterpret those values.
+    setDefaults(current);
+    setProducts([]);
+    refresh();
+    retry();
+  }
+
+  function closeForm() {
+    setDefaults(null);
+    setFormCustomerId("");
+    setFormFrequency("monthly");
+    setFormNextDueDate("");
+    setFormDueDayOffset(30);
+    setDiscount(emptyDiscount);
+    setRateOverride(null);
+    setFormItems([{ description: "", qty: 1, unitPrice: "0" }]);
+  }
 
   const handleCreate = async () => {
-    if (!currency || formItems.some(item => item.qty < 0.01 || !Number.isSafeInteger(lineTotal(item.qty, toMinorUnits(item.unitPrice, currency.minorUnit)))) || !formCustomerId || !formNextDueDate || formItems.length === 0) {
+    if (submitting) return;
+    if (!currency || !verified || !pricing.payload || !formCustomerId || !formNextDueDate ||
+        formItems.length === 0 || formItems.some(item => item.qty < 0.01 || !item.description.trim())) {
       setError(t('validationError'));
       return;
     }
     setSubmitting(true);
     setError(null);
     try {
-      const res = await authService.fetchWithAuth("/recurring-invoices", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          customerId: formCustomerId,
-          currencyCode: currency.code,
-          frequency: formFrequency,
-          nextDueDate: formNextDueDate,
-          dueDayOffset: formDueDayOffset,
-          items: formItems
-            .filter((i) => i.description)
-            .map((i) => ({
-              description: i.description,
-              qty: i.qty,
-              unitPrice: toMinorUnits(i.unitPrice, currency.minorUnit),
-              ...(i.productId && i.productId !== "__custom" ? { productId: i.productId } : {}),
-            })),
-        }),
-      });
-      if (res.ok) {
+      const customer = customers.find(c => c.id === formCustomerId);
+      if (!customer) throw new Error("Customer unavailable");
+      const saved = await creation.submit({
+        customerId: formCustomerId,
+        currencyCode: currency.code,
+        ...pricing.payload,
+        frequency: formFrequency,
+        nextDueDate: formNextDueDate,
+        dueDayOffset: formDueDayOffset,
+        items: formItems.map((i) => ({
+          description: i.description,
+          qty: i.qty,
+          unitPrice: toMinorUnits(i.unitPrice, currency.minorUnit),
+          ...(i.productId && i.productId !== "__custom" ? { productId: i.productId } : {}),
+        })),
+      }, customer.name, pricing.total, currency.minorUnit);
+      if (saved === false) throw new Error("Could not save");
+      closeForm();
+      if (saved) {
         setSuccess(t('createSuccess'));
-        setShowForm(false);
-        setFormCustomerId("");
-        setFormItems([{ description: "", qty: 1, unitPrice: "0" }]);
-        fetchData();
-      } else {
-        const err = await res.json();
-        setError(err.message || t('createError'));
+        refresh();
       }
     } catch {
       setError(t('createError'));
@@ -171,7 +215,7 @@ export default function RecurringInvoicesPage() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ isActive: !isActive }),
       });
-      fetchData();
+      refresh();
     } catch {
       setError(t('toggleError'));
     }
@@ -192,7 +236,7 @@ export default function RecurringInvoicesPage() {
       );
       if (res.ok) {
         setSuccess(t('generateSuccess'));
-        await fetchData();
+        refresh();
       } else {
         const err = await res.json();
         setError(err.message || t('generateError'));
@@ -211,7 +255,7 @@ export default function RecurringInvoicesPage() {
         method: "DELETE",
       });
       setSuccess(t('deleteSuccess'));
-      fetchData();
+      refresh();
     } catch {
       setError(t('deleteError'));
     }
@@ -245,7 +289,7 @@ export default function RecurringInvoicesPage() {
 
   return (
     <div className="space-y-6">
-      <div className="flex items-center justify-between">
+      <div className="flex flex-wrap items-center justify-between gap-2">
         <div>
           <h1 className="text-2xl font-bold tracking-tight flex items-center gap-2">
             <CalendarClock className="h-6 w-6" /> {t('title')}
@@ -256,19 +300,27 @@ export default function RecurringInvoicesPage() {
         </div>
         <div className="flex gap-2">
           <button
-            onClick={fetchData}
+            onClick={() => { setError(null); refresh(); retry(); }}
             className="p-2 rounded-lg hover:bg-muted transition"
           >
             <RefreshCw className="h-4 w-4" />
           </button>
           <button
-            onClick={() => setShowForm(!showForm)}
+            disabled={submitting || creation.blocked || (!defaults && !current)}
+            onClick={defaults ? closeForm : openForm}
             className="flex items-center gap-1 px-4 py-2 rounded-lg bg-primary text-primary-foreground hover:bg-primary/90 transition text-sm font-medium"
           >
             <Plus className="h-4 w-4" /> {t('createRecurring')}
           </button>
         </div>
       </div>
+
+      <CreationNotice creation={creation} label={recurring.find(rec => rec.id === creation.recordedId)?.customer.name} />
+
+      {result && (!current || result.offline) && <div role="alert" className="space-y-2">
+        <p>{t('loadError')}</p>
+        <button type="button" className="min-h-11 underline" onClick={retry}>{tc('tryAgain')}</button>
+      </div>}
 
       {/* Alerts */}
       {error && (
@@ -289,7 +341,7 @@ export default function RecurringInvoicesPage() {
       )}
 
       {/* Create Form */}
-      {showForm && (
+      {defaults && (
         <Card>
           <CardHeader>
             <CardTitle className="text-lg">{t('createFormTitle')}</CardTitle>
@@ -297,8 +349,8 @@ export default function RecurringInvoicesPage() {
           <CardContent className="space-y-4">
             <div className="grid gap-4 sm:grid-cols-2">
               <div>
-                <label className="text-sm font-medium">{tc('customer')}</label>
-                <select
+                <label htmlFor="recurring-customer" className="text-sm font-medium">{tc('customer')}</label>
+                <select id="recurring-customer"
                   value={formCustomerId}
                   onChange={(e) => setFormCustomerId(e.target.value)}
                   className="w-full mt-1 rounded-lg border px-4 py-2 text-sm bg-background"
@@ -357,7 +409,7 @@ export default function RecurringInvoicesPage() {
               </div>
               <div className="space-y-2">
                 {formItems.map((item, idx) => (
-                  <div key={idx} className="flex gap-2 items-start">
+                  <div key={idx} className="grid min-w-0 grid-cols-[minmax(0,1fr)_minmax(0,2fr)_auto] items-center gap-2 md:flex">
                     <select
                       value={item.productId === "__custom" ? "__custom" : item.productId || ""}
                       onChange={(e) => {
@@ -383,7 +435,9 @@ export default function RecurringInvoicesPage() {
                           );
                         }
                       }}
-                      className="w-48 rounded-lg border px-3 py-2 text-sm bg-background"
+                      aria-label={t('selectProduct')}
+                      disabled={!verified || loading}
+                      className="col-span-full min-h-11 w-full min-w-0 rounded-lg border px-3 py-2 text-sm bg-background md:w-48"
                     >
                       <option value="">{t('selectProduct')}</option>
                       {products.map((p) => (
@@ -394,16 +448,18 @@ export default function RecurringInvoicesPage() {
                       <option value="__custom">✏️ {t('manualInput')}</option>
                     </select>
                     <input
+                      aria-label={t('descriptionPlaceholder')}
                       placeholder={t('descriptionPlaceholder')}
                       value={item.description}
                       onChange={(e) =>
                         updateItem(idx, "description", e.target.value)
                       }
-                      className="flex-1 rounded-lg border px-3 py-2 text-sm bg-background"
+                      className="col-span-full min-h-11 min-w-0 flex-1 rounded-lg border px-3 py-2 text-sm bg-background"
                       readOnly={!!item.productId && item.productId !== "__custom"}
                     />
                     <input
                       type="number"
+                      aria-label="Qty"
                       placeholder="Qty"
                       min={0.01}
                       step="any"
@@ -412,17 +468,18 @@ export default function RecurringInvoicesPage() {
                       onChange={(e) =>
                         updateItem(idx, "qty", Number(e.target.value))
                       }
-                      className="w-20 rounded-lg border px-3 py-2 text-sm bg-background"
+                      className="min-h-11 w-full min-w-0 rounded-lg border px-3 py-2 text-sm bg-background md:w-20"
                     />
                     <input
                       type="number"
                       min={0} step={currency ? 10 ** -currency.minorUnit : 1}
+                      aria-label={t('pricePlaceholder')}
                       placeholder={t('pricePlaceholder')}
                       value={item.unitPrice}
                       onChange={(e) =>
                         updateItem(idx, "unitPrice", e.target.value)
                       }
-                      className="w-32 rounded-lg border px-3 py-2 text-sm bg-background"
+                      className="min-h-11 w-full min-w-0 rounded-lg border px-3 py-2 text-sm bg-background md:w-32"
                       readOnly={!!item.productId && item.productId !== "__custom"}
                     />
                     {formItems.length > 1 && (
@@ -438,16 +495,23 @@ export default function RecurringInvoicesPage() {
               </div>
             </div>
 
+            {currency && <DocumentPricing pricing={pricing} currencyCode={currency.code} digits={currency.minorUnit}
+              discount={discount} onDiscount={setDiscount} rate={rate} onRate={setRateOverride} totalLabel={tc('total')} />}
+            {changed && <p role="alert" className="border-l-2 border-destructive pl-3 text-sm">
+              {en ? "Business settings changed. These amounts still use the previous settings. Review them, then cancel and start a new schedule."
+                : "Pengaturan usaha berubah. Nominal masih memakai pengaturan sebelumnya. Periksa isian, lalu pilih Batal dan buat jadwal baru."}
+            </p>}
             <div className="flex justify-end gap-2">
               <button
-                onClick={() => setShowForm(false)}
+                disabled={submitting}
+                onClick={closeForm}
                 className="px-4 py-2 rounded-lg border hover:bg-muted transition text-sm"
               >
                 {tc('cancel')}
               </button>
               <button
                 onClick={handleCreate}
-                disabled={submitting || !currency}
+                disabled={submitting || creation.blocked || !verified || !pricing.payload}
                 className="px-6 py-2 rounded-lg bg-primary text-primary-foreground hover:bg-primary/90 disabled:opacity-50 transition text-sm font-medium"
               >
                 {submitting ? t('saving') : tc('save')}
@@ -471,20 +535,15 @@ export default function RecurringInvoicesPage() {
       ) : (
         <div className="grid gap-4">
           {recurring.map((rec) => {
-            const subtotal = rec.items.reduce(
-              (sum, item) => sum + lineTotal(item.qty, item.unitPrice),
-              0,
-            );
-            const totalPerInvoice = subtotal + (rec.taxEnabled ? taxInMinorUnits(subtotal, rec.taxRateBps) : 0);
             return (
               <Card
                 key={rec.id}
-                className={`${!rec.isActive ? "opacity-60" : ""}`}
+                className={`${!rec.isActive ? "opacity-60" : ""} ${creation.recordedId === rec.id ? "ring-2 ring-primary" : ""}`}
               >
                 <CardContent className="py-4">
                   <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-                    <div className="space-y-1">
-                      <div className="flex items-center gap-2">
+                    <div className="min-w-0 space-y-1 wrap-anywhere">
+                      <div className="flex flex-wrap items-center gap-2">
                         <span className="font-semibold">
                           {rec.customer.name}
                         </span>
@@ -501,9 +560,9 @@ export default function RecurringInvoicesPage() {
                           {t(FREQ_KEYS[rec.frequency] || rec.frequency)}
                         </span>
                       </div>
-                      <p className="text-sm text-muted-foreground">
-                        {rec.items.length} item •{" "}
-                        {Number.isSafeInteger(totalPerInvoice) ? formatMoney(totalPerInvoice, rec.currencyCode) : "—"} per invoice
+                      <PricingBreakdown document={rec} />
+                      <p className="text-sm font-semibold">
+                        {rec.items.length} item · {formatMoney(rec.total, rec.currencyCode)} {t('perInvoice')}
                       </p>
                       <p className="text-xs text-muted-foreground">
                         {t('nextSchedule', { date: formatDate(rec.nextDueDate) })}

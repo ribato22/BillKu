@@ -1,6 +1,7 @@
 import { useRef, useState } from "react";
 import { z } from "zod";
 import { generateId } from "@/lib/id";
+import { discountInputSchema } from "@/lib/invoice-discount";
 import { jakartaDay } from "@/lib/jakarta-date";
 
 const draftSchema = z.object({
@@ -11,6 +12,7 @@ const draftSchema = z.object({
   dueDate: z.string(),
   notes: z.string().max(4000),
   overrideRate: z.string().nullable(),
+  discount: discountInputSchema.optional(),
   defaults: z.object({
     currency: z.object({ code: z.string().regex(/^[A-Z]{3}$/), minorUnit: z.int().min(0).max(20) }),
     taxEnabled: z.boolean(),

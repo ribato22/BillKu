@@ -18,6 +18,7 @@ import { assertPeriodOpen } from '../common/period-lock';
 import { pendingCount, requireNoPendingPayment } from '../payment-gateway/pending-payment';
 import { matchesCheckoutMode } from '../payment-gateway/checkout-mode';
 import { lineAmount } from './line-amount';
+import { documentTotals } from './document-totals';
 
 function invoiceConflict() {
   return new ConflictException({
@@ -424,7 +425,7 @@ export class InvoicesService {
           dueDate: data.dueDate ? new Date(data.dueDate) : undefined,
           taxEnabled: data.taxEnabled,
           taxRateBps: data.taxRateBps,
-          discountType: data.discountType as DiscountType,
+          discountType: data.discountValue === 0 ? null : data.discountType ?? undefined,
           discountValue: data.discountValue,
           ...totals,
           ...(replacement && { items: { create: replacement } }),
@@ -523,28 +524,7 @@ export class InvoicesService {
   ) {
     const subtotal = Number(items.reduce((sum, item) => sum + item.total, 0n));
 
-    if (!Number.isSafeInteger(subtotal) || subtotal < 0 || !Number.isSafeInteger(discountValue) ||
-        discountValue < 0 || !Number.isSafeInteger(taxRateBps) || taxRateBps < 0) {
-      throw new BadRequestException("Invalid invoice subtotal, discount or tax rate");
-    }
-    let discountAmount = 0;
-    if (discountType === 'percent' && discountValue) {
-      discountAmount = Number((BigInt(subtotal) * BigInt(discountValue) + 50n) / 100n);
-    } else if (discountType === 'amount' && discountValue) {
-      discountAmount = discountValue;
-    }
-
-    if (!Number.isSafeInteger(discountAmount) || discountAmount > subtotal) {
-      throw new BadRequestException("Invalid invoice subtotal or discount");
-    }
-    const afterDiscount = subtotal - discountAmount;
-    const taxAmount = taxEnabled
-      ? Number((BigInt(afterDiscount) * BigInt(taxRateBps) + 5000n) / 10000n)
-      : 0;
-    const total = afterDiscount + taxAmount;
-
-    if (!Number.isSafeInteger(total)) throw new BadRequestException("Invoice amount exceeds the supported precision");
-    return { subtotal, discountAmount, taxAmount, total };
+    return documentTotals(subtotal, taxEnabled, taxRateBps, discountType, discountValue);
   }
 
   private serializeInvoice(invoice: any, includeCreditNotes = false) {

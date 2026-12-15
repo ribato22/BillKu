@@ -2,6 +2,9 @@ import { BadRequestException, ConflictException, Injectable, NotFoundException }
 import { PrismaService } from '../prisma/prisma.service';
 import { Prisma, RecurringFrequency } from '@prisma/client';
 import { InvoicesService } from '../invoices/invoices.service';
+import { documentTotals } from '../invoices/document-totals';
+import { createDocumentOnce, documentAttempt } from '../common/document-request';
+import { lineAmount } from '../invoices/line-amount';
 import { AuditService } from '../audit/audit.service';
 import { jakartaDateKey, jakartaDateRange, jakartaDay } from '../common/jakarta-calendar';
 import { setImmediate as yieldToRequests } from 'node:timers/promises';
@@ -38,6 +41,20 @@ function ownedTemplate(businessId: string) {
 
 function missingRecord(error: unknown) {
   return error instanceof Prisma.PrismaClientKnownRequestError && ['P2018', 'P2025'].includes(error.code);
+}
+
+type SchedulePricing = {
+  items: { qty?: number | Prisma.Decimal; unitPrice: number | bigint }[];
+  taxEnabled?: boolean;
+  taxRateBps?: number;
+  discountType?: 'amount' | 'percent' | null;
+  discountValue?: number;
+};
+
+function scheduleTotals(data: SchedulePricing) {
+  const subtotal = data.items.reduce((sum, item) => sum + lineAmount(item.qty ?? 1, item.unitPrice), 0n);
+  return documentTotals(Number(subtotal), data.taxEnabled ?? false, data.taxRateBps ?? 0,
+    data.discountType, data.discountValue);
 }
 
 @Injectable()
@@ -82,12 +99,15 @@ export class RecurringService {
     return this.serializeRecurring(recurring);
   }
 
-  /**
-   * Create a recurring invoice template
-   */
+  creationAttempt(businessId: string, key: string) {
+    return documentAttempt(this.prisma, businessId, 'recurring', key);
+  }
+
+  /** Create a recurring invoice template. */
   async create(
     businessId: string,
     data: {
+      clientRequestId?: string;
       customerId: string;
       frequency: RecurringFrequency;
       nextDueDate: string;
@@ -95,6 +115,8 @@ export class RecurringService {
       currencyCode?: string;
       taxEnabled?: boolean;
       taxRateBps?: number;
+      discountType?: 'amount' | 'percent';
+      discountValue?: number;
       items: {
         productId?: string;
         description: string;
@@ -102,37 +124,58 @@ export class RecurringService {
         unitPrice: number;
       }[];
     },
+    userId?: string,
   ) {
-    const currencyCode = data.currencyCode ?? (await this.prisma.business.findUniqueOrThrow({
-      where: { id: businessId }, select: { defaultCurrencyCode: true },
-    })).defaultCurrencyCode;
-    if (!await this.prisma.currency.findUnique({ where: { code: currencyCode } })) throw new BadRequestException('Unknown template currency');
-    const nextDueDate = scheduleDate(data.nextDueDate);
-    const result = await this.prisma.recurringInvoice.create({
-      data: {
-        business: { connect: { id: businessId } },
-        customer: { connect: { id: data.customerId, businessId, deletedAt: null } },
-        frequency: data.frequency,
-        nextDueDate,
-        anchorDay: Number(jakartaDateKey(nextDueDate).slice(-2)),
-        dueDayOffset: data.dueDayOffset ?? 30,
-        currencyCode,
-        taxEnabled: data.taxEnabled ?? false,
-        taxRateBps: data.taxRateBps ?? 0,
-        items: {
-          create: data.items.map((item) => ({
-            product: item.productId ? { connect: { id: item.productId, businessId } } : undefined,
-            description: item.description,
-            qty: item.qty ?? 1,
-            unitPrice: BigInt(item.unitPrice),
-          })),
+    if (!Array.isArray(data.items) || !data.items.length || data.items.some(item => !item ||
+      (item.qty !== undefined && (!Number.isFinite(item.qty) || item.qty < 0.01)) ||
+      !Number.isSafeInteger(item.unitPrice) || item.unitPrice < 0)) {
+      throw new BadRequestException('Periksa jumlah dan harga item pada jadwal.');
+    }
+    scheduleTotals(data);
+    const include = { customer: { select: { id: true, name: true } }, items: true } as const;
+    const payload = [data.customerId, data.frequency, data.nextDueDate, data.dueDayOffset ?? 30,
+      data.currencyCode, data.taxEnabled ?? false, data.taxRateBps ?? 0, data.discountType, data.discountValue ?? 0,
+      data.items.map(item => [item.productId, item.description, item.qty ?? 1, item.unitPrice])];
+    const result = await createDocumentOnce(this.prisma, {
+      businessId, kind: 'recurring', clientRequestId: data.clientRequestId, payload,
+    }, async tx => {
+      const currencyCode = data.currencyCode ?? (await tx.business.findUniqueOrThrow({
+        where: { id: businessId }, select: { defaultCurrencyCode: true },
+      })).defaultCurrencyCode;
+      if (!await tx.currency.findUnique({ where: { code: currencyCode } })) throw new BadRequestException('Unknown template currency');
+      const nextDueDate = scheduleDate(data.nextDueDate);
+      const created = await tx.recurringInvoice.create({
+        data: {
+          business: { connect: { id: businessId } },
+          customer: { connect: { id: data.customerId, businessId, deletedAt: null } },
+          frequency: data.frequency,
+          nextDueDate,
+          anchorDay: Number(jakartaDateKey(nextDueDate).slice(-2)),
+          dueDayOffset: data.dueDayOffset ?? 30,
+          currencyCode,
+          taxEnabled: data.taxEnabled ?? false,
+          taxRateBps: data.taxRateBps ?? 0,
+          discountType: data.discountType,
+          discountValue: data.discountValue ?? 0,
+          items: {
+            create: data.items.map((item) => ({
+              product: item.productId ? { connect: { id: item.productId, businessId } } : undefined,
+              description: item.description,
+              qty: item.qty ?? 1,
+              unitPrice: BigInt(item.unitPrice),
+            })),
+          },
         },
-      },
-      include: {
-        customer: { select: { id: true, name: true } },
-        items: true,
-      },
-    }).catch(error => {
+        include,
+      });
+      if (userId) await this.auditService.log({
+        businessId, userId, action: 'create', resource: 'recurring-invoice', resourceId: created.id,
+        changes: { frequency: data.frequency, customerId: data.customerId },
+      }, tx);
+      return created;
+    }, (tx, id) => tx.recurringInvoice.findFirst({
+      where: { id, ...ownedTemplate(businessId) }, include,
+    })).catch(error => {
       if (missingRecord(error)) throw new BadRequestException('Pelanggan atau produk tidak tersedia.');
       throw error;
     });
@@ -170,8 +213,17 @@ export class RecurringService {
     }
     if (data.dueDayOffset !== undefined) updateData.dueDayOffset = data.dueDayOffset;
     if (data.isActive !== undefined) updateData.isActive = data.isActive;
-    if (data.taxEnabled !== undefined) updateData.taxEnabled = data.taxEnabled;
-    if (data.taxRateBps !== undefined) updateData.taxRateBps = data.taxRateBps;
+    if (data.taxEnabled !== undefined || data.taxRateBps !== undefined) {
+      const current = await this.prisma.recurringInvoice.findFirst({
+        where: { id, ...ownedTemplate(businessId) }, include: { items: true },
+      });
+      if (!current) throw new NotFoundException('Recurring invoice tidak ditemukan');
+      scheduleVersion ??= current.updatedAt;
+      scheduleTotals({ ...current, taxEnabled: data.taxEnabled ?? current.taxEnabled,
+        taxRateBps: data.taxRateBps ?? current.taxRateBps });
+      updateData.taxEnabled = data.taxEnabled;
+      updateData.taxRateBps = data.taxRateBps;
+    }
 
     const result = await this.updateOwned(id, businessId, updateData, scheduleVersion);
     return this.serializeRecurring(result);
@@ -233,6 +285,8 @@ export class RecurringService {
         currencyCode: recurring.currencyCode,
         taxEnabled: recurring.taxEnabled,
         taxRateBps: recurring.taxRateBps,
+        discountType: recurring.discountType ?? undefined,
+        discountValue: recurring.discountValue,
         items: recurring.items.map(item => ({
           productId: item.productId ?? undefined, description: item.description,
           qty: Number(item.qty), unitPrice: Number(item.unitPrice),
@@ -309,6 +363,7 @@ export class RecurringService {
   private serializeRecurring(rec: any) {
     return {
       ...rec,
+      ...scheduleTotals(rec),
       taxRateBps: Number(rec.taxRateBps),
       items: rec.items?.map((item: any) => ({
         ...item,

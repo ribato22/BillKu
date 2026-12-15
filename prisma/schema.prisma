@@ -167,6 +167,7 @@ model Business {
   products             Product[]
   invoices             Invoice[]
   invoiceRequests      InvoiceCreateRequest[]
+  documentRequests     DocumentCreateRequest[]
   reminderTemplates    ReminderTemplate[]
   invoiceNumberRule    InvoiceNumberRule?
   defaultCurrency      Currency @relation(fields: [defaultCurrencyCode], references: [code])
@@ -393,6 +394,21 @@ model InvoiceCreateRequest {
 
   @@id([businessId, clientRequestId])
   @@map("invoice_create_requests")
+}
+
+model DocumentCreateRequest {
+  businessId      String  @map("business_id")
+  kind            String
+  clientRequestId String  @map("client_request_id")
+  payloadHash     String  @map("payload_hash")
+  quotationId     String? @unique @map("quotation_id")
+  recurringId     String? @unique @map("recurring_id")
+  business        Business @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  quotation       Quotation? @relation(fields: [quotationId], references: [id], onDelete: SetNull)
+  recurring       RecurringInvoice? @relation(fields: [recurringId], references: [id], onDelete: SetNull)
+
+  @@id([businessId, kind, clientRequestId])
+  @@map("document_create_requests")
 }
 
 model InvoiceItem {
@@ -957,6 +973,8 @@ model RecurringInvoice {
   currencyCode  String             @default("IDR") @map("currency_code")
   taxEnabled    Boolean            @default(false) @map("tax_enabled")
   taxRateBps    Int                @default(0) @map("tax_rate_bps")
+  discountType  DiscountType?      @map("discount_type")
+  discountValue Int                @default(0) @map("discount_value")
   nextDueDate   DateTime           @map("next_due_date")
   anchorDay     Int?               @map("anchor_day")
   dueDayOffset  Int                @default(30) @map("due_day_offset")
@@ -969,6 +987,7 @@ model RecurringInvoice {
   customer      Customer           @relation(fields: [customerId], references: [id])
   items         RecurringInvoiceItem[]
   occurrences   RecurringInvoiceOccurrence[]
+  createRequest DocumentCreateRequest?
 
   @@index([businessId, isActive])
   @@map("recurring_invoices")
@@ -1034,6 +1053,10 @@ model Quotation {
   validUntil         DateTime        @map("valid_until")
   notes              String?
   currencyCode       String          @default("IDR") @map("currency_code")
+  discountType       DiscountType?   @map("discount_type")
+  discountValue      Int             @default(0) @map("discount_value")
+  taxEnabled         Boolean         @default(false) @map("tax_enabled")
+  taxRateBps         Int             @default(0) @map("tax_rate_bps")
   convertedInvoiceId String?         @map("converted_invoice_id")
   revisionOfId       String?         @unique @map("revision_of_id")
   convertedWithApproval Boolean      @default(false) @map("converted_with_approval")
@@ -1046,6 +1069,7 @@ model Quotation {
   customer Customer  @relation(fields: [customerId], references: [id])
   items    QuotationItem[]
   approvalLinks QuotationApprovalLink[]
+  createRequest DocumentCreateRequest?
   previousRevision Quotation? @relation("QuotationRevisions", fields: [revisionOfId], references: [id], onDelete: Cascade, onUpdate: NoAction)
   nextRevision     Quotation? @relation("QuotationRevisions")
 

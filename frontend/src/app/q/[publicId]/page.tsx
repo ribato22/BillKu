@@ -1,6 +1,7 @@
 "use client";
 
 import { use, useEffect, useState } from "react";
+import { PricingBreakdown } from "@/components/document-pricing";
 import { useLocale, useTranslations } from "next-intl";
 import { Button } from "@/components/ui/button";
 import { CustomerDocument, DocumentHeader } from "@/components/customer-document";
@@ -13,6 +14,7 @@ type Decision = "accepted" | "rejected";
 interface Offer {
   quotationNumber: string; businessName: string; customerName: string; validUntil: string;
   currencyCode: string; currencyMinorUnit: number; total: string; notes: string | null;
+  subtotal?: string; discountAmount?: string; taxAmount?: string; taxRateBps?: number;
   items: { description: string; qty: string; unitPrice: string; total: string }[];
   state: Decision | "open" | "expired" | "archived" | "converted";
   decision: Decision | null; decidedAt: string | null;
@@ -101,6 +103,7 @@ function CustomerOffer({ publicId }: { publicId: string }) {
       <div className="min-w-0 grow basis-32"><p>{item.description}</p><p className="text-sm text-muted-foreground">{item.qty} × {money(item.unitPrice)}</p></div>
       <strong className="bk-amount ms-auto text-right">{money(item.total)}</strong>
     </li>)}</ul>
+    <PricingBreakdown document={offer} digits={offer.currencyMinorUnit} />
     {offer.notes && <p className="whitespace-pre-wrap break-words">{offer.notes}</p>}
     {error && <p role="alert" className="text-destructive print:hidden">{t(error)}</p>}
     {offer.state === "open" ? <section className="space-y-3 print:hidden [&_button]:min-h-11">

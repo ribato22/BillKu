@@ -1,6 +1,6 @@
 "use client";
 
-import { use, useRef, useState } from "react";
+import { use, useEffect, useRef, useState } from "react";
 import { PublicDocumentStatus, usePublicDocument } from "@/components/public-document-status";
 import { PublicPdfButton } from "@/components/public-pdf-button";
 import Link from "next/link";
@@ -85,6 +85,27 @@ function PublicInvoice({ publicId }: { publicId: string }) {
   const endpoint = API_BASE_URL + "/invoices/public/" + encodeURIComponent(publicId);
   const { data: invoice, state, refresh: reload } = usePublicDocument<CustomerInvoice>(endpoint);
 
+  useEffect(() => {
+    // Returning from a banking app can restore a cached page and make it visible
+    // in the same frame. Drop the old payment details before fetching fresh data.
+    let frame: number | undefined;
+    function resume() {
+      if (document.visibilityState !== "visible" || frame !== undefined) return;
+      reload();
+      frame = requestAnimationFrame(() => { frame = undefined; });
+    }
+    function restore(event: PageTransitionEvent) {
+      if (event.persisted) resume();
+    }
+    document.addEventListener("visibilitychange", resume);
+    window.addEventListener("pageshow", restore);
+    return () => {
+      if (frame !== undefined) cancelAnimationFrame(frame);
+      document.removeEventListener("visibilitychange", resume);
+      window.removeEventListener("pageshow", restore);
+    };
+  }, [reload]);
+
   if (!invoice) return <PublicDocumentStatus state={state} retry={reload}
     missing={t("missing")} missingHint={t("missingHint")} />;
 
@@ -93,6 +114,7 @@ function PublicInvoice({ publicId }: { publicId: string }) {
   const pending = invoice.pendingPosting === true;
   const review = !pending && invoice.status === "paid" && BigInt(invoice.remaining) > BigInt(0);
   const settled = !pending && !review && invoice.status === "paid";
+  const collectible = !pending && invoice.status !== "paid" && BigInt(invoice.remaining) > BigInt(0);
   const amounts: [string, MinorAmount, boolean?][] = [[p("subtotal"), invoice.subtotal]];
   if (BigInt(invoice.discountAmount) > BigInt(0)) amounts.push([t("discount"), "-" + invoice.discountAmount]);
   if (BigInt(invoice.taxAmount) > BigInt(0)) amounts.push([t("tax"), invoice.taxAmount]);
@@ -137,18 +159,18 @@ function PublicInvoice({ publicId }: { publicId: string }) {
             </dl>
           </div>
           <div className="flex w-full flex-wrap gap-2 sm:w-auto print:hidden">
-            {!pending && invoice.paymentLinkId && <Button asChild className="min-h-11 flex-auto max-sm:px-2">
+            {collectible && invoice.paymentLinkId && <Button asChild className="min-h-11 flex-auto max-sm:px-2">
               <Link href={"/pay/" + encodeURIComponent(invoice.paymentLinkId)}
                 onNavigate={() => { if (invoice.paymentLinkId) rememberCheckoutInvoice(invoice.paymentLinkId, publicId); }}>
                 {t("checkout")}<ArrowRight aria-hidden="true" />
               </Link>
             </Button>}
             <Button variant="outline" title={t("refresh")} className="min-h-11 min-w-11 bg-card px-2 text-foreground" onClick={reload}>
-              <RefreshCw aria-hidden="true" /><span className={!pending && invoice.paymentLinkId ? "sr-only" : ""}>{t("refresh")}</span>
+              <RefreshCw aria-hidden="true" /><span className={collectible && invoice.paymentLinkId ? "sr-only" : ""}>{t("refresh")}</span>
             </Button>
           </div>
         </div>
-        {!pending && invoice.bankTransfer && <BankTransferDetails transfer={invoice.bankTransfer} primary={!invoice.paymentLinkId} />}
+        {collectible && invoice.bankTransfer && <BankTransferDetails transfer={invoice.bankTransfer} primary={!invoice.paymentLinkId} />}
         <dl className="ms-auto space-y-2 text-sm sm:max-w-sm print:break-inside-avoid">
           {amounts.map(([label, value, isTotal]) => <div key={label} className={`flex flex-wrap justify-between gap-x-3 ${isTotal ? "bk-total pt-2" : ""}`}>
             <dt>{label}</dt><dd className="bk-amount ms-auto text-right">{money(value)}</dd>

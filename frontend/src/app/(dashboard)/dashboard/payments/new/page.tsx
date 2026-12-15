@@ -1,7 +1,7 @@
 "use client";
 
 import { Suspense, useEffect, useEffectEvent, useRef, useState } from "react";
-import { useRouter, useSearchParams } from "next/navigation";
+import { useSearchParams } from "next/navigation";
 import Link from "next/link";
 import { useLocale, useTranslations } from "next-intl";
 import { Button } from "@/components/ui/button";
@@ -33,7 +33,7 @@ import { attemptKey, clearAttempt, PendingPaymentLinks, readAttempt, saveAttempt
 function NewPaymentPageContent() {
   const { business, user } = useAuth();
   const params = useSearchParams();
-  const router = useRouter();
+  const leaving = useRef(false);
   const [saved, setSaved] = useState<{ scope: string; key: string; payment: RecordedPayment } | null>(null);
   const preselectedInvoiceId = params.get("invoiceId") ?? "";
   const paymentId = params.get("paymentId");
@@ -46,7 +46,19 @@ function NewPaymentPageContent() {
     : origin === "dashboard" ? "/dashboard?currencyCode=" + currency
     : origin === "overdue" ? invoiceListHref("overdue", currency, search) : "/dashboard/payments";
   useEffect(() => {
-    if (saved && saved.payment.id === paymentId && saved.payment.invoiceId === preselectedInvoiceId) {
+    // Reload can already be fetching the form URL when a status check resolves.
+    // The incoming document still needs the reference to find that receipt.
+    const leave = () => { leaving.current = true; };
+    const resume = () => { leaving.current = false; };
+    window.addEventListener("beforeunload", leave);
+    window.addEventListener("pageshow", resume);
+    return () => {
+      window.removeEventListener("beforeunload", leave);
+      window.removeEventListener("pageshow", resume);
+    };
+  }, []);
+  useEffect(() => {
+    if (!leaving.current && saved && saved.payment.id === paymentId && saved.payment.invoiceId === preselectedInvoiceId) {
       clearAttempt(saved.scope, preselectedInvoiceId, saved.key);
     }
   }, [paymentId, preselectedInvoiceId, saved]);
@@ -72,7 +84,8 @@ function NewPaymentPageContent() {
       query.set("currencyCode", currency);
       if (origin === "overdue" && search) query.set("q", search);
     }
-    router.replace("/dashboard/payments/new?" + query.toString());
+    // Only the query changes. Commit it synchronously before clearing the attempt.
+    window.history.replaceState(null, "", "/dashboard/payments/new?" + query.toString());
   }
   const currencyFilter = !preselectedInvoiceId && /^[A-Z]{3}$/.test(currency) ? currency : undefined;
   return <PaymentForm key={`${scope}:${preselectedInvoiceId}:${currencyFilter ?? ""}`} preselectedInvoiceId={preselectedInvoiceId} currencyFilter={currencyFilter}

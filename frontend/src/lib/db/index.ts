@@ -47,6 +47,9 @@ export interface Invoice {
   dueDate: Date;
   status: "draft" | "sent" | "partial" | "paid" | "overdue" | "cancelled";
   subtotal: number;
+  discountType?: "percent" | "amount";
+  discountValue?: number;
+  discountAmount?: number;
   tax: number;
   taxEnabled?: boolean;
   taxRateBps?: number;

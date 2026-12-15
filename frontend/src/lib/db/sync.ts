@@ -74,7 +74,7 @@ export const syncService = {
     const allowedFields: Record<string, string[]> = {
       customer: ['name', 'email', 'phone', 'address'],
       product: ['name', 'price', 'unitCost', 'unitCostCurrencyCode', 'unit', 'trackStock', 'currentStock', 'lowStockAlert'],
-      invoice: ['customerId', 'issueDate', 'dueDate', 'items', 'taxEnabled', 'taxRateBps'],
+      invoice: ['customerId', 'issueDate', 'dueDate', 'items', 'discountType', 'discountValue', 'taxEnabled', 'taxRateBps'],
       payment: ['date', 'amount', 'method', 'note', 'cashAccountId'],
     };
 

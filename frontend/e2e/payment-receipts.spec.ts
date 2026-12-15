@@ -300,6 +300,30 @@ test("a reload resolves an interrupted installment without another POST", async 
   expect(final.receipts.map((r: { publicId: string }) => r.publicId)).toEqual([rows[0].receiptPublicId]);
 });
 
+test("a confirmation arriving during reload leaves the original attempt for the incoming page", async ({ page }) => {
+  const { invoice, headers } = await issueInvoice(page);
+  const path = "/api/v1/invoices/" + invoice.id + "/payments";
+  const form = "/dashboard/payments/new?invoiceId=" + invoice.id;
+  await page.goto(form);
+  await expect(page.locator("#amount")).toHaveValue("1000000");
+  await page.locator("#amount").fill("400000");
+  let posts = 0;
+  page.on("request", r => { if (r.url().endsWith(path) && r.method() === "POST") posts++; });
+  // A browser reload has already captured the form URL but the outgoing tab can
+  // still finish checking its request before the new document takes over.
+  await page.route("**" + path + "/attempts/*", async route => {
+    await page.evaluate(() => window.dispatchEvent(new Event("beforeunload")));
+    await route.continue();
+  }, { times: 1 });
+  await losePaymentResponse(page, path);
+  await expect(receiptLinks(page)).toBeVisible();
+  const rows = (await (await page.request.get(path, { headers })).json()).data;
+  expect(rows).toHaveLength(1);
+  await page.goto(form);
+  await expect(receiptLinks(page)).toHaveAttribute("href", "/r/" + rows[0].receiptPublicId);
+  expect(posts).toBe(1);
+});
+
 test("after losing a final payment response the seller can check history when lookup fails and recover the receipt on reload", async ({ page, context }) => {
   const { invoice, headers } = await issueInvoice(page);
   const path = "/api/v1/invoices/" + invoice.id + "/payments";

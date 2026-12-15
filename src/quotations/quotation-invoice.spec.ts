@@ -15,6 +15,8 @@ import { readInvoiceMargin } from '../invoices/invoice-margin';
 import { PaymentsService } from '../payments/payments.service';
 import { CreditNotesService } from '../credit-notes/credit-notes.service';
 import { PdfService } from '../pdf/pdf.service';
+import { ValidationPipe } from '@nestjs/common';
+import { CreateQuotationDto, CreateQuotationRevisionDto, UpdateQuotationDto } from './dto';
 
 jest.mock('../whatsapp/whatsapp.service', () => ({ WhatsAppService: class {} }));
 
@@ -53,6 +55,148 @@ describe('invoice issuance', () => {
   });
   const quote = () => quotes.create(businessId, {
     customerId, issueDate: '2025-12-03', validUntil: '2099-12-25', currencyCode: 'USD', items: [item],
+  });
+
+  const offerRequest = () => ({
+    clientRequestId: crypto.randomUUID(), customerId, issueDate: '2026-12-01', validUntil: '2099-12-31',
+    currencyCode: 'USD', items: [item], discountType: 'percent' as const, discountValue: 10, taxEnabled: true, taxRateBps: 1000,
+  });
+
+  it('replays a lost quotation response once across concurrent requests, then returns the latest version', async () => {
+    const api = new QuotationsController(quotes, new AuditService(db), null!, null!);
+    const userId = (await db.business.findUniqueOrThrow({ where: { id: businessId } })).userId;
+    const user = { businessId, userId, email: 'test@example.test' };
+    const body = offerRequest();
+    const same = { ...body, clientRequestId: body.clientRequestId.toUpperCase(), issueDate: '2026-12-01T00:00:00Z' };
+    const [first, replay] = await Promise.all([api.create(user, body), api.create(user, same)]);
+    expect(replay.data.id).toEqual(first.data.id);
+    expect(first.data.quotationNumber).toMatch(/-0001$/);
+    expect(JSON.stringify(replay.data)).not.toContain(body.clientRequestId);
+    expect(await db.auditLog.count({ where: { businessId, action: 'create', resource: 'quotation' } })).toBe(1);
+    await quotes.update(businessId, first.data.id, { notes: 'Updated after saving' });
+    expect((await api.create(user, body)).data).toMatchObject({ id: first.data.id, notes: 'Updated after saving' });
+    for (const change of [{ taxRateBps: 900 }, { discountValue: 11 }, { notes: 'Other terms' }, { currencyCode: 'IDR' },
+      { validUntil: '2099-11-30' }, { items: [{ ...item, qty: 2 }] }]) {
+      await expect(api.create(user, { ...body, ...change })).rejects.toMatchObject({ status: 409 });
+    }
+    expect((await api.create(user, offerRequest())).data.quotationNumber).toMatch(/-0002$/);
+    await quotes.remove(businessId, first.data.id);
+    await expect(api.create(user, body)).rejects.toMatchObject({ status: 409 });
+    expect(await db.quotation.count({ where: { businessId } })).toBe(1);
+  });
+
+  it('rolls back the quotation and request when its audit cannot be committed', async () => {
+    const api = new QuotationsController(quotes, new AuditService(db), null!, null!);
+    const body = offerRequest();
+    await expect(api.create({ businessId, userId: 'missing', email: 'test@example.test' }, body)).rejects.toMatchObject({ code: 'P2003' });
+    expect(await db.quotation.count({ where: { businessId } })).toBe(0);
+    expect((await quotes.create(businessId, body)).quotationNumber).toMatch(/-0001$/);
+  });
+
+  it('reports only this business’s quotation for an attempt and never recreates a deleted one', async () => {
+    const api = new QuotationsController(quotes, new AuditService(db), null!, null!);
+    const body = offerRequest();
+    const business = await db.business.create({ data: {
+      name: 'Studio', user: { create: { email: crypto.randomUUID() + '@example.test', passwordHash: 'fixture' } },
+    } });
+    const otherBuyer = await db.customer.create({ data: { businessId: business.id, name: 'Other' } });
+    const check = (tenant: string) => api.creationAttempt({ businessId: tenant, userId: 'viewer', email: 'test@example.test' }, body.clientRequestId);
+    const first = await quotes.create(businessId, body);
+    expect(await check(businessId)).toEqual({ data: { state: 'recorded', id: first.id } });
+    expect(await check(business.id)).toEqual({ data: { state: 'missing' } });
+    const other = await quotes.create(business.id, { ...body, customerId: otherBuyer.id });
+    await quotes.remove(businessId, first.id);
+    expect(await check(businessId)).toEqual({ data: { state: 'removed' } });
+    expect(await check(business.id)).toEqual({ data: { state: 'recorded', id: other.id } });
+    expect(await db.quotation.count({ where: { businessId } })).toBe(0);
+  });
+
+  it('allows only valid optional client references for new quotations and requires the separate revision key', async () => {
+    const pipe = new ValidationPipe({ whitelist: true, forbidNonWhitelisted: true, transform: true, transformOptions: { enableImplicitConversion: true } });
+    const { clientRequestId, ...legacy } = offerRequest();
+    const create = (body: object) => pipe.transform(body, { type: 'body', metatype: CreateQuotationDto });
+    const revise = (body: object) => pipe.transform(body, { type: 'body', metatype: CreateQuotationRevisionDto });
+    await expect(create({ ...legacy, clientRequestId })).resolves.toMatchObject({ clientRequestId });
+    for (const invalid of [null, '', 'broken']) {
+      await expect(create({ ...legacy, clientRequestId: invalid })).rejects.toMatchObject({ status: 400 });
+    }
+    await expect(revise(legacy)).rejects.toMatchObject({ status: 400 });
+    await expect(revise({ ...legacy, requestId: clientRequestId, clientRequestId })).rejects.toMatchObject({ status: 400 });
+    await expect(revise({ ...legacy, requestId: clientRequestId })).resolves.toMatchObject({ requestId: clientRequestId });
+    const request = await create(legacy);
+    const one = await quotes.create(businessId, request);
+    expect((await quotes.create(businessId, request)).id).not.toEqual(one.id);
+  });
+
+  it('locks the rounded discount and tax into shared quotation PDFs and the resulting invoice', async () => {
+    const terms = {
+      customerId, issueDate: '2026-12-01', validUntil: '2099-12-31', currencyCode: 'USD', items: [item],
+      discountType: 'percent' as const, discountValue: 15, taxEnabled: true, taxRateBps: 1000,
+    };
+    const totals = { subtotal: 3750, discountAmount: 563, taxAmount: 319, total: 3506 };
+    const offer = await quotes.create(businessId, terms);
+    expect(offer).toMatchObject(totals);
+    expect(await quotes.findAll(businessId)).toMatchObject([totals]);
+    const exported = await quotes.findOneForExport(businessId, offer.id);
+    const link = await quotes.publish(businessId, offer.id, 0);
+    const approved = await decidePublicQuotation(db, link.publicId, 'accepted');
+    expect(approved).toMatchObject({ subtotal: '3750', discountAmount: '563', taxRateBps: 1000, taxAmount: '319', total: '3506' });
+    const pdf = new PdfService();
+    const print = jest.spyOn(pdf, 'generatePdf').mockImplementation(async body => Buffer.from(body));
+    const service = new QuotationsService(db, pdf, null!, null!, invoices, new AuditService(db));
+    await service.publicPdf(link.publicId);
+    for (const html of [quotes.getQuotationHtml(exported), print.mock.calls[0][0]]) {
+      expect(html).toMatch(/Subtotal.*37,50/);
+      expect(html).toMatch(/Diskon.*5,63/);
+      expect(html).toMatch(/Pajak.*10%.*3,19/);
+      expect(html).toMatch(/Total.*35,06/);
+    }
+    const template = { getDefault: async () => ({ htmlBody: '{{subtotal}} - {{discount}} + {{taxAmount}} = {{grandTotal}}' }) };
+    const controller = new QuotationsController(service, null!, template as any, pdf);
+    const send = jest.fn();
+    await controller.downloadPdf({ businessId } as any, offer.id, undefined, { set: jest.fn(), send } as any);
+    expect(send.mock.calls[0][0].toString()).toContain('37,50 - 5,63 + 3,19 = 35,06');
+    await db.business.update({ where: { id: businessId }, data: { defaultTaxEnabled: true, defaultTaxRateBps: 2000 } });
+    const changed = { discountValue: 5, expectedVersion: 0 };
+    await expect(quotes.update(businessId, offer.id, changed)).rejects.toMatchObject({ status: 409 });
+    const invoice = await quotes.convertToInvoice(businessId, offer.id);
+    expect(invoice).toMatchObject({ ...totals, taxEnabled: true, taxRateBps: 1000, discountType: 'percent', discountValue: 15 });
+    expect(await readPublicQuotation(db, link.publicId)).toMatchObject({ total: '3506' });
+  });
+
+  it('validates edits against the stored subtotal and retains the shared terms through revisions', async () => {
+    const original = await quote();
+    const update = { discountType: 'amount' as const, discountValue: 250, taxEnabled: true, taxRateBps: 1000, expectedVersion: 0 };
+    expect(await quotes.update(businessId, original.id, update)).toMatchObject({
+      subtotal: 3750, discountAmount: 250, taxAmount: 350, total: 3850, contentVersion: 1,
+    });
+    const { publicId } = await quotes.publish(businessId, original.id, 1);
+    await expect(quotes.update(businessId, original.id, { items: [{ ...item, unitPrice: 10 }] })).rejects.toMatchObject({ status: 400 });
+    await decidePublicQuotation(db, publicId, 'accepted');
+    const revision = { sourceId: original.id, requestId: crypto.randomUUID() };
+    const terms = { customerId, issueDate: '2026-12-01', validUntil: '2099-12-31', currencyCode: 'USD', items: [item] };
+    const revised = await quotes.create(businessId, terms, revision);
+    expect(revised).toMatchObject({ discountValue: 250, taxRateBps: 1000, total: 3850 });
+    const modified = { ...terms, discountValue: 0 };
+    await expect(quotes.create(businessId, modified, revision)).rejects.toMatchObject({ status: 409 });
+    const reset = { discountValue: 0, taxEnabled: false, expectedVersion: 0 };
+    expect(await quotes.update(businessId, revised.id, reset)).toMatchObject({ discountAmount: 0, taxAmount: 0, total: 3750 });
+    expect(await readPublicQuotation(db, publicId)).toMatchObject({ state: 'archived', discountAmount: '250', total: '3850' });
+    const invalid = { ...terms, discountType: 'percent' as const, discountValue: 101, items: [{ ...item, unitPrice: 1 }] };
+    await expect(quotes.create(businessId, invalid)).rejects.toMatchObject({ status: 400 });
+  });
+
+  it('validates quotation pricing fields in HTTP requests and keeps an explicit false flag', async () => {
+    const pipe = new ValidationPipe({ whitelist: true, forbidNonWhitelisted: true, transform: true, transformOptions: { enableImplicitConversion: true } });
+    for (const metatype of [CreateQuotationDto, UpdateQuotationDto]) {
+      const terms = { customerId, issueDate: '2026-12-01', validUntil: '2099-12-31', items: [item], taxEnabled: 'false', taxRateBps: 1000,
+        discountType: 'percent', discountValue: 10 };
+      const validate = (fields: object) => pipe.transform({ ...terms, ...fields }, { type: 'body', metatype });
+      expect(await validate({})).toMatchObject({ taxEnabled: false, taxRateBps: 1000, discountType: 'percent', discountValue: 10 });
+      for (const bad of [{ taxRateBps: 10001 }, { discountValue: -1 }, { discountType: 'unknown' }, { taxEnabled: 'not-a-boolean' }]) {
+        await expect(validate(bad)).rejects.toMatchObject({ status: 400 });
+      }
+    }
   });
 
   it('prints the offer in the shared document layout and preserves placeholders in owner templates', async () => {

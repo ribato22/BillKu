@@ -45,6 +45,12 @@ export class QuotationsController {
     return { data };
   }
 
+  @Get('creation-attempts/:key')
+  @Header('Cache-Control', 'private, no-store')
+  async creationAttempt(@CurrentUser() user: CurrentUserData, @Param('key') key: string) {
+    return { data: await this.quotationsService.creationAttempt(user.businessId, key) };
+  }
+
   @Get(':id')
   async findOne(
     @CurrentUser() user: CurrentUserData,
@@ -59,14 +65,7 @@ export class QuotationsController {
     @CurrentUser() user: CurrentUserData,
     @Body() dto: CreateQuotationDto,
   ) {
-    const data = await this.quotationsService.create(user.businessId, dto);
-    await this.auditService.log({
-      businessId: user.businessId,
-      userId: user.userId,
-      action: 'create',
-      resource: 'quotation',
-      resourceId: data.id,
-    });
+    const data = await this.quotationsService.create(user.businessId, dto, undefined, user.userId);
     return { data };
   }
 
@@ -263,9 +262,9 @@ export class QuotationsController {
       totalCredited: '—',
       remaining: '—',
       currencySymbol: money.symbol,
-      subtotal: money.amount(quotation.total),
-      taxAmount: '0',
-      discount: '0',
+      subtotal: money.amount(quotation.subtotal),
+      taxAmount: money.amount(quotation.taxAmount),
+      discount: money.amount(quotation.discountAmount),
       grandTotal: money.amount(quotation.total),
       bankName: quotation.business?.bankName || '',
       bankAccountNumber: quotation.business?.bankAccountNumber || '',
