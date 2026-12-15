@@ -1,6 +1,6 @@
 "use client";
 
-import { Suspense, useEffect, useRef, useState } from "react";
+import { Suspense, useEffect, useEffectEvent, useRef, useState } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
 import Link from "next/link";
 import { useLocale, useTranslations } from "next-intl";
@@ -28,18 +28,13 @@ import { useAuth } from "@/components/auth-provider";
 import { PaymentConfirmation, type RecordedPayment } from "@/components/payment-confirmation";
 import { CashAccountPicker } from "@/components/cash-account-picker";
 
-function readPendingAccount(invoiceId: string) {
-  const key = `billku:payment-attempt:${authService.getCacheScope()}:${invoiceId}`;
-  try {
-    if (sessionStorage.getItem(key)) return sessionStorage.getItem(key + ":account") ?? "";
-  } catch { /* Private storage may be unavailable. */ }
-}
+import { attemptKey, clearAttempt, PendingPaymentLinks, readAttempt, saveAttempt, type PaymentAttempt } from "../payment-attempt";
 
 function NewPaymentPageContent() {
   const { business, user } = useAuth();
   const params = useSearchParams();
   const router = useRouter();
-  const [saved, setSaved] = useState<{ scope: string; payment: RecordedPayment } | null>(null);
+  const [saved, setSaved] = useState<{ scope: string; key: string; payment: RecordedPayment } | null>(null);
   const preselectedInvoiceId = params.get("invoiceId") ?? "";
   const paymentId = params.get("paymentId");
   const currency = params.get("currencyCode") ?? "";
@@ -50,6 +45,11 @@ function NewPaymentPageContent() {
   const returnHref = aging ? agingReportHref(aging, currency)
     : origin === "dashboard" ? "/dashboard?currencyCode=" + currency
     : origin === "overdue" ? invoiceListHref("overdue", currency, search) : "/dashboard/payments";
+  useEffect(() => {
+    if (saved && saved.payment.id === paymentId && saved.payment.invoiceId === preselectedInvoiceId) {
+      clearAttempt(saved.scope, preselectedInvoiceId, saved.key);
+    }
+  }, [paymentId, preselectedInvoiceId, saved]);
   if (!business || !user) return null;
   const scope = `${user.id}:${business.id}`;
   if (paymentId) {
@@ -60,8 +60,8 @@ function NewPaymentPageContent() {
       returnHref={returnHref} returnLabel={aging ? "continueAging" : origin === "dashboard" ? "continueDashboard"
         : origin === "overdue" ? "continueOverdue" : "viewPayments"} />;
   }
-  function openConfirmation(payment: RecordedPayment) {
-    setSaved({ scope, payment });
+  function openConfirmation(payment: RecordedPayment, key: string) {
+    setSaved({ scope, payment, key });
     const query = new URLSearchParams({ invoiceId: payment.invoiceId, paymentId: payment.id });
     if (aging) {
       query.set("from", "receivables");
@@ -76,30 +76,31 @@ function NewPaymentPageContent() {
   }
   const currencyFilter = !preselectedInvoiceId && /^[A-Z]{3}$/.test(currency) ? currency : undefined;
   return <PaymentForm key={`${scope}:${preselectedInvoiceId}:${currencyFilter ?? ""}`} preselectedInvoiceId={preselectedInvoiceId} currencyFilter={currencyFilter}
-    returnHref={returnHref} onRecorded={openConfirmation} />;
+    scope={scope} returnHref={returnHref} onRecorded={openConfirmation} />;
 }
 
-function PaymentForm({ preselectedInvoiceId, currencyFilter, returnHref, onRecorded }: {
-  preselectedInvoiceId: string; currencyFilter?: string; returnHref: string; onRecorded: (payment: RecordedPayment) => void;
+function PaymentForm({ scope, preselectedInvoiceId, currencyFilter, returnHref, onRecorded }: {
+  scope: string; preselectedInvoiceId: string; currencyFilter?: string; returnHref: string; onRecorded: (payment: RecordedPayment, key: string) => void;
 }) {
   const t = useTranslations("paymentNew");
   const english = useLocale() === "en";
   const gateway = useTranslations("pendingGateway");
   const tc = useTranslations("common");
-  const router = useRouter();
   const [invoices, setInvoices] = useState<InvoiceListItem[] | null>(null);
   const [listError, setListError] = useState(false);
   const [reloadList, setReloadList] = useState(0);
   const [invoiceId, setInvoiceId] = useState(preselectedInvoiceId);
   const [balance, setBalance] = useState<{
-    id: string; remaining: number; amount: string; pending?: boolean; saveExcess?: boolean; rechecking?: boolean;
+    id: string; remaining: number; amount: string; pending?: boolean; saveExcess?: boolean; rechecking?: boolean; requestKey?: string;
   } | null>(null);
   const [balanceError, setBalanceError] = useState(false);
   const [reloadBalance, setReloadBalance] = useState(0);
   const [saving, setSaving] = useState(false);
-  const [unconfirmedInvoiceId, setUnconfirmedInvoiceId] = useState("");
+  const [recovery, setRecovery] = useState<"missing" | "checking" | "unknown" | "changed" | "cancelled" | "storage" | "balanceChanged" | "settled" | null>(null);
+  const [missingKey, setMissingKey] = useState("");
+  const blocked = recovery !== null && recovery !== "missing";
   const mounted = useRef(false);
-  const pendingAttempts = useRef(new Map<string, string>());
+  const sending = useRef(false);
   const [paymentDate, setPaymentDate] = useState(() => jakartaDay.format(new Date()));
   const [paymentMethod, setPaymentMethod] = useState("transfer");
   const [cashAccountId, setCashAccountId] = useState("");
@@ -116,13 +117,6 @@ function PaymentForm({ preselectedInvoiceId, currencyFilter, returnHref, onRecor
       .then((data) => {
         if (controller.signal.aborted) return;
         setInvoices(data.filter((invoice) => Number(invoice.remaining) > 0 && (!currencyFilter || invoice.currencyCode === currencyFilter)));
-        if (preselectedInvoiceId) {
-          const account = readPendingAccount(preselectedInvoiceId);
-          if (account !== undefined) {
-            setUnconfirmedInvoiceId(preselectedInvoiceId);
-            setCashAccountId(account);
-          }
-        }
       })
       .catch(() => {
         if (!controller.signal.aborted) setListError(true);
@@ -135,39 +129,107 @@ function PaymentForm({ preselectedInvoiceId, currencyFilter, returnHref, onRecor
   const digits = selectedInvoice?.currencyMinorUnit ?? minorUnits(currency);
   const money = (value: number) => formatMoney(value, currency, digits);
   const selectedId = selectedInvoice?.id;
+  const showRecorded = useEffectEvent((payment: RecordedPayment, key: string) => onRecorded(payment, key));
   useEffect(() => {
-    if (!selectedId) return;
+    if (!invoices || !invoiceId) return;
     const controller = new AbortController();
-    async function loadBalance(id: string) {
+    const signal = controller.signal;
+    async function check() {
+      let attempt;
       try {
-        const response = await authService.fetchWithAuth(`/invoices/${id}/payments/summary`, {
-          signal: controller.signal,
-        });
-        if (!response.ok) throw new Error("Failed to load balance");
-        const { data } = await response.json();
-        if (!Number.isSafeInteger(data?.remaining) || data.remaining < 0) throw new Error("Invalid balance");
-        if (!controller.signal.aborted) {
-          // Keep the amount actually received on a conflict, but never carry consent to a new split.
-          setBalance(previous => ({
-            id, remaining: data.remaining, pending: data.pendingPosting === true,
-            amount: previous?.id === id && previous.rechecking && data.remaining > 0
-              ? previous.amount : String(data.remaining / 10 ** digits),
-          }));
+        attempt = readAttempt(scope, invoiceId);
+        if (attempt) {
+          const res = await authService.fetchWithAuth(
+            "/invoices/" + encodeURIComponent(invoiceId) + "/payments/attempts/" + attempt.key,
+            { signal, cache: "no-store" });
+          if (!res.ok) throw new Error();
+          const { data } = await res.json();
+          if (signal.aborted) return;
+          if (data.state === "recorded") {
+            const p = data.payment;
+            if (!p?.id || p.invoiceId !== invoiceId || !Number.isSafeInteger(p.amount)) throw new Error();
+            showRecorded({ ...p, currencyMinorUnit: p.currencyMinorUnit ?? attempt.fields?.digits }, attempt.key);
+            return;
+          }
+          if (data.state === "cancelled") {
+            clearAttempt(scope, invoiceId, attempt.key);
+            setRecovery("cancelled");
+            return;
+          }
+          if (data.state !== "missing") throw new Error();
+          const fields = attempt.fields;
+          if (fields) {
+            if (selectedId && (fields.currency !== currency || fields.digits !== digits)) throw new Error();
+            setPaymentDate(fields.date);
+            setPaymentMethod(fields.method);
+            setNotes(fields.note);
+          }
+          setCashAccountId(attempt.account);
         }
       } catch {
-        if (!controller.signal.aborted) setBalanceError(true);
+        if (!signal.aborted) setRecovery("unknown");
+        return;
+      }
+      if (signal.aborted || (!selectedId && !attempt)) return;
+      try {
+        const response = await authService.fetchWithAuth("/invoices/" + encodeURIComponent(invoiceId) + "/payments/summary", {
+          signal, cache: "no-store",
+        });
+        if (!response.ok) throw new Error();
+        const { data } = await response.json();
+        if (!Number.isSafeInteger(data?.remaining) || data.remaining < 0) throw new Error();
+        if (signal.aborted) return;
+        const fields = attempt?.fields;
+        if (attempt) {
+          setMissingKey(attempt.key);
+          const changed = fields?.expectedRemaining !== undefined && fields.expectedRemaining !== data.remaining;
+          setRecovery(data.remaining === 0 ? "settled" : changed ? "balanceChanged" : "missing");
+        }
+        if (!selectedId) return;
+        setBalance(previous => ({
+          id: selectedId, remaining: data.remaining, pending: data.pendingPosting === true,
+          amount: fields ? String(fields.amount / 10 ** digits)
+            : previous?.id === selectedId && previous.rechecking && data.remaining > 0
+              ? previous.amount : String(data.remaining / 10 ** digits),
+          saveExcess: !!fields && fields.amount > data.remaining && fields.expectedRemaining === data.remaining,
+          requestKey: attempt?.key,
+        }));
+      } catch {
+        if (attempt && !signal.aborted) setRecovery("unknown");
+        if (!signal.aborted) setBalanceError(true);
       }
     }
-    void loadBalance(selectedId);
+    void check();
     return () => controller.abort();
-  }, [selectedId, digits, reloadBalance]);
+  }, [invoices, invoiceId, scope, selectedId, currency, digits, reloadBalance]);
+
+  useEffect(() => {
+    function resume() {
+      if (recovery === "unknown") setReloadBalance(n => n + 1);
+    }
+    function stale(e: StorageEvent) {
+      if (invoiceId && e.key === attemptKey(scope, invoiceId)) {
+        setRecovery("changed");
+        setBalance(null);
+      }
+    }
+    window.addEventListener("online", resume);
+    window.addEventListener("storage", stale);
+    return () => {
+      window.removeEventListener("online", resume);
+      window.removeEventListener("storage", stale);
+    };
+  }, [scope, invoiceId, recovery]);
 
   function handleInvoiceChange(id: string) {
     setBalance(null);
     setBalanceError(false);
-    const account = readPendingAccount(id);
-    setUnconfirmedInvoiceId(account !== undefined ? id : "");
-    setCashAccountId(account ?? "");
+    setMissingKey("");
+    setRecovery(null);
+    setCashAccountId("");
+    setPaymentDate(jakartaDay.format(new Date()));
+    setPaymentMethod("transfer");
+    setNotes("");
     setInvoiceId(id);
   }
 
@@ -183,77 +245,65 @@ function PaymentForm({ preselectedInvoiceId, currencyFilter, returnHref, onRecor
   async function handleSubmit() {
     if (!canSave || saving) return;
 
-    const scope = authService.getCacheScope();
-    const storageKey = `billku:payment-attempt:${scope}:${invoiceId}`;
-    // A lost response can leave a committed installment on the server. Keep its key across retries and reloads.
-    let idempotencyKey = pendingAttempts.current.get(storageKey);
-    try { idempotencyKey ??= sessionStorage.getItem(storageKey) || undefined; } catch { /* Private storage may be unavailable. */ }
-    idempotencyKey ??= generateId();
-    pendingAttempts.current.set(storageKey, idempotencyKey);
+    if (!selectedInvoice || !balance || sending.current || blocked) return;
+    const idempotencyKey = balance.requestKey ?? generateId();
+    const attempt: PaymentAttempt = {
+      idempotencyKey, invoiceNumber: selectedInvoice.invoiceNumber, currency, digits, date: paymentDate,
+      amount: amountNum, method: paymentMethod as PaymentAttempt["method"], cashAccountId, note: notes,
+      expectedRemaining: remainingBalance,
+    };
     try {
-      sessionStorage.setItem(storageKey, idempotencyKey);
-      sessionStorage.setItem(storageKey + ":account", cashAccountId);
-    } catch { /* The current form can still retry. */ }
-    function clearAttempt() {
-      pendingAttempts.current.delete(storageKey);
-      try {
-        sessionStorage.removeItem(storageKey);
-        sessionStorage.removeItem(storageKey + ":account");
-      } catch { /* No persisted attempt. */ }
-    }
-    let responseStatus = 0;
-    try {
-      setSaving(true);
-
-      // Map frontend field names to backend field names
-      const paymentPayload = {
-        idempotencyKey,
-        date: paymentDate,
-        amount: amountNum,
-        ...(excess > 0 && { saveExcess: true, expectedRemaining: remainingBalance }),
-        method: paymentMethod,
-        cashAccountId: cashAccountId || undefined,
-        note: notes || undefined,
-      };
-
-      // Call backend API directly so invoice status updates immediately
-      const res = await authService.fetchWithAuth(`/invoices/${invoiceId}/payments`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(paymentPayload),
-      });
-      responseStatus = res.status;
-
-      if (!res.ok) {
-        if (res.status === 400 || res.status === 409) {
-          clearAttempt();
-          setUnconfirmedInvoiceId("");
-          setBalance(excess && balance ? { ...balance, saveExcess: false, rechecking: true } : null);
-          setReloadBalance((n) => n + 1);
-        }
-        const err = await res.json().catch(() => ({}));
-        throw new Error(err.message || t("failedRecord"));
-      }
-
-      const result = await res.json().catch(() => null);
-      clearAttempt();
-      if (!mounted.current || authService.getCacheScope() !== scope) return;
-      const payment = result?.data;
-      if (typeof payment?.id !== "string" || !payment.id || payment.invoiceId !== invoiceId ||
-        payment.amount !== amountNum || payment.currencyCode !== currency) {
-        // A successful write must never turn into another payment when its response is incomplete.
-        toast.success(t("paymentRecorded"), { description: t("findReceipt") });
-        router.replace("/dashboard/payments");
+      if (!saveAttempt(scope, invoiceId, attempt)) {
+        setRecovery("changed");
         return;
       }
-      onRecorded({ ...payment, currencyMinorUnit: digits });
-    } catch (error) {
-      if (!mounted.current || authService.getCacheScope() !== scope) return;
-      if (!responseStatus || responseStatus === 408 || responseStatus >= 500) {
-        setUnconfirmedInvoiceId(invoiceId);
-      } else {
-        toast.error(error instanceof Error ? error.message : t("failedRecord"));
+    } catch {
+      setRecovery("storage");
+      return;
+    }
+    sending.current = true;
+    const workspace = authService.getCacheScope();
+    try {
+      setSaving(true);
+      const res = await authService.fetchWithAuth("/invoices/" + encodeURIComponent(invoiceId) + "/payments", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          idempotencyKey, date: paymentDate, amount: amountNum, method: paymentMethod,
+          expectedRemaining: remainingBalance, ...(excess > 0 && { saveExcess: true }),
+          cashAccountId: cashAccountId || undefined, note: notes || undefined,
+        }),
+      });
+      if (!mounted.current || authService.getCacheScope() !== workspace) return;
+      if (res.status === 400 || res.status === 409) {
+        const err = await res.json().catch(() => null);
+        toast.error(err?.message || t("failedRecord"));
+        // A conflicting retry may already have an original receipt.
+        if (err?.code === "PAYMENT_BALANCE_CHANGED") {
+          clearAttempt(scope, invoiceId, idempotencyKey);
+          setMissingKey("");
+          setRecovery("balanceChanged");
+        } else if (!balance.requestKey || res.status === 400) {
+          clearAttempt(scope, invoiceId, idempotencyKey);
+          setRecovery(null);
+        }
+        setBalance({ ...balance, saveExcess: false, rechecking: true });
+        setReloadBalance(n => n + 1);
+        return;
       }
+      if (!res.ok) throw new Error();
+      const payment = (await res.json()).data;
+      if (!payment?.id || payment.invoiceId !== invoiceId || payment.amount !== amountNum || payment.currencyCode !== currency) {
+        throw new Error();
+      }
+      onRecorded({ ...payment, currencyMinorUnit: digits }, idempotencyKey);
+    } catch {
+      if (!mounted.current || authService.getCacheScope() !== workspace) return;
+      setBalance(null);
+      setRecovery("checking");
+      setReloadBalance(n => n + 1);
+    } finally {
+      sending.current = false;
       setSaving(false);
     }
   }
@@ -296,8 +346,21 @@ function PaymentForm({ preselectedInvoiceId, currencyFilter, returnHref, onRecor
         </div>
       </div>
 
-      {unconfirmedInvoiceId === invoiceId && invoiceId && <div role="alert" className="space-y-1 rounded-lg border p-3 text-sm">
-        <p>{t("saveUnconfirmed")}</p>
+      {!invoiceId && <PendingPaymentLinks />}
+      {recovery && invoiceId && <div role="alert" className="space-y-1 rounded-lg border p-3 text-sm">
+        <p>{t(recovery)}</p>
+        {recovery === "unknown" && <Button variant="outline" className="me-3 min-h-11" onClick={() => {
+          setRecovery("checking");
+          setReloadBalance(n => n + 1);
+        }}>{tc("tryAgain")}</Button>}
+        {missingKey && ["missing", "settled", "balanceChanged"].includes(recovery) &&
+          <Button variant="outline" className="me-3 min-h-11" disabled={saving} onClick={() => {
+            if (!window.confirm(t("discardConfirm"))) return;
+            clearAttempt(scope, invoiceId, missingKey);
+            window.location.reload();
+          }}>{t("discard")}</Button>}
+        {(["cancelled", "changed", "storage"].includes(recovery) || (recovery === "balanceChanged" && !missingKey)) &&
+          <Button variant="outline" className="me-3 min-h-11" onClick={() => window.location.reload()}>{tc("refresh")}</Button>}
         <Link href={"/dashboard/invoices/" + encodeURIComponent(invoiceId)} target="_blank" rel="noopener"
           className="inline-flex min-h-11 items-center font-medium text-primary underline">{t("checkInvoice")}</Link>
       </div>}
@@ -492,7 +555,7 @@ function PaymentForm({ preselectedInvoiceId, currencyFilter, returnHref, onRecor
                   className="min-h-11 w-full"
                   size="lg"
                   onClick={handleSubmit}
-                  disabled={saving || !canSave}
+                  disabled={saving || blocked || !canSave}
                 >
                   <Save className="mr-2 h-4 w-4" />
                   {saving ? t("saving") : t("savePayment")}

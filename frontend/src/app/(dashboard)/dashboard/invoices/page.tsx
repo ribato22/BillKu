@@ -40,7 +40,10 @@ import { CurrencyPicker, type ReportCurrency } from "@/components/report-currenc
 import { formatMoney, reportUnits, type MinorAmount } from "@/lib/money";
 import { authService } from "@/lib/auth";
 import { useAuth } from "@/components/auth-provider";
-import { calendarDaysPastDue, getInvoiceList, invoiceListHref, payableStatuses, reportJakartaDay, type InvoiceListItem } from "@/lib/invoice-list";
+import {
+  calendarDaysPastDue, changeInvoiceStatus, getInvoiceList, invoiceListHref, isInvoiceVersionConflict,
+  payableStatuses, reportJakartaDay, type InvoiceListItem,
+} from "@/lib/invoice-list";
 
 function getStatusVariant(
   status: string
@@ -88,11 +91,13 @@ function InvoiceList({ currency, initialSearch, statusFilter, select }: {
   const formatter = useFormatter();
   const formatDate = (date: string) => formatter.dateTime(new Date(date), { dateStyle: "long", timeZone: "UTC" });
   const tDetail = useTranslations("invoiceDetail");
+  const tEdit = useTranslations("invoiceEdit");
   const gateway = useTranslations("pendingGateway");
   const tc = useTranslations("common");
   const [invoices, setInvoices] = useState<InvoiceListItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [failed, setFailed] = useState(false);
+  const [statusWarning, setStatusWarning] = useState("");
   const [revision, setRevision] = useState(0);
   const [searchQuery, setSearchQuery] = useState(initialSearch);
   const [stats, setStats] = useState({
@@ -208,20 +213,16 @@ function InvoiceList({ currency, initialSearch, statusFilter, select }: {
   }
 
   async function settleZeroTotal(invoice: InvoiceListItem) {
-    if (Number(invoice.total) !== 0) return;
+    if (!owner || invoice.pendingPosting || Number(invoice.total) !== 0) return;
     try {
-      const res = await authService.fetchWithAuth(
-        `/invoices/${invoice.id}/status`,
-        {
-          method: "PATCH",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ status: "paid" }),
-        }
-      );
-      if (!res.ok) {
-        const err = await res.json().catch(() => ({}));
-        throw new Error(err.message || "Failed");
+      setStatusWarning("");
+      const res = await changeInvoiceStatus(invoice, "paid");
+      if (!res || await isInvoiceVersionConflict(res)) {
+        setStatusWarning(invoice.invoiceNumber + " · " + (res ? tEdit("issueConflict") : tDetail("failedLoadInvoice")));
+        loadData();
+        return;
       }
+      if (!res.ok) throw new Error("Invoice status update failed");
       toast.success(t("markPaidSuccess"));
       loadData();
     } catch (error) {
@@ -245,6 +246,8 @@ function InvoiceList({ currency, initialSearch, statusFilter, select }: {
           <Link href="/dashboard/invoices/new"><Plus aria-hidden />{t("createInvoice")}</Link>
         </Button>}
       </header>
+
+      {statusWarning && <p role="alert" className="wrap-anywhere border-l-2 border-destructive pl-3 text-sm font-medium">{statusWarning}</p>}
 
       <div className="flex flex-wrap items-center gap-2">
         <div className="relative min-w-0 flex-[1_1_13rem] @xl:max-w-sm">
@@ -317,7 +320,7 @@ function InvoiceList({ currency, initialSearch, statusFilter, select }: {
                   const lateDays = daysOverdue(invoice);
                   const canRecord = !invoice.pendingPosting && payableStatuses.includes(invoice.status) && invoice.remaining > 0;
                   const directPayment = canRecord && invoice.status !== "draft";
-                  const canSettle = payableStatuses.includes(invoice.status) && Number(invoice.total) === 0;
+                  const canSettle = !invoice.pendingPosting && payableStatuses.includes(invoice.status) && Number(invoice.total) === 0;
                   const mobileMenu = invoice.status === "draft" || canSettle;
                   const paymentParams = new URLSearchParams({ invoiceId: invoice.id });
                   if (statusFilter === "overdue" && report) {

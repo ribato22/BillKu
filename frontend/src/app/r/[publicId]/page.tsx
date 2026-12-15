@@ -1,6 +1,6 @@
 "use client";
 
-import { use, useState } from "react";
+import { use, useCallback, useEffect, useRef, useState } from "react";
 import { PublicDocumentStatus, usePublicDocument } from "@/components/public-document-status";
 import Link from "next/link";
 import { useLocale, useTranslations } from "next-intl";
@@ -8,6 +8,7 @@ import { ArrowUpRight, CheckCircle2, Printer, RefreshCw } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { CustomerDocument } from "@/components/customer-document";
 import { API_BASE_URL } from "@/lib/auth";
+import { readPublicJson, type PublicReadError } from "@/lib/public-read";
 import { formatMoney, type MinorAmount } from "@/lib/money";
 import { receiptDate, type PublicReceiptDocument } from "@/lib/receipts";
 import styles from "./receipt-print.module.css";
@@ -24,11 +25,66 @@ function CustomerReceipt({ publicId }: { publicId: string }) {
   const gateway = useTranslations("pendingGateway");
   const locale = useLocale();
   const [paper, setPaper] = useState("A4");
-  const { data: receipt, state, refresh } = usePublicDocument<PublicReceiptDocument>(
-    API_BASE_URL + "/receipts/public/" + encodeURIComponent(publicId),
-  );
+  const endpoint = API_BASE_URL + "/receipts/public/" + encodeURIComponent(publicId);
+  const { data: receipt, setData, state, refresh } = usePublicDocument<PublicReceiptDocument>(endpoint);
+  const check = useRef<AbortController | null>(null);
+  const [checking, setChecking] = useState(false);
+  const [changed, setChanged] = useState(false);
+  const [failure, setFailure] = useState<PublicReadError | null>(null);
+  const reload = useCallback(() => {
+    check.current?.abort();
+    check.current = null;
+    setChanged(false);
+    setChecking(false);
+    setFailure(null);
+    refresh();
+  }, [refresh]);
 
-  if (!receipt) return <PublicDocumentStatus state={state} retry={refresh}
+  useEffect(() => {
+    function resume() {
+      if (document.visibilityState === "visible") reload();
+      else check.current?.abort();
+    }
+    function restore(event: PageTransitionEvent) {
+      if (event.persisted) reload();
+    }
+    document.addEventListener("visibilitychange", resume);
+    window.addEventListener("pageshow", restore);
+    return () => {
+      check.current?.abort();
+      document.removeEventListener("visibilitychange", resume);
+      window.removeEventListener("pageshow", restore);
+    };
+  }, [reload]);
+
+  async function printReceipt() {
+    if (check.current || !receipt || receipt.status === "cancelled") return;
+    const controller = new AbortController();
+    check.current = controller;
+    setChecking(true);
+    const result = await readPublicJson<{ data: PublicReceiptDocument }>(endpoint, controller.signal);
+    if (controller.signal.aborted || document.visibilityState !== "visible") return;
+    check.current = null;
+    setChecking(false);
+    if ("error" in result) {
+      setFailure(result.error);
+      return;
+    }
+    const latest = result.value?.data;
+    if (!latest || latest.publicId !== receipt.publicId) {
+      setFailure("failed");
+      return;
+    }
+    if (latest.status === "cancelled" || JSON.stringify(latest) !== JSON.stringify(receipt)) {
+      setData(latest);
+      setChanged(latest.status !== "cancelled");
+      return;
+    }
+    setChanged(false);
+    window.print();
+  }
+
+  if (!receipt || failure) return <PublicDocumentStatus state={failure ?? state} retry={reload}
     missing={t("missing")} missingHint={t("missingHint")} />;
 
   const money = (value: MinorAmount) => formatMoney(value, receipt.currencyCode, receipt.currencyMinorUnit);
@@ -45,21 +101,24 @@ function CustomerReceipt({ publicId }: { publicId: string }) {
   const invoiceUrl = receipt.invoicePublicId ? "/i/" + encodeURIComponent(receipt.invoicePublicId) : null;
   const thermal = receipt.status !== "cancelled" && paper !== "A4";
   const actions = <>
+    {changed && <p role="alert" className="w-full border-y border-dashed py-3 text-sm font-semibold">{t("changed")}</p>}
     {receipt.status !== "cancelled" && <div className="flex w-full flex-wrap items-end gap-2">
       <label className="flex min-w-36 flex-1 flex-col gap-1 text-sm font-medium">
         {t("paperSize")}
         <select className="min-h-11 rounded-md border border-input bg-card px-2 text-base focus-visible:outline-2 focus-visible:outline-ring"
-          value={paper} onChange={event => setPaper(event.target.value)}
+          value={paper} disabled={checking} onChange={event => setPaper(event.target.value)}
           aria-describedby={thermal ? "receipt-print-hint" : undefined}>
           <option value="A4">A4</option>
           {["58", "80"].map(width => <option key={width} value={width}>{t("thermalPaper", { width })}</option>)}
         </select>
       </label>
-      <Button type="button" className="min-h-11 grow" onClick={() => window.print()}><Printer aria-hidden="true" />{t("print")}</Button>
+      <Button type="button" className="min-h-11 grow" disabled={checking} aria-busy={checking} onClick={printReceipt}>
+        <Printer aria-hidden="true" />{t(checking ? "checking" : "print")}
+      </Button>
       {thermal && <p id="receipt-print-hint" role="status" className="w-full text-sm text-muted-foreground">{t("thermalHint", { width: paper })}</p>}
     </div>}
     {invoiceUrl && <Button asChild variant="outline" className="min-h-11"><Link href={invoiceUrl} prefetch={false}>{t("viewInvoice")}<ArrowUpRight aria-hidden="true" /></Link></Button>}
-    <Button type="button" variant="ghost" className="min-h-11" onClick={refresh}><RefreshCw aria-hidden="true" />{t("refresh")}</Button>
+    <Button type="button" variant="ghost" className="min-h-11" onClick={reload}><RefreshCw aria-hidden="true" />{t("refresh")}</Button>
   </>;
   return <div className={thermal ? styles.roll : styles.a4} data-paper={paper}>
     <CustomerDocument receipt={receipt.status !== "cancelled"} actions={actions}>

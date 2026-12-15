@@ -4,6 +4,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useLocale, useTranslations } from "next-intl";
 import { AlertCircle, Calendar, CreditCard, Download, Landmark, Loader2, MoreHorizontal, Plus, Search, Undo2, Wallet } from "lucide-react";
+import { PendingPaymentLinks } from "./payment-attempt";
 import { useAuth } from "@/components/auth-provider";
 import { CancelPaymentDialog } from "@/components/cancel-payment-dialog";
 import { CustomerDocumentLinks } from "@/components/customer-document-links";
@@ -117,6 +118,7 @@ export default function PaymentsPage() {
       </div>}
     </header>
     {owner && <>
+      <PendingPaymentLinks />
       <PendingGateway key={pendingRevision} onPosted={load} />
       <MidtransRecovery onPaid={pending => {
         if (pending) setPendingRevision(value => value + 1);

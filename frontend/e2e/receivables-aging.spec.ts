@@ -141,7 +141,7 @@ test("mobile USD reports preserve historical invoice precision through reminders
   expect((await write).postDataJSON().amount).toBe(7);
 });
 
-test("on mobile an owner previews an overdue reminder, retries one installment and returns to the correct aging group", async ({ page, context, browser, baseURL }) => {
+test("on mobile an owner previews an overdue reminder, recovers one installment and returns to the correct aging group", async ({ page, context, browser, baseURL }) => {
   test.setTimeout(120_000);
   await context.addCookies([{ name: "NEXT_LOCALE", value: "id", url: baseURL! }]);
   const viewport = { width: 390, height: 844 };
@@ -204,17 +204,28 @@ test("on mobile an owner previews an overdue reminder, retries one installment a
   await amount.fill("200000");
   const paymentPath = "/api/v1/invoices/" + first.id + "/payments";
   // Simulate a lost response after the server commits this installment.
+  const requests: string[] = [];
+  page.on("request", request => {
+    const path = new URL(request.url()).pathname;
+    if (path === paymentPath || path.startsWith(paymentPath + "/attempts/")) requests.push(request.method() + " " + path);
+  });
+  let key = "";
+  let receipt = "";
   await page.route("**" + paymentPath, async route => {
     expect(route.request().method()).toBe("POST");
+    key = route.request().postDataJSON().idempotencyKey;
     const committed = await route.fetch();
     expect(committed.ok()).toBe(true);
+    receipt = (await committed.json()).data.receiptPublicId;
     await committed.dispose();
     await route.abort("connectionreset");
   }, { times: 1 });
   await save.click();
-  await expect(page.getByRole("alert").filter({ hasText: /konfirmasi dari server belum diterima/i })).toBeVisible();
-  await save.click();
   await expect(page.getByRole("heading", { name: /pembayaran tercatat/i })).toBeVisible();
+  expect(key).toBeTruthy();
+  expect(receipt).toBeTruthy();
+  await expect(page.getByRole("link", { name: /buka kuitansi/i })).toHaveAttribute("href", "/r/" + receipt);
+  expect(requests).toEqual(["POST " + paymentPath, "GET " + paymentPath + "/attempts/" + key]);
   await back.click();
   await expect(page).toHaveURL(url => groupUrl(url, "IDR"));
   await expect(toggle).toHaveAttribute("aria-expanded", "true");

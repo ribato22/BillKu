@@ -390,6 +390,8 @@
     "connectionError": "Could not check the WhatsApp connection."
   },
   "paymentReceipt": {
+    "checking": "Checking receipt…",
+    "changed": "This receipt has changed. Review the amount and current balance, then select Print receipt to continue.",
     "paperSize": "Paper size",
     "thermalPaper": "Thermal {width} mm",
     "thermalHint": "In the print dialog, select a {width} mm roll and 100% scale. Turn off headers and footers.",
@@ -2765,6 +2767,15 @@
     "statusCancelled": "Cancelled"
   },
   "invoiceEdit": {
+    "issueConflict": "The draft has changed. Review the latest details before continuing.",
+    "saved": "Changes saved on this device. Save changes to update the draft on the server.",
+    "restored": "Unsaved changes restored from this device.",
+    "storage": "Local recovery unavailable. Save changes before closing the page.",
+    "conflict": "The draft changed or was issued. Review the latest invoice and copy any edits you need before reloading.",
+    "changed": "The form changed in another tab. Review before continuing.",
+    "review": "View latest invoice",
+    "discardLocal": "Discard edits and reload",
+    "discardConfirm": "Discard edits on this page and reload? The server draft will remain unchanged.",
     "editTitle": "Edit {invoiceNumber}",
     "subtitle": "Edit invoice details",
     "invoiceInfo": "Invoice Information",
@@ -2796,7 +2807,16 @@
     "failedUpdate": "Failed to update invoice"
   },
   "paymentNew": {
-    "saveUnconfirmed": "The server has not confirmed this payment. Check the invoice history before trying again.",
+    "balanceChanged": "The balance changed. Review the invoice history before recording a new payment.",
+    "settled": "Another payment settled this invoice. The payment on this device was not recorded.",
+    "discard": "Discard details",
+    "discardConfirm": "Discard these payment details on this device? Recorded payments are unaffected.",
+    "checking": "Checking whether this payment was recorded…",
+    "missing": "Payment not found. Review the details before saving again with the same reference.",
+    "unknown": "Payment status is unavailable. Check again when connected to avoid a duplicate.",
+    "cancelled": "This payment was cancelled. Review the history before recording another payment.",
+    "changed": "Payment changed in another tab. Reload to check its current status.",
+    "storage": "Enable browser storage to recover payments. No data was sent.",
     "checkInvoice": "Check invoice history",
     "confirmedTitle": "Payment recorded",
     "continueOverdue": "Continue to overdue invoices",

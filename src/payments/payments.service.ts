@@ -126,6 +126,22 @@ export class PaymentsService {
     }));
   }
 
+  // Recovery is a read, even for a fully paid invoice. Never replay an unconfirmed payment here.
+  async findAttempt(businessId: string, invoiceId: string, key: string) {
+    const where = { idempotencyKey: key.toLowerCase() };
+    const invoice = await this.prisma.invoice.findFirst({
+      where: { id: invoiceId, businessId, customer: { businessId } },
+      select: {
+        payments: { where, select: paymentViewSelect },
+        reversedPaymentRequests: { where, select: { invoiceId: true } },
+      },
+    });
+    if (!invoice) throw new NotFoundException('Invoice not found');
+    const [payment] = invoice.payments;
+    if (!payment) return { state: invoice.reversedPaymentRequests.length ? 'cancelled' : 'missing' };
+    return { state: 'recorded', payment: { ...paymentView(payment), amount: Number(payment.amount) } };
+  }
+
   /**
    * Record a payment for an invoice
    */
@@ -178,10 +194,19 @@ export class PaymentsService {
     requireNoPendingPayment(invoice._count.paymentLinks);
     await assertPeriodOpen(tx, businessId, date);
     await assertCashAccount(tx, businessId, invoice.currencyCode, date, data.cashAccountId);
+    const { remaining } = getInvoiceBalance(invoice);
+    // Different tabs may submit different keys for the same installment.
+    // Check the reviewed balance only after honoring a prior booking.
+    if (data.saveExcess !== true && data.expectedRemaining != null &&
+        (invoice.status === 'paid' || data.expectedRemaining !== Number(remaining))) {
+      throw new ConflictException({
+        statusCode: 409, error: 'Conflict', code: 'PAYMENT_BALANCE_CHANGED',
+        message: 'Sisa tagihan berubah. Periksa kembali pembayaran sebelum menyimpan.',
+      });
+    }
     if (invoice.status === 'paid') {
       throw new BadRequestException('Cannot add payment to an already paid invoice');
     }
-    const { remaining } = getInvoiceBalance(invoice);
     if (data.saveExcess === true) {
       if (remaining < 1n || amount <= remaining || !Number.isSafeInteger(data.expectedRemaining) ||
           data.expectedRemaining !== Number(remaining)) {

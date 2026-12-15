@@ -197,6 +197,7 @@ export class InvoicesController {
       user.businessId,
       id,
       dto.status,
+      dto.expectedUpdatedAt,
     );
     await this.auditService.log({
       businessId: user.businessId,
