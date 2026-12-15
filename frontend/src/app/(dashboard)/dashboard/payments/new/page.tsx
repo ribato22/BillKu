@@ -26,6 +26,14 @@ import { getInvoiceList, invoiceListHref, payableStatuses, type InvoiceListItem 
 import { agingReportHref, isAgingKey } from "@/lib/receivables-aging";
 import { useAuth } from "@/components/auth-provider";
 import { PaymentConfirmation, type RecordedPayment } from "@/components/payment-confirmation";
+import { CashAccountPicker } from "@/components/cash-account-picker";
+
+function readPendingAccount(invoiceId: string) {
+  const key = `billku:payment-attempt:${authService.getCacheScope()}:${invoiceId}`;
+  try {
+    if (sessionStorage.getItem(key)) return sessionStorage.getItem(key + ":account") ?? "";
+  } catch { /* Private storage may be unavailable. */ }
+}
 
 function NewPaymentPageContent() {
   const { business, user } = useAuth();
@@ -92,6 +100,7 @@ function PaymentForm({ preselectedInvoiceId, currencyFilter, returnHref, onRecor
   const pendingAttempts = useRef(new Map<string, string>());
   const [paymentDate, setPaymentDate] = useState(() => jakartaDay.format(new Date()));
   const [paymentMethod, setPaymentMethod] = useState("transfer");
+  const [cashAccountId, setCashAccountId] = useState("");
   const [notes, setNotes] = useState("");
 
   useEffect(() => {
@@ -106,11 +115,11 @@ function PaymentForm({ preselectedInvoiceId, currencyFilter, returnHref, onRecor
         if (controller.signal.aborted) return;
         setInvoices(data.filter((invoice) => Number(invoice.remaining) > 0 && (!currencyFilter || invoice.currencyCode === currencyFilter)));
         if (preselectedInvoiceId) {
-          try {
-            if (sessionStorage.getItem(`billku:payment-attempt:${authService.getCacheScope()}:${preselectedInvoiceId}`)) {
-              setUnconfirmedInvoiceId(preselectedInvoiceId);
-            }
-          } catch { /* Private storage may be unavailable. */ }
+          const account = readPendingAccount(preselectedInvoiceId);
+          if (account !== undefined) {
+            setUnconfirmedInvoiceId(preselectedInvoiceId);
+            setCashAccountId(account);
+          }
         }
       })
       .catch(() => {
@@ -154,6 +163,9 @@ function PaymentForm({ preselectedInvoiceId, currencyFilter, returnHref, onRecor
   function handleInvoiceChange(id: string) {
     setBalance(null);
     setBalanceError(false);
+    const account = readPendingAccount(id);
+    setUnconfirmedInvoiceId(account !== undefined ? id : "");
+    setCashAccountId(account ?? "");
     setInvoiceId(id);
   }
 
@@ -176,10 +188,16 @@ function PaymentForm({ preselectedInvoiceId, currencyFilter, returnHref, onRecor
     try { idempotencyKey ??= sessionStorage.getItem(storageKey) || undefined; } catch { /* Private storage may be unavailable. */ }
     idempotencyKey ??= generateId();
     pendingAttempts.current.set(storageKey, idempotencyKey);
-    try { sessionStorage.setItem(storageKey, idempotencyKey); } catch { /* The current form can still retry. */ }
+    try {
+      sessionStorage.setItem(storageKey, idempotencyKey);
+      sessionStorage.setItem(storageKey + ":account", cashAccountId);
+    } catch { /* The current form can still retry. */ }
     function clearAttempt() {
       pendingAttempts.current.delete(storageKey);
-      try { sessionStorage.removeItem(storageKey); } catch { /* No persisted attempt. */ }
+      try {
+        sessionStorage.removeItem(storageKey);
+        sessionStorage.removeItem(storageKey + ":account");
+      } catch { /* No persisted attempt. */ }
     }
     let responseStatus = 0;
     try {
@@ -192,6 +210,7 @@ function PaymentForm({ preselectedInvoiceId, currencyFilter, returnHref, onRecor
         amount: amountNum,
         ...(excess > 0 && { saveExcess: true, expectedRemaining: remainingBalance }),
         method: paymentMethod,
+        cashAccountId: cashAccountId || undefined,
         note: notes || undefined,
       };
 
@@ -400,6 +419,9 @@ function PaymentForm({ preselectedInvoiceId, currencyFilter, returnHref, onRecor
                   </SelectContent>
                 </Select>
               </div>
+
+              {selectedInvoice && <CashAccountPicker key={currency} direction="incoming" currencyCode={currency}
+                date={paymentDate} value={cashAccountId} onChange={setCashAccountId} disabled={saving} />}
 
               {/* Notes */}
               <div className="space-y-2">

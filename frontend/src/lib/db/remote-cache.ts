@@ -20,6 +20,7 @@ interface ServerInvoice extends BusinessRow {
   status: Invoice["status"]; subtotal: number; taxAmount: number; total: number; taxEnabled?: boolean; taxRateBps?: number;
 }
 interface ServerPayment extends ServerRow {
+  cashAccountId?: string | null;
   fromCustomerBalance?: boolean; canCancel?: boolean;
   gatewayLinkId?: string | null; currencyCode: string;
   invoiceId: string; amount: number; date: string; method: Payment["paymentMethod"]; note?: string;
@@ -192,7 +193,7 @@ export function refreshReminderLedger() {
       }));
       await mergeRows<ServerPayment, Payment>(db, context, "payment", payments, row => ({
         invoiceId: context.localId("invoice", row.invoiceId), amount: row.amount, currencyCode: row.currencyCode, gatewayLinkId: row.gatewayLinkId,
-        fromCustomerBalance: row.fromCustomerBalance, canCancel: row.canCancel,
+        cashAccountId: row.cashAccountId, fromCustomerBalance: row.fromCustomerBalance, canCancel: row.canCancel,
         paymentDate: new Date(row.date), paymentMethod: row.method, notes: row.note,
         createdAt: new Date(row.createdAt), syncStatus: "synced",
       }));

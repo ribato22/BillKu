@@ -37,6 +37,29 @@ describe('expense currency and reporting periods', () => {
     if (directory) rmSync(directory, { recursive: true, force: true });
   });
 
+  it('assigns, retains or clears the expense account and rejects a mismatch even after a retry', async () => {
+    const account = await db.openingBalance.create({ data: {
+      businessId, currencyCode: 'USD', currencyMinorUnit: 2, account: 'Tunai', accountKey: 'tunai',
+      kind: 'cash', date: new Date('2026-04-01'), amount: 0,
+    } });
+    const data = { categoryType: 'material', description: 'Kemasan', amount: 1000, date: '2026-03-31T17:00:00Z',
+      currencyCode: 'USD', cashAccountId: account.id, idempotencyKey: randomUUID() };
+    const early = '2026-03-31T16:59:59.999Z';
+    await expect(expenses.create(otherBusinessId, data)).rejects.toMatchObject({ status: 400 });
+    await expect(expenses.create(businessId, { ...data, currencyCode: 'IDR' })).rejects.toMatchObject({ status: 400 });
+    await expect(expenses.create(businessId, { ...data, date: early })).rejects.toMatchObject({ status: 400 });
+    const saved = await expenses.create(businessId, data, userId);
+    expect(saved.cashAccountId).toBe(account.id);
+    expect(await expenses.create(businessId, data)).toEqual(saved);
+    await expect(expenses.create(businessId, { ...data, cashAccountId: undefined })).rejects.toMatchObject({ status: 409 });
+    await expect(expenses.update(businessId, saved.id, { date: early })).rejects.toMatchObject({ status: 400 });
+    await expect(expenses.update(businessId, saved.id, { cashAccountId: 'missing' })).rejects.toMatchObject({ status: 400 });
+    expect((await expenses.update(businessId, saved.id, { amount: 990 })).cashAccountId).toBe(account.id);
+    expect((await expenses.update(businessId, saved.id, { cashAccountId: null })).cashAccountId).toBeNull();
+    expect((await expenses.create(businessId, data)).cashAccountId).toBeNull();
+    expect((await expenses.update(businessId, saved.id, { cashAccountId: account.id })).cashAccountId).toBe(account.id);
+  });
+
   it('reconciles IDR and USD independently, preserves legacy IDR creates, and includes a full WIB day', async () => {
     const input = { categoryType: 'material', description: 'Kertas', amount: 150000, date: '2026-01-01' };
     const old = await expenses.create(businessId, input);
@@ -97,6 +120,25 @@ describe('expense currency and reporting periods', () => {
     await expenses.remove(businessId, first[0].id);
     await expect(expenses.create(businessId, input, userId)).rejects.toThrow('sudah dihapus');
     expect(await db.expense.count({ where: { businessId } })).toBe(1);
+  });
+
+  it('only permits editing a transfer fee through its source transfer', async () => {
+    const date = '2026-05-01';
+    const account = (name: string) => db.openingBalance.create({ data: {
+      businessId, currencyCode: 'IDR', currencyMinorUnit: 0, account: name, accountKey: name,
+      kind: 'bank', date: new Date(date), amount: 1000000,
+    } });
+    const source = await account('bank 1');
+    const target = await account('bank 2');
+    const expense = await expenses.create(businessId, { categoryType: 'other', description: 'Biaya transfer',
+      date, amount: 2500, cashAccountId: source.id });
+    await db.internalTransfer.create({ data: {
+      businessId, requestId: randomUUID(), payloadHash: 'test', actorId: userId, sourceId: source.id, targetId: target.id,
+      currencyCode: 'IDR', amount: 30000, fee: 2500, feeExpenseId: expense.id, date: new Date(date),
+    } });
+    await expect(expenses.update(businessId, expense.id, { amount: 2600 })).rejects.toMatchObject({ status: 409 });
+    await expect(expenses.remove(businessId, expense.id)).rejects.toMatchObject({ status: 409 });
+    expect(await expenses.findOne(businessId, expense.id)).toEqual(expense);
   });
 
   it('rolls back the expense and its request key together if its audit cannot be saved', async () => {

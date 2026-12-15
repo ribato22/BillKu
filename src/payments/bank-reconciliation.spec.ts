@@ -15,6 +15,7 @@ import { InvoicesModule } from '../invoices/invoices.module';
 import { ExpensesModule } from '../expenses/expenses.module';
 import { PdfModule } from '../pdf/pdf.module';
 import { PurchaseOrdersService } from '../purchase-orders/purchase-orders.service';
+import { cashBook } from '../reports/cash-book';
 
 describe('bank reconciliation over HTTP', () => {
   let app: INestApplication;
@@ -536,6 +537,15 @@ describe('bank reconciliation over HTTP', () => {
   describe('matching both directions to existing records', () => {
     const day = '2026-02-01';
     const first = new Date('2026-01-31T17:00:00Z');
+    async function bankPostings() {
+      const selected = await db.openingBalance.upsert({ where: { businessId_currencyCode_kind_accountKey: {
+        businessId, currencyCode: 'IDR', kind: 'bank', accountKey: account.toLowerCase(),
+      } }, update: {}, create: { businessId, account, accountKey: account.toLowerCase(),
+        date: first, currencyCode: 'IDR', currencyMinorUnit: 0, kind: 'bank', amount: 0 } });
+      const report = await cashBook(db, businessId, { currencyCode: 'IDR', currencyMinorUnit: 0,
+        catalogMinorUnit: 0, assets: { cash: 0 } }, new Date('2026-02-04'));
+      return report.accounts.find(a => a.id === selected.id)!.book.entries;
+    }
     const last = new Date('2026-02-01T16:59:59.999Z');
     const mapping = {
       columns: { date: 'date', reference: 'reference', description: 'description', amount: 'amount', currency: 'currency' },
@@ -765,6 +775,7 @@ describe('bank reconciliation over HTTP', () => {
         { kind: 'customerRefund', id: increased.id, expectedVersion: row.entry.version });
       expect((await match(full)).status).toBe(409);
       expect((await match(delta)).body.data.status).toBe('matched');
+      expect((await bankPostings()).find(p => p.id === increased.id)?.amount).toBe(-50000);
     });
 
     it('links only unreversed customer bank refunds and converts historical invoice precision exactly', async () => {
@@ -860,6 +871,8 @@ describe('bank reconciliation over HTTP', () => {
           invoiceId: null, receiptPublicId: null });
       }
       const inv = await invoice('NO-DOUBLE-BOOKING', 70n);
+      const postings = (await bankPostings()).filter(p => before.some(t => t.id === p.id));
+      expect(postings.map(p => Number(p.amount)).sort((a, b) => a - b)).toEqual([-500, -30, 50, 100]);
       expect((await call(incoming.path + '/confirm', 'POST', { invoiceId: inv.id })).status).toBe(409);
       expect(await db.payment.count({ where: { invoiceId: inv.id } })).toBe(0);
       const current = await purchases.findOne(businessId, id);

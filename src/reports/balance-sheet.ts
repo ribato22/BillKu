@@ -7,12 +7,12 @@ import { documentAmount } from '../payments/payment-receipt';
 import { carryingValue } from '../products/stock-ledger';
 import { currencyScale, reportCurrency } from './report-currency';
 import { reportDateRange, reportEndExclusive } from './report-period';
-import { historicalInventory } from './historical-inventory';
+import { historicalInventory, type StockIssue } from './historical-inventory';
 import { supplierPosition } from './supplier-position';
 
 type Tx = Prisma.TransactionClient;
 
-export async function balanceSheet(db: Tx, businessId: string, requested?: string, asOf?: string) {
+export async function balanceSheet(db: Tx, businessId: string, requested?: string, asOf?: string, issues?: StockIssue[]) {
   const today = jakartaDateKey(new Date());
   if (asOf !== undefined && (typeof asOf !== 'string' || !/^[1-9]\d{3}-\d\d-\d\d$/.test(asOf) || asOf > today)) {
     throw new BadRequestException('Gunakan tanggal Neraca sampai hari ini dalam format YYYY-MM-DD WIB.');
@@ -52,11 +52,18 @@ export async function balanceSheet(db: Tx, businessId: string, requested?: strin
     db.openingBalance.findMany({ where: { businessId, currencyCode, date: through },
       select: { amount: true, currencyMinorUnit: true } }),
     supplierPosition(db, businessId, currencyCode, currencyMinorUnit, end),
-    historical ? historicalInventory(db, businessId, currencyCode, defaultCurrency, end)
+    historical ? historicalInventory(db, businessId, currencyCode, defaultCurrency, end, issues)
       : db.product.findMany({
         where: { businessId, trackStock: true, currentStock: { gt: 0 }, ...(!defaultCurrency && { unitCostCurrencyCode: currencyCode }) },
-        select: { currentStock: true, unitCost: true, unitCostCurrencyCode: true, stockValue: true },
-      }).then(products => ({ products, historyIncomplete: false })),
+        select: { id: true, name: true, currentStock: true, unitCost: true, unitCostCurrencyCode: true, stockValue: true },
+      }).then(products => {
+        if (issues) for (const p of products) {
+          if ((p.unitCost === null || !p.unitCostCurrencyCode) && (p.unitCostCurrencyCode ?? scope.defaultCurrencyCode) === currencyCode) {
+            issues.push({ id: p.id, name: p.name, reason: 'cost' });
+          }
+        }
+        return { products, historyIncomplete: false };
+      }),
   ]);
   const { products, historyIncomplete } = inventory;
   const { supplierPayments, supplierPayables, supplierRefunds, supplierRefundsDue, supplierReplacementsDue, supplierAdvances } = suppliers;

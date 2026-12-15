@@ -1,4 +1,5 @@
-import { IsString, IsOptional, IsDateString, IsInt, IsEnum, IsUUID, Max, Min } from 'class-validator';
+import { Transform } from 'class-transformer';
+import { IsString, IsOptional, IsDateString, IsInt, IsEnum, IsUUID, Max, MaxLength, Min } from 'class-validator';
 
 enum ExpenseCategory {
   operational = 'operational',
@@ -10,6 +11,12 @@ enum ExpenseCategory {
 }
 
 export class CreateExpenseDto {
+  @Transform(({ obj }) => obj.cashAccountId)
+  @IsOptional()
+  @IsString()
+  @MaxLength(128)
+  cashAccountId?: string;
+
   @IsOptional()
   @IsUUID('4')
   idempotencyKey?: string;
@@ -46,6 +53,12 @@ export class CreateExpenseDto {
 }
 
 export class UpdateExpenseDto {
+  @Transform(({ obj }) => obj.cashAccountId)
+  @IsOptional()
+  @IsString()
+  @MaxLength(128)
+  cashAccountId?: string | null;
+
   @IsOptional()
   @IsEnum(ExpenseCategory)
   categoryType?: string;

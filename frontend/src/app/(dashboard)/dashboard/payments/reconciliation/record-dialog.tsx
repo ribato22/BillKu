@@ -99,7 +99,7 @@ export default function RecordDialog({ entry, onClose, onSaved, onReload }: {
         <p className="break-words">{dates.format(new Date(entry.date))} WIB{entry.description && " · " + entry.description}</p>
         {error ? <p role="alert" className="text-destructive">{error}</p> : entry.recordKind ? <>
           <p className="break-words rounded-lg bg-muted p-3 font-medium">{t(entry.recordKind)} · {entry.recordLabel}</p>
-          <p>{t("unlinkHint")}</p>
+          <p>{t(entry.recordKind === "internalIn" || entry.recordKind === "internalOut" ? "unlinkTransfer" : "unlinkHint")}</p>
           <label className="grid gap-1.5 font-medium">{correction("reason")}
             <Textarea required maxLength={500} disabled={saving} value={reason} onChange={event => setReason(event.target.value)} />
           </label>

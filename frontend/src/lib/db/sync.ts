@@ -75,7 +75,7 @@ export const syncService = {
       customer: ['name', 'email', 'phone', 'address'],
       product: ['name', 'price', 'unitCost', 'unitCostCurrencyCode', 'unit', 'trackStock', 'currentStock', 'lowStockAlert'],
       invoice: ['customerId', 'issueDate', 'dueDate', 'items', 'taxEnabled', 'taxRateBps'],
-      payment: ['date', 'amount', 'method', 'note'],
+      payment: ['date', 'amount', 'method', 'note', 'cashAccountId'],
     };
 
     // Field name mappings: frontend name → backend name

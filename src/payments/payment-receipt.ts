@@ -10,6 +10,7 @@ export const receiptAccessSelect = {
 } as const;
 
 export const paymentViewSelect = {
+  cashAccountId: true,
   receiptExcessAmount: true,
   balanceUse: { select: { id: true } },
   bankAllocation: { select: { entryId: true } },

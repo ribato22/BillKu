@@ -3,9 +3,10 @@ import { trackingMarkers } from '../products/stock-ledger';
 
 type Valuation = Pick<Product, 'currentStock' | 'unitCost' | 'unitCostCurrencyCode' | 'stockValue'>;
 type Snapshot = Valuation & { productId: string; kind: string };
+export type StockIssue = { id: string; name: string; reason: 'cost' | 'history' };
 
 export async function historicalInventory(db: Prisma.TransactionClient, businessId: string,
-  currencyCode: string, defaultCurrency: boolean, end: Date) {
+  currencyCode: string, defaultCurrency: boolean, end: Date, issues?: StockIssue[]) {
   // Opening movements from the original SQLite migration use CURRENT_TIMESTAMP
   // text, while Prisma writes epoch milliseconds. Use the committed sequence
   // within the cutoff, including when two events share a timestamp.
@@ -20,7 +21,7 @@ export async function historicalInventory(db: Prisma.TransactionClient, business
           ELSE created_at < ${BigInt(end.getTime())} END
         GROUP BY product_id
       )`,
-    db.product.findMany({ where: { businessId }, select: { id: true, trackStock: true, createdAt: true } }),
+    db.product.findMany({ where: { businessId }, select: { id: true, name: true, trackStock: true, createdAt: true } }),
     db.stockMovement.findMany({ where: { businessId, kind: { in: trackingMarkers } }, orderBy: { id: 'asc' },
       select: { productId: true, createdAt: true, kind: true } }),
     db.auditLog.findMany({ where: { businessId, resource: 'product', OR: [
@@ -58,15 +59,23 @@ export async function historicalInventory(db: Prisma.TransactionClient, business
     }
   }
   const products: Valuation[] = [];
+  const names = new Map(catalog.map(p => [p.id, p.name]));
+  const report = (id: string, reason: StockIssue['reason']) => issues?.push({ id, name: names.get(id) ?? id, reason });
   let historyIncomplete = rows.some(row => !tracked.has(row.productId));
+  if (defaultCurrency && historyIncomplete) {
+    for (const row of rows) if (!tracked.has(row.productId)) report(row.productId, 'history');
+  }
   for (const [id, enabled] of tracked) {
     if (!enabled) continue;
     const row = latest.get(id);
     if (!row) {
       historyIncomplete = true;
+      if (defaultCurrency) report(id, 'history');
       continue;
     }
     if (row.currentStock <= 0 || (!defaultCurrency && row.unitCostCurrencyCode !== currencyCode)) continue;
+    if ((row.unitCost === null || row.unitCostCurrencyCode === null) &&
+        (row.unitCostCurrencyCode === currencyCode || (!row.unitCostCurrencyCode && defaultCurrency))) report(id, 'cost');
     products.push({ currentStock: Number(row.currentStock), unitCost: row.unitCost,
       unitCostCurrencyCode: row.unitCostCurrencyCode, stockValue: row.stockValue });
   }

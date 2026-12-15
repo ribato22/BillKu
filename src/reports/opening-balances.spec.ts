@@ -100,12 +100,36 @@ describe('cash and bank opening balances over HTTP', () => {
     const current = await report();
     expect(current).toMatchObject({ cash: 9250000, currencyCode: 'IDR', currencyMinorUnit: 0, catalogMinorUnit: 0 });
     expect(current.accounts).toHaveLength(2);
+    expect(current).toMatchObject({ difference: 0, unassigned: { balance: 0, entries: [] } });
+    expect(current.accounts.find((a: { id: string }) => a.id === bank).book).toMatchObject({
+      balance: 8250000, entries: expect.arrayContaining([expect.objectContaining({ amount: -2000000 }), expect.objectContaining({ amount: 250000 })]),
+    });
     expect(current.accounts).toContainEqual(expect.objectContaining({ id: bank, kind: 'bank', date, amount: 10000000,
       statement: expect.objectContaining({ balance: 8300000, count: 3, unmatched: 1 }) }));
     expect(await sheet()).toMatchObject({ assets: { cash: 9250000 } });
     expect(await report('USD')).toMatchObject({ cash: 1234, accounts: [{ statement: { balance: 1267, count: 1, unmatched: 1 } }] });
     expect((await call('/reports/profit-loss')).data).toMatchObject({ revenue: 250000, totalExpenses: 2000000, netProfit: -1750000 });
     expect((await call('/reports/cash-flow')).data).toMatchObject({ netCashFlow: -1750000 });
+  });
+
+  it('assigns unallocated transactions once without moving cash outside the period or business', async () => {
+    const id = await save(opening());
+    const before = await db.expense.create({ data: { businessId, categoryType: 'other', date: midnight,
+      description: 'Listrik', amount: 75000, currencyCode: 'IDR' } });
+    expect(await report()).toMatchObject({ cash: 9925000, difference: 0, unassigned: { balance: -75000,
+      entries: [{ id: before.id, assignable: true }] } });
+    const url = '/reports/cash-accounts/assign';
+    const payload = { kind: 'expense', id: before.id, requestId: randomUUID(), cashAccountId: id };
+    expect((await call(url, payload, (await shop()).owner)).status).toBe(404);
+    expect((await call(url, payload)).status).toBe(201);
+    expect((await call(url, payload)).status).toBe(201);
+    expect((await call(url, { ...payload, requestId: randomUUID() })).status).toBe(409);
+    expect((await call('/reports/cash-accounts?currencyCode=IDR')).data).toEqual([
+      { kind: 'bank', currencyCode: 'IDR', date, account: 'Bank Utama', id },
+    ]);
+    expect(await report()).toMatchObject({ cash: 9925000, difference: 0, unassigned: { balance: 0 },
+      accounts: [{ book: { balance: 9925000, entries: [{ balance: 9925000, amount: -75000 }] } }] });
+    expect((await call(path, { ...opening(), id, expectedVersion: 1, account: 'Rekening lain', reason: 'Ganti bank' })).status).toBe(409);
   });
 
   it('replays exact writes once, rejects stale versions and records a reason and actor for a correction', async () => {

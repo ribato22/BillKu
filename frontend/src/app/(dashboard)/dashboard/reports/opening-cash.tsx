@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { useLocale } from "next-intl";
-import { Landmark, Plus } from "lucide-react";
+import { ArrowLeftRight, Landmark, Plus } from "lucide-react";
 import { toast } from "sonner";
 import { useAuth } from "@/components/auth-provider";
 import { useSync } from "@/components/sync-provider";
@@ -12,17 +12,25 @@ import { authService } from "@/lib/auth";
 import { generateId } from "@/lib/id";
 import { jakartaDay } from "@/lib/jakarta-date";
 import { exactMinorUnits, formatMoney, reportUnits, toMinorUnits, type MinorAmount } from "@/lib/money";
+import { InternalTransfers, readTransfer, type TransferAttempt, transferEndpoint } from "./internal-transfers";
 
 const endpoint = "/reports/opening-balances";
 type Props = { currencyCode: string; onChange: () => void };
 type Entry = { kind: "cash" | "bank"; account: string; date: string; amount: number };
+type CashRow = {
+  id: string; kind: string; date: string; label: string; amount: MinorAmount; balance: MinorAmount; assignable: boolean;
+};
+type Ledger = { balance: MinorAmount; entries: CashRow[] };
+type Assign = (row: CashRow, cashAccountId: string) => void;
 type Account = Entry & {
   id: string; version: number; currencyMinorUnit: number;
   history: (Entry & { reason: string | null; actorName: string; createdAt: string; version: number })[];
   statement?: { balance: MinorAmount; unmatched: number; count: number };
+  book?: Ledger;
 };
-type Book = {
+export type Book = {
   currencyCode: string; currencyMinorUnit: number; catalogMinorUnit: number; cash: MinorAmount; accounts: Account[];
+  unassigned?: Ledger; difference?: MinorAmount;
 };
 type Attempt = Entry & { requestId: string; currencyCode: string; id?: string; expectedVersion?: number; reason?: string };
 
@@ -50,6 +58,10 @@ function Control({ currencyCode, storageKey, onChange }: Props & { storageKey: s
   const { isOnline } = useSync();
   const [open, setOpen] = useState(false);
   const [pending, setPending] = useState(() => readAttempt(storageKey, currencyCode));
+  const transferKey = "transfer:" + storageKey;
+  const [unconfirmed, setUnconfirmed] = useState(() => readTransfer(transferKey));
+  const [transfer, setTransfer] = useState(false);
+  const changed = useRef(false);
   const [book, setBook] = useState<Book | null>(null);
   const [edit, setEdit] = useState<Account | "new" | null>(null);
   const [error, setError] = useState("");
@@ -58,7 +70,7 @@ function Control({ currencyCode, storageKey, onChange }: Props & { storageKey: s
   const sending = useRef(false);
   const title = useRef<HTMLHeadingElement>(null);
   const retry = t("Periksa penyimpanan saldo", "Check balance submission");
-  const label = t("Saldo awal kas dan bank", "Cash and bank opening balances");
+  const label = t("Buku kas · Saldo awal kas dan bank", "Cash book · Cash and bank opening balances");
   const loadError = t("Saldo belum dapat dimuat.", "Could not load the balances.");
 
   useEffect(() => {
@@ -79,7 +91,54 @@ function Control({ currencyCode, storageKey, onChange }: Props & { storageKey: s
     setError("");
     setBook(null);
     setEdit(null);
+    setTransfer(false);
     setRevision(n => n + 1);
+  }
+
+  async function saveTransfer(attempt: TransferAttempt) {
+    if (sending.current || !navigator.onLine) return;
+    sending.current = true;
+    setSaving(true);
+    try { sessionStorage.setItem(transferKey, JSON.stringify(attempt)); } catch { /* Keep the same request in memory. */ }
+    try {
+      const response = await authService.fetchWithAuth(transferEndpoint, { method: "POST", body: JSON.stringify(attempt.body) });
+      const result = await response.json().catch(() => null);
+      if (response.ok && result?.data?.id) {
+        toast.success(attempt.body.outgoingId ? t("Mutasi transfer dicocokkan.", "Transfer matched.") :
+          t("Transfer tercatat.", "Transfer recorded."));
+        changed.current = true;
+        reload();
+      } else if ([400, 403, 404, 409, 422].includes(response.status)) {
+        const fallback = t("Periksa kembali rekening, mutasi dan periode terkunci.", "Check the accounts, statements and closed months.");
+        setError(typeof result?.message === "string" ? t(result.message, fallback) : fallback);
+      } else throw Error();
+      try { sessionStorage.removeItem(transferKey); } catch { /* Already handled in memory. */ }
+      setUnconfirmed(null);
+    } catch {
+      setUnconfirmed(attempt);
+    } finally { sending.current = false; setSaving(false); }
+  }
+
+  async function assign({ kind, id }: CashRow, cashAccountId: string) {
+    if (sending.current || !navigator.onLine) return;
+    sending.current = true;
+    setSaving(true);
+    try {
+      const response = await authService.fetchWithAuth("/reports/cash-accounts/assign", {
+        method: "POST", body: JSON.stringify({ kind, id, cashAccountId, requestId: generateId() }),
+      });
+      if (response.ok) {
+        toast.success(t("Rekening transaksi tersimpan.", "Transaction account saved."));
+        reload();
+      } else if ([400, 403, 404, 409, 422].includes(response.status)) {
+        const result = await response.json().catch(() => null);
+        const message = t("Periksa rekening, transaksi dan periode terkunci.", "Check the account, transaction and closed months.");
+        setError(typeof result?.message === "string" ? t(result.message, message) : message);
+      } else throw Error();
+    } catch {
+      setError(t("Hasil penyimpanan belum diketahui. Muat ulang untuk memeriksa rekening transaksi.",
+        "Save status unknown. Reload to check the transaction account."));
+    } finally { sending.current = false; setSaving(false); }
   }
 
   async function save(body: Attempt) {
@@ -108,14 +167,20 @@ function Control({ currencyCode, storageKey, onChange }: Props & { storageKey: s
     if (sending.current) return;
     if (value) reload();
     setOpen(value);
+    if (!value && changed.current) {
+      changed.current = false;
+      onChange();
+    }
   }}>
     <DialogTrigger asChild><Button variant="outline" className="h-auto min-h-11 max-w-full whitespace-normal print:hidden">
-      <Landmark aria-hidden />{pending ? retry : label}
+      <Landmark aria-hidden />{pending ? retry : unconfirmed ? t("Periksa transfer", "Check transfer") : label}
     </Button></DialogTrigger>
     <DialogContent showCloseButton={!saving} className="flex max-h-[92dvh] flex-col gap-0 overflow-hidden p-0 sm:max-w-xl"
       onOpenAutoFocus={e => { e.preventDefault(); title.current?.focus(); }}>
       <DialogHeader className="border-b px-5 py-4 pr-10 text-left">
-        <DialogTitle ref={title} tabIndex={-1} className="outline-none">{label}</DialogTitle>
+        <DialogTitle ref={title} tabIndex={-1} className="outline-none">
+          {transfer || unconfirmed ? t("Transfer antar rekening", "Internal transfer") : label}
+        </DialogTitle>
         <DialogDescription>{currencyCode} · {t("Posisi hari ini (WIB)", "Current balances (WIB)")}</DialogDescription>
       </DialogHeader>
       {!isOnline && <p role="status" className="px-5 pt-3 text-sm">{t("Sambungkan internet untuk menyimpan.", "Reconnect to save.")}</p>}
@@ -126,42 +191,78 @@ function Control({ currencyCode, storageKey, onChange }: Props & { storageKey: s
       </div> : error ? <div className="space-y-3 p-5 text-sm">
         <p role="alert">{error}</p><Button onClick={reload}>{t("Muat ulang", "Reload")}</Button>
       </div> : !book ? <p role="status" className="p-5 text-sm">{t("Memuat saldo…", "Loading balances…")}</p> :
+        transfer || unconfirmed ? <InternalTransfers book={book} pending={unconfirmed} saving={saving} online={isOnline}
+          back={() => setTransfer(false)} save={saveTransfer} /> :
         edit ? <Editor book={book} entry={edit === "new" ? null : edit} back={() => setEdit(null)}
           save={save} saving={saving} online={isOnline} /> :
-          <Accounts book={book} edit={setEdit} />}
+          <Accounts book={book} edit={setEdit} assign={assign} saving={saving} online={isOnline} reload={reload}
+            transfer={() => setTransfer(true)} />}
     </DialogContent>
   </Dialog>;
 }
 
-function Accounts({ book, edit }: { book: Book; edit: (account: Account | "new") => void }) {
+function Accounts({ book, edit, assign, saving, online, reload, transfer }: {
+  book: Book; edit: (account: Account | "new") => void; assign: Assign; saving: boolean; online: boolean; reload: () => void;
+  transfer: () => void;
+}) {
   const t = useCopy();
   const dates = new Intl.DateTimeFormat(useLocale(), { dateStyle: "medium", timeStyle: "short", timeZone: "Asia/Jakarta" });
   const money = (value: MinorAmount, digits = book.currencyMinorUnit) => formatMoney(value, book.currencyCode, digits);
   const label = (kind: Entry["kind"]) => kind === "bank" ? t("Bank", "Bank") : t("Kas", "Cash");
+  const difference = BigInt(book.difference ?? 0);
+  const bookTotal = (BigInt(book.cash) - difference).toString();
   return <div className="min-h-0 space-y-4 overflow-y-auto p-5 text-sm">
     <div className="space-y-2 rounded-lg bg-muted/60 p-4">
       <p>{t("Saldo buku kas dan bank", "Cash and bank book total")}</p>
-      <p className="break-all text-xl font-semibold tabular-nums">{money(book.cash)}</p>
-      <Compare label={t("Total kas dan bank aktual", "Actual cash and bank total")} expected={book.cash} book={book} />
+      <p className="break-all text-xl font-semibold tabular-nums">{money(bookTotal)}</p>
+      {difference !== BigInt(0) && <p role="alert" className="break-words font-medium text-amber-800 dark:text-amber-300">
+        {t("Selisih Neraca − buku", "Balance sheet minus book")} · {money(difference.toString())}
+      </p>}
+      <Compare label={t("Total kas dan bank aktual", "Actual cash and bank total")} expected={bookTotal} book={book} />
     </div>
     <p className="text-muted-foreground">{t("Perbandingan ini tidak mengubah pembukuan.", "These comparisons leave the books unchanged.")}</p>
-    <Button className="min-h-11 w-full" onClick={() => edit("new")}><Plus aria-hidden />{t("Tambah saldo awal", "Add opening balance")}</Button>
+    <div className="flex flex-wrap gap-2">
+      <Button className="min-h-11 flex-1" disabled={saving} onClick={() => edit("new")}><Plus aria-hidden />{t("Tambah saldo awal", "Add opening balance")}</Button>
+      <Button className="min-h-11" variant="outline" disabled={saving || !online} onClick={reload}>{t("Muat ulang", "Reload")}</Button>
+      <Button className="h-auto min-h-11 w-full whitespace-normal" variant="outline" disabled={saving || !online || book.accounts.length < 2}
+        onClick={transfer}><ArrowLeftRight aria-hidden />{t("Transfer antar rekening", "Internal transfer")}</Button>
+      {book.accounts.length < 2 && <p className="text-xs text-muted-foreground">
+        {t("Tambahkan dua rekening dalam mata uang yang sama untuk mencatat transfer.", "Add two accounts in the same currency to record a transfer.")}
+      </p>}
+    </div>
+    {book.unassigned && book.unassigned.entries.length > 0 && <section
+      aria-label={t("Belum punya rekening", "Unassigned transactions")} className="rounded-lg border border-amber-400/60 p-4">
+      <div className="flex flex-wrap justify-between gap-x-2 font-semibold">
+        <h3>{t("Belum punya rekening", "Unassigned transactions")}</h3>
+        <span className="break-all tabular-nums">{money(book.unassigned.balance)}</span>
+      </div>
+      <p className="mt-1 text-xs text-muted-foreground">{t("Transaksi ini sudah termasuk dalam total buku. Pemetaan hanya mengubah saldo per rekening.",
+        "These entries already count toward the book total. Assigning them only changes individual account balances.")}</p>
+      <Transactions ledger={book.unassigned} book={book} assign={assign} disabled={saving || !online} />
+    </section>}
     {book.accounts.map(row => <section key={row.id} aria-label={row.account} className="space-y-3 rounded-lg border p-4">
       <div className="flex flex-wrap items-start justify-between gap-2">
         <div className="min-w-0"><h3 className="break-words font-semibold">{row.account}</h3>
           <p className="text-xs text-muted-foreground">{label(row.kind)} · {row.date}</p>
         </div>
-        <Button variant="outline" className="min-h-11" onClick={() => edit(row)}>{t("Koreksi", "Correct")}</Button>
+        <Button variant="outline" className="min-h-11" disabled={saving} onClick={() => edit(row)}>{t("Koreksi", "Correct")}</Button>
       </div>
+      {row.book && <div className="space-y-0.5">
+        <p className="text-xs text-muted-foreground">{t("Saldo buku rekening", "Account book balance")}</p>
+        <p className="break-all text-xl font-semibold tabular-nums">{money(row.book.balance)}</p>
+      </div>}
       <p className="break-words">{t("Saldo awal", "Opening balance")} · <b>{money(row.amount, row.currencyMinorUnit)}</b></p>
+      {row.book && <Transactions ledger={row.book} book={book} />}
       {row.kind === "bank" && (row.statement ? <div className="space-y-2 border-t pt-3">
         <p className="break-words">{t("Mutasi neto", "Net movement")} · {money((BigInt(row.statement.balance) -
           reportUnits(row.amount, row.currencyMinorUnit, book.currencyMinorUnit)).toString())}</p>
         <p className="break-words">{t("Saldo menurut mutasi", "Statement balance")} · <b>{money(row.statement.balance)}</b></p>
+        {row.book && <StatementDifference book={book} statement={row.statement.balance} balance={row.book.balance} />}
         <p className="text-xs text-muted-foreground">{t(`${row.statement.count} mutasi diimpor sejak tanggal awal, ${row.statement.unmatched} belum dicocokkan.`,
           `${row.statement.count} imported entries since the opening date, ${row.statement.unmatched} unmatched.`)}</p>
         <Compare label={t("Saldo rekening aktual", "Actual bank balance")} expected={row.statement.balance} book={book} />
       </div> : <p>{t("Mutasi belum tersedia.", "No imported statement available.")}</p>)}
+      {row.kind === "cash" && row.book && <Compare label={t("Kas aktual", "Actual cash")} expected={row.book.balance} book={book} />}
       {row.history.length > 0 && <details>
         <summary className="cursor-pointer py-3 font-medium">{t("Riwayat saldo", "Balance history")}</summary>
         <ol className="divide-y">{row.history.map(item => <li key={item.version} className="space-y-1 break-words py-2">
@@ -172,6 +273,71 @@ function Accounts({ book, edit }: { book: Book; edit: (account: Account | "new")
         </li>)}</ol>
       </details>}
     </section>)}
+  </div>;
+}
+
+function StatementDifference({ book, statement, balance }: { book: Book; statement: MinorAmount; balance: MinorAmount }) {
+  const t = useCopy();
+  const diff = BigInt(statement) - BigInt(balance);
+  return <p className={diff === BigInt(0) ? "text-muted-foreground" : "break-words text-amber-800 dark:text-amber-300"}>
+    {t("Selisih mutasi − buku", "Statement minus book")} · <b className="tabular-nums">
+      {diff > 0 ? "+" : ""}{formatMoney(diff.toString(), book.currencyCode, book.currencyMinorUnit)}
+    </b>
+  </p>;
+}
+
+function Transactions({ ledger, book, assign, disabled }: {
+  ledger: Ledger; book: Book; assign?: Assign; disabled?: boolean;
+}) {
+  const t = useCopy();
+  const [open, setOpen] = useState(false);
+  const [limit, setLimit] = useState(20);
+  const money = (value: MinorAmount) => formatMoney(value, book.currencyCode, book.currencyMinorUnit);
+  if (!ledger.entries.length) return <p className="text-muted-foreground">{t("Belum ada transaksi.", "No transactions yet.")}</p>;
+  return <details className="border-t" onToggle={event => setOpen(event.currentTarget.open)}>
+    <summary className="cursor-pointer py-3 font-medium">
+      {t("Riwayat transaksi", "Transaction history")} ({ledger.entries.length})
+    </summary>
+    {open && <ol className="divide-y">
+      {ledger.entries.slice(0, limit).map(row => <li key={row.kind + ":" + row.id} className="space-y-1 py-3 [overflow-wrap:anywhere]">
+        <div className="flex flex-wrap justify-between gap-x-2 font-medium">
+          <span>{row.label}</span>
+          <span className={BigInt(row.amount) > 0 ? "tabular-nums text-emerald-700 dark:text-emerald-400" : "tabular-nums"}>
+            {BigInt(row.amount) > 0 ? "+" : ""}{money(row.amount)}
+          </span>
+        </div>
+        <div className="flex flex-wrap justify-between gap-x-2 text-xs tabular-nums text-muted-foreground">
+          <time dateTime={row.date}>{row.date} WIB</time>
+          <span>{t("Saldo setelahnya", "Balance after")} {money(row.balance)}</span>
+        </div>
+        {assign && row.assignable && <AssignAccount row={row} book={book} assign={assign} disabled={disabled} />}
+      </li>)}
+    </ol>}
+    {limit < ledger.entries.length && <Button className="min-h-11 w-full" variant="outline" onClick={() => setLimit(n => n + 20)}>
+      {t("Lihat lebih banyak", "Show more")}
+    </Button>}
+  </details>;
+}
+
+function AssignAccount({ row, book, assign, disabled }: { row: CashRow; book: Book; assign: Assign; disabled?: boolean }) {
+  const t = useCopy();
+  const [account, setAccount] = useState("");
+  const available = book.accounts.filter(a => a.date <= row.date);
+  if (!available.length) return <p className="text-xs text-muted-foreground">
+    {t("Tambahkan rekening yang berlaku pada tanggal transaksi.", "Add an account effective by the transaction date.")}
+  </p>;
+  return <div className="flex flex-wrap gap-2 pt-1">
+    <select className="h-11 min-w-0 max-w-full flex-[1_1_9rem] rounded-md border bg-background px-2 text-base"
+      value={account} disabled={disabled} onChange={e => setAccount(e.target.value)}
+      aria-label={t("Rekening untuk ", "Account for ") + row.label}>
+      <option value="">{t("Pilih rekening", "Choose account")}</option>
+      {available.map(option => <option key={option.id} value={option.id}>
+        {option.kind === "bank" ? "Bank" : t("Kas", "Cash")} · {option.account}
+      </option>)}
+    </select>
+    <Button className="min-h-11 flex-auto" disabled={!account || disabled} onClick={() => assign(row, account)}>
+      {t("Tetapkan rekening", "Assign account")}
+    </Button>
   </div>;
 }
 

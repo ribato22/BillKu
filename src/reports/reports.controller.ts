@@ -14,16 +14,24 @@ import { ReportsService } from './reports.service';
 import { jakartaDateKey } from '../common/jakarta-calendar';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { CurrentUser, CurrentUserData } from '../auth/decorators';
-import { IsBoolean, IsIn, IsOptional, IsString, IsUUID, Matches, MaxLength } from 'class-validator';
+import { IsArray, IsBoolean, IsIn, IsOptional, IsString, IsUUID, Matches, MaxLength, ValidateNested } from 'class-validator';
+import { Type, Transform } from 'class-transformer';
 import { MonthlyCloseService, type CloseRequest } from './monthly-close.service';
-import { OpeningBalancesService, OpeningInput } from './opening-balances.service';
+import { AssignInput, OpeningBalancesService, OpeningInput } from './opening-balances.service';
+import { InternalTransfersService, TransferInput } from './internal-transfers.service';
+
+class CashCountDto {
+  @IsString() @MaxLength(128) accountId!: string;
+  @Transform(({ obj }) => obj.amount) @Matches(/^(0|[1-9]\d{0,29})$/) amount!: string;
+}
 
 class SaveClosureDto implements CloseRequest {
   @IsIn(['close', 'reopen']) action!: 'close' | 'reopen';
   @IsString() @Matches(/^[1-9]\d{3}-(0[1-9]|1[0-2])$/) month!: string;
   @IsUUID() requestId!: string;
   @IsString() @Matches(/^[a-f0-9]{64}$/) expectedVersion!: string;
-  @IsOptional() @IsBoolean() acknowledgeWarnings?: boolean;
+  @Transform(({ obj }) => obj.acknowledgeWarnings) @IsOptional() @IsBoolean() acknowledgeWarnings?: boolean;
+  @IsOptional() @IsArray() @ValidateNested({ each: true }) @Type(() => CashCountDto) cashCounts?: CashCountDto[];
   @IsOptional() @IsString() @MaxLength(300) reason?: string;
 }
 
@@ -31,7 +39,29 @@ class SaveClosureDto implements CloseRequest {
 @UseGuards(JwtAuthGuard)
 export class ReportsController {
   constructor(private readonly reportsService: ReportsService, private readonly closing: MonthlyCloseService,
-    private readonly openings: OpeningBalancesService) {}
+    private readonly openings: OpeningBalancesService, private readonly transfers: InternalTransfersService) {}
+
+  @Get('internal-transfers')
+  @Header('Cache-Control', 'private, no-store')
+  async internalTransfers(@CurrentUser() user: CurrentUserData, @Query('currencyCode') code: string) {
+    return { data: await this.transfers.list(user, code) };
+  }
+
+  @Post('internal-transfers')
+  async saveTransfer(@CurrentUser() user: CurrentUserData, @Body() dto: TransferInput) {
+    return { data: await this.transfers.save(user, dto) };
+  }
+
+  @Get('cash-accounts')
+  @Header('Cache-Control', 'private, no-store')
+  async accounts(@CurrentUser() user: CurrentUserData, @Query('currencyCode') code: string) {
+    return { data: await this.openings.accounts(user.businessId, code) };
+  }
+
+  @Post('cash-accounts/assign')
+  async assign(@CurrentUser() user: CurrentUserData, @Body() dto: AssignInput) {
+    return { data: await this.openings.assign(user, dto) };
+  }
 
   @Get('opening-balances')
   @Header('Cache-Control', 'private, no-store')

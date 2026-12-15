@@ -14,19 +14,23 @@ import { authService } from "@/lib/auth";
 import { generateId } from "@/lib/id";
 import { jakartaDay } from "@/lib/jakarta-date";
 import { MonthFigures, type CurrencyReport } from "./monthly-figures";
+import { ClosingChecks, reviewCash, type CashCount, type ClosingCheck } from "./closing-checks";
 
 const endpoint = "/reports/monthly-close";
 type Action = "close" | "reopen";
 interface Attempt {
   month: string; action: Action; expectedVersion: string; acknowledgeWarnings: boolean; requestId: string; reason?: string;
+  cashCounts?: CashCount[];
 }
+const warningKeys = ["missingCostCount", "draftCount", "unmatchedCount"] as const;
 interface Snapshot {
   month: string; reports: CurrencyReport[]; createdAt: string; actorName: string;
+  checks?: ClosingCheck[]; acknowledged?: boolean; missingCostCount?: number; draftCount?: number; unmatchedCount?: number;
 }
 interface Preview {
   month: string; reports: CurrencyReport[]; version: string; closedThrough: string | null;
   canClose: boolean; canReopen: boolean; missingCostCount: number; draftCount: number; unmatchedCount: number;
-  pendingGatewayCount?: number;
+  pendingGatewayCount?: number; checks?: ClosingCheck[]; reviewRequired?: boolean;
   history: { id: string; month: string; action: Action; actorName: string; reason: string | null; createdAt: string }[];
 }
 
@@ -144,16 +148,19 @@ function Review({ data, current, saving, select, archive, save, close }: {
   const { isOnline, pendingCount } = useSync();
   const gateway = useTranslations("pendingGateway");
   const [acknowledgedPending, setAcknowledgedPending] = useState<number | null>(null);
+  const [cashInputs, setCashInputs] = useState<Record<string, string>>({});
   const [reason, setReason] = useState("");
-  const dates = new Intl.DateTimeFormat(useLocale(), { timeZone: "Asia/Jakarta", dateStyle: "medium", timeStyle: "short" });
+  const locale = useLocale();
+  const dates = new Intl.DateTimeFormat(locale, { timeZone: "Asia/Jakarta", dateStyle: "medium", timeStyle: "short" });
   const { month, closedThrough, canClose, canReopen } = data;
   const next = closedThrough && monthOffset(closedThrough, 1);
-  const warnings = (["missingCostCount", "draftCount", "unmatchedCount"] as const).filter(key => data[key] > 0);
-  const needsReview = warnings.length > 0 || pendingCount > 0;
+  const cash = reviewCash(data.checks, cashInputs);
+  const warnings = warningKeys.filter(key => data[key] > 0);
+  const needsReview = warnings.length > 0 || pendingCount > 0 || !!data.reviewRequired || cash.different;
   const ack = needsReview && acknowledgedPending === pendingCount;
   const action = canReopen ? "reopen" : "close";
   const blocked = (data.pendingGatewayCount ?? 0) > 0;
-  const valid = canReopen ? !!reason.trim() : canClose && !blocked && month < current && (!needsReview || ack);
+  const valid = canReopen ? !!reason.trim() : canClose && !blocked && !cash.invalid && month < current && (!needsReview || ack);
   return <>
     <div className="min-h-0 space-y-4 overflow-y-auto px-5 py-4 text-sm">
       <div className="space-y-2">
@@ -169,14 +176,23 @@ function Review({ data, current, saving, select, archive, save, close }: {
         <p>{gateway("blocksClose", { count: data.pendingGatewayCount! })}</p>
         <Button asChild className="min-h-11"><Link href="/dashboard/payments">{gateway("review")}</Link></Button>
       </div>}
+      <ClosingChecks checks={data.checks} inputs={cashInputs} unmatched={data.unmatchedCount} saving={saving} close={close}
+        change={canClose && !blocked ? (id, value) => {
+          setCashInputs(values => ({ ...values, [id]: value }));
+          setAcknowledgedPending(null);
+        } : undefined} />
+      {(!canClose || blocked) && data.unmatchedCount > 0 && <p>{t("unmatchedCount", { count: data.unmatchedCount })}</p>}
       {canClose && !blocked && needsReview && <section aria-label={t("warning")} className="space-y-2 rounded-lg border border-amber-400/60 bg-amber-50 p-3 text-amber-950 dark:bg-amber-950 dark:text-amber-100">
         <h3 className="font-semibold">{t("warning")}</h3>
         <ul className="list-disc pl-4">
           {warnings.map(key => <li key={key}>{t(key, { count: data[key] })}</li>)}
+          {data.reviewRequired && !warnings.length && <li>{locale === "id"
+            ? "Periksa catatan rekening dan persediaan di atas." : "Review the account and inventory checks above."}</li>}
+          {cash.different && <li>{locale === "id" ? "Kas fisik berbeda dari saldo buku." : "Cash on hand differs from the book balance."}</li>}
           {pendingCount > 0 && <li>{t("pending", { count: pendingCount })}</li>}
         </ul>
         <label className="flex min-h-11 cursor-pointer items-start gap-2 pt-1 font-medium">
-          <input type="checkbox" className="size-5 shrink-0 accent-primary" checked={ack} disabled={saving}
+          <input type="checkbox" className="size-5 shrink-0 accent-primary" checked={ack} disabled={saving || cash.invalid}
             onChange={event => setAcknowledgedPending(event.target.checked ? pendingCount : null)} />{t("ack")}
         </label>
       </section>}
@@ -204,6 +220,7 @@ function Review({ data, current, saving, select, archive, save, close }: {
       {(canReopen || canClose) && <Button className="min-h-11 whitespace-normal" variant={canReopen ? "destructive" : "default"}
         disabled={!isOnline || saving || !valid} onClick={() => save({
           action, month, requestId: generateId(), expectedVersion: data.version, acknowledgeWarnings: ack,
+          ...(!canReopen && cash.counts.length > 0 && { cashCounts: cash.counts }),
           ...(canReopen && { reason: reason.trim() }),
         })}>{saving ? common("loading") : t(canReopen ? "confirmReopen" : "confirmClose", { month })}</Button>}
     </DialogFooter>
@@ -225,6 +242,8 @@ function Archive({ snapshot, id, back }: { snapshot: Snapshot; id: string; back:
     <div className="min-h-0 space-y-3 overflow-y-auto p-5 text-sm">
       <p className="font-semibold">{snapshot.month} WIB</p>
       <p className="break-words">{dates.format(new Date(snapshot.createdAt))} WIB · {snapshot.actorName}</p>
+      {warningKeys.map(key => (snapshot[key] ?? 0) > 0 && <p key={key}>{t(key, { count: snapshot[key]! })}</p>)}
+      <ClosingChecks checks={snapshot.checks} archived acknowledged={snapshot.acknowledged} unmatched={snapshot.unmatchedCount} />
       <MonthFigures reports={snapshot.reports} archived />
     </div>
     <DialogFooter className="flex-row justify-end gap-2 border-t p-4">
