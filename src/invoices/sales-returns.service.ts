@@ -5,15 +5,30 @@ import { AuditService } from '../audit/audit.service';
 import { jakartaDateKey } from '../common/jakarta-calendar';
 import { assertPeriodOpen } from '../common/period-lock';
 import { activeLinkWhere, hasLinkAccess, linkAccessSelect } from '../customers/link-access';
+import { assertCashAccount } from '../payments/cash-account';
 import { PrismaService } from '../prisma/prisma.service';
 import { moveStock } from '../products/stock-ledger';
 import { CreateSalesReturnDto, PreviewSalesReturnDto, PreviewReturnRevisionDto, SaveReturnRevisionDto, refundMethods } from './dto/sales-return.dto';
 import { allocateReturn, digest, proofItems, returnState } from './return-allocation';
+import { refundPortions } from './refund-portions';
 import { ReturnPlan, ReturnState, revisionPlan } from './return-revision';
 import { statusAfterSettlementChange } from './invoice-balance';
 
 type Totals = Pick<SalesReturn, 'total' | 'creditAmount' | 'refundAmount' | 'remainingAfter'>;
 type Document = SalesReturn & { items: SalesReturnItem[] };
+type RefundInput = CreateSalesReturnDto | SaveReturnRevisionDto;
+
+function validRefundDetails(delta: bigint, { refundMethod, cashAccountId }: RefundInput) {
+  if (delta <= 0n) return refundMethod === undefined && cashAccountId === undefined;
+  return refundMethods.includes(refundMethod ?? '');
+}
+
+function refundPayload({ refundMethod, items, cashAccountId }: RefundInput) {
+  // Preserve the stored hash for requests sent before account selection was supported.
+  return [refundMethod, items.map(line => [line.invoiceItemId, line.qty, line.restock]),
+    ...(cashAccountId === undefined ? [] : [cashAccountId])];
+}
+
 function amounts(row: Totals) {
   return { total: Number(row.total), creditAmount: Number(row.creditAmount),
     refundAmount: Number(row.refundAmount), remainingAfter: Number(row.remainingAfter) };
@@ -58,8 +73,7 @@ export class SalesReturnsService {
     const reason = dto.reason.trim();
     if (!reason || reason.length > 300) throw new BadRequestException('Isi alasan retur, maksimal 300 karakter.');
     const requestId = 'return:' + businessId + ':' + dto.requestId.toLowerCase();
-    const payloadHash = digest([actorId, invoiceId, dto.expectedVersion, reason, dto.confirmedRefundAmount, dto.refundMethod,
-      dto.items.map(line => [line.invoiceItemId, line.qty, line.restock])]);
+    const payloadHash = digest([actorId, invoiceId, dto.expectedVersion, reason, dto.confirmedRefundAmount, ...refundPayload(dto)]);
     return this.prisma.$transaction(async tx => {
       const state = await returnState(tx, businessId, invoiceId, actorId);
       const prior = await tx.salesReturn.findUnique({ where: { requestId }, include: proofItems });
@@ -69,27 +83,28 @@ export class SalesReturnsService {
       }
       const plan = allocateReturn(state, dto);
       const { refundAmount } = plan;
-      if (Number(refundAmount) !== dto.confirmedRefundAmount ||
-          (refundAmount > 0n ? !refundMethods.includes(dto.refundMethod ?? '') : dto.refundMethod !== undefined)) {
+      if (Number(refundAmount) !== dto.confirmedRefundAmount || !validRefundDetails(refundAmount, dto)) {
         throw new BadRequestException('Konfirmasikan nominal dan metode dana yang sudah dikembalikan.');
       }
       const createdAt = new Date();
       await assertPeriodOpen(tx, businessId, createdAt);
       return history(await this.post(tx, state, plan, { actorId, requestId, payloadHash, reason,
-        refundMethod: dto.refundMethod, createdAt }), state);
+        refundMethod: dto.refundMethod, cashAccountId: dto.cashAccountId, createdAt }), state);
     });
   }
 
   private async post(tx: Prisma.TransactionClient, state: ReturnState, plan: ReturnPlan, meta: {
-    actorId: string; requestId: string; payloadHash: string; reason: string; refundMethod?: string; createdAt: Date; revision?: boolean;
+    actorId: string; requestId: string; payloadHash: string; reason: string; refundMethod?: string; cashAccountId?: string;
+    createdAt: Date; revision?: boolean;
   }) {
     const { creditAmount, refundAmount, total, remainingAfter } = plan;
-    const { actorId, requestId, payloadHash, reason, refundMethod, createdAt } = meta;
+    const { actorId, requestId, payloadHash, reason, refundMethod, cashAccountId, createdAt } = meta;
     const { businessId, id: invoiceId } = state.invoice;
     const prefix = 'RT-' + jakartaDateKey(createdAt).slice(0, 7).replace('-', '') + '-';
     const count = await tx.salesReturn.count({ where: { businessId, returnNumber: { startsWith: prefix } } });
     const returnNumber = prefix + String(count + 1).padStart(4, '0');
     const { customerId, currencyCode } = state.invoice;
+    await assertCashAccount(tx, businessId, currencyCode, createdAt, cashAccountId);
     // Only the outstanding part creates a credit. The cash refund is a separate outflow.
     const credit = creditAmount > 0n ? await tx.creditNote.create({ data: {
       businessId, invoiceId, customerId, currencyCode, creditNoteNumber: 'CN-' + returnNumber,
@@ -100,7 +115,7 @@ export class SalesReturnsService {
     const row = await tx.salesReturn.create({ data: {
       businessId, invoiceId, actorId, currencyCode, returnNumber, requestId, payloadHash, reason, createdAt,
       publicId: randomBytes(16).toString('hex'), creditNoteId: credit?.id, total, creditAmount, refundAmount,
-      remainingAfter, refundMethod,
+      remainingAfter, refundMethod, cashAccountId,
     } });
     for (const { previouslyReversed, ...part } of plan.parts) {
       const saved = await tx.salesReturnItem.create({ data: { ...part, salesReturnId: row.id } });
@@ -112,7 +127,7 @@ export class SalesReturnsService {
     if (credit || meta.revision) await tx.invoice.update({ where: { id: invoiceId }, data: {
       status: credit ? (remainingAfter === 0n ? 'paid' : 'partial') : statusAfterSettlementChange(state.invoice) } });
     await this.audit.log({ businessId, userId: actorId, action: 'create', resource: 'sales-return', resourceId: row.id,
-      changes: { invoiceId, returnNumber, currencyCode, ...amounts(row), reason, refundMethod: row.refundMethod } }, tx);
+      changes: { invoiceId, returnNumber, currencyCode, ...amounts(row), reason, refundMethod: row.refundMethod, cashAccountId } }, tx);
     return tx.salesReturn.findUniqueOrThrow({ where: { id: row.id }, include: proofItems });
   }
 
@@ -130,7 +145,7 @@ export class SalesReturnsService {
     if (!reason || reason.length > 300) throw new BadRequestException('Isi alasan koreksi retur, maksimal 300 karakter.');
     const reversalId = 'return-revision:' + businessId + ':' + dto.requestId.toLowerCase();
     const reversalHash = digest([actorId, invoiceId, returnId, dto.expectedVersion, reason, dto.confirmedRefundDelta,
-      dto.refundMethod, dto.items.map(line => [line.invoiceItemId, line.qty, line.restock])]);
+      ...refundPayload(dto)]);
     return this.prisma.$transaction(async tx => {
       const current = await returnState(tx, businessId, invoiceId, actorId);
       const done = await tx.salesReturn.findUnique({ where: { reversalId }, include: proofItems });
@@ -139,9 +154,12 @@ export class SalesReturnsService {
         return history(done, current);
       }
       const { prior, state, plan, changes, refundDelta } = await revisionPlan(tx, current, returnId, actorId, dto);
-      await requireUnmatched(tx, businessId, 'customerRefund', returnId);
-      if (dto.confirmedRefundDelta !== Number(refundDelta) ||
-          (refundDelta > 0n ? !refundMethods.includes(dto.refundMethod ?? '') : dto.refundMethod !== undefined)) {
+      const portions = refundPortions(current.invoice.salesReturns).filter(p => p.activeId === returnId);
+      if (portions.length && await tx.bankStatementEntry.findFirst({
+        where: { businessId, recordKind: 'customerRefund', recordId: { in: portions.map(p => p.origin.id) } },
+        select: { id: true },
+      })) throw new ConflictException('Lepaskan pencocokan di Rekonsiliasi Bank sebelum mengubah retur ini.');
+      if (dto.confirmedRefundDelta !== Number(refundDelta) || !validRefundDetails(refundDelta, dto)) {
         throw new BadRequestException('Konfirmasikan selisih dana yang benar-benar diselesaikan.');
       }
       const reversedAt = new Date();
@@ -152,6 +170,8 @@ export class SalesReturnsService {
       });
       const replacement = plan.parts.length ? await this.post(tx, state, plan, {
         actorId, requestId: reversalId, payloadHash: reversalHash, reason, createdAt: reversedAt, revision: true,
+        // Only new money leaves this account. Earlier refund portions keep their original accounts.
+        cashAccountId: dto.cashAccountId,
         refundMethod: plan.refundAmount ? dto.refundMethod ?? prior.refundMethod ?? 'other' : undefined,
       }) : null;
       if (!replacement) await tx.invoice.update({ where: { id: invoiceId }, data: { status: statusAfterSettlementChange(state.invoice) } });
@@ -190,4 +210,3 @@ export class SalesReturnsService {
       currencyCode: row.currencyCode, currencyMinorUnit: invoice.currencyMinorUnit };
   }
 }
-import { requireUnmatched } from '../payments/bank-record-lock';

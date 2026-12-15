@@ -7,6 +7,15 @@ import { Transform, Type } from 'class-transformer';
 // Keep a blank or boolean value from becoming an unintended zero-priced item or a full reversal.
 const originalValue = ({ obj, key }: { obj: Record<string, unknown>; key: string }) => obj[key];
 
+class SupplierAccountDto {
+  @Transform(originalValue)
+  @ValidateIf((_, value) => value !== undefined)
+  @IsString()
+  @MaxLength(128)
+  @Matches(/\S/)
+  cashAccountId?: string;
+}
+
 class StockExpectationDto {
   // Null means the user saw an untracked line. Older clients omit the field.
   @IsOptional()
@@ -137,7 +146,7 @@ export class ReceivePurchaseItemDto extends StockExpectationDto {
   expectedReceivedQty: number;
 }
 
-export class ReceivePurchaseDto {
+export class ReceivePurchaseDto extends SupplierAccountDto {
   // Empty body remains the original all-at-once API.
   @ValidateIf(dto => dto.requestId !== undefined || dto.items !== undefined)
   @IsUUID()
@@ -174,7 +183,7 @@ export class CorrectPurchaseReceiptDto {
   reason: string;
 }
 
-export class SupplierPaymentDto {
+export class SupplierPaymentDto extends SupplierAccountDto {
   @IsUUID()
   requestId: string;
 
@@ -245,7 +254,7 @@ export class PurchaseReturnDto {
 
 export const supplierRefundMethods = ['cash', 'transfer', 'ewallet', 'qris', 'other'];
 
-export class SettlePurchaseReturnDto {
+export class SettlePurchaseReturnDto extends SupplierAccountDto {
   @Transform(originalValue) @IsUUID() requestId: string;
   @Transform(originalValue) @IsDateString({ strict: true }) @Matches(/^\d{4}-\d{2}-\d{2}$/) date: string;
   @Transform(originalValue) @ValidateIf((_, value) => value !== undefined) @IsIn(supplierRefundMethods) refundMethod?: string;

@@ -30,11 +30,16 @@ async function store(page: Page) {
   const dialog = page.getByRole("dialog");
   const action = (name: string) => dialog.getByRole("button", { name, exact: true });
   const returns = page.getByRole("region", { name: "Retur penjualan" });
-  return { api, issue, dialog, action, returns };
+  const opening = () => api("reports/opening-balances", {
+    requestId: randomUUID(), kind: "bank", account: "Bank retur", currencyCode: "IDR", date: "2026-01-01", amount: 0,
+  });
+  const book = () => api("reports/opening-balances?currencyCode=IDR");
+  return { api, issue, dialog, action, returns, opening, book };
 }
 
 test("mixed invoice credit, refund and restock survive a lost response once and produce a private customer receipt", async ({ page, browser, baseURL }) => {
-  const { api, issue, dialog, action, returns } = await store(page);
+  const { api, issue, dialog, action, returns, opening, book } = await store(page);
+  const bank = await opening();
   // Simulate only the operating system handoff. The guest opens the real receipt.
   await page.addInitScript(() => {
     Object.defineProperty(navigator, "canShare", { value: () => true });
@@ -70,7 +75,8 @@ test("mixed invoice credit, refund and restock survive a lost response once and 
   await expect(line("Pengembalian dana")).toHaveText(/Rp\s?11\.000/);
   await expect(line("Sisa setelah retur")).toHaveText(/Rp\s?0/);
   await expect(action("Simpan retur")).toBeDisabled();
-  await dialog.getByRole("combobox").selectOption("transfer");
+  await dialog.getByRole("combobox", { name: "Metode pengembalian" }).selectOption("transfer");
+  await dialog.getByRole("combobox", { name: "Rekening sumber" }).selectOption(bank.id);
   await expect(action("Simpan retur")).toBeDisabled();
   await dialog.getByRole("checkbox", { name: /sudah mengembalikan .*11\.000/ }).check();
   await expect(action("Simpan retur")).toBeInViewport({ ratio: 1 });
@@ -86,7 +92,7 @@ test("mixed invoice credit, refund and restock survive a lost response once and 
   }, { times: 1 });
   await action("Simpan retur").click();
   await expect(dialog).toContainText("Jangan kirim uang lagi");
-  expect(first).toMatchObject({ requestId: expect.any(String), confirmedRefundAmount: 11000, refundMethod: "transfer",
+  expect(first).toMatchObject({ requestId: expect.any(String), confirmedRefundAmount: 11000, refundMethod: "transfer", cashAccountId: bank.id,
     items: [{ invoiceItemId: item, qty: 2, restock: true }] });
   await page.reload();
   const replay = page.waitForRequest(request => request.method() === "POST" && request.url().endsWith(path + "/returns"));
@@ -99,6 +105,7 @@ test("mixed invoice credit, refund and restock survive a lost response once and 
   const state = await api(path + "/returns");
   expect(state.remaining).toBe(0);
   expect(state.history).toMatchObject([{ creditAmount: 11000, refundAmount: 11000, remainingAfter: 0 }]);
+  expect(await book()).toMatchObject({ cash: 33000, accounts: [{ id: bank.id, book: { balance: -11000 } }] });
   expect(state.items[0]).toMatchObject({ availableQty: 3, restockableQty: 1 });
   expect((await api(path)).status).toBe("paid");
   const proof = state.history[0];
@@ -120,6 +127,7 @@ test("mixed invoice credit, refund and restock survive a lost response once and 
     await expect(guest.getByRole("heading", { name: "Bukti retur" })).toBeVisible();
     await expect(guest.getByText(proof.returnNumber, { exact: false }).first()).toBeVisible();
     await expect(guest.getByText("Catatan internal pemilik")).toHaveCount(0);
+    await expect(guest.getByText("Bank retur")).toHaveCount(0);
     expect((await guest.request.get("/api/v1/" + path + "/returns")).status()).toBe(401);
   } finally { await guest.close(); }
   await page.goto("/dashboard/stock");
@@ -183,7 +191,8 @@ test("a changing balance invalidates a preview and a fractional credit updates t
 });
 
 test("a corrected return only moves the refund and stock difference, and cancellation reopens the balance", async ({ page, browser, baseURL }) => {
-  const { api, issue, dialog, action, returns } = await store(page);
+  const { api, issue, dialog, action, returns, opening, book } = await store(page);
+  const bank = await opening();
   const product = await api("products", { name: "Cokelat", price: 10000, unitCost: 6000, unit: "pak", currentStock: 8, trackStock: true });
   const { id, path } = await issue([{ description: product.name, productId: product.id, qty: 5, unitPrice: 10000 }]);
   await api(path + "/payments", { amount: 40000, date: "2026-01-12", method: "cash" });
@@ -209,7 +218,8 @@ test("a corrected return only moves the refund and stock difference, and cancell
   await expect(dialog).toContainText("Perubahan stok Cokelat · +1");
   const save = action("Simpan koreksi");
   await expect(save).toBeDisabled();
-  await dialog.getByRole("combobox").selectOption("transfer");
+  await dialog.getByRole("combobox", { name: "Metode pengembalian" }).selectOption("transfer");
+  await dialog.getByRole("combobox", { name: "Rekening sumber" }).selectOption(bank.id);
   await expect(save).toBeDisabled();
   await dialog.getByRole("checkbox", { name: /tambahan Rp\s?10\.000/ }).check();
   await expect(save).toBeInViewport({ ratio: 1 });
@@ -224,7 +234,7 @@ test("a corrected return only moves the refund and stock difference, and cancell
   }, { times: 1 });
   await save.click();
   await expect(dialog).toContainText("Jangan kirim uang lagi");
-  expect(first).toMatchObject({ confirmedRefundDelta: 10000, refundMethod: "transfer", requestId: expect.any(String),
+  expect(first).toMatchObject({ confirmedRefundDelta: 10000, refundMethod: "transfer", requestId: expect.any(String), cashAccountId: bank.id,
     items: [{ invoiceItemId, qty: 3, restock: true }] });
   await page.reload();
   const replay = page.waitForRequest(target);
@@ -232,6 +242,7 @@ test("a corrected return only moves the refund and stock difference, and cancell
   expect((await replay).postDataJSON()).toEqual(first);
   await expect(returns.getByRole("article")).toHaveCount(2);
   await expect(returns).toContainText("Retur dikoreksi");
+  expect(await book()).toMatchObject({ accounts: [{ id: bank.id, book: { balance: -10000 } }] });
   const updated = await api(endpoint);
   expect(updated.history).toMatchObject([
     { status: "active", refundAmount: 20000, creditAmount: 10000 },
@@ -255,6 +266,7 @@ test("a corrected return only moves the refund and stock difference, and cancell
   const decreaseBody = (await decrease).postDataJSON();
   expect(decreaseBody.confirmedRefundDelta).toBe(-10000);
   expect(decreaseBody).not.toHaveProperty("refundMethod");
+  expect(decreaseBody).not.toHaveProperty("cashAccountId");
   await expect(returns.getByRole("article")).toHaveCount(3);
   expect((await api("products/" + product.id)).currentStock).toBe(7);
   const replacement = (await api(endpoint)).history[0];
@@ -269,6 +281,7 @@ test("a corrected return only moves the refund and stock difference, and cancell
   expect(await dialog.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
   await cancel.click();
   await expect(returns).toContainText("Retur dibatalkan");
+  expect(await book()).toMatchObject({ accounts: [{ id: bank.id, book: { balance: 0 } }] });
   await expect(returns.getByRole("button", { name: "Batalkan retur" })).toHaveCount(0);
   await expect(edit).toHaveCount(0);
   await expect(returns.getByRole("button", { name: "Salin tautan retur" })).toHaveCount(0);

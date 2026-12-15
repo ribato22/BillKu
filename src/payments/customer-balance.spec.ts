@@ -246,6 +246,39 @@ describe('customer overpayment settlement over HTTP', () => {
       });
     }
 
+    it('validates refund accounts, binds them to review and keeps them through correction', async () => {
+      const account = (accountKey: string, overrides: { date?: Date; currencyCode?: string; businessId?: string } = {}) =>
+        db.openingBalance.create({ data: { businessId, kind: 'bank', account: accountKey, accountKey, currencyCode: 'IDR',
+          currencyMinorUnit: 0, amount: 900000, date: paidAt, ...overrides } });
+      const first = await account('utama'), second = await account('cadangan');
+      const input = { ...refund(100000), cashAccountId: first.id };
+      expect((await preview({ ...apply(200000), cashAccountId: first.id })).status).toBe(400);
+      const foreign = await account('lain', { businessId: (await business()).businessId });
+      const usd = await account('dolar', { currencyCode: 'USD' });
+      const future = await account('baru', { date: new Date('2025-02-01T17:00:00Z') });
+      for (const cashAccountId of [foreign.id, usd.id, future.id, null, 123, '']) {
+        expect((await preview({ ...input, cashAccountId })).status).toBe(400);
+      }
+      const body = { ...await reviewed(input), confirmed: true };
+      expect((await post({ ...body, cashAccountId: second.id })).status).toBe(409);
+      const posted = await post(body);
+      expect(posted.status).toBe(201);
+      expect(await post(body)).toEqual(posted);
+      expect((await post({ ...body, cashAccountId: second.id })).status).toBe(409);
+      const id = posted.data.id;
+      const correction = { requestId: randomUUID(), action: 'correct', amount: 120000, method: 'transfer', reason: 'Koreksi' };
+      const stale = await checked(id, correction);
+      await db.customerBalanceUse.update({ where: { id }, data: { cashAccountId: second.id } });
+      expect((await call(change(id), stale.body)).status).toBe(409);
+      const corrected = await call(change(id), (await checked(id, correction)).body);
+      expect(corrected.status).toBe(201);
+      const replacement = corrected.data.replacement.id;
+      expect(await db.customerBalanceUse.findUnique({ where: { id: replacement } }))
+        .toMatchObject({ amount: 120000n, cashAccountId: second.id });
+      expect((await call(change(replacement), (await checked(replacement, cancel())).body)).status).toBe(201);
+      expect(await db.customerBalanceUse.count({ where: { businessId } })).toBe(0);
+    });
+
     async function withAppliedCredit(amount: number) {
       await db.payment.update({ where: { id: paidId }, data: { amount: 1000000 - amount } });
       const note = await db.creditNote.create({ data: { businessId, customerId, invoiceId: source, issueDate: issuedAt,

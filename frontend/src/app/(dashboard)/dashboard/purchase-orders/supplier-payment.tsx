@@ -5,6 +5,7 @@ import { useLocale, useTranslations } from "next-intl";
 import { Button } from "@/components/ui/button";
 import { DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
+import { CashAccountPicker } from "@/components/cash-account-picker";
 import { generateId } from "@/lib/id";
 import { jakartaDay } from "@/lib/jakarta-date";
 import { toMinorUnits } from "@/lib/money";
@@ -83,6 +84,7 @@ export function SupplierPayment({ order, submit, back, saving, error }: {
   const [value, setValue] = useState("");
   const [day, setDay] = useState(() => jakartaDay.format(new Date()));
   const [note, setNote] = useState("");
+  const [cashAccountId, setCashAccountId] = useState("");
   const digits = order.currencyMinorUnit;
   const amount = toMinorUnits(value.trim().replace(",", "."), digits);
   const balance = BigInt(order.remainingAmount);
@@ -125,6 +127,8 @@ export function SupplierPayment({ order, submit, back, saving, error }: {
           disabled={saving} required onChange={e => setDay(e.target.value)} />
       </label>
       {!validDay && <p role="alert" className="text-destructive">{t("invalidPaymentDay")}</p>}
+      <CashAccountPicker direction="outgoing" currencyCode={order.currencyCode} date={day}
+        value={cashAccountId} onChange={setCashAccountId} disabled={saving} />
       <label className="block space-y-1.5"><span>{t("paymentNote")}</span>
         <Input className="h-11" maxLength={300} disabled={saving} value={note} onChange={e => setNote(e.target.value)} />
       </label>
@@ -135,7 +139,8 @@ export function SupplierPayment({ order, submit, back, saving, error }: {
         <Button className="h-11" variant="outline" disabled={saving} onClick={back}>{common("back")}</Button>
         <Button className="h-11" disabled={saving || !valid || overpaid || !validDay} onClick={() => submit({
           orderId: order.id, payment: true, label: order.orderNumber + " · " + orderMoney(order, amount),
-          body: { requestId: generateId(), amount, expectedRemainingAmount: order.remainingAmount, date: day, note: note.trim() || undefined },
+          body: { requestId: generateId(), amount, expectedRemainingAmount: order.remainingAmount, date: day,
+            note: note.trim() || undefined, ...(cashAccountId && { cashAccountId }) },
         })}>{saving ? common("loading") : t("savePayment")}</Button>
       </DialogFooter>
     </div>

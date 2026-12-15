@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.47.0] - 2026-12-15
+
+- Select a cash or bank account for cash purchases, supplier payments, supplier refunds and customer refunds. A partial reversal of a sales refund unwinds the most recent payout first.
+- Owners can move an existing cash entry to the right account after checking both balances. The original receipt, invoice and aggregate cash stay unchanged. Use the account book to correct the account of an existing expense.
+- Review and correct or cancel internal transfers with a reason and an audit history. Transfer fees follow the source account. Unlink matched bank entries and any separately matched fee first. Closed months remain locked.
+- Two additive migrations after v1.44.0 retain existing transactions and initialize transfer revisions. Verify a SQLite backup before upgrading the API and web.
+
 ## [1.44.0] - 2026-12-15
 
 - Choose a cash or bank account when collecting an invoice or recording an expense. The account book shows running balances, statement differences and unallocated transactions. Matching a statement assigns existing cash movements without duplicating them.

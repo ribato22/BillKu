@@ -6,6 +6,7 @@ import { useSync } from "@/components/sync-provider";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
+import { CashAccountPicker } from "@/components/cash-account-picker";
 import { Textarea } from "@/components/ui/textarea";
 import { authService } from "@/lib/auth";
 import { jakartaDay } from "@/lib/jakarta-date";
@@ -35,6 +36,7 @@ export function UseBalanceDialog({ source, kind, change, onClose, onSaved }: {
   const [input, setInput] = useState(() => amountInput(original, digits));
   const [targetId, setTargetId] = useState(cancel ? "" : original?.targetInvoiceId ?? "");
   const [method, setMethod] = useState<string>(original?.method ?? "transfer");
+  const [cashAccountId, setCashAccountId] = useState("");
   const today = jakartaDay.format(new Date());
   const [date, setDate] = useState(original?.date ?? today);
   const [reason, setReason] = useState("");
@@ -85,6 +87,7 @@ export function UseBalanceDialog({ source, kind, change, onClose, onSaved }: {
     if (!ready || !navigator.onLine || sending.current || problem?.reload) return;
     const body = { requestId, reason: reason.trim(),
       ...(change ? { action: change.action } : { kind, date }),
+      ...(!change && refund && cashAccountId && { cashAccountId }),
       ...(!cancel && { amount, ...(refund ? { method } : { targetInvoiceId: targetId }) }),
       ...(review && { reviewVersion: review.reviewVersion, ...(needsConfirmation && { confirmed }) }),
     };
@@ -176,6 +179,8 @@ export function UseBalanceDialog({ source, kind, change, onClose, onSaved }: {
                 value={date} aria-invalid={!validDate} onChange={event => setDate(event.target.value)} />
               {!validDate && <p role="alert" className="text-destructive">{t("dateRange", { earliest, today })}</p>}
             </div>}
+            {!change && refund && <CashAccountPicker direction="outgoing" currencyCode={currencyCode} date={date}
+              value={cashAccountId} onChange={setCashAccountId} disabled={busy || !!problem?.reload} />}
             <label className="block space-y-1">
               <span>{t(change ? "changeReason" : "reason")}</span>
               <Textarea maxLength={500} value={reason} onChange={event => setReason(event.target.value)} />
@@ -186,6 +191,8 @@ export function UseBalanceDialog({ source, kind, change, onClose, onSaved }: {
             <p>{refund ? t("via") + " · " + t(method === "cash" ? "cash" : "transfer") : t("applied", { number: review.targetInvoiceNumber! })}</p>
             <p className="break-all text-xl font-semibold tabular-nums">{format(amount)}</p>
             {!change && <p className="text-muted-foreground">{date} WIB</p>}
+            {!change && refund && cashAccountId && <CashAccountPicker direction="outgoing" currencyCode={currencyCode}
+              date={date} value={cashAccountId} onChange={setCashAccountId} disabled />}
           </div>}
           <dl className="space-y-1 rounded-lg border p-3 [&_dd]:break-words [&_dd]:font-medium [&_dd]:tabular-nums [&_dt]:text-muted-foreground">
             <dt>{t("balanceChange")}</dt>

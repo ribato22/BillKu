@@ -458,6 +458,8 @@ model Payment {
 
 // One immutable disposal of a customer's excess, in the source invoice's minor units.
 model CustomerBalanceUse {
+  cashAccountId       String? @map("cash_account_id")
+  cashAccount         OpeningBalance? @relation(fields: [cashAccountId], references: [id], onDelete: SetNull)
   id                  String   @id @default(cuid())
   businessId          String   @map("business_id")
   requestId           String   @map("request_id")
@@ -503,6 +505,10 @@ model CustomerBalanceReversal {
 }
 
 model OpeningBalance {
+  supplierPayments  SupplierPayment[]
+  customerRefunds   CustomerBalanceUse[]
+  salesReturns      SalesReturn[]
+  legacyPurchases   PurchaseOrder[]
   payments          Payment[]
   expenses          Expense[]
   sent              InternalTransfer[] @relation("transfer_source")
@@ -524,6 +530,8 @@ model OpeningBalance {
 }
 
 model InternalTransfer {
+  revision       Int @default(0)
+  cancelledAt    DateTime? @map("cancelled_at")
   id             String @id @default(cuid())
   businessId     String @map("business_id")
   requestId      String @map("request_id")
@@ -1299,6 +1307,8 @@ model CreditNoteItem {
 }
 
 model SalesReturn {
+  cashAccountId   String? @map("cash_account_id")
+  cashAccount     OpeningBalance? @relation(fields: [cashAccountId], references: [id], onDelete: SetNull)
   id              String    @id @default(cuid())
   requestId       String    @unique @map("request_id")
   payloadHash     String    @map("payload_hash")
@@ -1370,6 +1380,8 @@ enum PurchaseOrderStatus {
 }
 
 model PurchaseOrder {
+  legacyCashAccountId String? @map("legacy_cash_account_id")
+  legacyCashAccount OpeningBalance? @relation(fields: [legacyCashAccountId], references: [id], onDelete: SetNull)
   id              String              @id @default(cuid())
   businessId      String              @map("business_id")
   vendorName      String              @map("vendor_name")
@@ -1548,6 +1560,8 @@ model PurchaseReturnSettlementCorrection {
 }
 
 model SupplierPayment {
+  cashAccountId   String? @map("cash_account_id")
+  cashAccount     OpeningBalance? @relation(fields: [cashAccountId], references: [id], onDelete: SetNull)
   id              String        @id @default(cuid())
   purchaseOrderId String        @map("purchase_order_id")
   requestId       String        @unique @map("request_id")

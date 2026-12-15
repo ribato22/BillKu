@@ -4,6 +4,7 @@ import { createHash } from 'node:crypto';
 import { jakartaDateKey } from '../common/jakarta-calendar';
 import { assertPeriodOpen } from '../common/period-lock';
 import { documentAmount } from '../payments/payment-receipt';
+import { assertCashAccount } from '../payments/cash-account';
 import { moveStock } from '../products/stock-ledger';
 import { PurchaseReturnDto, SettlePurchaseReturnDto, supplierRefundMethods } from './dto';
 import { purchaseDay, setBalance } from './supplier-payments';
@@ -159,6 +160,9 @@ export async function settlePurchaseReturn(
   const date = purchaseDay(dto.date);
   const legacy = dto.expectedVersion === undefined && dto.qty === undefined && dto.amount === undefined;
   const refund = row.mode === 'refund';
+  if (!refund && dto.cashAccountId !== undefined) {
+    throw new BadRequestException('Rekening hanya diperlukan saat dana diterima dari pemasok.');
+  }
   if (!legacy && (!dto.expectedVersion || (refund ? dto.qty !== undefined :
       dto.amount !== undefined || !Number.isInteger(dto.qty) || dto.qty! < 1 || dto.qty! > 2147483647))) {
     throw new BadRequestException('Periksa nominal atau jumlah barang yang diterima.');
@@ -166,12 +170,13 @@ export async function settlePurchaseReturn(
   const amount = refund ? (legacy ? row.refundAmount : refundValue(dto.amount)) : 0n;
   const qty = refund ? 0 : (legacy ? row.qty : dto.qty!);
   const settlementRequestId = 'settle-purchase-return:' + businessId + ':' + dto.requestId.toLowerCase();
-  const payloadHash = digest([id, returnId, actor.id, dto.date, dto.refundMethod, dto.expectedVersion, qty, String(amount)]);
+  const payloadHash = digest([id, returnId, actor.id, dto.date, dto.refundMethod, dto.expectedVersion, qty, String(amount),
+    ...(dto.cashAccountId === undefined ? [] : [dto.cashAccountId])]);
   const prior = await tx.purchaseReturnSettlement.findUnique({ where: { requestId: settlementRequestId } });
   if (prior) {
     // Migrated settlements retain the original request ID and have no payload hash.
     if (prior.purchaseReturnId !== returnId || prior.actorId !== actor.id ||
-        (prior.payloadHash ? prior.payloadHash !== payloadHash : !legacy || prior.date.getTime() !== date.getTime() ||
+        (prior.payloadHash ? prior.payloadHash !== payloadHash : !legacy || dto.cashAccountId !== undefined || prior.date.getTime() !== date.getTime() ||
           prior.refundMethod !== (dto.refundMethod ?? null))) {
       throw new ConflictException('Referensi penyelesaian retur ini sudah digunakan.');
     }
@@ -187,6 +192,7 @@ export async function settlePurchaseReturn(
   if (refund ? !supplierRefundMethods.includes(dto.refundMethod ?? '') : dto.refundMethod !== undefined) {
     throw new BadRequestException('Isi metode penerimaan hanya untuk pengembalian dana.');
   }
+  await assertCashAccount(tx, businessId, row.purchaseOrder.currencyCode, date, dto.cashAccountId);
   if ((legacy ? row.settlements.length > 0 : state.settlementVersion !== dto.expectedVersion) ||
       amount > pending.remainingRefundAmount || qty > pending.remainingReplacementQty) {
     throw new ConflictException('Sisa retur berubah atau penerimaan terlalu besar. Muat ulang pesanan.');
@@ -207,7 +213,7 @@ export async function settlePurchaseReturn(
   if (refund) {
     await tx.supplierPayment.create({ data: {
       purchaseOrderId: id, kind: 'supplier_refund', requestId: settlementRequestId, amount: -amount,
-      date, note: row.reason, actorId: actor.id, actorName: actor.email,
+      date, note: row.reason, actorId: actor.id, actorName: actor.email, cashAccountId: dto.cashAccountId,
     } });
   } else if (row.receiptItem.stockProductId) {
     await moveStock(tx, {
@@ -219,6 +225,6 @@ export async function settlePurchaseReturn(
   await tx.auditLog.create({ data: {
     businessId, userId: actor.id, action: 'settle-purchase-return', resource: 'purchase-order', resourceId: id,
     changes: JSON.stringify({ returnId, settlementId: part.id, mode: row.mode, qty, currencyCode: row.purchaseOrder.currencyCode,
-      date, refundMethod: dto.refundMethod, refundAmount: documentAmount(amount), complete }),
+      date, refundMethod: dto.refundMethod, refundAmount: documentAmount(amount), complete, cashAccountId: dto.cashAccountId }),
   } });
 }

@@ -456,7 +456,7 @@ export class ReportsService {
     }
 
     // The principal moves between two accounts. Only its fee is an expense.
-    const internal = await db.internalTransfer.findMany({ where: { businessId, currencyCode, date: dateFilter },
+    const internal = await db.internalTransfer.findMany({ where: { businessId, currencyCode, date: dateFilter, cancelledAt: null },
       select: { id: true, date: true, amount: true, source: { select: { account: true } }, target: { select: { account: true } } } });
     for (const row of internal) {
       const amount = row.amount * catalogScale;

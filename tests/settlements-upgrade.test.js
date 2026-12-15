@@ -90,10 +90,20 @@ test('upgrade from v1.17 preserves costs, documents and old return settlements w
     migrate('20261215030000_account_books');
     migrate('20261215040000_internal_transfers');
     assert.equal(db.prepare('SELECT count(*) n FROM internal_transfers').get().n, 0);
-    for (const table of ['payments', 'expenses']) {
+    assert.equal(db.prepare('SELECT count(*) n FROM opening_balances').get().n, 0);
+    db.exec(`INSERT INTO opening_balances(id,business_id,kind,account,account_key,currency_code,currency_minor_unit,amount,date)
+        VALUES ('a','legacy-business','bank','A','a','IDR',0,450000,CURRENT_TIMESTAMP),
+          ('b','legacy-business','cash','B','b','IDR',0,0,CURRENT_TIMESTAMP);
+      INSERT INTO internal_transfers(id,business_id,request_id,payload_hash,source_id,target_id,currency_code,amount,date,actor_id)
+        VALUES ('tr','legacy-business','before','hash','a','b','IDR',300000,CURRENT_TIMESTAMP,'legacy-user');`);
+    migrate('20261215050000_refund_accounts');
+    migrate('20261215060000_transfer_revisions');
+    assert.deepEqual({ ...db.prepare('SELECT amount,revision,cancelled_at FROM internal_transfers WHERE id=?').get('tr') },
+      { amount: 300000, revision: 0, cancelled_at: null });
+    for (const table of ['payments', 'expenses', 'supplier_payments', 'sales_returns', 'customer_balance_uses']) {
       assert.equal(db.prepare('SELECT count(*) n FROM ' + table + ' WHERE cash_account_id IS NOT NULL').get().n, 0);
     }
-    assert.equal(db.prepare('SELECT count(*) n FROM opening_balances').get().n, 0);
+    assert.equal(db.prepare('SELECT count(*) n FROM purchase_orders WHERE legacy_cash_account_id IS NOT NULL').get().n, 0);
     assert.equal(db.prepare('SELECT count(*) n FROM payment_links WHERE last_checked_at IS NOT NULL OR checkout_sandbox IS NOT NULL').get().n, 0);
     assert.equal(db.prepare('SELECT count(*) n FROM customer_balance_reversals').get().n, 0);
     for (const table of ['payments', 'cancelled_payments']) {

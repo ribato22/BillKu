@@ -48,6 +48,11 @@ describe('purchase receipts', () => {
   });
   const product = () => db.product.findUniqueOrThrow({ where: { id: productId } });
   const products = () => new ProductsService(db, new AuditService(db));
+  const bank = async (date = '2020-01-01', currencyCode = 'IDR', owner = businessId) =>
+    (await db.openingBalance.create({ data: {
+      businessId: owner, kind: 'bank', account: 'Bank', accountKey: randomUUID(), amount: 0,
+      date: new Date(date), currencyCode, currencyMinorUnit: currencyCode === 'IDR' ? 0 : 2,
+    } })).id;
 
   beforeAll(async () => {
     dir = mkdtempSync(resolve('node_modules', 'billku-purchases-'));
@@ -573,6 +578,89 @@ describe('purchase receipts', () => {
     for (const overrides of [{ reason: '  ' }, { reason: 'X'.repeat(301) }, { expectedRevision: false }, { date: '2020-01-01T00:00:00Z' }]) {
       await expect(parse(overrides)).rejects.toMatchObject({ status: 400 });
     }
+  });
+
+  it('accepts only explicit account IDs on the payment, receipt and refund endpoints', async () => {
+    const pipe = new ValidationPipe({ transform: true, whitelist: true, forbidNonWhitelisted: true,
+      transformOptions: { enableImplicitConversion: true } });
+    for (const [metatype, payload] of [
+      [ReceivePurchaseDto, receive('item', 1)], [SupplierPaymentDto, installment(50, 350)],
+      [SettlePurchaseReturnDto, settle('transfer')],
+    ] as const) {
+      const parse = (cashAccountId: unknown) => pipe.transform({ ...payload, cashAccountId }, { type: 'body', metatype });
+      await expect(parse('acct')).resolves.toMatchObject({ cashAccountId: 'acct' });
+      for (const invalid of [null, false, 42, '', '  ', 'a'.repeat(129)]) {
+        await expect(parse(invalid)).rejects.toMatchObject({ status: 400 });
+      }
+    }
+  });
+
+  it('validates the installment account on its WIB date and preserves reassignment when replayed', async () => {
+    const order = await service.create(businessId, { ...request(), orderDate: '2020-01-01' });
+    const cashAccountId = await bank('2020-01-21T17:00:00Z');
+    const receipt = receive(order.items[0].id, 5);
+    await expect(service.receiveStock(businessId, order.id, { ...receipt, cashAccountId })).rejects.toMatchObject({ status: 400 });
+    await service.receiveStock(businessId, order.id, receipt);
+    const body = { ...installment(100, 350), date: '2020-01-22' };
+    const pay = (id?: string) => service.paySupplier(businessId, order.id, { ...body, cashAccountId: id });
+    const other = (await newBusiness()).id;
+    for (const invalid of [await bank('2020-01-22T17:00:00Z'), await bank(undefined, 'USD'), await bank(undefined, 'IDR', other)]) {
+      await expect(pay(invalid)).rejects.toMatchObject({ status: 400 });
+    }
+    const paid = await pay(cashAccountId);
+    expect(paid).toMatchObject({ remainingAmount: 250, payments: [{ cashAccountId, amount: 100 }] });
+    const updated = await bank();
+    await db.supplierPayment.update({ where: { id: paid.payments[0].id }, data: { cashAccountId: updated } });
+    await expect(pay(cashAccountId)).resolves.toMatchObject({ remainingAmount: 250, payments: [{ cashAccountId: updated }] });
+    await expect(pay(updated)).rejects.toMatchObject({ status: 409 });
+    await expect(pay()).rejects.toMatchObject({ status: 409 });
+  });
+
+  it('attributes only paid cash receipts, keeping the original request after correction and reassignment', async () => {
+    const order = await service.create(businessId, { ...request(), paymentTerms: 'cash' });
+    const body = receive(order.items[0].id, 5);
+    const save = (cashAccountId: string) => service.receiveStock(businessId, order.id, { ...body, cashAccountId });
+    await expect(save(await bank(undefined, 'USD'))).rejects.toMatchObject({ status: 400 });
+    const original = await bank();
+    const full = await save(original);
+    expect(full.payments).toMatchObject([{ kind: 'cash', amount: 350, cashAccountId: original }]);
+    const updated = await bank();
+    await db.supplierPayment.update({ where: { id: full.payments[0].id }, data: { cashAccountId: updated } });
+    const corrected = await service.correctReceipt(businessId, order.id, Number(full.history[0].items[0].id), correct(5, 4));
+    expect(corrected.payments.find(row => row.kind === 'correction')).toMatchObject({ amount: -70, cashAccountId: null });
+    await expect(save(original)).resolves.toEqual(corrected);
+    await expect(save(updated)).rejects.toMatchObject({ status: 409 });
+    const free = await service.create(businessId, { ...request(0), paymentTerms: 'cash' });
+    await expect(service.receiveStock(businessId, free.id, { ...receive(free.items[0].id, 5), cashAccountId: updated }))
+      .rejects.toMatchObject({ status: 400 });
+    expect((await product()).currentStock).toBe(5);
+  });
+
+  it('attributes each supplier refund independently of the payment and never assigns a replacement to an account', async () => {
+    const order = await service.create(businessId, { ...request(), paymentTerms: 'cash' });
+    const purchaseBank = await bank();
+    const full = await service.receiveStock(businessId, order.id, { ...receive(order.items[0].id, 5), cashAccountId: purchaseBank });
+    const line = full.history[0].items[0];
+    const pending = await service.returnPurchase(businessId, order.id, Number(line.id), sendBack(line.returnVersion, 2));
+    const claim = pending.returns[0];
+    const body = { ...settle('transfer'), expectedVersion: claim.settlementVersion, amount: 100 };
+    const refund = (cashAccountId: string) => service.settleReturn(businessId, order.id, claim.id, { ...body, cashAccountId });
+    await expect(refund(await bank('2999-01-01'))).rejects.toMatchObject({ status: 400 });
+    const refundBank = await bank();
+    const paid = await refund(refundBank);
+    expect(paid.pendingRefundAmount).toBe(40);
+    const part = paid.payments.find(row => row.kind === 'supplier_refund')!;
+    expect(part).toMatchObject({ amount: -100, cashAccountId: refundBank });
+    await db.supplierPayment.update({ where: { id: part.id }, data: { cashAccountId: purchaseBank } });
+    const retry = await refund(refundBank);
+    expect(retry.payments).toHaveLength(2);
+    expect(retry.payments.every(row => row.cashAccountId === purchaseBank)).toBe(true);
+    await expect(refund(purchaseBank)).rejects.toMatchObject({ status: 409 });
+    const replacement = await service.returnPurchase(businessId, order.id, Number(line.id),
+      sendBack(retry.history[0].items[0].returnVersion, 1, 'replacement'));
+    const replacementId = replacement.returns.find(row => row.mode === 'replacement')!.id;
+    await expect(service.settleReturn(businessId, order.id, replacementId, { ...settle(), cashAccountId: refundBank }))
+      .rejects.toMatchObject({ status: 400 });
   });
 
   it('pays each delivery once for cash, including untracked lines and signed correction history', async () => {

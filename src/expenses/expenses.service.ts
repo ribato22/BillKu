@@ -124,6 +124,9 @@ export class ExpensesService {
       await assertEditable(tx, businessId, id);
       const cashAccountId = dto.cashAccountId === undefined ? expense.cashAccountId : dto.cashAccountId;
       await assertCashAccount(tx, businessId, expense.currencyCode, date ?? expense.date, cashAccountId);
+      if (expense.cashAccountId !== cashAccountId) {
+        throw new ConflictException('Gunakan Buku kas untuk memilih atau mengoreksi rekening pengeluaran.');
+      }
       return tx.expense.update({ where: { id }, data: {
         cashAccountId,
         ...(dto.categoryType && { categoryType: dto.categoryType as 'operational' | 'material' | 'salary' | 'utilities' | 'marketing' | 'other' }),

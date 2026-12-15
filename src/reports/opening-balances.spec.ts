@@ -132,6 +132,56 @@ describe('cash and bank opening balances over HTTP', () => {
     expect((await call(path, { ...opening(), id, expectedVersion: 1, account: 'Rekening lain', reason: 'Ganti bank' })).status).toBe(409);
   });
 
+  it('assigns supplier payouts, corrections and refunds including pre-ledger purchases without duplicating cash', async () => {
+    const bank = await save({ ...opening(), amount: 1000 });
+    const order = await db.purchaseOrder.create({ data: { businessId, vendorName: 'Satu', orderNumber: 'PO-1', orderDate: midnight } });
+    const legacy = await db.purchaseOrder.create({ data: { businessId, vendorName: 'Dua', orderNumber: 'PO-2',
+      orderDate: midnight, paidAmount: 60 } });
+    const supplier = (amount: number, kind: string, correctsPaymentId?: string) => db.supplierPayment.create({ data: {
+      purchaseOrderId: order.id, requestId: randomUUID(), date: midnight, actorId: 'a', actorName: 'Owner', amount, kind, correctsPaymentId,
+    } });
+    const original = await supplier(500, 'installment');
+    const corrected = await supplier(-50, 'installment_correction', original.id);
+    const refund = await supplier(-100, 'supplier_refund');
+    const assignments = [['supplierPayment', original.id], ['supplierRefund', refund.id], ['legacyPurchase', legacy.id]];
+    expect(await report()).toMatchObject({ cash: 590, difference: 0, unassigned: { balance: -410 } });
+    const url = '/reports/cash-accounts/assign';
+    expect((await call(url, { kind: 'supplierPayment', id: corrected.id, cashAccountId: bank, requestId: randomUUID() })).status).toBe(409);
+    for (const [kind, id] of assignments) {
+      const data = { kind, id, cashAccountId: bank, requestId: randomUUID() };
+      expect((await call(url, data)).status).toBe(201);
+      expect((await call(url, data)).status).toBe(201);
+    }
+    expect(await report()).toMatchObject({ cash: 590, difference: 0, unassigned: { balance: 0, entries: [] },
+      accounts: [{ book: { balance: 590 } }] });
+  });
+
+  it('unwinds the latest refund portion first across two accounts, even after partial reversal', async () => {
+    const bank = await save({ ...opening(), amount: 1000 });
+    const till = await save({ ...opening(), account: 'Laci', kind: 'cash', amount: 500 });
+    const buyer = await db.customer.create({ data: { businessId, name: 'Budi' } });
+    const doc = await db.invoice.create({ data: { businessId, customerId: buyer.id, invoiceNumber: 'INV-R', publicId: randomUUID(),
+      issueDate: midnight, dueDate: midnight, status: 'paid', currencyCode: 'IDR', total: 300, currencyMinorUnit: 0, payments: {
+        create: { date: midnight, amount: 300, method: 'cash', currencyCode: 'IDR', cashAccountId: till },
+      } } });
+    const refund = (amount: number, cashAccountId?: string) => db.salesReturn.create({ data: { businessId, cashAccountId,
+      invoiceId: doc.id, returnNumber: randomUUID(), requestId: randomUUID(), publicId: randomUUID(), actorId: 'owner', reason: 'retur',
+      createdAt: midnight, payloadHash: 'h', currencyCode: 'IDR', total: amount, refundAmount: amount, creditAmount: 0, remainingAfter: 0,
+    } });
+    const initial = await refund(100);
+    const assignment = { id: initial.id, kind: 'saleRefund', requestId: randomUUID(), cashAccountId: till };
+    expect((await call('/reports/cash-accounts/assign', assignment)).status).toBe(201);
+    const revise = (id: string, replacementId?: string) => db.salesReturn.update({ where: { id }, data: { reversedAt: midnight, replacementId } });
+    const increase = await refund(150, bank);
+    await revise(initial.id, increase.id);
+    expect(await report()).toMatchObject({ difference: 0, accounts: [{ book: { balance: 950 } }, { book: { balance: 700 } }] });
+    const decrease = await refund(80);
+    await revise(increase.id, decrease.id);
+    expect(await report()).toMatchObject({ difference: 0, accounts: [{ book: { balance: 1000 } }, { book: { balance: 720 } }] });
+    await revise(decrease.id);
+    expect(await report()).toMatchObject({ cash: 1800, difference: 0, accounts: [{ book: { balance: 1000 } }, { book: { balance: 800 } }] });
+  });
+
   it('replays exact writes once, rejects stale versions and records a reason and actor for a correction', async () => {
     const body = opening();
     const [id, retry] = await Promise.all([save(body), save(body)]);
