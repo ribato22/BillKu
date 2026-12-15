@@ -113,11 +113,11 @@ export function PaymentConfirmation({ invoiceId, paymentId, initialPayment, retu
       <CircleCheck className="size-6 shrink-0 text-primary" aria-hidden="true" />
       <h1 ref={heading} tabIndex={-1} className="text-2xl font-semibold tracking-tight outline-none sm:text-3xl">{t("confirmedTitle")}</h1>
     </header>
-    <div className="space-y-4 rounded-xl border bg-card p-4 text-card-foreground sm:p-6">
+    <div className="bk-paper bk-tear space-y-4 px-4 py-6 sm:px-7 sm:py-8">
       <dl className="space-y-3">
-        {digits !== undefined && <div>
+        {digits !== undefined && <div className="border-b border-dashed pb-4 text-center">
           <dt className="text-sm text-muted-foreground">{r("received")}</dt>
-          <dd className="wrap-anywhere text-3xl font-semibold tracking-tight text-primary tabular-nums">{money(payment.amountExact ?? payment.amount)}</dd>
+          <dd className="bk-amount mt-1 text-4xl font-bold tracking-tight text-primary">{money(payment.amountExact ?? payment.amount)}</dd>
         </div>}
         {digits !== undefined && excess > 0 && <>
           <div className="flex flex-wrap items-baseline justify-between gap-x-4">

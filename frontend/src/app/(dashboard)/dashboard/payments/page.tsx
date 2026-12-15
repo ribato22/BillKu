@@ -132,14 +132,14 @@ export default function PaymentsPage() {
     {ready && <>
       {source === "offline" && <p role="status" className="rounded-md border p-3 text-sm">{t("offlineHistory")}</p>}
       {currencies.length > 1 && <CurrencyPicker value={currency} options={currencies} onChange={setCurrency} />}
-      {rows.length > 0 && <section aria-label={t("totals")} className="grid grid-cols-2 gap-2 sm:gap-4">
+      {rows.length > 0 && <section aria-label={t("totals")} className="bk-paper bk-summary grid grid-cols-2 gap-px overflow-hidden">
         {[{ label: t("totalPayments"), records: currencyRows, Icon: CreditCard }, { label: t("thisMonth"), records: monthly, Icon: Calendar }].map(({ label, records, Icon }) => {
           const { count, total, average } = summarizePayments(records, currency);
-          return <Card key={label} className="min-w-0 gap-1 p-3 sm:p-4">
+          return <Card key={label} className="min-w-0 gap-1 px-3 first:bg-accent sm:px-5">
             <h2 className="flex items-center gap-2 text-sm text-muted-foreground"><Icon className="hidden size-4 sm:block" />{label}</h2>
-            <p className="break-all text-lg font-semibold tabular-nums sm:text-2xl">{total}</p>
+            <p className="bk-amount wrap-anywhere text-lg font-semibold tracking-tight sm:text-2xl">{total}</p>
             <p className="text-xs text-muted-foreground">{t("count", { count })}</p>
-            {average !== null && <p className="hidden text-xs text-muted-foreground sm:block">{t("average")} · {average}</p>}
+            {average !== null && <p className="hidden wrap-anywhere text-xs text-muted-foreground tabular-nums sm:block">{t("average")} · {average}</p>}
           </Card>;
         })}
       </section>}
@@ -159,7 +159,7 @@ export default function PaymentsPage() {
       {rows.length > 0 && !invalidRange && <div className="flex flex-wrap items-center justify-between gap-3 border-b pb-3">
         <div>
           <p className="text-sm text-muted-foreground">{t("filteredTotal")}</p>
-          <output aria-label={t("filteredTotal")} className="font-semibold tabular-nums">{summarizePayments(filtered, currency).total}</output>
+          <output aria-label={t("filteredTotal")} className="bk-amount wrap-anywhere text-lg font-semibold text-primary">{summarizePayments(filtered, currency).total}</output>
         </div>
         <Button type="button" variant="outline" disabled={!filtered.length} onClick={downloadFiltered}>
           <Download aria-hidden />{t(source === "offline" ? "downloadLocalCsv" : "downloadCsv")}
@@ -172,16 +172,16 @@ export default function PaymentsPage() {
           {filtersUsed ? <p className="text-sm text-muted-foreground">{t("adjustFilters")}</p> :
             source === "online" && owner && <Button variant="link" asChild><Link href="/dashboard/payments/new">{t("addFirst")}</Link></Button>}
         </Card> : <Table className="block w-full md:table">
-          <TableHeader className="sr-only md:not-sr-only md:table-header-group">
+          <TableHeader className="sr-only md:not-sr-only md:table-header-group [&_th:nth-child(4)]:text-right [&_th:last-child]:text-right">
             <TableRow>{[tc("invoice"), t("paymentDate"), t("method"), tc("amount"), tr("column"), tc("actions")].map(label => <TableHead key={label}>{label}</TableHead>)}</TableRow>
           </TableHeader>
           <TableBody className="grid gap-3 md:table-row-group">
             {filtered.map(row => {
               const cancelled = row.status === "cancelled";
-              return <TableRow key={row.id} className="grid grid-cols-[minmax(0,1fr)_auto] items-start gap-x-2 gap-y-2 rounded-lg border bg-card p-3 md:table-row md:rounded-none md:border-x-0 md:border-t-0 md:bg-transparent md:p-0">
+              return <TableRow key={row.id} className="grid grid-cols-[minmax(0,1fr)_minmax(0,auto)] items-start gap-2 rounded-sm border bg-card p-3 wrap-anywhere md:table-row md:rounded-none md:border-x-0 md:border-t-0 md:bg-transparent md:p-0">
                 <TableCell className={cell + " order-1 break-words"}>
                   {row.customerName && <p className="font-medium">{row.customerName}</p>}
-                  <Link href={"/dashboard/invoices/" + encodeURIComponent(row.invoiceId)} className="text-primary hover:underline">{row.invoiceNumber || t("viewInvoice")}</Link>
+                  <Link href={"/dashboard/invoices/" + encodeURIComponent(row.invoiceId)} className="bk-code text-primary hover:underline">{row.invoiceNumber || t("viewInvoice")}</Link>
                   {row.note && <p className="mt-1 break-all text-xs text-muted-foreground">{row.note}</p>}
                   {cancelled && <div className="mt-2 space-y-1 text-xs">
                     <Badge variant="secondary">{t("cancelled")}</Badge>
@@ -191,7 +191,7 @@ export default function PaymentsPage() {
                 </TableCell>
                 <TableCell className={cell + " order-3 text-xs text-muted-foreground md:text-sm"}>{receiptDate(row.date, locale)}</TableCell>
                 <TableCell className={cell + " order-4 text-right text-xs md:text-left md:text-sm"}>{row.fromCustomerBalance ? balance("method") : tr("methods." + row.method)}</TableCell>
-                <TableCell className={cell + " order-2 text-right font-semibold tabular-nums md:text-left" + (cancelled ? " text-muted-foreground line-through" : "")}>
+                <TableCell className={cell + " bk-amount order-2 text-right font-semibold" + (cancelled ? " text-muted-foreground line-through" : "")}>
                   {formatMoney(row.amount, row.currencyCode, row.currencyMinorUnit)}
                 </TableCell>
                 <TableCell className={cell + " order-5 col-span-2 md:max-w-80"}>

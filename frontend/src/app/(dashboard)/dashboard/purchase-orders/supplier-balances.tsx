@@ -65,10 +65,10 @@ export function SupplierBalances({ open, pending }: { open: (id: string) => void
   return <>
     <p className="text-sm text-muted-foreground">{t("payablesHint")}</p>
     {groups.map(group => <section key={group.currencyCode} aria-label={group.currencyCode}
-      className="divide-y rounded-xl border bg-card">
-      <div className="space-y-2 p-4">
+      className="bk-paper bk-amount divide-y">
+      <div className="bk-weave space-y-2 p-4">
         <h2 className="text-sm font-medium text-muted-foreground">{t("balance")} · {group.currencyCode}</h2>
-        <p className="break-all text-2xl font-semibold tabular-nums">{orderMoney(group, group.remainingAmount)}</p>
+        <p className="text-2xl font-semibold tracking-tight">{orderMoney(group, group.remainingAmount)}</p>
         <PendingReturns summary={group} />
         {BigInt(group.overdueAmount) > 0 && <p role="status" className="flex items-center gap-2 text-sm font-medium text-destructive">
           <CalendarClock className="size-4 shrink-0" aria-hidden />
@@ -81,7 +81,7 @@ export function SupplierBalances({ open, pending }: { open: (id: string) => void
         return <div key={vendor}>
           <div className="flex flex-wrap justify-between gap-x-3 gap-y-1 bg-muted/50 px-4 py-3 font-semibold">
             <h3 className="min-w-0 break-words">{vendor}</h3>
-            <p className="break-all tabular-nums">{orderMoney(group, String(total))}</p>
+            <p className="ml-auto text-right">{orderMoney(group, String(total))}</p>
           </div>
           <ul className="divide-y">
             {orders.map(order => <li key={order.id}>
@@ -89,8 +89,8 @@ export function SupplierBalances({ open, pending }: { open: (id: string) => void
                 className="flex w-full items-center gap-2 p-4 text-left text-sm hover:bg-muted/40 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring">
                 <span className="min-w-0 flex-1 space-y-1">
                   <span className="flex flex-wrap justify-between gap-x-2 font-medium">
-                    <span>{order.orderNumber}</span>
-                    <span className="break-all tabular-nums">{orderMoney(order, order.remainingAmount)}</span>
+                    <span className="bk-code">{order.orderNumber}</span>
+                    <span className="ml-auto text-right">{orderMoney(order, order.remainingAmount)}</span>
                   </span>
                   {BigInt(order.remainingAmount) > 0 && <span className={order.overdue ? "block font-medium text-destructive" : "block text-muted-foreground"}>
                     {order.dueDate ? t(order.overdue ? "overdue" : "dueOn", { date: dates.format(new Date(order.dueDate)) }) : t("noDue")}

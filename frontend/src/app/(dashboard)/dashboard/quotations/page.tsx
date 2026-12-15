@@ -671,11 +671,11 @@ export default function QuotationsPage() {
       </div>
 
       {/* Summary Cards */}
-      <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+      <div className="bk-summary bk-paper grid gap-px overflow-hidden sm:grid-cols-2 xl:grid-cols-4">
         <Card>
           <CardHeader className="flex flex-row items-center justify-between pb-2">
             <CardTitle className="text-sm font-medium text-muted-foreground">{t('totalQuotations')}</CardTitle>
-            <FileCheck className="h-4 w-4 text-blue-500" />
+            <FileCheck className="h-4 w-4 text-primary" />
           </CardHeader>
           <CardContent>
             <div className="text-2xl font-bold">{current.length}</div>
@@ -689,10 +689,10 @@ export default function QuotationsPage() {
         <Card>
           <CardHeader className="flex flex-row items-center justify-between pb-2">
             <CardTitle className="text-sm font-medium text-muted-foreground">{t('totalValue')}</CardTitle>
-            <DollarSign className="h-4 w-4 text-emerald-500" />
+            <DollarSign className="h-4 w-4 text-primary" />
           </CardHeader>
           <CardContent>
-            <div className="text-2xl font-bold">{totalValue}</div>
+            <div className="bk-amount text-2xl font-bold">{totalValue}</div>
             <p className="text-xs text-muted-foreground mt-1">{t('allActive')}</p>
           </CardContent>
         </Card>
@@ -700,10 +700,10 @@ export default function QuotationsPage() {
         <Card>
           <CardHeader className="flex flex-row items-center justify-between pb-2">
             <CardTitle className="text-sm font-medium text-muted-foreground">{t('acceptedValue')}</CardTitle>
-            <CheckCircle2 className="h-4 w-4 text-green-500" />
+            <CheckCircle2 className="h-4 w-4 text-primary" />
           </CardHeader>
           <CardContent>
-            <div className="text-2xl font-bold text-green-600">{acceptedValue}</div>
+            <div className="bk-amount text-2xl font-bold text-primary">{acceptedValue}</div>
             <p className="text-xs text-muted-foreground mt-1">
               {accepted.length} penawaran
             </p>
@@ -713,10 +713,10 @@ export default function QuotationsPage() {
         <Card>
           <CardHeader className="flex flex-row items-center justify-between pb-2">
             <CardTitle className="text-sm font-medium text-muted-foreground">{t('approvalRate')}</CardTitle>
-            <TrendingUp className="h-4 w-4 text-purple-500" />
+            <TrendingUp className="h-4 w-4 text-primary" />
           </CardHeader>
           <CardContent>
-            <div className="text-2xl font-bold text-purple-600">{approvalRate}%</div>
+            <div className="bk-amount text-2xl font-bold">{approvalRate}%</div>
             <p className="text-xs text-muted-foreground mt-1">{t('acceptedSlashTotal')}</p>
           </CardContent>
         </Card>
@@ -787,7 +787,7 @@ export default function QuotationsPage() {
                   return (
                     <TableRow key={q.id} className={expired ? "bg-red-50/30 dark:bg-red-950/10" : ""}>
                       <TableCell>
-                        <span className="font-medium font-mono">{q.quotationNumber}</span>
+                        <span className="bk-code font-medium">{q.quotationNumber}</span>
                         {q.previousRevision && <span className="block text-xs text-muted-foreground">{t('revisionOf', { number: q.previousRevision.quotationNumber })}</span>}
                         {q.nextRevision && <span className="block text-xs text-muted-foreground">{t('replacedBy', { number: q.nextRevision.quotationNumber })}</span>}
                       </TableCell>

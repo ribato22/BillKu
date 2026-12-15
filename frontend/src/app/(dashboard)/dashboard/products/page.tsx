@@ -394,37 +394,26 @@ function ProductCatalog() {
         </div>}
       </div>
 
-      {/* Stats */}
-      <div className="grid gap-4 sm:grid-cols-3">
-        <Card>
-          <CardHeader className="flex flex-row items-center justify-between pb-2">
-            <CardTitle className="text-sm font-medium text-muted-foreground">
-              {t("totalProducts")}
-            </CardTitle>
-            <Package className="h-4 w-4 text-muted-foreground" />
-          </CardHeader>
-          <CardContent>
-            <div className="text-2xl font-bold">{products.length}</div>
-          </CardContent>
-        </Card>
-      </div>
-
-      {/* Search */}
-      <div className="relative max-w-sm">
-        <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
-        <Input
-          placeholder={t("searchPlaceholder")}
-          className="pl-10"
-          value={searchQuery}
-          onChange={(e) => {
-            setSearchQuery(e.target.value);
-            if (!e.target.value.trim()) void loadProducts();
-          }}
-        />
-      </div>
-
-      {/* Table */}
-      <Card>
+      <Card className="gap-3">
+        <CardHeader className="flex flex-wrap items-center justify-between gap-3">
+          <CardTitle className="flex items-baseline gap-2 text-sm font-medium text-muted-foreground">
+            {t("totalProducts")}
+            <span className="bk-amount text-xl font-semibold text-foreground">{products.length}</span>
+          </CardTitle>
+          <div className="relative w-full sm:max-w-xs">
+            <Search className="absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" />
+            <Input
+              aria-label={t("searchPlaceholder")}
+              placeholder={t("searchPlaceholder")}
+              className="pl-10"
+              value={searchQuery}
+              onChange={(e) => {
+                setSearchQuery(e.target.value);
+                if (!e.target.value.trim()) void loadProducts();
+              }}
+            />
+          </div>
+        </CardHeader>
         <CardContent className="p-0">
           {loading ? (
             <div className="flex items-center justify-center py-12">
@@ -442,42 +431,42 @@ function ProductCatalog() {
               </Button></>}
             </div>
           ) : (
-            <Table>
-              <TableHeader>
-                <TableRow>
-                  <TableHead>{tc("name")}</TableHead>
-                  <TableHead>{t("sku")}</TableHead>
-                  <TableHead className="text-right">{t("sellingPrice")}</TableHead>
-                  <TableHead>{tc("unit")}</TableHead>
-                  <TableHead>{t("syncStatus")}</TableHead>
-                  {canEdit && <TableHead className="w-[100px]">{tc("actions")}</TableHead>}
+            <Table role="table" className="max-lg:block">
+              <TableHeader role="rowgroup" className="max-lg:sr-only">
+                <TableRow role="row">
+                  <TableHead role="columnheader" scope="col">{tc("name")}</TableHead>
+                  <TableHead role="columnheader" scope="col">{t("sku")}</TableHead>
+                  <TableHead role="columnheader" scope="col" className="text-right">{t("sellingPrice")}</TableHead>
+                  <TableHead role="columnheader" scope="col">{tc("unit")}</TableHead>
+                  <TableHead role="columnheader" scope="col">{t("syncStatus")}</TableHead>
+                  {canEdit && <TableHead role="columnheader" scope="col" className="w-[100px]">{tc("actions")}</TableHead>}
                 </TableRow>
               </TableHeader>
-              <TableBody>
+              <TableBody role="rowgroup" className="max-lg:block">
                 {products.map((product) => (
-                  <TableRow key={product.id}>
-                    <TableCell>
+                  <TableRow role="row" key={product.id} className="max-lg:grid max-lg:grid-cols-2 max-lg:items-baseline max-lg:gap-x-2 max-lg:gap-y-1 max-lg:p-4 max-lg:[&>td]:p-0 max-lg:[&>td]:whitespace-normal max-lg:[&>td]:wrap-anywhere">
+                    <TableCell role="cell" className="max-lg:row-start-1">
                       <div>
                         <div className="font-medium">{product.name}</div>
                         {product.description && (
-                          <div className="text-sm text-muted-foreground truncate max-w-[200px]">
+                          <div className="max-w-[200px] truncate text-sm text-muted-foreground max-lg:max-w-full">
                             {product.description}
                           </div>
                         )}
                       </div>
                     </TableCell>
-                    <TableCell>{product.sku || "-"}</TableCell>
-                    <TableCell className="text-right font-medium">
+                    <TableCell role="cell" className="bk-code max-lg:row-start-2 max-lg:text-xs max-lg:text-muted-foreground">{product.sku || "-"}</TableCell>
+                    <TableCell role="cell" className="bk-amount text-right font-semibold max-lg:col-start-2 max-lg:row-start-1">
                       {currency ? formatMoney(product.price, currency.code, currency.minorUnit) : "—"}
                       {role === "owner" && (product.trackStock || product.unitCost != null) && <p className="text-xs font-normal text-muted-foreground">
                         {t("costValue", { value: product.unitCost == null || !product.unitCostCurrencyCode ? t("missingUnitCost") :
                           formatMoney(product.unitCost, product.unitCostCurrencyCode, product.unitCostCurrencyCode === currency?.code ? currency.minorUnit : undefined) })}
                       </p>}
                     </TableCell>
-                    <TableCell>{product.unit}</TableCell>
-                    <TableCell>{getSyncBadge(product.syncStatus)}</TableCell>
-                    {canEdit && <TableCell>
-                      <div className="flex items-center gap-2">
+                    <TableCell role="cell" className="max-lg:col-start-2 max-lg:row-start-2 max-lg:text-right max-lg:text-xs max-lg:text-muted-foreground">{product.unit}</TableCell>
+                    <TableCell role="cell" className="max-lg:row-start-3 max-lg:self-center">{getSyncBadge(product.syncStatus)}</TableCell>
+                    {canEdit && <TableCell role="cell" className="max-lg:col-start-2 max-lg:row-start-3">
+                      <div className="flex items-center gap-2 max-lg:justify-end max-lg:[&>button]:size-11">
                         <Button
                           variant="ghost"
                           size="icon"

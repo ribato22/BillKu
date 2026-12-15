@@ -58,7 +58,7 @@ export function PublicDocumentStatus({ state, missing, missingHint, retry }: Sta
   const hint = state === "missing" ? missingHint : t(state === "offline" ? "offlineHint" : "failedHint");
   return <CustomerDocument>
     <div role="alert" className="space-y-2">
-      <h1 className="text-xl font-semibold">{state === "missing" ? missing : t(state)}</h1>
+      <h1 className="bk-title">{state === "missing" ? missing : t(state)}</h1>
       {hint && <p className="text-muted-foreground">{hint}</p>}
     </div>
     {state !== "missing" && <Button type="button" className="min-h-11" onClick={retry}>

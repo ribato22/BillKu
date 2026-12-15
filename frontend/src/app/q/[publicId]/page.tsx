@@ -3,7 +3,7 @@
 import { use, useEffect, useState } from "react";
 import { useLocale, useTranslations } from "next-intl";
 import { Button } from "@/components/ui/button";
-import { CustomerDocument } from "@/components/customer-document";
+import { CustomerDocument, DocumentHeader } from "@/components/customer-document";
 import { PublicDocumentStatus, usePublicDocument } from "@/components/public-document-status";
 import { API_BASE_URL } from "@/lib/auth";
 import { formatMoney } from "@/lib/money";
@@ -84,23 +84,24 @@ function CustomerOffer({ publicId }: { publicId: string }) {
   const money = (value: string) => formatMoney(value, offer.currencyCode, offer.currencyMinorUnit);
   const date = new Intl.DateTimeFormat(locale, { day: "numeric", month: "long", year: "numeric", timeZone: "Asia/Jakarta" });
   return <CustomerDocument>
-    <header className="space-y-1">
-      <p className="text-sm font-medium text-muted-foreground">{offer.businessName}</p>
-      <h1 className="break-words text-2xl font-semibold">{t("title")} {offer.quotationNumber}</h1>
-      <p>{t("forCustomer", { name: offer.customerName })}</p>
-    </header>
-    <div className="space-y-1 rounded-lg bg-muted p-4">
-      <p className="text-sm text-muted-foreground">{t("total")}</p>
-      <p className="text-3xl font-bold tabular-nums">{money(offer.total)}</p>
+    <DocumentHeader business={offer.businessName}
+      status={<p className="text-sm text-muted-foreground">{t("forCustomer", { name: offer.customerName })}</p>}>
+      <h1><span className="bk-title">{t("title")}</span>{" "}
+        <span className="bk-code mt-1 block text-sm text-muted-foreground">{offer.quotationNumber}</span>
+      </h1>
+    </DocumentHeader>
+    <div className={`space-y-1 rounded-md p-4 sm:px-6 sm:py-5 print:break-inside-avoid print:border print:bg-white print:text-black ${offer.state === "open" || offer.state === "accepted" ? "bk-weave bg-secondary text-secondary-foreground" : "bg-muted"}`}>
+      <p className="text-sm font-medium">{t("total")}</p>
+      <p className="bk-amount text-3xl font-bold tracking-tight sm:text-4xl">{money(offer.total)}</p>
       <p className="text-sm">{t("validThrough", { date: date.format(new Date(offer.validUntil + "T12:00:00+07:00")) })}</p>
     </div>
-    <ul className="divide-y">{offer.items.map((item, i) => <li className="flex justify-between gap-4 py-3" key={i}>
-      <div className="min-w-0 break-words"><p>{item.description}</p><p className="text-sm text-muted-foreground">{item.qty} × {money(item.unitPrice)}</p></div>
-      <strong className="text-right tabular-nums">{money(item.total)}</strong>
+    <ul className="divide-y border-y">{offer.items.map((item, i) => <li className="flex flex-wrap justify-between gap-x-4 gap-y-1 py-3" key={i}>
+      <div className="min-w-0 grow basis-32"><p>{item.description}</p><p className="text-sm text-muted-foreground">{item.qty} × {money(item.unitPrice)}</p></div>
+      <strong className="bk-amount ms-auto text-right">{money(item.total)}</strong>
     </li>)}</ul>
     {offer.notes && <p className="whitespace-pre-wrap break-words">{offer.notes}</p>}
-    {error && <p role="alert">{t(error)}</p>}
-    {offer.state === "open" ? <section className="space-y-3 border-t pt-4">
+    {error && <p role="alert" className="text-destructive print:hidden">{t(error)}</p>}
+    {offer.state === "open" ? <section className="space-y-3 print:hidden [&_button]:min-h-11">
       {selected ? <>
         <p>{t(selected === "accepted" ? "confirmAccept" : "confirmReject", { total: money(offer.total) })}</p>
         <div className="flex flex-wrap gap-2"><Button disabled={saving} onClick={confirm}>{t("confirm")}</Button>
@@ -109,7 +110,7 @@ function CustomerOffer({ publicId }: { publicId: string }) {
         <Button onClick={() => setSelected("accepted")}>{t("accept")}</Button>
         <Button variant="outline" onClick={() => setSelected("rejected")}>{t("reject")}</Button>
       </div>}
-    </section> : <section aria-live="polite" className="space-y-1 rounded-md border p-4">
+    </section> : <section aria-live="polite" className="bk-perforation space-y-1 pt-4 print:break-inside-avoid">
       <p className="font-medium">{t(offer.state)}</p>
       {offer.state === "archived" && offer.decision && <p>{t(offer.decision)}</p>}
       {offer.decidedAt && <p className="text-sm text-muted-foreground">{t("decidedOn", { date: new Intl.DateTimeFormat(locale, {

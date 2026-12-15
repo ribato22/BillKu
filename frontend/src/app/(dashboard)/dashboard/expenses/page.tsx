@@ -308,14 +308,14 @@ function ExpenseLedger({ storageKey }: { storageKey: string }) {
         </Select>
       </div>
 
-      <div className="grid gap-4 sm:grid-cols-3">
-        <Card>
+      <div className="bk-paper bk-summary bk-amount grid grid-cols-2 gap-px overflow-hidden wrap-anywhere sm:grid-cols-[1.5fr_1fr_1fr]">
+        <Card className="bk-weave col-span-2 bg-accent sm:col-span-1">
           <CardHeader className="flex flex-row items-center justify-between pb-2">
             <CardTitle className="text-sm font-medium text-muted-foreground">{t("totalExpenses")}</CardTitle>
-            <TrendingDown className="h-4 w-4 text-red-500" />
+            <TrendingDown className="size-4 shrink-0 text-primary" />
           </CardHeader>
           <CardContent>
-            <div className="text-2xl font-bold text-red-600">
+            <div className="text-2xl font-semibold tracking-tight text-primary">
               {summary ? money(summary.grandTotal) : "—"}
             </div>
           </CardContent>
@@ -346,11 +346,11 @@ function ExpenseLedger({ storageKey }: { storageKey: string }) {
             <CardTitle className="text-sm font-medium">{t("categoryBreakdown")}</CardTitle>
           </CardHeader>
           <CardContent>
-            <div className="space-y-2">
+            <div className="divide-y border-t">
               {summary.categories.map((cat) => (
-                <div key={cat.category} className="flex items-center justify-between">
+                <div key={cat.category} className="flex flex-wrap items-baseline justify-between gap-x-3 py-2.5">
                   <span className="text-sm">{getCategoryLabel(cat.category)} ({cat.count})</span>
-                  <span className="font-medium">{money(cat.total)}</span>
+                  <span className="bk-amount ml-auto wrap-anywhere text-right font-medium">{money(cat.total)}</span>
                 </div>
               ))}
             </div>
@@ -378,29 +378,30 @@ function ExpenseLedger({ storageKey }: { storageKey: string }) {
               </Button>
             </div>
           ) : (
-            <Table>
-              <TableHeader>
-                <TableRow>
-                  <TableHead>{t("dateColumn")}</TableHead>
-                  <TableHead>{t("categoryColumn")}</TableHead>
-                  <TableHead>{t("descriptionColumn")}</TableHead>
-                  <TableHead>{t("vendorColumn")}</TableHead>
-                  <TableHead className="text-right">{t("amountColumn")}</TableHead>
-                  <TableHead className="w-[80px]">{tc("actions")}</TableHead>
+            <Table role="table" className="max-lg:block">
+              <TableHeader role="rowgroup" className="max-lg:sr-only">
+                <TableRow role="row">
+                  <TableHead role="columnheader" scope="col">{t("dateColumn")}</TableHead>
+                  <TableHead role="columnheader" scope="col">{t("categoryColumn")}</TableHead>
+                  <TableHead role="columnheader" scope="col">{t("descriptionColumn")}</TableHead>
+                  <TableHead role="columnheader" scope="col">{t("vendorColumn")}</TableHead>
+                  <TableHead role="columnheader" scope="col" className="text-right">{t("amountColumn")}</TableHead>
+                  <TableHead role="columnheader" scope="col" className="w-[80px] text-right">{tc("actions")}</TableHead>
                 </TableRow>
               </TableHeader>
-              <TableBody>
+              <TableBody role="rowgroup" className="max-lg:block">
                 {expenses.map((e) => (
-                  <TableRow key={e.id}>
-                    <TableCell>{new Date(e.date).toLocaleDateString("id-ID", { timeZone: "Asia/Jakarta" })}</TableCell>
-                    <TableCell>{getCategoryLabel(e.categoryType)}</TableCell>
-                    <TableCell className="font-medium">{e.description}</TableCell>
-                    <TableCell>{e.vendorName || "-"}</TableCell>
-                    <TableCell className="text-right font-medium text-red-600">
+                  <TableRow role="row" key={e.id} className="max-lg:grid max-lg:grid-cols-2 max-lg:items-center max-lg:gap-x-2 max-lg:gap-y-1 max-lg:p-4 max-lg:[&>td]:p-0 max-lg:[&>td]:whitespace-normal max-lg:[&>td]:wrap-anywhere">
+                    <TableCell role="cell" className="tabular-nums max-lg:row-start-3 max-lg:text-xs max-lg:text-muted-foreground">{new Date(e.date).toLocaleDateString("id-ID", { timeZone: "Asia/Jakarta" })}</TableCell>
+                    <TableCell role="cell" className="max-lg:col-start-2 max-lg:row-start-2 max-lg:text-right max-lg:text-xs max-lg:text-muted-foreground">{getCategoryLabel(e.categoryType)}</TableCell>
+                    <TableCell role="cell" className="font-medium max-lg:row-start-1">{e.description}</TableCell>
+                    <TableCell role="cell" className="max-lg:row-start-2 max-lg:text-xs max-lg:text-muted-foreground">{e.vendorName || "-"}</TableCell>
+                    <TableCell role="cell" className="bk-amount text-right font-semibold max-lg:col-start-2 max-lg:row-start-1">
                       {money(e.amount)}
                     </TableCell>
-                    <TableCell>
-                      <Button variant="ghost" size="icon" className="text-destructive"
+                    <TableCell role="cell" className="text-right max-lg:col-start-2 max-lg:row-start-3">
+                      <Button variant="ghost" size="icon" className="text-destructive max-lg:size-11"
+                        aria-label={tc("delete") + " · " + e.description}
                         onClick={() => handleDelete(e)}>
                         <Trash2 className="h-4 w-4" />
                       </Button>

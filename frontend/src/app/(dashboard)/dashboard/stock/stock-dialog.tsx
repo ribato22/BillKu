@@ -86,27 +86,27 @@ function History({ target, currency, startCount }: {
   const { product } = card;
   return <>
     <div className="min-h-0 overflow-y-auto px-5 py-4 text-sm">
-      <dl className="grid grid-cols-2 gap-3 rounded-xl bg-muted p-3 tabular-nums">
-        <div className="col-span-2">
-          <dt className="text-muted-foreground">{t("currentStock")}</dt>
-          <dd className="break-words text-xl font-semibold">{product.currentStock} {product.unit}</dd>
+      <dl className="bk-amount grid grid-cols-2 gap-3 rounded-sm border p-3 wrap-anywhere">
+        <div className="bk-weave col-span-2 -mx-3 -mt-3 bg-accent px-3 py-3 text-accent-foreground">
+          <dt>{t("currentStock")}</dt>
+          <dd className="text-2xl font-semibold">{product.currentStock} {product.unit}</dd>
         </div>
         <div><dt className="text-muted-foreground">{t("averageCost")}</dt>
           <dd className="break-words font-semibold">{money(product.unitCost, product.unitCostCurrencyCode)}</dd></div>
-        <div><dt className="text-muted-foreground">{t("stockCost")}</dt>
+        <div className="text-right"><dt className="text-muted-foreground">{t("stockCost")}</dt>
           <dd className="break-words font-semibold">{money(product.stockValue, product.unitCostCurrencyCode)}</dd></div>
       </dl>
       <h3 className="mt-5 font-semibold">{t("history")}</h3>
       {!card.entries.length && <p className="py-3 text-muted-foreground">{t("emptyHistory")}</p>}
-      <ol className="divide-y">
+      <ol className="mt-2 divide-y border-t tabular-nums">
         {card.entries.map(entry => <li key={entry.id} className="space-y-1 break-words py-3">
           <div className="flex flex-wrap justify-between gap-1 font-medium">
             <span>{t("movement." + entry.kind)}</span>
-            <span className={`tabular-nums ${entry.delta > 0 ? "text-emerald-700 dark:text-emerald-400" : entry.delta < 0 ? "text-orange-700 dark:text-orange-400" : ""}`}>
+            <span className={`ml-auto wrap-anywhere text-right font-semibold ${entry.delta > 0 ? "text-primary" : entry.delta < 0 ? "text-amber-800 dark:text-amber-300" : ""}`}>
               {signed(entry.delta)} {product.unit}
             </span>
           </div>
-          <p className="tabular-nums">{entry.previousStock} → {entry.currentStock} {product.unit}</p>
+          <p className="text-right">{entry.previousStock} → {entry.currentStock} {product.unit}</p>
           {(entry.reference || entry.reason) && <p>{[entry.reference, entry.reason].filter(Boolean).join(" · ")}</p>}
           <p className="text-xs text-muted-foreground">{t("averageCost")} {money(entry.unitCost, entry.currencyCode)} · {t("stockCost")} {money(entry.stockValue, entry.currencyCode)}</p>
           <p className="text-xs text-muted-foreground">{times.format(new Date(entry.createdAt))} WIB{entry.actorName && " · " + entry.actorName}</p>
@@ -157,9 +157,9 @@ function ChangeForm({ mode, target, saving, submit, back }: {
       </label>
       {amount && !valid && <p className="text-destructive" role="alert">{next < 0
         ? t("insufficientStock", { available: `${currentStock} ${unit}` }) : t("invalidQuantity")}</p>}
-      {valid && <div role="status" className="rounded-lg bg-muted p-3 tabular-nums">
-        <p>{t("change")} <strong>{signed(delta)} {unit}</strong></p>
-        <p>{t("newStock")} <strong>{next} {unit}</strong></p>
+      {valid && <div role="status" className="bk-amount space-y-2 rounded-sm bg-muted p-3 wrap-anywhere">
+        <p className="flex flex-wrap justify-between gap-x-2">{t("change")} <strong className="ml-auto text-right">{signed(delta)} {unit}</strong></p>
+        <p className="bk-total flex flex-wrap justify-between gap-x-2 pt-2">{t("newStock")} <strong className="ml-auto text-right">{next} {unit}</strong></p>
       </div>}
     </div>
     <DialogFooter className="border-t p-4">

@@ -3,10 +3,9 @@
 import { Suspense, useEffect, useState } from "react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
-import { useTranslations } from "next-intl";
+import { useLocale, useTranslations } from "next-intl";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
-import { ArrowRight, FilePlus2, FileText, Plus, RefreshCw, TrendingUp, Users, Wallet } from "lucide-react";
+import { ArrowRight, FilePlus2, Plus, RefreshCw } from "lucide-react";
 import { CurrencyPicker, type ReportCurrency } from "@/components/report-currency";
 import { formatMoney, type MinorAmount } from "@/lib/money";
 import { calendarDaysPastDue, invoiceListHref, reportJakartaDay } from "@/lib/invoice-list";
@@ -83,15 +82,15 @@ const STATUS_COLORS: Record<string, string> = {
 function getStatusColor(status: string) {
   switch (status) {
     case "paid":
-      return "bg-green-100 text-green-700 dark:bg-green-900/30 dark:text-green-400";
+      return "text-primary";
     case "sent":
-      return "bg-blue-100 text-blue-700 dark:bg-blue-900/30 dark:text-blue-400";
+      return "text-sky-800 dark:text-sky-300";
     case "partial":
-      return "bg-yellow-100 text-yellow-700 dark:bg-yellow-900/30 dark:text-yellow-400";
-    case "draft":
-      return "bg-gray-100 text-gray-600 dark:bg-gray-800 dark:text-gray-400";
+      return "text-(--partial)";
+    case "overdue":
+      return "text-destructive";
     default:
-      return "bg-gray-100 text-gray-700";
+      return "text-muted-foreground";
   }
 }
 
@@ -110,6 +109,9 @@ function DashboardCurrency() {
 
 function Report({ currency, setCurrency }: { currency: string; setCurrency: (code: string) => void }) {
   const t = useTranslations("dashboard");
+  const locale = useLocale();
+  const invoiceLabels = useTranslations("invoices");
+  const receipt = useTranslations("paymentReceipt");
   const gateway = useTranslations("pendingGateway");
   const tc = useTranslations("common");
   const { business, role, isAuthenticated, isLoading: authLoading } = useAuth();
@@ -181,123 +183,153 @@ function Report({ currency, setCurrency }: { currency: string; setCurrency: (cod
   const formatFullCurrency = (value: MinorAmount) => formatMoney(value, dashboard.currencyCode, dashboard.currencyMinorUnit);
   const chartMoney = (value: MinorAmount) => formatMoney(value, chartData.currencyCode, chartData.currencyMinorUnit);
   const chartAxis = new Intl.NumberFormat("id-ID", { style: "currency", currency: chartData.currencyCode, notation: "compact", maximumFractionDigits: 1 });
+  const dates = new Intl.DateTimeFormat(locale, { timeZone: "UTC", day: "numeric", month: "short", year: "numeric" });
   const monthly = chartData.monthlyRevenue.map(row => ({ ...row, plotted: Number(row.revenue) }));
   const hasInvoices = dashboard.invoices.total > 0;
   const firstInvoice = dashboard.customers.total === 0 && (!currency || dashboard.currencyCode === business?.defaultCurrencyCode);
-  const stats = [
-    { title: t("revenueThisMonth"), value: formatFullCurrency(dashboard.revenue.thisMonth), icon: TrendingUp,
-      note: t("totalRevenue", { amount: formatFullCurrency(dashboard.revenue.total) }) },
-    { title: t("totalInvoice"), value: dashboard.invoices.total, icon: FileText },
-    { title: t("totalCustomers"), value: dashboard.customers.total, icon: Users },
-  ];
+  const columns = "@2xl:grid-cols-[minmax(0,1.45fr)_1fr_1fr_minmax(0,1.1fr)]";
   const statuses = Object.entries(chartData.statusDistribution);
   const maxStatus = Math.max(1, ...statuses.map(([, count]) => count));
 
   return (
-    <div className="mx-auto max-w-6xl space-y-6 pb-8">
-      <header className="bx-enter flex flex-wrap items-end justify-between gap-4">
-        <h1 className="text-3xl font-semibold tracking-tight sm:text-4xl">{t("overviewTitle")}</h1>
-        <div className="flex flex-wrap items-center gap-2">
+    <div className="bk-paper @container mx-auto max-w-6xl space-y-5 px-4 py-5 sm:space-y-6 sm:p-7 xl:p-9">
+      <header className="bx-enter flex flex-wrap items-center justify-between gap-3">
+        <div className="flex items-center justify-between gap-3 @max-2xl:w-full">
+          <h1 className="bk-title">{t("overviewTitle")}</h1>
+          <Button variant="ghost" size="icon" className="size-11 text-muted-foreground print:hidden" aria-label={tc("refresh")} title={tc("refresh")} onClick={refresh}>
+            <RefreshCw aria-hidden />
+          </Button>
+        </div>
+        <div className="flex flex-wrap items-end justify-between gap-2 @max-2xl:w-full @max-xs:[&_label]:flex-col @max-xs:[&_label]:items-start @max-xs:[&_label]:gap-1 [&_select]:min-h-11">
           <CurrencyPicker value={dashboard.currencyCode} options={dashboard.availableCurrencies} onChange={setCurrency} />
-          <Button variant="outline" size="icon" aria-label={tc("refresh")} title={tc("refresh")} onClick={refresh}><RefreshCw aria-hidden /></Button>
-          {hasInvoices && <Button asChild><Link href="/dashboard/invoices/new"><Plus aria-hidden />{t("newInvoice")}</Link></Button>}
+          {hasInvoices && <Button asChild className="min-h-11 print:hidden"><Link href="/dashboard/invoices/new"><Plus aria-hidden />{t("newInvoice")}</Link></Button>}
         </div>
       </header>
       {role === "owner" && <PendingGateway />}
       {role === "owner" && <ReminderRecovery />}
 
-      {!hasInvoices && <section className="bx-enter-late flex flex-wrap items-center justify-between gap-5 rounded-xl border border-primary/25 bg-secondary/55 p-5 sm:p-7" aria-labelledby="empty-ledger">
+      {!hasInvoices && <section className="bx-enter-late flex flex-wrap items-center justify-between gap-4 border-y border-primary/25 bg-secondary/50 p-4 sm:p-6" aria-labelledby="empty-ledger">
         <div className="flex min-w-0 items-start gap-4">
-          <span className="hidden rounded-lg bg-background p-3 text-primary sm:inline-flex"><FilePlus2 aria-hidden className="size-6" /></span>
+          <FilePlus2 aria-hidden className="mt-1 hidden size-6 shrink-0 text-primary @xl:block" />
           <div className="min-w-0">
             <h2 id="empty-ledger" className="text-xl font-semibold tracking-tight">{firstInvoice ? t("startTitle") : t("emptyCurrency", { currency: dashboard.currencyCode })}</h2>
             <p className="mt-1 max-w-prose text-sm text-muted-foreground">{t("startHint")}</p>
           </div>
         </div>
-        <Button asChild><Link href="/dashboard/invoices/new"><Plus aria-hidden />{t(firstInvoice ? "firstInvoice" : "newInvoice")}</Link></Button>
+        <Button asChild className="min-h-11 @max-sm:w-full">
+          <Link href="/dashboard/invoices/new"><Plus aria-hidden />{t(firstInvoice ? "firstInvoice" : "newInvoice")}</Link>
+        </Button>
       </section>}
 
-      <dl className="bx-enter-late grid grid-cols-2 overflow-hidden rounded-xl border bg-card lg:grid-cols-[1.35fr_1.2fr_0.85fr_0.8fr]">
-        <div className="col-span-2 min-w-0 border-b bg-primary px-5 py-5 text-primary-foreground sm:col-span-1 sm:border-r lg:border-b-0">
-          <dt className="flex items-center gap-2 text-sm font-medium"><Wallet aria-hidden className="size-4" />{t("outstandingReceivables")}</dt>
-          <dd className="mt-3 break-words text-3xl font-semibold tracking-tight tabular-nums">{formatFullCurrency(dashboard.revenue.outstanding)}</dd>
-          <dd className="mt-1 text-sm">{dashboard.invoices.overdue > 0 ? (
+      <dl className="bx-enter-late grid grid-cols-2 border-y @4xl:grid-cols-[1.4fr_1.35fr_0.75fr_0.8fr]">
+        <div className="bk-weave col-span-2 min-w-0 bg-primary px-4 pt-4 pb-2 text-primary-foreground @xl:col-span-1 @xl:px-5 @xl:pt-5 print:bg-transparent print:text-foreground">
+          <dt className="text-sm font-medium">{t("outstandingReceivables")}</dt>
+          <dd className="bk-amount mt-1.5 text-3xl font-bold tracking-tight wrap-anywhere">{formatFullCurrency(dashboard.revenue.outstanding)}</dd>
+          <dd className="text-sm">{dashboard.invoices.overdue > 0 ? (
             <Link href={invoiceListHref("overdue", dashboard.currencyCode)}
-              className="inline-flex min-h-11 items-center gap-2 rounded-sm font-medium underline underline-offset-4 focus-visible:outline-2 focus-visible:outline-offset-2">
+              className="inline-flex min-h-11 items-center gap-2 rounded-sm font-semibold underline underline-offset-4 focus-visible:outline-2 focus-visible:outline-current focus-visible:outline-offset-2">
               {t("overdueCount", { count: dashboard.invoices.overdue })}
               <ArrowRight aria-hidden className="size-4 shrink-0" />
             </Link>
-          ) : t("noOverdue")}</dd>
+          ) : <span className="inline-flex min-h-11 items-center">{t("noOverdue")}</span>}</dd>
         </div>
-        {stats.map(({ title, value, icon: Icon, note }, index) => (
-          <div key={title} className={`min-w-0 px-5 py-5 ${index === 0 ? "col-span-2 border-b sm:col-span-1" : index === 1 ? "border-r" : ""} lg:border-b-0 lg:border-r last:lg:border-r-0`}>
-            <dt className="flex items-center gap-2 text-sm font-medium text-muted-foreground"><Icon aria-hidden className="size-4 shrink-0" />{title}</dt>
-            <dd className="mt-3 break-words text-2xl font-semibold tracking-tight tabular-nums">{value}</dd>
-            {note && <dd className="mt-1 text-sm text-muted-foreground">{note}</dd>}
-          </div>
-        ))}
+        <div className="col-span-2 min-w-0 py-4 @xl:col-span-1 @xl:p-5">
+          <dt className="text-sm font-medium">{t("revenueThisMonth")}</dt>
+          <dd className="bk-amount mt-1.5 text-2xl font-semibold tracking-tight wrap-anywhere @4xl:text-3xl">{formatFullCurrency(dashboard.revenue.thisMonth)}</dd>
+          <dd className="bk-amount mt-1.5 text-sm text-muted-foreground wrap-anywhere">{t("totalRevenue", { amount: formatFullCurrency(dashboard.revenue.total) })}</dd>
+        </div>
+        <div className="min-w-0 border-t border-dashed py-3 pr-2 @4xl:border-t-0 @4xl:border-l @4xl:border-solid @4xl:p-5">
+          <dt className="text-sm text-muted-foreground">{t("totalInvoice")}</dt>
+          <dd className="bk-amount mt-1.5 text-2xl font-semibold tracking-tight wrap-anywhere @4xl:text-3xl">{dashboard.invoices.total}</dd>
+        </div>
+        <div className="min-w-0 border-t border-dashed py-3 pl-2 text-right @4xl:border-t-0 @4xl:border-l @4xl:border-solid @4xl:p-5 @4xl:pr-0 @4xl:text-left">
+          <dt className="text-sm text-muted-foreground">{t("totalCustomers")}</dt>
+          <dd className="bk-amount mt-1.5 text-2xl font-semibold tracking-tight wrap-anywhere @4xl:text-3xl">{dashboard.customers.total}</dd>
+        </div>
       </dl>
 
       {hasInvoices && <>
-        <div className="grid gap-5 lg:grid-cols-[1.35fr_1fr]">
-          <Card className="min-w-0 gap-3 shadow-none">
-            <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-2">
-              <CardTitle>{t("recentInvoices")}</CardTitle>
-              <Link href={invoiceListHref(null, dashboard.currencyCode)} className="inline-flex min-h-9 items-center gap-1 text-sm font-medium text-primary hover:underline">{t("allInvoices")}<ArrowRight aria-hidden className="size-4" /></Link>
-            </CardHeader>
-            <CardContent>
-              {recentInvoices.length === 0 ? <p className="py-4 text-sm text-muted-foreground">{t("noInvoices")}</p> :
-                <ul className="divide-y">{recentInvoices.map(invoice => {
-                  const overdue = !invoice.pendingPosting && (invoice.status === "sent" || invoice.status === "partial") && invoice.total > 0 && calendarDaysPastDue(invoice.dueDate, today) > 0;
-                  return <li key={invoice.id}>
-                    <Link href={`/dashboard/invoices/${encodeURIComponent(invoice.id)}`} className="group flex items-center justify-between gap-3 rounded-sm py-3 hover:bg-muted/40 focus-visible:outline-2 focus-visible:outline-ring">
-                      <span className="min-w-0"><span className="block break-all text-sm font-semibold group-hover:text-primary">{invoice.invoiceNumber}</span>
-                        <span className="block break-words text-sm text-muted-foreground">{invoice.customer}</span></span>
-                      <span className="shrink-0 text-right"><span className="block text-sm font-medium tabular-nums">{formatMoney(invoice.total, invoice.currencyCode, invoice.currencyMinorUnit)}</span>
-                        <span className={`inline-block rounded-md px-1.5 py-0.5 text-xs font-medium ${overdue ? "bg-red-100 text-red-800 dark:bg-red-950 dark:text-red-300" : getStatusColor(invoice.status)}`}>
-                          {invoice.pendingPosting ? gateway("label") : overdue ? t("overdue") : STATUS_LABELS[invoice.status] || invoice.status}</span></span>
-                    </Link>
-                  </li>;
-                })}</ul>}
-            </CardContent>
-          </Card>
-          <Card className="min-w-0 gap-3 shadow-none">
-            <CardHeader><CardTitle>{t("topDebtors")}</CardTitle></CardHeader>
-            <CardContent>{chartData.topDebtors.length === 0
+        <section aria-labelledby="recent-invoices">
+          <div className="flex flex-wrap items-center justify-between gap-x-4">
+            <h2 id="recent-invoices" className="text-xl font-semibold tracking-tight">{t("recentInvoices")}</h2>
+            <div className="flex flex-wrap items-center gap-x-4 text-sm font-medium text-primary print:hidden [&_a]:inline-flex [&_a]:min-h-11 [&_a]:items-center [&_a]:gap-1 [&_a]:underline-offset-4 [&_a:hover]:underline">
+              <Link href={invoiceListHref("overdue", dashboard.currencyCode)}>{invoiceLabels("overdue")}</Link>
+              <Link href={invoiceListHref("paid", dashboard.currencyCode)}>{invoiceLabels("paid")}</Link>
+              <Link href={invoiceListHref(null, dashboard.currencyCode)}>{t("allInvoices")}<ArrowRight aria-hidden className="size-4" /></Link>
+            </div>
+          </div>
+          {recentInvoices.length === 0 ? <p className="py-4 text-sm text-muted-foreground">{t("noInvoices")}</p> : <>
+            <div aria-hidden className={`mt-2 grid grid-cols-2 gap-3 border-b border-foreground/25 py-2 text-[0.8125rem] font-medium text-muted-foreground ${columns}`}>
+              <span>{invoiceLabels("customer")}</span>
+              <span className="hidden @2xl:block">{invoiceLabels("dueDate")}</span>
+              <span className="hidden @2xl:block">{tc("status")}</span>
+              <span className="text-right">{receipt("total")}</span>
+            </div>
+            <ul className="divide-y border-b border-foreground/25">
+              {recentInvoices.map(invoice => {
+                const overdue = !invoice.pendingPosting && (invoice.status === "sent" || invoice.status === "partial") && invoice.total > 0 && calendarDaysPastDue(invoice.dueDate, today) > 0;
+                const due = Date.parse(invoice.dueDate);
+                const date = Number.isFinite(due) ? dates.format(due) : "–";
+                const status = invoice.pendingPosting ? "pending" : overdue ? "overdue" : invoice.status;
+                return <li key={invoice.id}>
+                  <Link href={`/dashboard/invoices/${encodeURIComponent(invoice.id)}`}
+                    className={`group grid grid-cols-2 items-start gap-x-3 gap-y-1 py-3 text-sm wrap-anywhere hover:bg-muted/50 focus-visible:outline-2 focus-visible:outline-ring @2xl:items-center ${columns}`}>
+                    <span className="row-span-2 @2xl:row-span-1">
+                      <span className="block font-semibold text-primary underline-offset-4 group-hover:underline">{invoice.customer}</span>
+                      <span className="mt-0.5 block font-mono text-[0.8125rem] text-muted-foreground">{invoice.invoiceNumber}</span>
+                      <span className="mt-1 block text-xs text-muted-foreground @2xl:hidden">{invoiceLabels("dueOn", { date })}</span>
+                    </span>
+                    <span className="hidden @2xl:block"><span className="sr-only">{invoiceLabels("dueDate")} </span>{date}</span>
+                    <span className={`text-right text-[0.8125rem] font-semibold @2xl:text-left @2xl:text-sm ${getStatusColor(status)}`}>
+                      {invoice.pendingPosting ? gateway("label") : overdue ? invoiceLabels("overdue") : STATUS_LABELS[invoice.status] || invoice.status}
+                    </span>
+                    <span className="bk-amount col-start-2 row-start-1 text-right font-semibold @2xl:col-start-auto @2xl:row-start-auto">
+                      <span className="sr-only">{receipt("total")} </span>{formatMoney(invoice.total, invoice.currencyCode, invoice.currencyMinorUnit)}
+                    </span>
+                  </Link>
+                </li>;
+              })}
+            </ul>
+          </>}
+        </section>
+
+        <div className="grid gap-6 @3xl:grid-cols-2">
+          <section className="min-w-0" aria-labelledby="top-debtors">
+            <h2 id="top-debtors" className="mb-3 text-lg font-semibold tracking-tight">{t("topDebtors")}</h2>
+            {chartData.topDebtors.length === 0
               ? <p className="py-4 text-sm text-muted-foreground">{t("noOutstandingDebt")}</p>
               : <ul className="divide-y">{chartData.topDebtors.map(debtor =>
-                <li key={debtor.id} className="flex items-baseline justify-between gap-3 py-3 text-sm">
-                  <span className="min-w-0 break-words">{debtor.name}</span><span className="shrink-0 font-semibold tabular-nums">{chartMoney(debtor.total)}</span>
-                </li>)}</ul>}</CardContent>
-          </Card>
-        </div>
-        <div className="grid gap-5 lg:grid-cols-[1.35fr_1fr]">
-          <Card className="min-w-0 gap-3 shadow-none">
-            <CardHeader><CardTitle>{t("revenueTrend")}</CardTitle></CardHeader>
-            <CardContent>{monthly.some(month => month.plotted !== 0)
-              ? <ResponsiveContainer width="100%" height={230}>
-                <AreaChart data={monthly} margin={{ left: 0, right: 8 }}>
-                  <CartesianGrid strokeDasharray="3 3" vertical={false} className="stroke-border" />
-                  <XAxis dataKey="month" tickLine={false} axisLine={false} tick={{ fill: "var(--muted-foreground)", fontSize: 12 }} />
-                  <YAxis tickLine={false} axisLine={false} tick={{ fill: "var(--muted-foreground)", fontSize: 11 }}
-                    tickFormatter={value => chartAxis.format(value / 10 ** chartData.currencyMinorUnit)} />
-                  <Tooltip formatter={(_, __, item) => [chartMoney(item.payload.revenue), t("payments")]}
-                    contentStyle={{ backgroundColor: "var(--card)", color: "var(--card-foreground)", border: "1px solid var(--border)", borderRadius: "8px" }} />
-                  <Area isAnimationActive={false} type="monotone" dataKey="plotted" stroke="var(--primary)" strokeWidth={2} fill="var(--primary)" fillOpacity={0.09} />
-                </AreaChart>
-              </ResponsiveContainer> : <p className="py-4 text-sm text-muted-foreground">{t("noRevenueData")}</p>}
-            </CardContent>
-          </Card>
-          <Card className="min-w-0 gap-3 shadow-none">
-            <CardHeader><CardTitle>{t("invoiceStatus")}</CardTitle></CardHeader>
-            <CardContent><dl className="space-y-4">{statuses.map(([status, count]) =>
-              <div key={status} className="grid grid-cols-[minmax(5rem,auto)_1fr_2rem] items-center gap-3 text-sm">
+                <li key={debtor.id} className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1 py-3 text-sm wrap-anywhere">
+                  <span className="min-w-0 flex-1 basis-28">{debtor.name}</span>
+                  <span className="bk-amount ml-auto text-right font-semibold">{chartMoney(debtor.total)}</span>
+                </li>)}</ul>}
+          </section>
+          <section className="min-w-0 border-t border-dashed pt-5 @3xl:border-t-0 @3xl:border-l @3xl:pt-0 @3xl:pl-6" aria-labelledby="invoice-status">
+            <h2 id="invoice-status" className="mb-5 text-lg font-semibold tracking-tight">{t("invoiceStatus")}</h2>
+            <dl className="space-y-4">{statuses.map(([status, count]) =>
+              <div key={status} className="grid grid-cols-[minmax(6rem,auto)_1fr_minmax(2rem,auto)] items-center gap-3 text-sm">
                 <dt>{STATUS_LABELS[status] || status}</dt>
-                <dd aria-hidden className="h-1.5 overflow-hidden rounded-full bg-muted"><div className="h-full rounded-full" style={{ backgroundColor: STATUS_COLORS[status], width: `${count / maxStatus * 100}%` }} /></dd>
-                <dd className="text-right font-semibold tabular-nums">{count}</dd>
-              </div>)}</dl></CardContent>
-          </Card>
+                <dd aria-hidden className="h-1.5 overflow-hidden rounded-sm bg-muted"><div className="h-full" style={{ backgroundColor: STATUS_COLORS[status], width: `${count / maxStatus * 100}%` }} /></dd>
+                <dd className="bk-amount text-right font-semibold">{count}</dd>
+              </div>)}</dl>
+          </section>
         </div>
+
+        <section className="min-w-0 border-t pt-5" aria-labelledby="revenue-trend">
+          <h2 id="revenue-trend" className="mb-4 text-lg font-semibold tracking-tight">{t("revenueTrend")}</h2>
+          {monthly.some(month => month.plotted !== 0)
+            ? <ResponsiveContainer width="100%" height={230}>
+              <AreaChart data={monthly} margin={{ left: 0, right: 8 }}>
+                <CartesianGrid strokeDasharray="3 3" vertical={false} className="stroke-border" />
+                <XAxis dataKey="month" tickLine={false} axisLine={false} tick={{ fill: "var(--muted-foreground)", fontSize: 12 }} />
+                <YAxis tickLine={false} axisLine={false} tick={{ fill: "var(--muted-foreground)", fontSize: 11 }}
+                  tickFormatter={value => chartAxis.format(value / 10 ** chartData.currencyMinorUnit)} />
+                <Tooltip formatter={(_, __, item) => [chartMoney(item.payload.revenue), t("payments")]}
+                  contentStyle={{ backgroundColor: "var(--card)", color: "var(--card-foreground)", border: "1px solid var(--border)", borderRadius: "8px" }} />
+                <Area isAnimationActive={false} type="monotone" dataKey="plotted" stroke="var(--primary)" strokeWidth={2} fill="var(--primary)" fillOpacity={0.09} />
+              </AreaChart>
+            </ResponsiveContainer> : <p className="py-4 text-sm text-muted-foreground">{t("noRevenueData")}</p>}
+        </section>
       </>}
     </div>
   );

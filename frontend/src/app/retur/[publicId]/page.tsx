@@ -4,7 +4,7 @@ import { use } from "react";
 import Link from "next/link";
 import { useLocale, useTranslations } from "next-intl";
 import { ArrowUpRight, Printer, RefreshCw } from "lucide-react";
-import { CustomerDocument } from "@/components/customer-document";
+import { CustomerDocument, DocumentHeader } from "@/components/customer-document";
 import { PublicDocumentStatus, usePublicDocument } from "@/components/public-document-status";
 import { Button } from "@/components/ui/button";
 import { API_BASE_URL } from "@/lib/auth";
@@ -40,14 +40,13 @@ function CustomerReturn({ publicId }: { publicId: string }) {
   const historical = proof.status === "corrected" || proof.status === "cancelled";
   const title = proof.status === "corrected" ? "correctedTitle" : proof.status === "cancelled" ? "cancelledTitle" : "title";
   return <CustomerDocument>
-    <header className="space-y-2 border-b pb-5">
-      <p className="bx-enter-late break-words text-sm font-semibold text-muted-foreground">{proof.businessName}</p>
-      <h1 className="text-2xl font-semibold tracking-tight sm:text-3xl">{t(title)}</h1>
-      <p className="[overflow-wrap:anywhere] text-sm text-muted-foreground">
-        {t("number")} <span className="font-medium text-foreground">{proof.returnNumber}</span>
+    <DocumentHeader business={proof.businessName}>
+      <h1 className="bk-title">{t(title)}</h1>
+      <p className="mt-1 text-sm text-muted-foreground">
+        {t("number")} <span className="bk-code text-foreground">{proof.returnNumber}</span>
       </p>
-    </header>
-    {historical && <aside role="status" className="space-y-1 rounded-lg border bg-muted/30 p-4 text-sm print:border-black print:bg-white">
+    </DocumentHeader>
+    {historical && <aside role="status" className="space-y-1 border-y border-dashed bg-muted p-4 text-sm print:break-inside-avoid print:border-black print:bg-white">
       {proof.reversedAt && <p className="font-medium">
         {t(proof.status === "corrected" ? "correctedOn" : "cancelledOn", { date: receiptDate(proof.reversedAt, locale) })}
       </p>}
@@ -55,10 +54,10 @@ function CustomerReturn({ publicId }: { publicId: string }) {
       {proof.status === "corrected" && proof.replacementNumber &&
         <p className="[overflow-wrap:anywhere] font-medium">{t("replacement", { number: proof.replacementNumber })}</p>}
     </aside>}
-    <dl className="space-y-3 text-sm">
-      <div>
+    <dl className="space-y-3 text-sm print:break-inside-avoid">
+      <div className={historical ? undefined : "bk-weave mb-5 rounded-md bg-secondary p-4 text-secondary-foreground sm:px-6 sm:py-5 print:border print:bg-white print:text-black"}>
         <dt className="font-medium">{t(historical ? "originalTotal" : "total")}</dt>
-        <dd className={`mt-1 break-words font-semibold tabular-nums tracking-tight print:text-black ${historical ? "text-xl" : "text-3xl text-primary"}`}>
+        <dd className={`bk-amount mt-1 font-bold tracking-tight ${historical ? "text-xl" : "text-3xl sm:text-4xl"}`}>
           {money(proof.total)}
         </dd>
       </div>
@@ -71,13 +70,13 @@ function CustomerReturn({ publicId }: { publicId: string }) {
       {proof.refundMethod && <div className="flex flex-wrap justify-between gap-x-3">
         <dt>{t("method")}</dt><dd>{receipt("methods." + proof.refundMethod)}</dd>
       </div>}
-      <div className="flex flex-wrap justify-between gap-x-3 border-t pt-3 font-semibold">
+      <div className="bk-total flex flex-wrap justify-between gap-x-3 pt-3">
         <dt>{t(historical ? "originalRemaining" : "remainingAfter")}</dt><dd className="break-words tabular-nums">{money(proof.remainingAfter)}</dd>
       </div>
     </dl>
-    <dl className="grid gap-4 rounded-lg border bg-muted/30 p-4 text-sm min-[380px]:grid-cols-2 print:bg-white">
+    <dl className="grid gap-4 border-y border-dashed py-4 text-sm min-[380px]:grid-cols-2 print:break-inside-avoid">
       <div><dt className="text-muted-foreground">{receipt("invoice")}</dt>
-        <dd className="mt-0.5 [overflow-wrap:anywhere] font-medium">{proof.invoiceNumber}</dd></div>
+        <dd className="bk-code mt-0.5">{proof.invoiceNumber}</dd></div>
       <div><dt className="text-muted-foreground">{t("date")}</dt>
         <dd className="mt-0.5 font-medium">{receiptDate(proof.createdAt, locale)}</dd></div>
       <div className="min-[380px]:col-span-2"><dt className="text-muted-foreground">{t("customer")}</dt>

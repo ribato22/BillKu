@@ -48,82 +48,67 @@
 }
 
 :root {
-  --radius: 0.625rem;
-  /* BillKu Flowing Teal Theme */
-  --background: oklch(0.985 0.006 105);
-  --foreground: oklch(0.22 0.025 165);
-  --card: oklch(1 0 0);
-  --card-foreground: oklch(0.15 0.04 190);
-  --popover: oklch(1 0 0);
-  --popover-foreground: oklch(0.15 0.04 190);
-  /* Deep Teal Primary */
-  --primary: oklch(0.45 0.12 186);
-  --primary-foreground: oklch(0.98 0 0);
-  /* Soft Aqua Secondary */
-  --secondary: oklch(0.92 0.03 187);
-  --secondary-foreground: oklch(0.35 0.08 186);
-  --muted: oklch(0.96 0.01 190);
-  --muted-foreground: oklch(0.5 0.04 190);
-  --accent: oklch(0.935 0.025 160);
-  --accent-foreground: oklch(0.31 0.055 165);
-  --destructive: oklch(0.577 0.245 27.325);
-  --border: oklch(0.90 0.01 190);
-  --input: oklch(0.90 0.01 190);
-  --ring: oklch(0.45 0.12 186);
-  /* Chart Colors - Ocean palette */
-  --chart-1: oklch(0.45 0.12 186);
-  --chart-2: oklch(0.72 0.16 35);
-  --chart-3: oklch(0.55 0.10 150);
-  --chart-4: oklch(0.65 0.14 200);
-  --chart-5: oklch(0.78 0.08 180);
-  /* Sidebar */
-  --sidebar: oklch(0.98 0.005 190);
-  --sidebar-foreground: oklch(0.15 0.04 190);
-  --sidebar-primary: oklch(0.45 0.12 186);
-  --sidebar-primary-foreground: oklch(0.98 0 0);
-  --sidebar-accent: oklch(0.92 0.03 187);
-  --sidebar-accent-foreground: oklch(0.35 0.08 186);
-  --sidebar-border: oklch(0.90 0.01 190);
-  --sidebar-ring: oklch(0.45 0.12 186);
+  --radius: 0.5rem;
+  --background: #f5f7f4;
+  --foreground: #152e2c;
+  --card: #fff;
+  --card-foreground: var(--foreground);
+  --popover: var(--card);
+  --popover-foreground: var(--foreground);
+  --primary: #04645b;
+  --primary-foreground: #fff;
+  --secondary: #e4f3eb;
+  --secondary-foreground: #063f38;
+  --muted: #edf2ee;
+  --muted-foreground: #536360;
+  --accent: #deeee6;
+  --accent-foreground: #0b443c;
+  --destructive: #a53126;
+  --border: #d6dfda;
+  --input: #879893;
+  --ring: var(--primary);
+  --desk: #e9ede8;
+  --paper: #fffefa;
+  --rule: #93a79e;
+  --partial: #834609;
+  --chart-1: var(--primary);
+  --chart-2: #af5724;
+  --chart-3: #368661;
+  --chart-4: #41738d;
+  --chart-5: #88c9ba;
+  --sidebar: var(--paper);
+  --sidebar-foreground: var(--foreground);
+  --sidebar-primary: var(--primary);
+  --sidebar-primary-foreground: var(--primary-foreground);
+  --sidebar-accent: var(--secondary);
+  --sidebar-accent-foreground: var(--secondary-foreground);
+  --sidebar-border: var(--border);
+  --sidebar-ring: var(--ring);
 }
 
 .dark {
-  /* BillKu Dark Mode */
-  --background: oklch(0.15 0.03 190);
-  --foreground: oklch(0.96 0.01 190);
-  --card: oklch(0.20 0.03 190);
-  --card-foreground: oklch(0.96 0.01 190);
-  --popover: oklch(0.20 0.03 190);
-  --popover-foreground: oklch(0.96 0.01 190);
-  /* Lighter Teal Primary for dark mode */
-  --primary: oklch(0.65 0.12 186);
-  --primary-foreground: oklch(0.12 0.02 190);
-  /* Dark Aqua Secondary */
-  --secondary: oklch(0.28 0.04 190);
-  --secondary-foreground: oklch(0.96 0.01 190);
-  --muted: oklch(0.28 0.04 190);
-  --muted-foreground: oklch(0.65 0.04 190);
-  --accent: oklch(0.31 0.04 175);
-  --accent-foreground: oklch(0.96 0.015 160);
-  --destructive: oklch(0.704 0.191 22.216);
-  --border: oklch(1 0 0 / 10%);
-  --input: oklch(1 0 0 / 15%);
-  --ring: oklch(0.65 0.12 186);
-  /* Chart Colors */
-  --chart-1: oklch(0.55 0.15 186);
-  --chart-2: oklch(0.72 0.16 35);
-  --chart-3: oklch(0.60 0.12 150);
-  --chart-4: oklch(0.70 0.14 200);
-  --chart-5: oklch(0.80 0.08 180);
-  /* Sidebar */
-  --sidebar: oklch(0.18 0.03 190);
-  --sidebar-foreground: oklch(0.96 0.01 190);
-  --sidebar-primary: oklch(0.55 0.15 186);
-  --sidebar-primary-foreground: oklch(0.96 0.01 190);
-  --sidebar-accent: oklch(0.28 0.04 190);
-  --sidebar-accent-foreground: oklch(0.96 0.01 190);
-  --sidebar-border: oklch(1 0 0 / 10%);
-  --sidebar-ring: oklch(0.65 0.12 186);
+  --background: #10211f;
+  --foreground: #eff7f4;
+  --card: #192f2c;
+  --primary: #77dcc1;
+  --primary-foreground: #092925;
+  --secondary: #183f39;
+  --secondary-foreground: #d4f9eb;
+  --muted: #213e39;
+  --muted-foreground: #b6cbc5;
+  --accent: #255048;
+  --accent-foreground: #d9f7ed;
+  --destructive: #ffaca3;
+  --border: #36544c;
+  --input: #78998f;
+  --desk: #0e1e1c;
+  --paper: #152b29;
+  --rule: #6f9087;
+  --partial: #ffd18d;
+  --chart-2: #ffa976;
+  --chart-3: #a6d18d;
+  --chart-4: #81c7e2;
+  --chart-5: #58b4ad;
 }
 
 @layer base {
@@ -134,8 +119,140 @@
     @apply bg-background text-foreground;
   }
   ::selection { background: var(--secondary); color: var(--secondary-foreground); }
-  :where(a, button, input, textarea, select):focus-visible { outline-offset: 3px; }
+  :where(a, button, input, textarea, select, [tabindex]):focus-visible {
+    outline: 2px solid var(--ring);
+    outline-offset: 3px;
+  }
+  :where(button:not(:disabled), [role="button"]:not([aria-disabled="true"])) { cursor: pointer; }
 }
+
+/* Document surfaces shared by the workspace and customer links. */
+@layer components {
+  .bk-desk {
+    background-color: var(--desk);
+    background-image: radial-gradient(circle, color-mix(in srgb, var(--foreground) 8%, transparent) .65px, transparent .9px);
+    background-size: 6px 6px;
+  }
+
+  .bk-paper {
+    color: var(--card-foreground);
+    background-color: var(--card);
+    border: 1px solid var(--border);
+    border-radius: .25rem;
+    box-shadow: 0 1px 3px #1534270d, 0 14px 34px -16px #17342926;
+  }
+
+  .bk-workspace :where(table, dl), .bk-amount, .bk-code {
+    font-variant-numeric: tabular-nums;
+  }
+  .bk-amount, .bk-code { overflow-wrap: anywhere; }
+  .bk-code { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; }
+  .bk-total { border-top: 1px solid var(--rule); font-weight: 650; }
+  .bk-perforation { border-top: 1px dashed var(--rule); }
+
+  .bk-weave {
+    position: relative;
+    isolation: isolate;
+  }
+  .bk-weave::before {
+    content: "";
+    position: absolute;
+    inset: 0 0 0 auto;
+    width: min(68%, 32rem);
+    z-index: -1;
+    pointer-events: none;
+    border-radius: inherit;
+    background: currentColor;
+    opacity: .16;
+    mask: url(/billku-weave.svg) right center / 100% 100% no-repeat;
+  }
+
+  .bk-tear {
+    border-radius: 0;
+    border-block: none;
+    background-color: var(--paper);
+    mask: linear-gradient(#000 0 0) center / 100% calc(100% - 12px) no-repeat,
+      conic-gradient(from -45deg at 50% 100%, #000 90deg, transparent 0) bottom / 12px 6px repeat-x,
+      conic-gradient(from 135deg at 50% 0%, #000 90deg, transparent 0) top / 12px 6px repeat-x;
+  }
+
+  .bk-stamp {
+    display: inline-block;
+    max-width: 100%;
+    padding: .5rem 1rem;
+    border: 2px solid;
+    outline: 1px solid;
+    outline-offset: -5px;
+    border-radius: .25rem;
+    color: var(--primary);
+    font: 700 1rem/1.25 ui-monospace, SFMono-Regular, Consolas, monospace;
+    letter-spacing: .12em;
+    text-transform: uppercase;
+    transform: rotate(-5deg);
+  }
+}
+
+.bk-workspace h1:not(#printable-area *), .bk-title {
+  font-family: var(--font-instrument-serif), Georgia, serif;
+  font-size: clamp(2.25rem, 4vw, 3rem);
+  line-height: 1.1;
+  font-weight: 400;
+  letter-spacing: -.02em;
+  overflow-wrap: anywhere;
+}
+
+.bk-summary > [data-slot="card"] {
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+  outline: 1px solid var(--border);
+  padding-block: 1rem;
+  gap: .5rem;
+}
+.bk-summary > [data-slot="card"] > :is([data-slot="card-header"], [data-slot="card-content"]) {
+  padding: 0 1rem;
+}
+
+@keyframes billku-stamp {
+  from { opacity: .55; transform: scale(1.12) rotate(-8deg); filter: blur(1px); }
+  to { opacity: 1; transform: scale(1) rotate(-5deg); filter: blur(0); }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .bk-stamp { animation: billku-stamp 250ms cubic-bezier(.16, 1, .3, 1); }
+}
+
+@media print {
+  :root, .dark {
+    color-scheme: light;
+    --foreground: #111;
+    --card-foreground: #111;
+    --muted-foreground: #333;
+    --primary: #064c45;
+    --primary-foreground: white;
+    --muted: #f2f5f3;
+    --partial: #834609;
+    --accent: #edf4ef;
+    --accent-foreground: #152e2c;
+    --secondary: #edf4ef;
+    --secondary-foreground: #152e2c;
+    --border: #b9c0bc;
+    --rule: #89958e;
+    --destructive: #84251f;
+    --card: white;
+    --background: white;
+  }
+  .bk-desk, .bk-paper {
+    background: white;
+    color: black;
+    box-shadow: none;
+    border: 0;
+  }
+  .bk-tear { mask: none; }
+  .bk-weave::before { display: none; }
+  .bk-stamp { color: black; transform: none; }
+}
+
 
 .example-desk {
   background-image: repeating-linear-gradient(0deg, transparent 0 27px, rgb(199 226 201 / 5%) 27px 28px);

@@ -390,6 +390,8 @@
     "connectionError": "Status koneksi WhatsApp belum dapat diperiksa."
   },
   "paymentReceipt": {
+    "receivedStamp": "Diterima",
+    "thanks": "Terima kasih",
     "title": "Kuitansi pembayaran",
     "cancelledTitle": "Kuitansi dibatalkan",
     "cancelledOn": "Dibatalkan pada {date}",
@@ -749,6 +751,8 @@
     }
   },
   "nav": {
+    "lightTheme": "Gunakan tema terang",
+    "darkTheme": "Gunakan tema gelap",
     "dashboard": "Ringkasan",
     "customers": "Pelanggan",
     "products": "Produk",
@@ -2681,6 +2685,7 @@
     "retry": "Coba lagi"
   },
   "invoiceDetail": {
+    "documentTitle": "Faktur",
     "downloadPdf": "Unduh PDF",
     "pdfError": "Gagal mengunduh PDF. Coba lagi.",
     "detailTitle": "Detail faktur",

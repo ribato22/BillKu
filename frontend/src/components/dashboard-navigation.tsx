@@ -112,11 +112,15 @@ export function DashboardNavigation({ role, pathname }: { role: BusinessRole | n
     return (
       <SidebarMenuItem key={link.href}>
         <SidebarMenuButton asChild isActive={active}
-          className={cn("h-11 gap-3 px-3 data-[active=true]:font-semibold", nested && "md:h-9")}>
+          className={cn(
+            "h-auto min-h-11 gap-3 px-3 font-medium motion-safe:transition-colors [&>span:last-child]:whitespace-normal [&>span]:wrap-anywhere",
+            "data-[active=true]:bg-sidebar-primary data-[active=true]:font-semibold data-[active=true]:text-sidebar-primary-foreground",
+            nested && "py-1.5 md:min-h-10"
+          )}>
           <Link href={link.href} ref={active ? selectedLink : undefined}
             onNavigate={() => { setQuery(""); setOpenMobile(false); }}
             aria-current={active ? (pathname === link.href ? "page" : "location") : undefined}>
-            <link.icon aria-hidden strokeWidth={1.7} />
+            <link.icon aria-hidden strokeWidth={active ? 2 : 1.7} />
             <span>{t(link.label)}</span>
           </Link>
         </SidebarMenuButton>
@@ -126,7 +130,7 @@ export function DashboardNavigation({ role, pathname }: { role: BusinessRole | n
 
   return (
     <>
-      {grouped && <div className="relative mx-4 mb-3">
+      {grouped && <div className="relative mx-3 mb-3 shrink-0">
         <Search aria-hidden className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" />
         <SidebarInput type="search" ref={searchInput} value={query}
           aria-label={t("nav.search")} placeholder={t("nav.search")}
@@ -134,14 +138,14 @@ export function DashboardNavigation({ role, pathname }: { role: BusinessRole | n
           onKeyDown={event => {
             if (event.key === "Escape" && query) { event.preventDefault(); event.stopPropagation(); clearSearch(); }
           }}
-          className="h-10 rounded-lg bg-background pl-9 pr-9 [&::-webkit-search-cancel-button]:hidden" />
+          className="h-11 rounded-md border-sidebar-border bg-card pl-9 pr-11 [&::-webkit-search-cancel-button]:hidden" />
         {query && <button type="button" aria-label={t("nav.clearSearch")} onClick={clearSearch}
-          className="absolute inset-y-0 right-0 grid w-10 place-items-center rounded-lg text-muted-foreground hover:text-foreground focus-visible:ring-2">
+          className="absolute inset-y-0 right-0 grid w-11 place-items-center rounded-md text-muted-foreground hover:text-foreground focus-visible:ring-2">
           <X aria-hidden className="size-4" />
         </button>}
       </div>}
-      <SidebarContent ref={scrollArea} className="px-3 pb-4">
-        <nav aria-label={t("nav.main")} className="space-y-3">
+      <SidebarContent ref={scrollArea} className="overscroll-contain scroll-py-2 px-3 pt-1 pb-4 [scrollbar-width:thin]">
+        <nav aria-label={t("nav.main")} className="space-y-4">
           {grouped && term ? <>
             <p role="status" className={matches.length ? "sr-only" : "px-2 py-3 text-sm text-muted-foreground"}>
               {matches.length ? t("nav.resultCount", { count: matches.length }) : t("nav.noResults")}
@@ -149,7 +153,7 @@ export function DashboardNavigation({ role, pathname }: { role: BusinessRole | n
             <SidebarMenu>{matches.map(link => renderLink(link))}</SidebarMenu>
           </> : <>
             <SidebarMenu>{(grouped ? shortcuts : visibleLinks).map(link => renderLink(link))}</SidebarMenu>
-            {grouped && <SidebarMenu className="border-t border-sidebar-border pt-3">
+            {grouped && <SidebarMenu className="border-t border-dashed border-sidebar-border pt-3">
               {sections.map(section => {
                 const open = expanded === section.label;
                 const panelId = menuId + section.label;
@@ -157,13 +161,13 @@ export function DashboardNavigation({ role, pathname }: { role: BusinessRole | n
                   <SidebarMenuItem key={section.label}>
                     <SidebarMenuButton type="button" aria-expanded={open} aria-controls={panelId}
                       onClick={() => setExpanded(open ? undefined : section.label)}
-                      className={cn("h-11 gap-3 px-3", section === currentSection && "font-semibold text-sidebar-accent-foreground")}>
+                      className={cn("h-11 gap-3 px-3 font-medium motion-safe:transition-colors aria-expanded:bg-sidebar-accent aria-expanded:text-sidebar-accent-foreground", section === currentSection && "font-semibold text-sidebar-accent-foreground")}>
                       <section.icon aria-hidden strokeWidth={1.7} />
                       <span className="flex-1">{t(section.label)}</span>
                       <ChevronRight aria-hidden className={cn("size-3.5! text-muted-foreground motion-safe:transition-transform motion-safe:duration-150", open && "rotate-90")} />
                     </SidebarMenuButton>
                     <div id={panelId} hidden={!open}>
-                      {open && <SidebarMenu className="bx-enter my-1 ml-5 w-auto gap-0.5 border-l border-sidebar-border pl-2">
+                      {open && <SidebarMenu className="bx-enter my-1 ml-5 w-auto gap-0.5 border-l border-sidebar-border pl-1.5">
                         {section.links.map(link => renderLink(link, true))}
                       </SidebarMenu>}
                     </div>
