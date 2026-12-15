@@ -135,6 +135,7 @@ model Business {
   closingRevision      Int      @default(0) @map("closing_revision")
   monthlyClosures      MonthlyClosure[]
   openingBalances      OpeningBalance[]
+  internalTransfers    InternalTransfer[]
   userId               String   @unique @map("user_id")
   name                 String
   email                String?  @map("email")
@@ -420,6 +421,8 @@ model InvoiceItemCost {
 }
 
 model Payment {
+  cashAccountId String? @map("cash_account_id")
+  cashAccount OpeningBalance? @relation(fields: [cashAccountId], references: [id], onDelete: SetNull)
   id           String        @id @default(cuid())
   invoiceId    String        @map("invoice_id")
   date         DateTime
@@ -500,6 +503,10 @@ model CustomerBalanceReversal {
 }
 
 model OpeningBalance {
+  payments          Payment[]
+  expenses          Expense[]
+  sent              InternalTransfer[] @relation("transfer_source")
+  received          InternalTransfer[] @relation("transfer_target")
   id                String   @id @default(cuid())
   businessId        String   @map("business_id")
   kind              String
@@ -514,6 +521,30 @@ model OpeningBalance {
 
   @@unique([businessId, currencyCode, kind, accountKey])
   @@map("opening_balances")
+}
+
+model InternalTransfer {
+  id             String @id @default(cuid())
+  businessId     String @map("business_id")
+  requestId      String @map("request_id")
+  payloadHash    String @map("payload_hash")
+  sourceId       String @map("source_id")
+  targetId       String @map("target_id")
+  currencyCode   String @map("currency_code")
+  amount         BigInt
+  fee            BigInt @default(0)
+  feeExpenseId   String? @unique @map("fee_expense_id")
+  date           DateTime
+  createdAt      DateTime @default(now()) @map("created_at")
+  actorId        String @map("actor_id")
+  business       Business @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  source         OpeningBalance @relation("transfer_source", fields: [sourceId], references: [id], onDelete: Cascade)
+  target         OpeningBalance @relation("transfer_target", fields: [targetId], references: [id], onDelete: Cascade)
+  feeExpense     Expense? @relation(fields: [feeExpenseId], references: [id], onDelete: SetNull)
+
+  @@unique([businessId, requestId])
+  @@index([businessId, currencyCode, date])
+  @@map("internal_transfers")
 }
 
 model MonthlyClosure {
@@ -1076,6 +1107,9 @@ model DeliveryCorrection {
 // ===== EXPENSES =====
 
 model Expense {
+  cashAccountId String? @map("cash_account_id")
+  cashAccount OpeningBalance? @relation(fields: [cashAccountId], references: [id], onDelete: SetNull)
+  transferFee InternalTransfer?
   id           String          @id @default(cuid())
   businessId   String          @map("business_id")
   categoryType ExpenseCategory @map("category_type")

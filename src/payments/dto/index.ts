@@ -22,6 +22,12 @@ export class CancelPaymentDto {
 }
 
 export class CreatePaymentDto {
+  @Transform(({ obj }) => obj.cashAccountId)
+  @IsOptional()
+  @IsString()
+  @MaxLength(128)
+  cashAccountId?: string;
+
   @IsOptional()
   @IsUUID('4')
   idempotencyKey?: string;

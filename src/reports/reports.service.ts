@@ -10,6 +10,7 @@ import { reportDateRange as dateRange, inPeriod, reportEndExclusive, returnActiv
 import { documentAmount } from '../payments/payment-receipt';
 import { balanceProofNumber } from '../payments/customer-balance-proof';
 import { balanceSheet } from './balance-sheet';
+import type { StockIssue } from './historical-inventory';
 import { isSupplierRefund } from './supplier-position';
 import { cashProfit, profitScope } from './cash-profit';
 import { issuedCostSelect } from '../invoices/invoice-margin';
@@ -322,8 +323,8 @@ export class ReportsService {
     };
   }
 
-  async getBalanceSheet(businessId: string, requested?: string, asOf?: string, tx?: Prisma.TransactionClient) {
-    const read = (client: Prisma.TransactionClient) => balanceSheet(client, businessId, requested, asOf);
+  async getBalanceSheet(businessId: string, requested?: string, asOf?: string, tx?: Prisma.TransactionClient, issues?: StockIssue[]) {
+    const read = (client: Prisma.TransactionClient) => balanceSheet(client, businessId, requested, asOf, issues);
     return tx ? read(tx) : this.prisma.$transaction(read, { timeout: 30000 });
   }
 
@@ -452,6 +453,15 @@ export class ReportsService {
       entries.push({ date: opening.date, type: 'OPENING_BALANCE', reference: opening.account,
         description: opening.kind === 'bank' ? 'Saldo awal bank' : 'Saldo awal kas',
         debit: 0n, credit: opening.amount * currencyScale(opening.currencyMinorUnit, currencyMinorUnit) });
+    }
+
+    // The principal moves between two accounts. Only its fee is an expense.
+    const internal = await db.internalTransfer.findMany({ where: { businessId, currencyCode, date: dateFilter },
+      select: { id: true, date: true, amount: true, source: { select: { account: true } }, target: { select: { account: true } } } });
+    for (const row of internal) {
+      const amount = row.amount * catalogScale;
+      entries.push({ date: row.date, type: 'INTERNAL_TRANSFER', reference: 'TRF-' + row.id.slice(-8).toUpperCase(),
+        description: row.source.account + ' → ' + row.target.account, debit: amount, credit: amount });
     }
 
     // 1. Invoices created (Debit: Receivables, Credit: Revenue)

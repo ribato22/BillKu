@@ -6,9 +6,9 @@ import { createHash } from 'node:crypto';
 import type { CurrentUserData } from '../auth/decorators';
 import { jakartaDateKey, jakartaDateRange, jakartaDay } from '../common/jakarta-calendar';
 import { assertPeriodOpen } from '../common/period-lock';
-import { documentAmount } from '../payments/payment-receipt';
+import { cashBook } from './cash-book';
 import { PrismaService } from '../prisma/prisma.service';
-import { catalogCurrency, currencyScale } from './report-currency';
+import { catalogCurrency } from './report-currency';
 import { ReportsService } from './reports.service';
 
 export class OpeningInput {
@@ -23,8 +23,15 @@ export class OpeningInput {
   @Transform(({ obj }) => obj.reason) @IsOptional() @IsString() @MaxLength(500) reason?: string;
 }
 
+export class AssignInput {
+  @IsUUID() requestId!: string;
+  @IsIn(['payment', 'expense']) kind!: 'payment' | 'expense';
+  @IsString() @MaxLength(128) id!: string;
+  @IsString() @MaxLength(128) cashAccountId!: string;
+}
+
 type Tx = Prisma.TransactionClient;
-async function assertOwner(tx: Tx, { businessId, userId }: CurrentUserData) {
+export async function assertOwner(tx: Tx, { businessId, userId }: CurrentUserData) {
   const owner = await tx.business.findFirst({ where: { id: businessId, userId }, select: { user: { select: { email: true } } } });
   if (!owner) throw new ForbiddenException('Hanya pemilik usaha yang dapat mengelola saldo awal.');
   return owner.user.email;
@@ -68,6 +75,14 @@ export class OpeningBalancesService {
       const data = { account, accountKey, kind, amount, date };
       let recordId: string;
       if (original) {
+        if (original.kind !== kind || original.accountKey !== accountKey || jakartaDay(date) > jakartaDay(original.date)) {
+          const attached = await tx.openingBalance.count({ where: { id: original.id, OR: [
+            { payments: { some: {} } }, { expenses: { some: {} } }, { sent: { some: {} } }, { received: { some: {} } },
+          ] } });
+          const imports = original.kind === 'bank' && await tx.bankStatementEntry.count({
+            where: { businessId, currencyCode, accountKey: original.accountKey } });
+          if (attached || imports) throw new ConflictException('Rekening sudah dipakai. Pertahankan nama, jenis dan tanggal awalnya.');
+        }
         const updated = await tx.openingBalance.updateMany({ where: { id: original.id, businessId, version: expectedVersion },
           data: { ...data, version: { increment: 1 } } });
         if (updated.count !== 1) throw new ConflictException('Muat ulang saldo awal yang sudah berubah.');
@@ -84,45 +99,65 @@ export class OpeningBalancesService {
     });
   }
 
+  accounts(businessId: string, currencyCode: string) {
+    if (typeof currencyCode !== 'string' || !/^[A-Z]{3}$/.test(currencyCode)) {
+      throw new BadRequestException('Pilih mata uang rekening.');
+    }
+    return this.db.openingBalance.findMany({ where: { businessId, currencyCode },
+      orderBy: [{ kind: 'asc' }, { accountKey: 'asc' }],
+      select: { id: true, account: true, kind: true, date: true, currencyCode: true },
+    }).then(rows => rows.map(row => ({ ...row, date: jakartaDateKey(row.date) })));
+  }
+
+  async assign(user: CurrentUserData, input: AssignInput) {
+    const { businessId, userId } = user;
+    const { kind, id, cashAccountId } = input;
+    return this.db.$transaction(async tx => {
+      await assertOwner(tx, user);
+      const key = 'account:' + businessId + ':' + input.requestId.toLowerCase();
+      const changes = JSON.stringify({ kind, id, cashAccountId });
+      const prior = await tx.auditLog.findUnique({ where: { id: key } });
+      if (prior) {
+        if (prior.businessId !== businessId || prior.changes !== changes) throw new ConflictException('Referensi sudah dipakai.');
+        return { id };
+      }
+      const account = await tx.openingBalance.findFirst({ where: { businessId, id: cashAccountId } });
+      if (!account) throw new NotFoundException('Rekening tidak ditemukan.');
+      const currencyCode = account.currencyCode;
+      const start = jakartaDateRange(jakartaDay(account.date)).gte;
+      const date = { gte: start, lt: jakartaDateRange(jakartaDay(new Date())).lt };
+      const row = kind === 'payment'
+        ? await tx.payment.findFirst({ where: { id, date, currencyCode, cashAccountId: null,
+          invoice: { businessId, currencyCode, customer: { businessId } }, balanceUse: null, bankEntry: null, bankAllocation: null } })
+        : await tx.expense.findFirst({ where: { id, date, currencyCode, cashAccountId: null, businessId } });
+      if (!row || (kind === 'expense' && await tx.bankStatementEntry.count({ where: { businessId, recordKind: 'expense', recordId: id } }))) {
+        throw new ConflictException('Periksa tanggal efektif, mata uang dan rekening transaksi. Muat ulang buku kas.');
+      }
+      await assertPeriodOpen(tx, businessId, row.date);
+      const args = { where: { id, cashAccountId: null }, data: { cashAccountId } };
+      const updated = kind === 'payment' ? await tx.payment.updateMany(args) : await tx.expense.updateMany(args);
+      if (!updated.count) throw new ConflictException('Transaksi sudah memiliki rekening.');
+      await tx.auditLog.create({ data: { id: key, businessId, userId, action: 'assign', resource: 'cash-account',
+        resourceId: id, changes } });
+      return { id };
+    });
+  }
+
   async list(user: CurrentUserData, code?: string) {
     const { businessId } = user;
     const now = new Date();
     return this.db.$transaction(async tx => {
       await assertOwner(tx, user);
       const sheet = await this.reports.getBalanceSheet(businessId, code, jakartaDateKey(now), tx);
-      const { currencyCode, catalogMinorUnit } = sheet;
-      const accounts = await tx.openingBalance.findMany({ where: { businessId, currencyCode },
-        orderBy: [{ kind: 'asc' }, { accountKey: 'asc' }] });
-      const changes = await tx.auditLog.findMany({ where: { businessId, resource, resourceId: { in: accounts.map(a => a.id) } },
+      const book = await cashBook(tx, businessId, sheet, jakartaDateRange(jakartaDay(now)).lt);
+      const changes = await tx.auditLog.findMany({ where: { businessId, resource, resourceId: { in: book.accounts.map(a => a.id) } },
         select: { resourceId: true, createdAt: true, changes: true } });
-      const bank = accounts.filter(a => a.kind === 'bank');
-      const entries = !bank.length ? [] : await tx.bankStatementEntry.findMany({
-        where: { businessId, currencyCode, accountKey: { in: bank.map(a => a.accountKey) },
-          date: { lt: jakartaDateRange(jakartaDay(now)).lt } },
-        select: { accountKey: true, amount: true, currencyMinorUnit: true, date: true, direction: true,
-          paymentId: true, recordId: true, _count: { select: { allocations: true } } },
-      });
-      const currencyMinorUnit = entries.reduce((n, row) => Math.max(n, row.currencyMinorUnit), sheet.currencyMinorUnit);
-      const scaled = (amount: bigint, digits: number) => amount * currencyScale(digits, currencyMinorUnit);
-      const cash = documentAmount(scaled(BigInt(sheet.assets.cash), sheet.currencyMinorUnit));
-      return { currencyCode, catalogMinorUnit, currencyMinorUnit, cash, accounts: accounts.map(a => {
+      return { ...book, accounts: book.accounts.map(a => {
         const history = changes.filter(c => c.resourceId === a.id).map(c => {
           const { version, actorName, reason, account, kind, date, amount } = JSON.parse(c.changes!);
           return { version, actorName, reason, account, kind, date, amount, createdAt: c.createdAt };
         }).sort((left, right) => right.version - left.version);
-        const item = { id: a.id, account: a.account, kind: a.kind, date: jakartaDateKey(a.date), version: a.version,
-          amount: documentAmount(a.amount), currencyMinorUnit: a.currencyMinorUnit, history };
-        if (a.kind !== 'bank') return item;
-        // Bank rows describe the statement, not additional postings to book cash.
-        const start = jakartaDay(a.date);
-        let count = 0, unmatched = 0, balance = scaled(a.amount, a.currencyMinorUnit);
-        for (const entry of entries) {
-          if (entry.accountKey !== a.accountKey || jakartaDay(entry.date) < start) continue;
-          count++;
-          if (!entry.paymentId && !entry.recordId && !entry._count.allocations) unmatched++;
-          balance += scaled(entry.direction === 'outgoing' ? -entry.amount : entry.amount, entry.currencyMinorUnit);
-        }
-        return { ...item, statement: { count, unmatched, balance: documentAmount(balance) } };
+        return { ...a, history };
       }) };
     }, { timeout: 30000 });
   }

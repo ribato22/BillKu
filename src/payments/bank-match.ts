@@ -24,6 +24,7 @@ export const invoiceSelect = {
   payments: { select: {
     id: true, amount: true, currencyCode: true, date: true, method: true, gatewayLinkId: true, ...receiptAccessSelect,
     bankEntry: { select: { id: true } },
+    cashAccount: { select: { kind: true, accountKey: true } },
     bankAllocation: { select: { entryId: true } },
   } },
 } as const;
@@ -91,7 +92,8 @@ export function choices(row: BankStatementEntry, invoice: Invoice, includeExcess
   const day = jakartaDay(row.date);
   const existing = invoice.payments.filter(p => p.currencyCode === row.currencyCode && p.amount === amount &&
     p.method === 'transfer' && !p.gatewayLinkId && !p.bankEntry && !p.bankAllocation && jakartaDay(p.date) === day);
-  if (existing.length) return existing.map(p => ({ ...common, kind: 'payment', reason: 'recorded',
+  if (existing.length) return existing.filter(p => !p.cashAccount ||
+    (p.cashAccount.kind === 'bank' && p.cashAccount.accountKey === row.accountKey)).map(p => ({ ...common, kind: 'payment', reason: 'recorded',
     paymentId: p.id, receiptNumber: receiptNumber(p.receiptPublicId, p.originalReceiptNumber) }));
   if (invoice.paymentLinks.length || invoice.status === 'paid' || remaining <= 0n || amount > BigInt(Number.MAX_SAFE_INTEGER)) return [];
   if (amount > remaining) {

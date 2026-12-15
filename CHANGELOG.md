@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.44.0] - 2026-12-15
+
+- Choose a cash or bank account when collecting an invoice or recording an expense. The account book shows running balances, statement differences and unallocated transactions. Matching a statement assigns existing cash movements without duplicating them.
+- Record a transfer between accounts in the same currency. Owners can review suggested statement pairs, link an earlier transfer and record one administration fee. Only the fee reduces total cash and profit. BillKu does not execute bank transfers.
+- Check account differences, physical cash counts, unmatched bank entries and incomplete stock valuations at month-end. Acknowledge warnings before closing. New archives keep the review as it appeared at closing, including any physical cash counts.
+- Two additive migrations after v1.41.0 add optional account references and internal transfers. Test a SQLite backup before upgrading both services.
+
 ## [1.41.0] - 2026-12-15
 
 - Owners can review and save surplus credit when splitting a bank transfer or moving one to an invoice with a smaller balance. Retries reuse the original receipts. Corrections keep unchanged receipts and protect credit already used.

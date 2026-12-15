@@ -24,6 +24,7 @@ import { authService } from "@/lib/auth";
 import { jakartaDay } from "@/lib/jakarta-date";
 import { formatMoney, toMinorUnits, type MinorAmount } from "@/lib/money";
 import { CurrencyPicker, type ReportCurrency } from "@/components/report-currency";
+import { CashAccountPicker } from "@/components/cash-account-picker";
 import { useAuth } from "@/components/auth-provider";
 import { generateId } from "@/lib/id";
 
@@ -46,7 +47,8 @@ interface ExpenseSummary extends ReportCurrency {
 }
 
 function newExpenseForm() {
-  return { categoryType: "operational", description: "", amount: "", date: jakartaDay.format(new Date()), vendorName: "", notes: "" };
+  return { categoryType: "operational", description: "", amount: "", date: jakartaDay.format(new Date()),
+    cashAccountId: "", vendorName: "", notes: "" };
 }
 
 type ExpenseAttempt = {
@@ -55,6 +57,18 @@ type ExpenseAttempt = {
   amount: number;
   form: ReturnType<typeof newExpenseForm>;
 };
+
+function readAttempt(key: string): ExpenseAttempt | null {
+  try {
+    const saved = sessionStorage.getItem(key);
+    if (!saved) return null;
+    const attempt: ExpenseAttempt = JSON.parse(saved);
+    if (!attempt.idempotencyKey || !attempt.currencyCode || !Number.isSafeInteger(attempt.amount) ||
+        typeof attempt.form?.description !== "string") return null;
+    // Requests started before account selection should still retry without an account.
+    return { ...attempt, form: { ...attempt.form, cashAccountId: attempt.form.cashAccountId ?? "" } };
+  } catch { return null; }
+}
 
 export default function ExpensesPage() {
   const { business, user } = useAuth();
@@ -79,31 +93,17 @@ function ExpenseLedger({ storageKey }: { storageKey: string }) {
 
   const [result, setResult] = useState<{ key: string; expenses: Expense[]; summary: ExpenseSummary; totalPages: number } | null>(null);
   const [failure, setFailure] = useState("");
-  const [currency, setCurrency] = useState("");
+  const [pending, setPending] = useState(() => readAttempt(storageKey));
+  const [currency, setCurrency] = useState(pending?.currencyCode ?? "");
   const [from, setFrom] = useState("");
   const [to, setTo] = useState("");
   const [page, setPage] = useState(1);
   const [revision, setRevision] = useState(0);
   const [saving, setSaving] = useState(false);
-  const [isDialogOpen, setIsDialogOpen] = useState(false);
+  const [isDialogOpen, setIsDialogOpen] = useState(!!pending);
   const [categoryFilter, setCategoryFilter] = useState<string>("all");
-  const [formData, setFormData] = useState(newExpenseForm);
-  const [pending, setPending] = useState<ExpenseAttempt | null>(null);
+  const [formData, setFormData] = useState(() => pending?.form ?? newExpenseForm());
   const sending = useRef(false);
-
-  useEffect(() => {
-    try {
-      const saved = sessionStorage.getItem(storageKey);
-      if (!saved) return;
-      const attempt: ExpenseAttempt = JSON.parse(saved);
-      if (!attempt.idempotencyKey || !attempt.currencyCode || !Number.isSafeInteger(attempt.amount) ||
-          typeof attempt.form?.description !== "string") return;
-      setPending(attempt);
-      setCurrency(attempt.currencyCode);
-      setFormData(attempt.form);
-      setIsDialogOpen(true);
-    } catch { /* In-memory retries remain available if session storage is disabled. */ }
-  }, [storageKey]);
 
   const filters = new URLSearchParams();
   if (currency) filters.set("currencyCode", currency);
@@ -179,7 +179,8 @@ function ExpenseLedger({ storageKey }: { storageKey: string }) {
       const res = await authService.fetchWithAuth("/expenses", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ ...attempt.form, amount: attempt.amount, currencyCode: attempt.currencyCode, idempotencyKey: attempt.idempotencyKey }),
+        body: JSON.stringify({ ...attempt.form, cashAccountId: attempt.form.cashAccountId || undefined,
+          amount: attempt.amount, currencyCode: attempt.currencyCode, idempotencyKey: attempt.idempotencyKey }),
       });
       if (res.status === 400 || res.status === 409) {
         clearAttempt();
@@ -232,13 +233,13 @@ function ExpenseLedger({ storageKey }: { storageKey: string }) {
               <Plus className="mr-2 h-4 w-4" /> {t(pending ? "retryExpense" : "addExpense")}
             </Button>
           </DialogTrigger>
-          <DialogContent className="sm:max-w-md">
+          <DialogContent className="max-h-[92dvh] grid-cols-1 grid-rows-[auto_minmax(0,1fr)_auto] sm:max-w-md">
             <DialogHeader>
               <DialogTitle>{t("newExpense")}</DialogTitle>
               <DialogDescription>{t("newExpenseDesc")}</DialogDescription>
             </DialogHeader>
-            {pending && !saving && <p role="status" className="text-sm text-muted-foreground">{t("pendingSave")}</p>}
-            <fieldset className="grid gap-4 py-4" disabled={saving || !!pending}>
+            <fieldset className="grid min-h-0 min-w-0 grid-cols-1 gap-4 overflow-y-auto p-1" disabled={saving || !!pending}>
+              {pending && !saving && <p role="status" className="text-sm text-muted-foreground">{t("pendingSave")}</p>}
               <div className="space-y-2">
                 <Label>{t("categoryLabel")}</Label>
                 <Select value={formData.categoryType} onValueChange={(v) => setFormData({ ...formData, categoryType: v })}>
@@ -267,6 +268,9 @@ function ExpenseLedger({ storageKey }: { storageKey: string }) {
                     onChange={(e) => setFormData({ ...formData, date: e.target.value })} />
                 </div>
               </div>
+              <CashAccountPicker direction="outgoing" currencyCode={pending?.currencyCode ?? summary?.currencyCode ?? ""}
+                date={formData.date} value={formData.cashAccountId} disabled={saving || !!pending}
+                onChange={cashAccountId => setFormData({ ...formData, cashAccountId })} />
               <div className="space-y-2">
                 <Label>{t("vendorLabel")}</Label>
                 <Input placeholder={t("vendorPlaceholder")} value={formData.vendorName}

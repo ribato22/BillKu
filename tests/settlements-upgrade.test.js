@@ -87,6 +87,12 @@ test('upgrade from v1.17 preserves costs, documents and old return settlements w
     migrate('20261214180000_balance_reversals');
     migrate('20261214190000_midtrans_recovery');
     migrate('20261215020000_opening_balances');
+    migrate('20261215030000_account_books');
+    migrate('20261215040000_internal_transfers');
+    assert.equal(db.prepare('SELECT count(*) n FROM internal_transfers').get().n, 0);
+    for (const table of ['payments', 'expenses']) {
+      assert.equal(db.prepare('SELECT count(*) n FROM ' + table + ' WHERE cash_account_id IS NOT NULL').get().n, 0);
+    }
     assert.equal(db.prepare('SELECT count(*) n FROM opening_balances').get().n, 0);
     assert.equal(db.prepare('SELECT count(*) n FROM payment_links WHERE last_checked_at IS NOT NULL OR checkout_sandbox IS NOT NULL').get().n, 0);
     assert.equal(db.prepare('SELECT count(*) n FROM customer_balance_reversals').get().n, 0);

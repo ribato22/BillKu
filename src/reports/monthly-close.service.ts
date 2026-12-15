@@ -5,7 +5,9 @@ import type { CurrentUserData } from '../auth/decorators';
 import { jakartaDateKey } from '../common/jakarta-calendar';
 import { PrismaService } from '../prisma/prisma.service';
 import { ReportsService } from './reports.service';
-import { reportDateRange } from './report-period';
+import { reportDateRange, reportEndExclusive } from './report-period';
+import { cashBook } from './cash-book';
+import type { StockIssue } from './historical-inventory';
 
 type Tx = Prisma.TransactionClient;
 export interface CloseRequest {
@@ -14,6 +16,7 @@ export interface CloseRequest {
   requestId: string;
   expectedVersion: string;
   acknowledgeWarnings?: boolean;
+  cashCounts?: { accountId: string; amount: string }[];
   reason?: string;
 }
 
@@ -65,6 +68,8 @@ export class MonthlyCloseService {
     const currencies = new Set([defaultCurrencyCode, ...[...invoices, ...expenses, ...orders, ...openings].map(r => r.currencyCode)]);
     for (const { currencyCode } of stock) if (currencyCode) currencies.add(currencyCode);
     const reports = [];
+    const checks = [];
+    let reviewRequired = false;
     let missingCostCount = 0;
     for (const currencyCode of [...currencies].sort()) {
       const options = { from, to, currencyCode };
@@ -75,10 +80,26 @@ export class MonthlyCloseService {
       const checked = !closedThrough ? await this.reports.getProfitLoss(businessId, { to, currencyCode }, tx) : profitLoss;
       missingCostCount += Math.max(checked.missingCostCount, profitLoss.missingCostCount);
       // Keep the archived position and its preview hash fixed at month-end WIB.
-      const balanceSheet = await this.reports.getBalanceSheet(businessId, currencyCode, to > today ? today : to, tx);
+      const asOf = to > today ? today : to;
+      const stockIssues: StockIssue[] = [];
+      const balanceSheet = await this.reports.getBalanceSheet(businessId, currencyCode, asOf, tx, stockIssues);
+      const book = await cashBook(tx, businessId, balanceSheet, reportEndExclusive(reportDateRange(undefined, asOf))!);
+      const accounts = book.accounts.map(row => ({
+        id: row.id, account: row.account, kind: row.kind, balance: row.book.balance,
+        ...(row.statement?.count && { statementBalance: row.statement.balance }),
+      }));
+      const unassignedCount = book.unassigned.entries.length;
+      if (stockIssues.length || BigInt(book.difference) !== 0n ||
+          (accounts.length && unassignedCount) ||
+          accounts.some(a => a.statementBalance !== undefined && BigInt(a.statementBalance) !== BigInt(a.balance))) {
+        reviewRequired = true;
+      }
+      checks.push({ currencyCode, currencyMinorUnit: book.currencyMinorUnit, accounts,
+        stock: stockIssues.sort((a, b) => a.id.localeCompare(b.id)), unassignedCount,
+        unassignedBalance: book.unassigned.balance, difference: book.difference });
       reports.push({ currencyCode, currencyMinorUnit: profitLoss.currencyMinorUnit, profitLoss, cashFlow, ledger, balanceSheet });
     }
-    const snapshot = { month, reports, missingCostCount, draftCount, unmatchedCount, pendingGatewayCount };
+    const snapshot = { month, reports, missingCostCount, draftCount, unmatchedCount, pendingGatewayCount, checks, reviewRequired };
     return { ...snapshot, closedThrough, canClose: canClose && !pendingGatewayCount, canReopen, version: hash([businessId, closingRevision, snapshot]) };
   }
 
@@ -111,7 +132,15 @@ export class MonthlyCloseService {
     if (!['close', 'reopen'].includes(action) || (action === 'reopen' && !reason) || (reason && reason.length > 300)) {
       throw new BadRequestException('Untuk membuka kembali buku, isi alasan hingga 300 karakter.');
     }
-    const payloadHash = hash([userId, action, month, expectedVersion, acknowledgeWarnings === true, reason]);
+    const actual = new Map<string, string>();
+    for (const row of input.cashCounts ?? []) {
+      if (action !== 'close' || !row?.accountId || actual.has(row.accountId) || typeof row.amount !== 'string' ||
+          !/^(0|[1-9]\d{0,29})$/.test(row.amount)) throw new BadRequestException('Periksa nominal kas aktual per rekening.');
+      actual.set(row.accountId, row.amount);
+    }
+    // Keep the original hash for exact retries from older clients.
+    const payloadHash = hash([userId, action, month, expectedVersion, acknowledgeWarnings === true, reason,
+      ...(actual.size ? [[...actual].sort(([a], [b]) => a.localeCompare(b))] : [])]);
     return this.db.$transaction(async tx => {
       const business = await owner(tx, user);
       const prior = await tx.monthlyClosure.findUnique({ where: { businessId_requestId: { businessId, requestId } },
@@ -131,7 +160,16 @@ export class MonthlyCloseService {
         throw new ConflictException('Tutup bulan yang sudah selesai secara berurutan. Hanya bulan terakhir yang dapat dibuka kembali.');
       }
       const { missingCostCount, unmatchedCount, draftCount } = reviewed;
-      if (closing && (missingCostCount || unmatchedCount || draftCount) && acknowledgeWarnings !== true) {
+      let reviewRequired = reviewed.reviewRequired;
+      const checks = reviewed.checks.map(check => ({ ...check, accounts: check.accounts.map(a => {
+        const amount = actual.get(a.id);
+        if (amount === undefined || a.kind !== 'cash') return a;
+        actual.delete(a.id);
+        if (BigInt(amount) !== BigInt(a.balance)) reviewRequired = true;
+        return { ...a, actual: amount };
+      }) }));
+      if (actual.size) throw new BadRequestException('Rekening kas tidak ada di periode ini.');
+      if (closing && (missingCostCount || unmatchedCount || draftCount || reviewRequired) && acknowledgeWarnings !== true) {
         throw new ConflictException('Periksa dan konfirmasi catatan yang belum lengkap.');
       }
       let closedThrough: string | null = month;
@@ -148,11 +186,12 @@ export class MonthlyCloseService {
         businessId, requestId, payloadHash, revision, action, month, reason, closedThrough, previousMonth: business.closedThrough,
         actorId: userId, actorName: business.user.email,
         snapshot: closing ? JSON.stringify({ month, timeZone: 'Asia/Jakarta', reports: reviewed.reports,
+          checks, reviewRequired, acknowledged: acknowledgeWarnings === true,
           missingCostCount, unmatchedCount, draftCount }) : null,
       }, select: { id: true, closedThrough: true } });
       await tx.auditLog.create({ data: { businessId, userId, action, resource: 'monthly-close', resourceId: event.id,
         changes: JSON.stringify({ revision, month, previousMonth: business.closedThrough, closedThrough, reason,
-          missingCostCount, unmatchedCount, draftCount }) } });
+          missingCostCount, unmatchedCount, draftCount, reviewRequired, acknowledged: acknowledgeWarnings === true }) } });
       return event;
     }, transactionOptions);
   }

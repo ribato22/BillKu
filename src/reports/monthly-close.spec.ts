@@ -143,6 +143,55 @@ describe('WIB monthly closing', () => {
     ]);
   });
 
+  it('requires the owner to acknowledge incomplete unsold stock and preserves the reasons in the archive', async () => {
+    const { businessId } = owner;
+    const create = (name: string) => db.product.create({ data: { businessId, name, createdAt: last, trackStock: true, currentStock: 2 } });
+    const tin = await create('Kaleng');
+    const bag = await create('Kantong');
+    await db.stockMovement.create({ data: { businessId, productId: tin.id, kind: 'opening', createdAt: last,
+      previousStock: 0, delta: 2, currentStock: 2 } });
+    const before = await preview();
+    expect(before).toMatchObject({ reviewRequired: true, missingCostCount: 0, checks: [{ stock: expect.arrayContaining([
+      { id: tin.id, name: 'Kaleng', reason: 'cost' }, { id: bag.id, name: 'Kantong', reason: 'history' },
+    ]) }] });
+    const request = await action();
+    await expect(save(request)).rejects.toMatchObject({ status: 409 });
+    const saved = await save({ ...request, acknowledgeWarnings: true });
+    await db.product.update({ where: { id: tin.id }, data: { name: 'Produk baru' } });
+    expect(await close.archive(owner, saved.id)).toMatchObject({ acknowledged: true, checks: before.checks });
+  });
+
+  it('validates physical counts in minor units and never adjusts cash on close or replay', async () => {
+    const { businessId } = owner;
+    const till = await db.openingBalance.create({ data: { businessId, kind: 'cash', account: 'Laci', accountKey: 'laci',
+      currencyCode: 'USD', currencyMinorUnit: 2, amount: 400, date: last } });
+    const count = { accountId: till.id, amount: '398' };
+    const body = { ...await action(), cashCounts: [count], acknowledgeWarnings: true };
+    await expect(save({ ...body, acknowledgeWarnings: false })).rejects.toMatchObject({ status: 409 });
+    for (const cashCounts of [[count, count], [{ ...count, amount: '-1' }], [{ ...count, accountId: 'foreign' }]]) {
+      await expect(save({ ...body, cashCounts })).rejects.toMatchObject({ status: 400 });
+    }
+    const saved = await save(body);
+    expect(await save(body)).toEqual(saved);
+    await expect(save({ ...body, cashCounts: [{ ...count, amount: '400' }] })).rejects.toMatchObject({ status: 409 });
+    const archive = await close.archive(owner, saved.id);
+    expect(archive).toMatchObject({ reviewRequired: true, acknowledged: true });
+    expect(archive.checks[1].accounts).toMatchObject([{ balance: 400, actual: '398' }]);
+    expect(archive.reports[1].balanceSheet.assets.cash).toBe(400);
+  });
+
+  it('preserves bank discrepancies and invalidates stale confirmations even when unmatched counts stay equal', async () => {
+    const { businessId } = owner;
+    const account = { businessId, currencyCode: 'IDR', currencyMinorUnit: 0, account: 'Bank', accountKey: 'bank', date: last };
+    await db.openingBalance.create({ data: { ...account, kind: 'bank', amount: 2000 } });
+    const statement = await db.bankStatementEntry.create({ data: { ...account, description: 'Setor', reference: 'REF', amount: 50 } });
+    const body = { ...await action(), acknowledgeWarnings: true };
+    await db.bankStatementEntry.update({ where: { id: statement.id }, data: { amount: 100 } });
+    await expect(save(body)).rejects.toMatchObject({ status: 409 });
+    expect(await preview()).toMatchObject({ reviewRequired: true, unmatchedCount: 1,
+      checks: [{ accounts: [{ balance: 2000, statementBalance: 2100 }] }] });
+  });
+
   it('distinguishes later settlements from legacy paid flags without evidence', async () => {
     const { businessId } = owner;
     const { id: customerId } = await db.customer.create({ data: { businessId, name: 'Pembeli' } });

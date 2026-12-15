@@ -70,6 +70,7 @@ export interface InvoiceItem {
 
 // Payment interface
 export interface Payment {
+  cashAccountId?: string | null;
   currencyCode?: string;
   gatewayLinkId?: string | null;
   fromCustomerBalance?: boolean;

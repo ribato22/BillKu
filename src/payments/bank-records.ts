@@ -4,6 +4,7 @@ import { jakartaDateKey, jakartaDateRange, jakartaDay } from '../common/jakarta-
 import { digest, EntryWithReceipt, entryVersion, inInvoiceUnits, rowView, withReceipt } from './bank-match';
 import { matchAuditId } from './bank-correction';
 import { documentAmount } from './payment-receipt';
+import { assertPeriodOpen } from '../common/period-lock';
 
 type Tx = Prisma.TransactionClient;
 export type Kind = 'supplierPayment' | 'supplierRefund' | 'expense' | 'customerRefund';
@@ -27,10 +28,19 @@ export async function findRecords(tx: Tx, entry: EntryWithReceipt) {
     const currency = await tx.currency.findUniqueOrThrow({ where: { code: currencyCode } });
     const amount = inInvoiceUnits(entry, { currencyCode, currencyMinorUnit: currency.minorUnit });
     if (amount && amount <= 9223372036854775807n) {
-      const expenses = await tx.expense.findMany({ where: { businessId, currencyCode, date, amount },
-        select: { id: true, date: true, description: true, vendorName: true } });
-      for (const row of expenses) add('expense', row.id, [row.description, row.vendorName].filter(Boolean).join(' · '),
-        row.date, amount, currency.minorUnit);
+      const expenses = await tx.expense.findMany({ where: { businessId, currencyCode, date, amount,
+        OR: [{ cashAccountId: null }, { cashAccount: { kind: 'bank', accountKey: entry.accountKey } }] },
+        select: { id: true, date: true, description: true, vendorName: true, transferFee: { select: { id: true, amount: true } } } });
+      const fees = expenses.flatMap(e => e.transferFee ? [e.transferFee.id] : []);
+      const debits = fees.length ? await tx.bankStatementEntry.findMany({ where: { businessId, currencyCode,
+        recordKind: 'internalOut', recordId: { in: fees } } }) : [];
+      for (const row of expenses) {
+        if (row.transferFee) {
+          const debit = debits.find(d => d.recordId === row.transferFee!.id);
+          if (!debit || inInvoiceUnits(debit, { currencyCode, currencyMinorUnit: currency.minorUnit }) !== row.transferFee.amount) continue;
+        }
+        add('expense', row.id, [row.description, row.vendorName].filter(Boolean).join(' · '), row.date, amount, currency.minorUnit);
+      }
     }
     const returnedBalances = await tx.customerBalanceUse.findMany({
       where: { businessId, currencyCode, kind: 'refund', method: 'transfer', date,
@@ -114,6 +124,18 @@ export async function linkRecord(tx: Tx, row: EntryWithReceipt, userId: string, 
     throw new ConflictException('Versi mutasi berubah. Muat ulang sebelum mencocokkan.');
   }
   if (row.invoiceId || row.allocations.length || linking === Boolean(row.recordId)) throw new ConflictException('Periksa status mutasi sebelum melanjutkan.');
+  if (!linking && row.recordId && (row.recordKind === 'internalIn' || row.recordKind === 'internalOut')) {
+    const other = await tx.bankStatementEntry.findFirst({ where: { businessId, recordId: row.recordId,
+      recordKind: row.recordKind === 'internalOut' ? 'internalIn' : 'internalOut' } });
+    if (!other) throw new ConflictException('Pasangan mutasi tidak lengkap.');
+    await assertPeriodOpen(tx, businessId, row.date, other.date);
+    const detached = await tx.bankStatementEntry.update({ where: { id: other.id, businessId, matchVersion: other.matchVersion },
+      data: { recordId: null, recordKind: null, recordLabel: null, matchVersion: { increment: 1 } } });
+    await tx.auditLog.create({ data: { id: matchAuditId(other.id, detached.matchVersion), businessId, userId,
+      action: 'correct', resource: 'bank-reconciliation', resourceId: other.id,
+      changes: JSON.stringify({ mode: 'unlink', sourceRecordLabel: other.recordLabel, reason, recordId: row.recordId,
+        recordKind: other.recordKind }) } });
+  }
   const selected = linking ? (await findRecords(tx, row)).find(r => r.kind === input.kind && r.id === input.id) : null;
   if (linking && !selected) throw new ConflictException('Transaksi tidak lagi cocok atau sudah terhubung dengan mutasi lain.');
   const updated = await tx.bankStatementEntry.update({

@@ -14,6 +14,7 @@ import type { CurrentUserData } from '../auth/decorators';
 import { captureIssuedCosts } from '../invoices/invoice-margin';
 import { assertPeriodOpen } from '../common/period-lock';
 import { pendingCount, requireNoPendingPayment } from '../payment-gateway/pending-payment';
+import { assertCashAccount } from './cash-account';
 
 const historyInvoiceSelect = {
   id: true, invoiceNumber: true, status: true, total: true, currencyCode: true, currencyMinorUnit: true,
@@ -152,7 +153,11 @@ export class PaymentsService {
       const where = { invoiceId_idempotencyKey: { invoiceId, idempotencyKey: key } };
       const existing = await tx.payment.findUnique({ where, select: paymentViewSelect });
       if (existing) {
+        const assignedAfterwards = existing.cashAccountId && !data.cashAccountId && await tx.auditLog.findFirst({
+          where: { businessId, resource: 'cash-account', action: 'assign', resourceId: existing.id }, select: { id: true },
+        });
         if (existing.amount !== amount || existing.method !== data.method ||
+            (!assignedAfterwards && existing.cashAccountId !== (data.cashAccountId ?? null)) ||
             Boolean(existing.receiptExcessAmount) !== (data.saveExcess === true) ||
             (existing.receiptExcessAmount && Number(amount - existing.receiptExcessAmount) !== data.expectedRemaining) ||
             existing.date.getTime() !== date.getTime() || existing.note !== (data.note ?? null)) {
@@ -168,6 +173,7 @@ export class PaymentsService {
     // existing receipt without changing cash needs no new posting.
     requireNoPendingPayment(invoice._count.paymentLinks);
     await assertPeriodOpen(tx, businessId, date);
+    await assertCashAccount(tx, businessId, invoice.currencyCode, date, data.cashAccountId);
     if (invoice.status === 'paid') {
       throw new BadRequestException('Cannot add payment to an already paid invoice');
     }
@@ -183,7 +189,7 @@ export class PaymentsService {
     const payment = await tx.payment.create({
       data: {
         ...receiptSnapshot(invoice, remaining, amount),
-        invoiceId, date, amount, idempotencyKey: key,
+        invoiceId, date, amount, idempotencyKey: key, cashAccountId: data.cashAccountId,
         currencyCode: invoice.currencyCode, method: data.method, note: data.note,
       }, select: paymentViewSelect,
     });
@@ -196,6 +202,7 @@ export class PaymentsService {
       await tx.auditLog.create({ data: {
         businessId, userId: recordedBy, action: 'create', resource: 'payment', resourceId: payment.id,
         changes: JSON.stringify({ invoiceId, amount: data.amount, method: data.method,
+          cashAccountId: data.cashAccountId,
           ...(amount > remaining && { excessAmount: Number(amount - remaining) }) }),
       } });
     }
@@ -233,7 +240,7 @@ export class PaymentsService {
       if (await tx.cancelledPayment.findUnique({ where, select: { id: true } })) return { success: true };
       throw new NotFoundException('Payment not found');
     }
-    const { idempotencyKey, gatewayLinkId, ...original } = payment;
+    const { idempotencyKey, gatewayLinkId, cashAccountId, ...original } = payment;
     requireNoPendingPayment(invoice._count.paymentLinks);
     if (invoice.balanceUses.length || await tx.customerBalanceUse.findUnique({ where: { targetPaymentId: paymentId }, select: { id: true } })) {
       throw new ConflictException('Pembayaran terkait saldo pelanggan yang sudah digunakan dan tidak dapat dibatalkan terpisah.');
@@ -269,7 +276,8 @@ export class PaymentsService {
     }
     await tx.auditLog.create({ data: {
       businessId, userId: actor.userId, action: 'cancel', resource: 'payment', resourceId: paymentId,
-      changes: JSON.stringify({ invoiceId, amount: Number(payment.amount), currencyCode: payment.currencyCode, reason: cancellationReason }),
+      changes: JSON.stringify({ invoiceId, amount: Number(payment.amount), currencyCode: payment.currencyCode, reason: cancellationReason,
+        ...(cashAccountId && { cashAccountId }) }),
     } });
     return { success: true };
   }

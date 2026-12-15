@@ -6,10 +6,18 @@ import { PrismaService } from '../prisma/prisma.service';
 import { CreateExpenseDto, UpdateExpenseDto } from './dto';
 import { documentAmount } from '../payments/payment-receipt';
 import { requireUnmatched } from '../payments/bank-record-lock';
+import { assertCashAccount } from '../payments/cash-account';
 import { catalogCurrency } from '../reports/report-currency';
 import { reportDateRange } from '../reports/report-period';
 
 type Filters = { currencyCode?: string; categoryType?: string; from?: string; to?: string };
+
+async function assertEditable(tx: Prisma.TransactionClient, businessId: string, id: string) {
+  await requireUnmatched(tx, businessId, 'expense', id);
+  if (await tx.internalTransfer.findFirst({ where: { businessId, feeExpenseId: id }, select: { id: true } })) {
+    throw new ConflictException('Biaya transfer antar rekening tidak dapat diubah atau dihapus secara terpisah.');
+  }
+}
 
 function expenseWhere(businessId: string, filters: Filters) {
   const categoryType = filters.categoryType as ExpenseCategory | undefined;
@@ -67,6 +75,8 @@ export class ExpensesService {
     const payloadHash = key && createHash('sha256').update(JSON.stringify([
       dto.categoryType, dto.description, dto.amount, currencyCode, date.toISOString(),
       dto.vendorName ?? null, dto.receiptUrl ?? null, dto.notes ?? null,
+      // Preserve the original hash for queued requests created before account selection.
+      ...(dto.cashAccountId == null ? [] : [dto.cashAccountId]),
     ])).digest('hex');
     const replay = async (tx: Prisma.TransactionClient) => {
       if (!key) return null;
@@ -83,17 +93,18 @@ export class ExpensesService {
         const previous = await replay(tx);
         if (previous) return previous;
         await assertPeriodOpen(tx, businessId, date);
+        await assertCashAccount(tx, businessId, currencyCode, date, dto.cashAccountId);
         const expense = await tx.expense.create({ data: {
           businessId, categoryType: dto.categoryType as ExpenseCategory, description: dto.description,
           amount: BigInt(dto.amount), date, vendorName: dto.vendorName, receiptUrl: dto.receiptUrl,
-          notes: dto.notes, currencyCode,
+          notes: dto.notes, currencyCode, cashAccountId: dto.cashAccountId,
         } });
         if (key && payloadHash) {
           await tx.expenseCreateRequest.create({ data: { businessId, idempotencyKey: key, payloadHash, expenseId: expense.id } });
         }
         if (recordedBy) await tx.auditLog.create({ data: {
           businessId, userId: recordedBy, action: 'create', resource: 'expense', resourceId: expense.id,
-          changes: JSON.stringify({ description: dto.description, amount: dto.amount, currencyCode }),
+          changes: JSON.stringify({ description: dto.description, amount: dto.amount, currencyCode, cashAccountId: dto.cashAccountId }),
         } });
         return expense;
       });
@@ -110,8 +121,11 @@ export class ExpensesService {
       const expense = await this.findOne(businessId, id, tx);
       const date = dto.date ? new Date(dto.date) : undefined;
       await assertPeriodOpen(tx, businessId, expense.date, date);
-      await requireUnmatched(tx, businessId, 'expense', id);
+      await assertEditable(tx, businessId, id);
+      const cashAccountId = dto.cashAccountId === undefined ? expense.cashAccountId : dto.cashAccountId;
+      await assertCashAccount(tx, businessId, expense.currencyCode, date ?? expense.date, cashAccountId);
       return tx.expense.update({ where: { id }, data: {
+        cashAccountId,
         ...(dto.categoryType && { categoryType: dto.categoryType as 'operational' | 'material' | 'salary' | 'utilities' | 'marketing' | 'other' }),
         ...(dto.description && { description: dto.description }),
         ...(dto.amount !== undefined && { amount: BigInt(dto.amount) }),
@@ -127,7 +141,7 @@ export class ExpensesService {
     return this.prisma.$transaction(async tx => {
       const expense = await this.findOne(businessId, id, tx);
       await assertPeriodOpen(tx, businessId, expense.date);
-      await requireUnmatched(tx, businessId, 'expense', id);
+      await assertEditable(tx, businessId, id);
       return tx.expense.delete({ where: { id } });
     });
   }

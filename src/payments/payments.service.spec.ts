@@ -58,6 +58,28 @@ describe('invoice payments', () => {
     return payments.create(businessId, invoiceId, { date, amount, method: 'transfer' });
   }
 
+  it('posts a payment to its selected account once, respecting WIB and keeping the account private', async () => {
+    const id = await draft();
+    const account = await db.openingBalance.create({ data: {
+      businessId, currencyCode: 'IDR', currencyMinorUnit: 0, account: 'Toko', accountKey: 'toko',
+      kind: 'bank', date: new Date(date), amount: 0,
+    } });
+    const request = { method: 'transfer' as const, amount: 100000, date: '2026-12-01T17:00:00Z',
+      cashAccountId: account.id, idempotencyKey: randomUUID() };
+    for (const change of [{ date: '2026-12-01T16:59:59.999Z' }, { cashAccountId: 'missing' }, { cashAccountId: '' }]) {
+      await expect(payments.create(businessId, id, { ...request, ...change })).rejects.toMatchObject({ status: 400 });
+    }
+    const saved = await payments.create(businessId, id, request, actor.userId);
+    expect(saved.cashAccountId).toBe(account.id);
+    expect(await payments.create(businessId, id, request)).toEqual(saved);
+    await expect(payments.create(businessId, id, { ...request, cashAccountId: undefined })).rejects.toMatchObject({ status: 409 });
+    expect(await db.payment.count({ where: { invoiceId: id, cashAccountId: account.id } })).toBe(1);
+    expect(await payments.findPublicReceipt(saved.receiptPublicId)).not.toHaveProperty('cashAccountId');
+    await payments.cancel(businessId, id, saved.id, actor, { reason: 'Salah rekening' });
+    expect(await payments.findPublicReceipt(saved.receiptPublicId)).toMatchObject({ status: 'cancelled' });
+    expect(await db.payment.count({ where: { cashAccountId: account.id } })).toBe(0);
+  });
+
   it('requires explicit excess allocation at the reviewed balance, preserves the split and replays once', async () => {
     const id = await draft();
     const data = { date, method: 'transfer' as const, amount: 1400000, idempotencyKey: randomUUID() };
