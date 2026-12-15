@@ -176,7 +176,7 @@ function Purchases({ businessId, storageKey, payables }: { businessId: string; s
         <h2 className="font-semibold">{t("empty")}</h2>
         <p className="mx-auto mt-1 max-w-sm text-sm text-muted-foreground">{t("emptyHint")}</p>
       </div> : <>
-        <ul className="divide-y overflow-hidden rounded-xl border bg-card">
+        <ul className="bk-paper bk-amount divide-y overflow-hidden">
           {list.data.map(order => {
             const received = order.items.reduce((sum, item) => sum + item.receivedQty, 0);
             const ordered = order.items.reduce((sum, item) => sum + item.qty, 0);
@@ -186,13 +186,13 @@ function Purchases({ businessId, storageKey, payables }: { businessId: string; s
                 <div className="grid min-w-0 flex-1 gap-2 sm:grid-cols-[1fr_auto] sm:items-center">
                   <div className="min-w-0">
                     <p className="break-words font-semibold">{order.vendorName}</p>
-                    <p className="text-sm text-muted-foreground">{order.orderNumber} · {dates.format(new Date(order.orderDate))}</p>
+                    <p className="text-sm text-muted-foreground"><span className="bk-code">{order.orderNumber}</span> · {dates.format(new Date(order.orderDate))}</p>
                   </div>
                   <div className="flex flex-wrap items-center justify-between gap-2 sm:flex-col sm:items-end">
                     <Badge variant={order.status === "received" ? "default" : "secondary"}>
                       {order.status === "received" && <PackageCheck />}{t(order.partial ? "partial" : order.status)}
                     </Badge>
-                    <span className="break-all font-medium tabular-nums">{orderMoney(order, order.total)}</span>
+                    <span className="ml-auto text-right font-semibold">{orderMoney(order, order.total)}</span>
                   </div>
                   {order.partial && <p className="text-sm text-muted-foreground">{t("progress", { received, ordered })}</p>}
                   <PendingReturns summary={order} />

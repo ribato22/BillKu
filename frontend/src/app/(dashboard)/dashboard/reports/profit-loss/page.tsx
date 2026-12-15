@@ -142,11 +142,11 @@ function Report({ data, applied, refresh }: {
         {review}
       </div>
     </div>}
-    <div className="grid gap-3 sm:grid-cols-2">
+    <div className="bk-paper grid divide-y overflow-hidden sm:grid-cols-2 sm:divide-x sm:divide-y-0">
       {totals.map(total => <section key={total.label} aria-label={total.label}
-        className="min-w-0 space-y-2 rounded-xl border bg-card p-4 shadow-sm">
+        className="min-w-0 space-y-1 p-4 last:bg-accent/60 sm:p-5">
         <h2 className="text-sm font-medium text-muted-foreground">{total.label}</h2>
-        <p className={`break-all text-2xl font-semibold tracking-tight tabular-nums ${BigInt(total.amount) < 0 ? "text-destructive" : ""}`}>
+        <p className={`bk-amount wrap-anywhere text-2xl font-semibold tracking-tight sm:text-3xl ${BigInt(total.amount) < 0 ? "text-destructive" : ""}`}>
           {money(total.amount)}
         </p>
         <p className="text-sm text-muted-foreground">{total.marginLabel} <span className="font-medium tabular-nums text-foreground">
@@ -158,12 +158,12 @@ function Report({ data, applied, refresh }: {
     <Card className="gap-4 py-4 sm:py-6">
       <CardHeader className="px-4 sm:px-6">
         <CardTitle>{t("breakdown")} · {data.currencyCode}</CardTitle>
-        <CardDescription>
+        <CardDescription className="tabular-nums">
           {t("period")}: {date(data.period.from)} – {date(data.period.to)} (WIB)
         </CardDescription>
       </CardHeader>
       <CardContent className="space-y-4 px-4 sm:px-6">
-        <dl className="space-y-3 text-sm">
+        <dl className="text-sm">
           <ReportLine name={t("revenue")} value={money(data.revenue)} />
           <ReportLine name={t(provisional ? "knownCosts" : "costOfGoodsSold")} value={money(data.costOfGoodsSold)} />
           <ReportLine name={gross} value={money(data.grossProfit)} total />
@@ -172,7 +172,7 @@ function Report({ data, applied, refresh }: {
           <ReportLine name={t("totalExpenses")} value={money(data.totalExpenses)} />
           <ReportLine name={net} value={money(data.netProfit)} total />
         </dl>
-        <div className="space-y-2 rounded-lg bg-muted/60 p-3 text-sm text-muted-foreground">
+        <div className="bk-perforation space-y-2 pt-4 text-sm text-muted-foreground">
           <p>{t("invoiceCount", { count: data.invoiceCount })} · {t("taxCollected", { amount: money(data.taxCollected) })}</p>
           {hasReturns && <p className="break-words">{t(hasReversals ? "returnChanges" : "returns", {
             total: money(data.returns), refunds: money(data.customerRefunds),
@@ -186,8 +186,8 @@ function Report({ data, applied, refresh }: {
 }
 
 function ReportLine({ name, value, total }: { name: string; value: string; total?: boolean }) {
-  return <div className={`flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1 ${total ? "border-t pt-3 font-semibold" : ""}`}>
+  return <div className={`flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1 py-3 ${total ? "bk-total text-base" : "border-t"}`}>
     <dt className="min-w-0 break-words">{name}</dt>
-    <dd className="min-w-0 break-all text-right tabular-nums">{value}</dd>
+    <dd className="bk-amount ml-auto min-w-0 wrap-anywhere text-right">{value}</dd>
   </div>;
 }

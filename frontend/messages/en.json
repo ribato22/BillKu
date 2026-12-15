@@ -390,6 +390,8 @@
     "connectionError": "Could not check the WhatsApp connection."
   },
   "paymentReceipt": {
+    "receivedStamp": "Received",
+    "thanks": "Thank you",
     "title": "Payment receipt",
     "cancelledTitle": "Receipt cancelled",
     "cancelledOn": "Cancelled on {date}",
@@ -749,6 +751,8 @@
     }
   },
   "nav": {
+    "lightTheme": "Use light theme",
+    "darkTheme": "Use dark theme",
     "dashboard": "Overview",
     "customers": "Customers",
     "products": "Products",
@@ -2680,6 +2684,7 @@
     "retry": "Try again"
   },
   "invoiceDetail": {
+    "documentTitle": "Invoice",
     "downloadPdf": "Download PDF",
     "pdfError": "Could not download the PDF. Try again.",
     "detailTitle": "Invoice details",

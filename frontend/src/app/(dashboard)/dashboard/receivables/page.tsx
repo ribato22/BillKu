@@ -187,8 +187,8 @@ function ReceivablesReport({ currency, selected, onCurrencyChange, onSelect }: {
         currency={summary.currencyCode} digits={digits} total={totalOutstanding} money={formatCurrency} />
 
       {/* Summary Cards */}
-      <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
-        <Card>
+      <div className="bk-paper bk-summary bk-amount grid gap-px overflow-hidden sm:grid-cols-2 xl:grid-cols-4">
+        <Card className="bk-weave bg-accent">
           <CardHeader className="flex flex-row items-center justify-between pb-2">
             <CardTitle className="text-sm font-medium text-muted-foreground">
               {t("totalReceivables")}
@@ -196,7 +196,7 @@ function ReceivablesReport({ currency, selected, onCurrencyChange, onSelect }: {
             <TrendingUp className="h-4 w-4 text-primary" />
           </CardHeader>
           <CardContent>
-            <div className="wrap-anywhere text-2xl font-bold">
+            <div className="wrap-anywhere text-2xl font-semibold tracking-tight text-primary">
               {formatCurrency(totalOutstanding)}
             </div>
             <p className="text-xs text-muted-foreground">
@@ -213,7 +213,7 @@ function ReceivablesReport({ currency, selected, onCurrencyChange, onSelect }: {
             <AlertTriangle className="h-4 w-4 text-destructive" />
           </CardHeader>
           <CardContent>
-            <div className="wrap-anywhere text-2xl font-bold text-destructive">
+            <div className="wrap-anywhere text-2xl font-semibold tracking-tight text-destructive">
               {formatCurrency(totalOverdue)}
             </div>
             <p className="text-xs text-muted-foreground">
@@ -227,10 +227,10 @@ function ReceivablesReport({ currency, selected, onCurrencyChange, onSelect }: {
             <CardTitle className="text-sm font-medium text-muted-foreground">
               {t("notYetDue")}
             </CardTitle>
-            <Clock className="h-4 w-4 text-green-600" />
+            <Clock className="size-4 text-muted-foreground" />
           </CardHeader>
           <CardContent>
-            <div className="wrap-anywhere text-2xl font-bold text-green-600">
+            <div className="wrap-anywhere text-2xl font-semibold tracking-tight">
               {formatCurrency(totalCurrent)}
             </div>
             <p className="text-xs text-muted-foreground">
@@ -245,10 +245,10 @@ function ReceivablesReport({ currency, selected, onCurrencyChange, onSelect }: {
             <CardTitle className="text-sm font-medium text-muted-foreground">
               {t("customers")}
             </CardTitle>
-            <Users className="h-4 w-4 text-blue-600" />
+            <Users className="size-4 text-muted-foreground" />
           </CardHeader>
           <CardContent>
-            <div className="text-2xl font-bold text-blue-600">
+            <div className="text-2xl font-semibold tracking-tight">
               {summary.customerCount}
             </div>
             <p className="text-xs text-muted-foreground">
@@ -265,7 +265,7 @@ function ReceivablesReport({ currency, selected, onCurrencyChange, onSelect }: {
             <CardTitle className="text-base">{t("overdueRatio")}</CardTitle>
           </CardHeader>
           <CardContent className="space-y-2">
-            <div className="flex justify-between text-sm">
+            <div className="bk-amount flex flex-wrap justify-between gap-x-3 text-sm">
               <span className="text-muted-foreground">
                 {t("overdueOf", {
                   overdue: formatCurrency(totalOverdue),
@@ -321,7 +321,7 @@ function ReceivablesReport({ currency, selected, onCurrencyChange, onSelect }: {
                         {role === "owner" && <div className="mt-1"><CustomerStatementLink customerId={debtor.customerId} customerName={debtor.customerName} /></div>}
                       </TableCell>
                       <TableCell className="text-right">
-                        <span className="font-medium text-orange-600">
+                        <span className="bk-amount font-medium text-(--partial)">
                           {formatCurrency(debtor.remainingAmountExact ?? debtor.remainingAmount)}
                         </span>
                       </TableCell>

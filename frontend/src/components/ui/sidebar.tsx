@@ -27,7 +27,7 @@ import {
 const SIDEBAR_COOKIE_NAME = "sidebar_state"
 const SIDEBAR_COOKIE_MAX_AGE = 60 * 60 * 24 * 7
 const SIDEBAR_WIDTH = "16rem"
-const SIDEBAR_WIDTH_MOBILE = "18rem"
+const SIDEBAR_WIDTH_MOBILE = "min(20rem, 100vw - 2rem)"
 const SIDEBAR_WIDTH_ICON = "3rem"
 const SIDEBAR_KEYBOARD_SHORTCUT = "b"
 
@@ -204,7 +204,7 @@ function Sidebar({
             if (input instanceof HTMLInputElement && input.type === "search" && input.value) event.preventDefault()
           }}
           showCloseButton={false}
-          className="bg-sidebar text-sidebar-foreground w-(--sidebar-width) p-0 data-[state=open]:duration-200 data-[state=closed]:duration-150"
+          className="bg-sidebar text-sidebar-foreground h-dvh w-(--sidebar-width) gap-0 p-0 pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)] data-[state=open]:duration-200 data-[state=closed]:duration-150"
           style={
             {
               "--sidebar-width": SIDEBAR_WIDTH_MOBILE,
@@ -215,7 +215,7 @@ function Sidebar({
           <SheetHeader className="sr-only">
             <SheetTitle>{mobileTitle}</SheetTitle>
           </SheetHeader>
-          <div className="flex h-full w-full flex-col">{children}</div>
+          <div className="flex min-h-0 w-full flex-1 flex-col">{children}</div>
         </SheetContent>
       </Sheet>
     )
@@ -223,7 +223,7 @@ function Sidebar({
 
   return (
     <div
-      className="group peer text-sidebar-foreground hidden md:block"
+      className="group peer text-sidebar-foreground hidden md:block print:hidden!"
       data-state={state}
       data-collapsible={state === "collapsed" ? collapsible : ""}
       data-variant={variant}

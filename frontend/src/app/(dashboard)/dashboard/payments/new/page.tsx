@@ -444,12 +444,12 @@ function PaymentForm({ preselectedInvoiceId, currencyFilter, returnHref, onRecor
           {selectedInvoice ? (
             <Card>
               <CardHeader>
-                <CardTitle className="flex items-center gap-2">
-                  <Receipt className="h-5 w-5" />
+                <CardTitle className="bk-code flex items-center gap-2 wrap-anywhere">
+                  <Receipt className="size-5 shrink-0 text-primary" />
                   {selectedInvoice.invoiceNumber}
                 </CardTitle>
               </CardHeader>
-              <CardContent className="space-y-4 wrap-anywhere tabular-nums [&>div]:flex-wrap [&>div]:gap-x-3">
+              <CardContent className="bk-amount space-y-4 wrap-anywhere [&>div]:flex-wrap [&>div]:gap-x-3 [&>div>span:last-child]:ml-auto [&>div>span:last-child]:text-right">
                 <div className="flex justify-between">
                   <span className="text-muted-foreground">{t("totalBill")}</span>
                   <span className="font-medium">
@@ -464,14 +464,14 @@ function PaymentForm({ preselectedInvoiceId, currencyFilter, returnHref, onRecor
                 </div>
                 {amountNum > 0 && remainingBalance !== undefined && (
                   <>
-                    <div className="border-t pt-4 flex justify-between">
+                    <div className="bk-perforation flex justify-between pt-4">
                       <span className="text-muted-foreground">{excess > 0
                         ? (english ? "Applied to this invoice" : "Untuk pelunasan faktur") : t("paymentAmount")}</span>
-                      <span className="font-medium text-green-600">
+                      <span className="font-medium text-primary">
                         - {money(amountNum - excess)}
                       </span>
                     </div>
-                    <div className="flex justify-between font-bold">
+                    <div className="bk-total flex justify-between pt-3 text-lg">
                       <span>{t("remainingAfter")}</span>
                       <span>
                         {money(
@@ -487,7 +487,7 @@ function PaymentForm({ preselectedInvoiceId, currencyFilter, returnHref, onRecor
                 )}
 
                 <Button
-                  className="w-full"
+                  className="min-h-11 w-full"
                   size="lg"
                   onClick={handleSubmit}
                   disabled={saving || !canSave}

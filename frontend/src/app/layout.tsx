@@ -6,6 +6,7 @@ import { AuthProvider } from "@/components/auth-provider";
 import { SyncWrapper } from "@/components/sync-wrapper";
 import { NextIntlClientProvider } from "next-intl";
 import { getLocale, getMessages } from "next-intl/server";
+import { ThemeProvider } from "next-themes";
 
 export const metadata: Metadata = {
   title: "BillKu - Kelola piutang, lancarkan bisnis",
@@ -31,8 +32,8 @@ export const metadata: Metadata = {
 
 export const viewport: Viewport = {
   themeColor: [
-    { media: "(prefers-color-scheme: light)", color: "#1a7a7c" },
-    { media: "(prefers-color-scheme: dark)", color: "#0f3d3e" },
+    { media: "(prefers-color-scheme: light)", color: "#04645b" },
+    { media: "(prefers-color-scheme: dark)", color: "#152b29" },
   ],
   width: "device-width",
   initialScale: 1,
@@ -51,14 +52,16 @@ export default async function RootLayout({
       <body
         className={`${editorial.variable} ${dmSans.variable} font-sans antialiased`}
       >
-        <NextIntlClientProvider messages={messages}>
-          <AuthProvider>
-            <SyncWrapper>
-              {children}
-            </SyncWrapper>
-          </AuthProvider>
-        </NextIntlClientProvider>
-        <Toaster richColors position="top-right" />
+        <ThemeProvider attribute="class" storageKey="billku-theme" defaultTheme="light" enableSystem={false}>
+          <NextIntlClientProvider messages={messages}>
+            <AuthProvider>
+              <SyncWrapper>
+                {children}
+              </SyncWrapper>
+            </AuthProvider>
+          </NextIntlClientProvider>
+          <Toaster richColors position="top-right" />
+        </ThemeProvider>
       </body>
     </html>
   );

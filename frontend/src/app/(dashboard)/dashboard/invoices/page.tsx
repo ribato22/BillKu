@@ -255,10 +255,10 @@ function InvoiceList({ currency, initialSearch, statusFilter, select }: {
         {report && <CurrencyPicker value={report.currencyCode} options={report.availableCurrencies} onChange={code => select(code, searchQuery)} />}
       </div>
 
-      {!loading && !failed && <dl className="grid grid-cols-2 overflow-hidden rounded-lg border border-border bg-border gap-px @xl:grid-cols-4">
-        {summary.map(item => <div key={item.label} className="min-w-0 bg-card px-3 py-2 @xl:px-4 @xl:py-3">
-          <dt className="text-xs text-muted-foreground">{item.label} ({item.count})</dt>
-          <dd className="mt-0.5 break-words text-sm font-semibold tabular-nums @xl:text-lg">{formatCurrency(item.amount)}</dd>
+      {!loading && !failed && <dl className="bk-paper grid grid-cols-2 gap-px overflow-hidden bg-border @xl:grid-cols-4">
+        {summary.map(item => <div key={item.label} className="min-w-0 bg-card px-3 py-3 @xl:px-4 @xl:py-4">
+          <dt className="text-[13px] text-muted-foreground">{item.label} ({item.count})</dt>
+          <dd className="bk-amount mt-1 text-base font-semibold tracking-tight @xl:text-xl">{formatCurrency(item.amount)}</dd>
         </div>)}
       </dl>}
 
@@ -331,7 +331,7 @@ function InvoiceList({ currency, initialSearch, statusFilter, select }: {
                     <TableRow key={invoice.id} role="row"
                       className="grid grid-cols-[minmax(0,1.15fr)_minmax(0,1fr)] items-start gap-x-3 px-3 py-3 hover:bg-transparent @4xl:table-row @4xl:hover:bg-muted/50">
                       <TableCell role="cell" className="col-start-1 row-start-2 min-w-0 p-0 whitespace-normal @4xl:p-2">
-                        <Link id={invoiceLinkId} className="inline-flex min-h-11 max-w-full items-center break-all rounded text-sm font-medium text-primary underline-offset-4 hover:underline focus-visible:outline-2"
+                        <Link id={invoiceLinkId} className="bk-code inline-flex min-h-11 max-w-full items-center break-all rounded text-sm font-medium text-primary underline-offset-4 hover:underline focus-visible:outline-2"
                           href={`/dashboard/invoices/${invoice.id}`}>{invoice.invoiceNumber}</Link>
                       </TableCell>
                       <TableCell role="cell" className="col-start-1 row-start-1 min-w-0 break-words p-0 text-base font-semibold whitespace-normal @4xl:p-2 @4xl:text-sm @4xl:font-normal">
@@ -354,7 +354,7 @@ function InvoiceList({ currency, initialSearch, statusFilter, select }: {
                       </TableCell>
                       <TableCell role="cell" className="col-span-2 row-start-3 p-0 @4xl:p-2">
                         <div className="flex flex-wrap items-center gap-2 @4xl:flex-col @4xl:items-start @4xl:gap-1">
-                          <Badge variant={getStatusVariant(invoice.status)}>
+                          <Badge variant={getStatusVariant(invoice.status)} className={invoice.status === "partial" ? "border-current/30 text-(--partial)" : undefined}>
                             {STATUS_LABELS[invoice.status] || invoice.status}
                           </Badge>
                           {!invoice.pendingPosting && lateDays > 0 &&

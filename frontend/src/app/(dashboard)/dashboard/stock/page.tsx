@@ -201,11 +201,11 @@ function StockInventory({ businessId, owner, storageKey }: { businessId: string;
 
       {/* Summary Cards */}
       {pending && <Button className="min-h-11" onClick={() => setPanel({ target: pending.target, mode: "retry" })}>{t("retry")}</Button>}
-      <div className="grid grid-cols-2 gap-3 xl:grid-cols-3 [&>*]:min-w-0 [&_[data-slot=card-content]]:px-4 [&_[data-slot=card-header]]:px-4 [&_[data-slot=card-content]]:break-words">
+      <div className={`bk-paper bk-summary bk-amount grid grid-cols-2 gap-px overflow-hidden wrap-anywhere [&>*]:min-w-0 ${owner ? "xl:grid-cols-5" : "xl:grid-cols-4"}`}>
         <Card>
           <CardHeader className="flex flex-row items-center justify-between pb-2">
             <CardTitle className="text-sm font-medium text-muted-foreground">{t('totalTracked')}</CardTitle>
-            <Boxes className="h-4 w-4 text-blue-500" />
+            <Boxes className="size-4 shrink-0 text-muted-foreground" />
           </CardHeader>
           <CardContent>
             <div className="text-2xl font-bold">{products.length}</div>
@@ -213,12 +213,12 @@ function StockInventory({ businessId, owner, storageKey }: { businessId: string;
           </CardContent>
         </Card>
 
-        {owner && <Card className="col-span-2 sm:col-span-1 max-sm:-order-1">
+        {owner && <Card className="bk-weave -order-1 col-span-2 bg-accent xl:col-span-1">
           <CardHeader className="pb-2">
             <CardTitle className="text-sm font-medium text-muted-foreground">{t(missingCosts ? 'knownStockCost' : 'stockCost')}</CardTitle>
           </CardHeader>
           <CardContent>
-            <div className="text-2xl font-bold tabular-nums">{money(totalCost)}</div>
+            <div className="text-2xl font-semibold tracking-tight text-primary">{money(totalCost)}</div>
             <p className="mt-1 text-xs text-muted-foreground">{missingCosts
               ? t('missingCosts', { count: missingCosts, currency: currency.code })
               : t('stockCostDesc')}</p>
@@ -229,23 +229,23 @@ function StockInventory({ businessId, owner, storageKey }: { businessId: string;
         <Card>
           <CardHeader className="flex flex-row items-center justify-between pb-2">
             <CardTitle className="text-sm font-medium text-muted-foreground">{t('potentialSales')}</CardTitle>
-            <BarChart3 className="h-4 w-4 text-emerald-500" />
+            <BarChart3 className="size-4 shrink-0 text-muted-foreground" />
           </CardHeader>
           <CardContent>
-            <div className="text-2xl font-bold">
+            <div className="text-xl font-semibold tracking-tight sm:text-2xl">
               {money(totalSales)}
             </div>
             <p className="text-xs text-muted-foreground mt-1">{t('potentialSalesDesc')}</p>
           </CardContent>
         </Card>
 
-        <Card className={lowCount > 0 ? "border-orange-200 dark:border-orange-800" : ""}>
+        <Card>
           <CardHeader className="flex flex-row items-center justify-between pb-2">
             <CardTitle className="text-sm font-medium text-muted-foreground">{t('lowStockCount')}</CardTitle>
-            <AlertTriangle className={`h-4 w-4 ${lowCount > 0 ? "text-orange-500" : "text-green-500"}`} />
+            <AlertTriangle className="size-4 shrink-0 text-muted-foreground" />
           </CardHeader>
           <CardContent>
-            <div className={`text-2xl font-bold ${lowCount > 0 ? "text-orange-600" : "text-green-600"}`}>
+            <div className={`text-2xl font-semibold ${lowCount > 0 ? "text-amber-800 dark:text-amber-300" : "text-primary"}`}>
               {lowCount}
             </div>
             <p className="text-xs text-muted-foreground mt-1">
@@ -254,13 +254,13 @@ function StockInventory({ businessId, owner, storageKey }: { businessId: string;
           </CardContent>
         </Card>
 
-        <Card className={criticalCount > 0 ? "border-red-200 dark:border-red-800" : ""}>
+        <Card>
           <CardHeader className="flex flex-row items-center justify-between pb-2">
             <CardTitle className="text-sm font-medium text-muted-foreground">{t('outOfStock')}</CardTitle>
-            <TrendingDown className={`h-4 w-4 ${criticalCount > 0 ? "text-red-500" : "text-green-500"}`} />
+            <TrendingDown className="size-4 shrink-0 text-muted-foreground" />
           </CardHeader>
           <CardContent>
-            <div className={`text-2xl font-bold ${criticalCount > 0 ? "text-red-600" : "text-green-600"}`}>
+            <div className={`text-2xl font-semibold ${criticalCount > 0 ? "text-destructive" : "text-primary"}`}>
               {criticalCount}
             </div>
             <p className="text-xs text-muted-foreground mt-1">
@@ -364,7 +364,7 @@ function StockInventory({ businessId, owner, storageKey }: { businessId: string;
                         <div>
                           <span className="font-medium">{product.name}</span>
                           {product.sku && (
-                            <span className="block text-xs text-muted-foreground">{product.sku}</span>
+                            <span className="bk-code block text-xs text-muted-foreground">{product.sku}</span>
                           )}
                         </div>
                       </TableCell>
@@ -372,7 +372,7 @@ function StockInventory({ businessId, owner, storageKey }: { businessId: string;
                         <StockBar product={product} />
                       </TableCell>
                       <TableCell className="text-right max-lg:text-left">
-                        <span className={`font-mono font-bold text-lg ${config.color}`}>
+                        <span className={`bk-amount text-lg font-semibold ${config.color}`}>
                           {product.currentStock}
                         </span>
                         <span className="text-muted-foreground text-xs ml-1">{product.unit}</span>

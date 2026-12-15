@@ -2,6 +2,7 @@
 
 import { useEffect, useState, useRef, use } from "react";
 import Link from "next/link";
+import Image from "next/image";
 import { useTranslations } from "next-intl";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -480,7 +481,7 @@ function InvoiceDetail({ id, owner }: { id: string; owner: boolean }) {
       <div ref={printRef} id={pending ? undefined : "printable-area"} className="min-w-0 max-w-full overflow-x-auto print:overflow-visible">
         {renderedInvoiceHtml ? (
           /* ── Template-based rendering ── */
-          <div style={{ maxWidth: 800, margin: '0 auto' }}>
+          <div className="mx-auto max-w-[800px] bg-white text-[#152e2c] [color-scheme:light]">
             <div dangerouslySetInnerHTML={{ __html: renderedInvoiceHtml }} />
 
             {/* Payment summary (appended below template) */}
@@ -523,181 +524,101 @@ function InvoiceDetail({ id, owner }: { id: string; owner: boolean }) {
             </div>
           </div>
         ) : (
-          /* ── Fallback: hardcoded layout (when no template exists) ── */
-          <div style={{ maxWidth: 800, margin: '0 auto', fontFamily: "'Segoe UI', 'Helvetica Neue', Arial, sans-serif", color: '#1f2937', lineHeight: 1.6 }}>
-            {/* Gradient Header */}
-            <div style={{ background: 'linear-gradient(135deg, #0f766e 0%, #14b8a6 100%)', padding: '32px 40px', borderRadius: '12px 12px 0 0' }}>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                <div>
-                  <div style={{ fontSize: 11, textTransform: 'uppercase', letterSpacing: 3, color: '#ffffff', opacity: 0.8, marginBottom: 4 }}>Invoice</div>
-                  <div style={{ fontSize: 26, fontWeight: 700, color: '#ffffff', letterSpacing: -0.5 }}>{invoice.invoiceNumber}</div>
+          <article className="bk-paper mx-auto max-w-[800px] space-y-6 p-4 [overflow-wrap:anywhere] sm:p-9 print:p-0">
+            <header className="flex flex-wrap items-center justify-between gap-3 border-b pb-5">
+              <div className="flex min-w-0 flex-1 basis-36 items-center gap-3">
+                {invoice.business?.logoUrl && (
+                  <Image unoptimized width={48} height={48} src={invoice.business.logoUrl} alt="" className="size-12 shrink-0 rounded bg-white object-contain p-1" />
+                )}
+                <div className="min-w-0">
+                  <p className="text-lg font-bold tracking-tight">{invoice.business?.name || "BillKu"}</p>
+                  {invoice.business?.address && <p className="text-sm text-muted-foreground">{invoice.business.address}</p>}
                 </div>
-                <div style={{ textAlign: 'right', display: 'flex', alignItems: 'center', gap: 16 }}>
-                  {invoice.business?.logoUrl && (
-                    <img
-                      src={invoice.business.logoUrl}
-                      alt="Logo"
-                      style={{ height: 56, width: 56, objectFit: 'contain', borderRadius: 8, background: '#fff', padding: 4 }}
-                    />
-                  )}
-                  <div>
-                    <div style={{ fontSize: 20, fontWeight: 700, color: '#ffffff' }}>{invoice.business?.name || 'BillKu'}</div>
-                    {invoice.business?.address && (
-                      <div style={{ fontSize: 12, color: '#ffffff', opacity: 0.8, marginTop: 2 }}>{invoice.business.address}</div>
-                    )}
-                  </div>
-                </div>
+              </div>
+              <div className="ms-auto max-w-full text-end">
+                <h2 className="bk-title">{t("documentTitle")}</h2>
+                <p className="bk-code mt-1 text-sm text-muted-foreground">{invoice.invoiceNumber}</p>
+              </div>
+            </header>
+
+            <div className="flex flex-wrap justify-between gap-4 text-sm">
+              <div className="min-w-0 flex-1 basis-32">
+                <p className="text-muted-foreground">{t("billedTo")}</p>
+                <p className="mb-1 text-base font-semibold">{customer?.name || "—"}</p>
+                {customer?.address && <p>{customer.address}</p>}
+                {customer?.phone && <p>{customer.phone}</p>}
+                {customer?.email && <p>{customer.email}</p>}
+              </div>
+              <div className="ms-auto space-y-1 text-right">
+                {getStatusBadge(invoice.status)}
+                <p>{t("dateLabel")} <strong>{formatDate(invoice.issueDate)}</strong></p>
+                <p>{t("dueDateLabel")} <strong>{formatDate(invoice.dueDate)}</strong></p>
               </div>
             </div>
 
-            {/* Body */}
-            <div className="px-4 py-6 sm:px-10 sm:py-8 print:px-10 print:py-8" style={{ background: '#ffffff', border: '1px solid #e5e7eb', borderTop: 'none', borderRadius: '0 0 12px 12px' }}>
-              {/* Status + Dates Row */}
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: 32 }}>
-                <div>
-                  <div style={{ fontSize: 11, textTransform: 'uppercase', letterSpacing: 2, color: '#6b7280', marginBottom: 8 }}>{t("billedTo")}</div>
-                  <div style={{ fontSize: 18, fontWeight: 600, marginBottom: 4 }}>{customer?.name || '—'}</div>
-                  {customer?.address && <div style={{ fontSize: 13, color: '#6b7280' }}>{customer.address}</div>}
-                  {customer?.phone && <div style={{ fontSize: 13, color: '#6b7280' }}>{customer.phone}</div>}
-                  {customer?.email && <div style={{ fontSize: 13, color: '#6b7280' }}>{customer.email}</div>}
-                </div>
-                <div style={{ textAlign: 'right' }}>
-                  <div style={{ marginBottom: 12 }}>{getStatusBadge(invoice.status)}</div>
-                  <div style={{ fontSize: 13, color: '#6b7280' }}>
-                    <div style={{ marginBottom: 4 }}>
-                      <span>{t("dateLabel")} </span>
-                      <strong style={{ color: '#1f2937' }}>{formatDate(invoice.issueDate)}</strong>
-                    </div>
-                    <div>
-                      <span>{t("dueDateLabel")} </span>
-                      <strong style={{ color: '#dc2626' }}>{formatDate(invoice.dueDate)}</strong>
-                    </div>
-                  </div>
-                </div>
-              </div>
-
-              {/* Items Table */}
-              <div className="mb-6 max-w-full overflow-x-auto print:overflow-visible">
-              <table className="w-full border-collapse">
-                <thead>
-                  <tr style={{ background: '#f1f5f9' }}>
-                    <th className="hidden sm:table-cell print:table-cell" style={{ padding: '10px 12px', textAlign: 'left', fontSize: 11, textTransform: 'uppercase', letterSpacing: 1, color: '#64748b', fontWeight: 600, borderBottom: '2px solid #e2e8f0' }}>#</th>
-                    <th style={{ padding: '10px 12px', textAlign: 'left', fontSize: 11, textTransform: 'uppercase', letterSpacing: 1, color: '#64748b', fontWeight: 600, borderBottom: '2px solid #e2e8f0' }}>{t("descriptionCol")}</th>
-                    <th className="hidden sm:table-cell print:table-cell" style={{ padding: '10px 12px', textAlign: 'center', fontSize: 11, textTransform: 'uppercase', letterSpacing: 1, color: '#64748b', fontWeight: 600, borderBottom: '2px solid #e2e8f0' }}>{t("qtyCol")}</th>
-                    <th className="hidden sm:table-cell print:table-cell" style={{ padding: '10px 12px', textAlign: 'right', fontSize: 11, textTransform: 'uppercase', letterSpacing: 1, color: '#64748b', fontWeight: 600, borderBottom: '2px solid #e2e8f0' }}>{t("unitPriceCol")}</th>
-                    <th style={{ padding: '10px 12px', textAlign: 'right', fontSize: 11, textTransform: 'uppercase', letterSpacing: 1, color: '#64748b', fontWeight: 600, borderBottom: '2px solid #e2e8f0' }}>{t("amountCol")}</th>
+            <div className="max-w-full overflow-x-auto print:overflow-visible">
+              <table className="w-full text-right text-sm tabular-nums [&_td]:py-3 [&_td+td]:pl-3 [&_th]:py-2 [&_th]:font-medium [&_th+th]:pl-3">
+                <thead className="border-y text-muted-foreground">
+                  <tr>
+                    <th scope="col" className="hidden text-left sm:table-cell print:table-cell">#</th>
+                    <th scope="col" className="text-left">{t("descriptionCol")}</th>
+                    <th scope="col" className="hidden sm:table-cell print:table-cell">{t("qtyCol")}</th>
+                    <th scope="col" className="hidden sm:table-cell print:table-cell">{t("unitPriceCol")}</th>
+                    <th scope="col">{t("amountCol")}</th>
                   </tr>
                 </thead>
-                <tbody>
+                <tbody className="divide-y border-b">
                   {items.map((item: { id?: string; description: string; product?: { name: string }; qty: number; unitPrice: number; total: number }, index: number) => (
-                    <tr key={item.id || index} style={{ background: index % 2 === 1 ? '#f8fafc' : 'transparent' }}>
-                      <td className="hidden sm:table-cell print:table-cell" style={{ padding: '10px 12px', borderBottom: '1px solid #f1f5f9', fontSize: 13, color: '#94a3b8' }}>{index + 1}</td>
-                      <td style={{ padding: '10px 12px', borderBottom: '1px solid #f1f5f9', fontSize: 13, fontWeight: 500 }}>
-                        <span className="wrap-anywhere">{item.description || item.product?.name || '—'}</span>
-                        <span className="mt-1 block text-xs font-normal text-slate-600 tabular-nums sm:hidden print:hidden">{item.qty} × {money(item.unitPrice)}</span>
+                    <tr key={item.id || index} className="align-top print:break-inside-avoid">
+                      <td className="hidden text-left text-muted-foreground sm:table-cell print:table-cell">{index + 1}</td>
+                      <td className="text-left font-medium">
+                        {item.description || item.product?.name || "—"}
+                        <span className="mt-1 block text-xs font-normal text-muted-foreground sm:hidden print:hidden">{item.qty} × {money(item.unitPrice)}</span>
                       </td>
-                      <td className="hidden sm:table-cell print:table-cell" style={{ padding: '10px 12px', borderBottom: '1px solid #f1f5f9', fontSize: 13, textAlign: 'center' }}>{item.qty}</td>
-                      <td className="hidden sm:table-cell print:table-cell" style={{ padding: '10px 12px', borderBottom: '1px solid #f1f5f9', fontSize: 13, textAlign: 'right' }}>{money(item.unitPrice)}</td>
-                      <td className="whitespace-nowrap tabular-nums" style={{ padding: '10px 12px', borderBottom: '1px solid #f1f5f9', fontSize: 13, textAlign: 'right', fontWeight: 600 }}>{money(item.total)}</td>
+                      <td className="hidden sm:table-cell print:table-cell">{item.qty}</td>
+                      <td className="hidden sm:table-cell print:table-cell">{money(item.unitPrice)}</td>
+                      <td className="font-semibold">{money(item.total)}</td>
                     </tr>
                   ))}
                 </tbody>
               </table>
-              </div>
-
-              {/* Totals */}
-              <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
-                <div style={{ width: 300 }}>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', padding: '6px 0', fontSize: 13, color: '#6b7280' }}>
-                    <span>{t("subtotal")}</span>
-                    <span style={{ color: '#1f2937' }}>{money(invoice.subtotal)}</span>
-                  </div>
-                  {invoice.taxEnabled && (
-                    <div style={{ display: 'flex', justifyContent: 'space-between', padding: '6px 0', fontSize: 13, color: '#6b7280' }}>
-                      <span>PPN ({invoice.taxRateBps / 100}%)</span>
-                      <span style={{ color: '#1f2937' }}>{money(invoice.taxAmount)}</span>
-                    </div>
-                  )}
-                  {invoice.discountAmount > 0 && (
-                    <div style={{ display: 'flex', justifyContent: 'space-between', padding: '6px 0', fontSize: 13, color: '#16a34a' }}>
-                      <span>{t("discount")}</span>
-                      <span>- {money(invoice.discountAmount)}</span>
-                    </div>
-                  )}
-                  <div style={{ display: 'flex', justifyContent: 'space-between', padding: '12px 0', marginTop: 8, borderTop: '2px solid #0f766e', fontSize: 18, fontWeight: 700 }}>
-                    <span>{t("total")}</span>
-                    <span style={{ color: '#0f766e' }}>{money(invoice.total)}</span>
-                  </div>
-                  {!pending && (totalPaid > 0 || totalCredited > 0) && (
-                    <>
-                      <div style={{ display: 'flex', justifyContent: 'space-between', padding: '6px 0', fontSize: 13, color: '#16a34a' }}>
-                        <span>{t("alreadyPaid")}</span>
-                        <span>- {money(totalPaid)}</span>
-                      </div>
-                    {totalCredited > 0 && <div className="flex justify-between text-sm"><span>{tLedger("appliedAmount")}</span><span>− {money(totalCredited)}</span></div>}
-                      <div style={{ display: 'flex', justifyContent: 'space-between', padding: '8px 0', borderTop: '1px solid #e5e7eb', fontWeight: 600, fontSize: 15 }}>
-                        <span>{t("remainingBalance")}</span>
-                        <span style={{ color: remainingBalance > 0 ? '#ea580c' : '#16a34a' }}>{money(remainingBalance)}</span>
-                      </div>
-                    </>
-                  )}
-                </div>
-              </div>
-
-              {/* Bank Details */}
-              {!pending && (invoice.business?.bankName || invoice.business?.bankAccountNumber) && (
-                <div style={{ marginTop: 32, padding: '20px 24px', background: '#f0fdfa', borderRadius: 10, border: '1px solid #99f6e4' }}>
-                  <div style={{ fontSize: 11, textTransform: 'uppercase', letterSpacing: 2, color: '#0f766e', fontWeight: 600, marginBottom: 10 }}>{t("paymentInfo")}</div>
-                  <div style={{ display: 'flex', gap: 40, fontSize: 13 }}>
-                    {invoice.business.bankName && (
-                      <div>
-                        <div style={{ color: '#6b7280', marginBottom: 2 }}>{t("bank")}</div>
-                        <div style={{ fontWeight: 600 }}>{invoice.business.bankName}</div>
-                      </div>
-                    )}
-                    {invoice.business.bankAccountNumber && (
-                      <div>
-                        <div style={{ color: '#6b7280', marginBottom: 2 }}>{t("accountNumber")}</div>
-                        <div style={{ fontWeight: 600 }}>{invoice.business.bankAccountNumber}</div>
-                      </div>
-                    )}
-                    {invoice.business.bankAccountName && (
-                      <div>
-                        <div style={{ color: '#6b7280', marginBottom: 2 }}>{t("accountName")}</div>
-                        <div style={{ fontWeight: 600 }}>{invoice.business.bankAccountName}</div>
-                      </div>
-                    )}
-                  </div>
-                </div>
-              )}
-
-              {/* Notes */}
-              {invoice.notes && (
-                <div style={{ marginTop: 24, padding: '16px 20px', background: '#fefce8', borderRadius: 8, border: '1px solid #fde68a' }}>
-                  <div style={{ fontSize: 12, fontWeight: 600, color: '#92400e', marginBottom: 4 }}>{t("notes")}</div>
-                  <div style={{ fontSize: 13, color: '#78350f' }}>{invoice.notes}</div>
-                </div>
-              )}
-
-              {/* Signature Area */}
-              <div style={{ marginTop: 48, display: 'flex', justifyContent: 'space-between' }}>
-                <div style={{ textAlign: 'center', width: '40%' }}>
-                  <div style={{ fontSize: 12, color: '#6b7280', marginBottom: 64 }}>{t("receiver")}</div>
-                  <div style={{ borderTop: '1px solid #d1d5db', paddingTop: 8, fontSize: 13 }}>{t("signatureAndName")}</div>
-                </div>
-                <div style={{ textAlign: 'center', width: '40%' }}>
-                  <div style={{ fontSize: 12, color: '#6b7280', marginBottom: 64 }}>{t("regards")}</div>
-                  <div style={{ borderTop: '1px solid #d1d5db', paddingTop: 8, fontSize: 13, fontWeight: 600 }}>{invoice.business?.name || 'BillKu'}</div>
-                </div>
-              </div>
-
-              {/* Footer */}
-              <div style={{ marginTop: 40, paddingTop: 20, borderTop: '1px solid #e5e7eb', textAlign: 'center' }}>
-                <p style={{ fontSize: 12, color: '#9ca3af' }}>{t("thankYou")}</p>
-                <p style={{ fontSize: 11, color: '#d1d5db', marginTop: 4 }}>{t("digitalInvoice")}</p>
-              </div>
             </div>
-          </div>
+
+            <div className="bk-amount ms-auto max-w-sm space-y-2 text-sm print:break-inside-avoid [&>div]:flex [&>div]:justify-between [&>div]:gap-3 [&_span:last-child]:text-right">
+              <div><span>{t("subtotal")}</span><span>{money(invoice.subtotal)}</span></div>
+              {invoice.taxEnabled && <div><span>PPN ({invoice.taxRateBps / 100}%)</span><span>{money(invoice.taxAmount)}</span></div>}
+              {invoice.discountAmount > 0 && <div><span>{t("discount")}</span><span>- {money(invoice.discountAmount)}</span></div>}
+              <div className="bk-total pt-3 text-lg"><span>{t("total")}</span><span>{money(invoice.total)}</span></div>
+              {!pending && (totalPaid > 0 || totalCredited > 0) && <>
+                <div><span>{t("alreadyPaid")}</span><span>- {money(totalPaid)}</span></div>
+                {totalCredited > 0 && <div><span>{tLedger("appliedAmount")}</span><span>− {money(totalCredited)}</span></div>}
+                <div className="bk-total pt-3 text-base text-primary"><span>{t("remainingBalance")}</span><span>{money(remainingBalance)}</span></div>
+              </>}
+            </div>
+
+            {!pending && (invoice.business?.bankName || invoice.business?.bankAccountNumber) && (
+              <section className="rounded bg-secondary p-4 text-sm text-secondary-foreground print:break-inside-avoid">
+                <h3 className="mb-3 font-semibold">{t("paymentInfo")}</h3>
+                <dl className="flex flex-wrap gap-x-8 gap-y-3 [&_dd]:font-semibold">
+                  {invoice.business.bankName && <div><dt>{t("bank")}</dt><dd>{invoice.business.bankName}</dd></div>}
+                  {invoice.business.bankAccountNumber && <div><dt>{t("accountNumber")}</dt><dd className="bk-code">{invoice.business.bankAccountNumber}</dd></div>}
+                  {invoice.business.bankAccountName && <div><dt>{t("accountName")}</dt><dd>{invoice.business.bankAccountName}</dd></div>}
+                </dl>
+              </section>
+            )}
+            {invoice.notes && <section className="bk-perforation pt-4 text-sm">
+              <h3 className="mb-1 font-semibold">{t("notes")}</h3>
+              <p className="whitespace-pre-wrap">{invoice.notes}</p>
+            </section>}
+            <div className="flex justify-between gap-4 pt-3 text-center text-sm print:break-inside-avoid">
+              <div className="w-2/5"><p>{t("receiver")}</p><p className="mt-16 border-t pt-2">{t("signatureAndName")}</p></div>
+              <div className="w-2/5"><p>{t("regards")}</p><p className="mt-16 border-t pt-2 font-semibold">{invoice.business?.name || "BillKu"}</p></div>
+            </div>
+            <footer className="bk-perforation pt-4 text-center print:break-inside-avoid">
+              <p className="font-editorial text-2xl italic">{t("thankYou")}</p>
+              <p className="mt-1 text-xs text-muted-foreground">{t("digitalInvoice")}</p>
+            </footer>
+          </article>
         )}
       </div>
 

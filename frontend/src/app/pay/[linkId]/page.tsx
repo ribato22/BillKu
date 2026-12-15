@@ -6,6 +6,7 @@ import Image from 'next/image';
 import { API_BASE_URL } from '@/lib/auth';
 import { Button } from '@/components/ui/button';
 import { PublicDocumentStatus } from '@/components/public-document-status';
+import { DocumentHeader, InvoiceItems } from '@/components/customer-document';
 import { readPublicJson, type PublicReadState } from '@/lib/public-read';
 import { checkoutInvoicePath } from '@/lib/checkout-origin';
 import { formatMoney } from '@/lib/money';
@@ -113,6 +114,7 @@ export default function PaymentPage({
 function PublicPayment({ linkId }: { linkId: string }) {
   const t = useTranslations('payLink');
   const bill = useTranslations('customerInvoice');
+  const documents = useTranslations('customerLinks');
   const gateway = useTranslations('pendingGateway');
   const receipt = useTranslations('paymentReceipt');
   const read = useTranslations('publicRead');
@@ -279,11 +281,11 @@ function PublicPayment({ linkId }: { linkId: string }) {
   const terminal = confirmation === 'FAILED' || confirmation === 'EXPIRED' || confirmation === 'CANCELLED';
 
   return (
-    <main className="min-h-screen bg-muted/70 text-foreground">
-      <header className="border-b bg-card">
+    <main className="bk-desk min-h-screen text-foreground [overflow-wrap:anywhere] print:min-h-0 print:bg-white print:text-black">
+      <header className={`border-b bg-card ${data.isSandbox ? "print:mb-4" : "print:hidden"}`}>
         <div className="mx-auto flex max-w-5xl items-center justify-between gap-3 px-4 py-3 sm:px-6">
           <div className="flex items-center gap-2.5">
-            <Image src="/icons/icon-192x192.png" alt="" width={32} height={32} />
+            <Image src="/icons/icon-192x192.png" alt="" width={32} height={32} className="rounded-md" />
             <div>
               <p className="font-semibold tracking-tight">BillKu</p>
               <p className="text-xs text-muted-foreground">{t('paymentPage')}</p>
@@ -293,14 +295,14 @@ function PublicPayment({ linkId }: { linkId: string }) {
         </div>
       </header>
 
-      <div className="mx-auto grid max-w-5xl items-start gap-4 px-3 py-4 sm:px-6 sm:py-8 md:grid-cols-[minmax(0,3fr)_minmax(17rem,2fr)] md:gap-6">
-        <section aria-labelledby="payment-summary" className="min-w-0 rounded-xl border bg-card p-5 shadow-sm sm:p-6 md:col-start-2 md:row-start-1">
-          <h1 id="payment-summary" className="text-xl font-semibold tracking-tight">{t('paymentSummary')}</h1>
-          <p className="mt-1 truncate text-sm text-muted-foreground" title={data.business.name}>{data.business.name} · {data.invoice.invoiceNumber}</p>
+      <div className="mx-auto grid max-w-5xl items-start gap-4 px-3 py-4 sm:px-6 sm:py-8 md:grid-cols-[minmax(0,3fr)_minmax(19rem,2fr)] md:gap-6 print:block print:max-w-none print:p-0">
+        <section aria-labelledby="payment-summary" className="bk-paper min-w-0 p-4 sm:p-6 md:col-start-2 md:row-start-1 print:mb-5 print:break-inside-avoid print:border-0 print:p-0">
+          <h1 id="payment-summary" className="font-editorial text-[2rem] leading-none tracking-tight">{t('paymentSummary')}</h1>
+          <p className="mt-2 truncate text-sm text-muted-foreground print:whitespace-normal" title={data.business.name}>{data.business.name} · {data.invoice.invoiceNumber}</p>
 
           {isPaid && <div role="status" className="mt-4 flex items-start gap-2 text-primary">
             <CheckCircle aria-hidden="true" className="mt-0.5 size-5 shrink-0" />
-            <div><p className="font-semibold">{t('paymentSuccess')}</p>
+            <div><p className="font-semibold">{data.pendingPosting ? gateway('label') : t('paymentSuccess')}</p>
               {data.pendingPosting && <p className="mt-1 text-sm text-foreground">{gateway('customer')}</p>}
               {data.paidAt && <p className="text-sm text-muted-foreground">{t('paidOn', { date: formatDate(data.paidAt) })}</p>}
             </div>
@@ -325,10 +327,10 @@ function PublicPayment({ linkId }: { linkId: string }) {
               : english ? 'Do not pay again. Refresh the status in 15 seconds.' : 'Jangan bayar lagi. Perbarui status dalam 15 detik.'}</p>
           </div>}
 
-          <dl className="mt-5 space-y-2">
-            {(!pending || isPaid) && <div className="mb-3">
-              <dt className="text-sm font-medium text-muted-foreground">{data.pendingPosting ? gateway('received') : bill('linkAmount')}</dt>
-              <dd className="break-words text-3xl font-semibold tracking-tight text-primary tabular-nums">{money(data.amount)}</dd>
+          <dl className="mt-4 space-y-2">
+            {(!pending || isPaid) && <div className={`mb-4 rounded-md p-4 print:border print:bg-white print:text-black ${isActive || (isPaid && !pending) ? "bk-weave bg-secondary text-secondary-foreground" : "bg-muted text-foreground"}`}>
+              <dt className="text-sm font-medium">{data.pendingPosting ? gateway('received') : bill('linkAmount')}</dt>
+              <dd className="bk-amount mt-1 text-3xl font-bold tracking-tight">{money(data.amount)}</dd>
             </div>}
             {!pending && !confirmation && Number(data.invoice.totalPaid) > 0 && <div className="flex flex-wrap justify-between gap-x-3 text-sm">
               <dt className="text-muted-foreground">{bill('cash')}</dt><dd className="tabular-nums">{money(data.invoice.totalPaid)}</dd>
@@ -336,12 +338,12 @@ function PublicPayment({ linkId }: { linkId: string }) {
             {Number(data.invoice.totalCredited) > 0 && <div className="flex flex-wrap justify-between gap-x-3 text-sm">
               <dt className="text-muted-foreground">{bill('credit')}</dt><dd className="tabular-nums">{money(data.invoice.totalCredited)}</dd>
             </div>}
-            {showBalance && <div className="flex flex-wrap justify-between gap-x-3 text-sm font-medium">
+            {showBalance && <div className="flex flex-wrap justify-between gap-x-3 text-sm font-bold">
               <dt>{bill('due')}</dt><dd className="tabular-nums">{money(data.invoice.remaining)}</dd>
             </div>}
           </dl>
 
-          <div className="mt-4">
+          <div className="mt-4 print:hidden">
             {isActive && <Button type="button" onClick={startCheckout} disabled={checking} className="min-h-11 w-full">
               {t('payNow')}{checking ? <Loader2 aria-hidden="true" className="motion-safe:animate-spin" /> : <ExternalLink aria-hidden="true" />}
             </Button>}
@@ -353,49 +355,34 @@ function PublicPayment({ linkId }: { linkId: string }) {
             {error && <p role="alert" className="mt-2 text-sm text-destructive">{error}</p>}
           </div>
 
-          <div className="mt-4 border-t pt-3 text-sm">
+          <div className="mt-4 border-t border-dashed pt-3 text-sm">
             <div className="flex flex-wrap justify-between gap-x-3">
               <span className="text-muted-foreground">{t('method')}</span><span>{data.provider}</span>
             </div>
-            {isActive && <p className="mt-2 flex items-center gap-2 text-muted-foreground">
+            {isActive && <p className="mt-2 flex items-center gap-2 text-muted-foreground print:hidden">
               <Clock aria-hidden="true" className="size-4 shrink-0" />{getTimeRemaining(data.expiresAt)}
             </p>}
-            <button type="button" disabled={confirmation === 'CHECKING'} className="mt-1 inline-flex min-h-11 items-center rounded-sm font-medium text-primary underline underline-offset-4 focus-visible:outline-2 focus-visible:outline-primary disabled:opacity-60" onClick={() => setRefreshCount(n => n + 1)}>
+            <button type="button" disabled={confirmation === 'CHECKING'} className="mt-1 inline-flex min-h-11 items-center rounded-sm font-medium text-primary underline underline-offset-4 focus-visible:outline-2 focus-visible:outline-primary disabled:opacity-60 print:hidden" onClick={() => setRefreshCount(n => n + 1)}>
               {bill('refresh')}
             </button>
           </div>
         </section>
 
-        <section aria-labelledby="checkout-invoice" className="min-w-0 rounded-xl border bg-card p-5 shadow-sm sm:p-6 md:col-start-1 md:row-start-1">
-          <h2 id="checkout-invoice" className="break-words text-xl font-semibold tracking-tight">{data.invoice.invoiceNumber}</h2>
-          <p className="mt-1 break-words font-medium">{data.business.name}</p>
-          {data.business.address && <p className="mt-1 break-words text-sm text-muted-foreground">{data.business.address}</p>}
-          <dl className="my-5 flex flex-wrap justify-between gap-x-5 gap-y-2 border-y py-3 text-sm">
+        <section aria-labelledby="checkout-invoice" className="bk-paper min-w-0 p-4 sm:p-6 md:col-start-1 md:row-start-1 print:border-0 print:p-0">
+          <DocumentHeader business={data.business.name}>
+            <p className="bk-title">{documents("invoice")}</p>
+            <h2 id="checkout-invoice" className="bk-code mt-1 text-sm text-muted-foreground">{data.invoice.invoiceNumber}</h2>
+          </DocumentHeader>
+          <dl className="my-5 flex flex-wrap justify-between gap-x-5 gap-y-2 text-sm">
             <div className="min-w-0"><dt className="text-muted-foreground">{t('billTo')}</dt><dd className="break-words font-medium">{data.customer.name}</dd></div>
-            <div><dt className="text-muted-foreground">{t('dueDate')}</dt><dd className="font-medium">{formatDate(data.invoice.dueDate)}</dd></div>
+            <div className="ms-auto text-end"><dt className="text-muted-foreground">{t('dueDate')}</dt><dd className="font-medium">{formatDate(data.invoice.dueDate)}</dd></div>
           </dl>
-          <table className="w-full text-left text-sm">
-            <thead className="border-b text-muted-foreground">
-              <tr><th scope="col" className="pb-2 font-medium">{t('itemCol')}</th>
-                <th scope="col" className="hidden pb-2 font-medium sm:table-cell">{t('qtyCol')}</th>
-                <th scope="col" className="hidden pb-2 text-right font-medium sm:table-cell">{t('priceCol')}</th>
-                <th scope="col" className="pb-2 text-right font-medium">{t('totalCol')}</th></tr>
-            </thead>
-            <tbody className="divide-y">
-              {data.invoice.items.map((item, index) => <tr key={index}>
-                <td className="py-2.5 pr-2 align-top [overflow-wrap:anywhere]">{item.description}
-                  <span className="mt-0.5 block text-xs text-muted-foreground tabular-nums sm:hidden">{item.qty} × {money(item.unitPrice)}</span>
-                </td>
-                <td className="hidden py-2.5 align-top tabular-nums sm:table-cell">{item.qty}</td>
-                <td className="hidden py-2.5 text-right align-top tabular-nums sm:table-cell">{money(item.unitPrice)}</td>
-                <td className="py-2.5 pl-2 text-right align-top font-medium whitespace-nowrap tabular-nums">{money(item.total)}</td>
-              </tr>)}
-            </tbody>
-          </table>
-          <dl className="mt-4 space-y-2 border-t pt-3 text-sm">
+          <InvoiceItems invoice={data.invoice} />
+          <dl className="ms-auto mt-4 max-w-xs space-y-2 text-sm print:break-inside-avoid">
             <div className="flex justify-between gap-2"><dt>{t('subtotal')}</dt><dd className="tabular-nums">{money(data.invoice.subtotal)}</dd></div>
-            <div className="flex justify-between gap-2 text-base font-semibold"><dt>{t('total')}</dt><dd className="tabular-nums">{money(data.invoice.total)}</dd></div>
+            <div className="flex justify-between gap-2 border-t pt-2 text-base font-bold text-primary"><dt>{t('total')}</dt><dd className="bk-amount">{money(data.invoice.total)}</dd></div>
           </dl>
+          {data.business.address && <p className="mt-5 border-t border-dashed pt-4 text-sm text-muted-foreground">{data.business.address}</p>}
         </section>
       </div>
     </main>

@@ -139,12 +139,12 @@ function BusinessLedger() {
         !result.total ? <p className="rounded-md border border-dashed p-5 text-sm text-muted-foreground">{filtered
           ? t2("Tidak ada mutasi yang sesuai. Coba ubah filter.", "No matching entries. Try changing the filters.")
           : t(onlyUnmatched ? "emptyPending" : "empty")}</p> :
-        <div className="divide-y rounded-lg border bg-card text-card-foreground">
+        <div className="bk-paper divide-y text-card-foreground">
           {result.data.map(row => <section key={row.id} aria-label={row.reference}
-            className="grid min-w-0 gap-3 px-4 py-4 sm:grid-cols-[minmax(0,1fr)_auto]">
+            className="grid min-w-0 gap-3 p-4 wrap-anywhere lg:grid-cols-[minmax(0,1fr)_minmax(0,auto)] lg:gap-6 lg:px-6">
             <div className="min-w-0 space-y-1">
               <div className="flex flex-wrap items-center gap-2">
-                <h3 className="break-all font-medium">{row.reference}</h3>
+                <h3 className="bk-code break-all font-semibold">{row.reference}</h3>
                 <Badge variant={row.status === "unmatched" ? "outline" : "secondary"}>{t(row.status)}</Badge>
                 {row.possibleDuplicate && <Badge variant="outline" className="border-amber-400 text-amber-800 dark:text-amber-300">
                   {t2("Potensi duplikat", "Possible duplicate")}
@@ -166,14 +166,14 @@ function BusinessLedger() {
                     {locale === "id" ? "Untuk faktur" : "Applied to invoice"} {money(line.amount - line.excess, row, locale)}
                     {" · "}{locale === "id" ? "Saldo pelanggan" : "Customer credit"} {money(line.excess, row, locale)}
                   </p>}
-                  <p className="break-all text-xs text-muted-foreground">{line.receiptNumber}</p>
+                  <p className="bk-code break-all text-xs text-muted-foreground">{line.receiptNumber}</p>
                   {line.receiptPublicId && <CustomerDocumentLinks kind="receipt" publicId={line.receiptPublicId} />}
                 </li>)}
               </ul>}
               <div><MatchHistory entry={row} /></div>
             </div>
-            <div className="flex flex-wrap items-center justify-between gap-2 sm:flex-col sm:items-end">
-              <span className="flex flex-wrap items-center gap-x-2 font-semibold tabular-nums">
+            <div className="flex min-w-0 flex-wrap items-center justify-end gap-2 max-lg:border-t max-lg:border-dashed max-lg:pt-3 lg:flex-col lg:items-end">
+              <span className={`bk-amount flex flex-wrap items-baseline justify-between gap-x-2 text-right text-lg font-semibold max-lg:w-full ${row.direction === "outgoing" ? "text-foreground" : "text-primary"}`}>
                 <span className="text-sm font-medium text-muted-foreground">{t(row.direction === "outgoing" ? "outgoing" : "incoming")}</span>
                 {money(row.amount, row, locale)}
               </span>
