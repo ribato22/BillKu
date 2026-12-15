@@ -277,13 +277,21 @@ export class QuotationsController {
 
 @Controller('quotation-approvals')
 export class QuotationApprovalsController {
-  constructor(private readonly db: PrismaService) {}
+  constructor(private readonly db: PrismaService, private readonly quotations: QuotationsService) {}
 
   @Public()
   @Get(':publicId')
   @Header('Cache-Control', 'private, no-store')
   async find(@Param('publicId') publicId: string) {
     return { data: await readPublicQuotation(this.db, publicId) };
+  }
+
+  @Public()
+  @Get(':publicId/pdf')
+  @Header('Cache-Control', 'private, no-store')
+  @Header('X-Robots-Tag', 'noindex, nofollow')
+  publicPdf(@Param('publicId') publicId: string) {
+    return this.quotations.publicPdf(publicId);
   }
 
   @Public()

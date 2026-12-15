@@ -2,7 +2,9 @@ import {
   Injectable,
   NotFoundException,
   BadRequestException,
+  ConflictException,
 } from '@nestjs/common';
+import { createHash } from 'node:crypto';
 import { PrismaService } from '../prisma/prisma.service';
 import { InvoiceNumberingService } from '../invoice-numbering/invoice-numbering.service';
 import { CreateInvoiceDto, InvoiceItemDto, UpdateInvoiceDto } from './dto';
@@ -227,8 +229,48 @@ export class InvoicesService {
   /**
    * Create a new invoice
    */
-  async create(businessId: string, data: CreateInvoiceDto) {
-    return this.prisma.$transaction(tx => this.createWithinTransaction(tx, businessId, data));
+  async create(businessId: string, data: CreateInvoiceDto, userId?: string) {
+    const clientRequestId = data.clientRequestId?.toLowerCase();
+    // Hash what was submitted, independently of later edits, tax defaults and JSON key order.
+    const payloadHash = clientRequestId && createHash('sha256').update(JSON.stringify([
+      data.customerId, data.issueDate, data.dueDate, data.notes, data.currencyCode,
+      data.taxEnabled, data.taxRateBps, data.discountType, data.discountValue,
+      data.items.map(item => [item.productId, item.description, item.qty, item.unitPrice]),
+    ])).digest('hex');
+    const replay = async (tx: Prisma.TransactionClient) => {
+      if (!clientRequestId) return null;
+      const prior = await tx.invoiceCreateRequest.findUnique({
+        where: { businessId_clientRequestId: { businessId, clientRequestId } },
+        include: { invoice: { include: { customer: true, currency: true, items: true } } },
+      });
+      if (!prior) return null;
+      if (prior.payloadHash !== payloadHash) throw new ConflictException('Referensi ini sudah dipakai untuk faktur yang berbeda.');
+      if (prior.invoice?.businessId !== businessId || prior.invoice.customer.businessId !== businessId) {
+        throw new ConflictException('Draf dari permintaan ini sudah tidak tersedia.');
+      }
+      return this.serializeInvoice(prior.invoice);
+    };
+    try {
+      return await this.prisma.$transaction(async tx => {
+        const previous = await replay(tx);
+        if (previous) return previous;
+        const invoice = await this.createWithinTransaction(tx, businessId, data);
+        if (clientRequestId && payloadHash) {
+          await tx.invoiceCreateRequest.create({ data: { businessId, clientRequestId, payloadHash, invoiceId: invoice.id } });
+        }
+        if (userId) await tx.auditLog.create({ data: {
+          businessId, userId, action: 'create', resource: 'invoice', resourceId: invoice.id,
+          changes: JSON.stringify({ customerId: data.customerId, items: data.items.length }),
+        } });
+        return invoice;
+      });
+    } catch (error) {
+      // A concurrent commit may have claimed this key. The losing number reservation was rolled back.
+      if (!clientRequestId || !(error instanceof Prisma.PrismaClientKnownRequestError) || error.code !== 'P2002') throw error;
+      const previous = await replay(this.prisma);
+      if (!previous) throw error;
+      return previous;
+    }
   }
 
   async createWithinTransaction(tx: Prisma.TransactionClient, businessId: string, data: CreateInvoiceDto,

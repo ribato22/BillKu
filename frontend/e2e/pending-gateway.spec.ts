@@ -65,7 +65,9 @@ test("owner sees pending Midtrans payments, avoids repeated collection and expli
       .map(key => ({ key, totalAmount: 0, count: 0, invoices: [] })),
   } } }));
   await page.goto("/dashboard");
-  await expect(page.getByText("Menunggu pembukuan", { exact: true })).toBeVisible();
+  const recentSection = page.getByRole("region", { name: "Faktur terbaru" });
+  await expect(recentSection.getByText("Menunggu pembukuan", { exact: true })).toBeVisible();
+  await expect(recentSection.getByRole("link", { name: /catat pembayaran/i })).toHaveCount(0);
   const panel = page.getByRole("region", { name: "Pembayaran Midtrans" });
   await expect(panel).toContainText("1 pembayaran Midtrans menunggu pembukuan");
   await panel.getByRole("link", { name: "Tinjau pembayaran" }).click();

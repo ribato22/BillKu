@@ -46,6 +46,52 @@ async function createShop(page: Page) {
   return { invoice, pay, headers };
 }
 
+test("recent invoices show each balance and return to the same dashboard currency after a mobile installment", async ({ page, context, baseURL }) => {
+  await context.addCookies([{ name: "NEXT_LOCALE", value: "id", url: baseURL! }]);
+  await page.setViewportSize({ width: 360, height: 640 });
+  const shop = await createShop(page);
+  const partial = await shop.invoice("USD", 12035, -7);
+  await shop.pay(partial.id, 2000);
+  const paid = await shop.invoice("USD", 3200, 3);
+  await shop.pay(paid.id, 3200);
+  const draft = await shop.invoice("USD", 2400, 3, false);
+  const rupiah = await shop.invoice("IDR", 750000, -7);
+
+  await page.goto("/dashboard");
+  await page.getByLabel(currencyPicker).selectOption("USD");
+  const recent = page.getByRole("region", { name: "Faktur terbaru" });
+  const item = (number: string) => recent.getByRole("listitem").filter({ hasText: number });
+  const row = item(partial.invoiceNumber);
+  await expect(row).toContainText(customerName);
+  await expect(row).toContainText(/120[.,]35/);
+  await expect(row).toContainText(/100[.,]35/);
+  await expect(item(rupiah.invoiceNumber)).toHaveCount(0);
+  for (const invoice of [paid, draft]) {
+    await expect(item(invoice.invoiceNumber)).toBeVisible();
+    await expect(item(invoice.invoiceNumber).getByRole("link", { name: recordPayment })).toHaveCount(0);
+  }
+  const action = row.getByRole("link", { name: recordPayment });
+  await action.scrollIntoViewIfNeeded();
+  await expect(action).toBeInViewport({ ratio: 1 });
+  expect(await recent.evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(360);
+  await action.click();
+  await expect(page).toHaveURL(url => url.pathname === "/dashboard/payments/new" && url.searchParams.get("invoiceId") === partial.id);
+  const amount = page.locator("#amount");
+  await expect(amount).toHaveValue("100.35");
+  await amount.fill("20.25");
+  await page.getByRole("button", { name: /simpan pembayaran/i }).click();
+  await expect(page.getByRole("heading", { name: "Pembayaran tercatat" })).toBeVisible();
+  await page.getByRole("link", { name: /kembali ke ringkasan/i }).click();
+  await expect(page).toHaveURL(url => url.pathname === "/dashboard" && url.searchParams.get("currencyCode") === "USD");
+  await expect(page.getByLabel(currencyPicker)).toHaveValue("USD");
+  await expect(row).toContainText(/80[.,]10/);
+  await expect(row).toContainText(/120[.,]35/);
+  await expect(row).not.toContainText(/100[.,]35/);
+  const summary = await page.request.get("/api/v1/invoices/" + partial.id + "/payments/summary", { headers: shop.headers });
+  expect((await summary.json()).data).toMatchObject({ totalPaid: 4025, remaining: 8010 });
+});
+
 test("the mobile overdue link preserves currency and lets an owner record installments without leaving the collection list", async ({ page, context, baseURL }) => {
   await context.addCookies([{ name: "NEXT_LOCALE", value: "id", url: baseURL! }]);
   await page.setViewportSize({ width: 390, height: 844 });

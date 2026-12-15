@@ -1,6 +1,6 @@
 "use client";
 
-import { use } from "react";
+import { use, useState } from "react";
 import { PublicDocumentStatus, usePublicDocument } from "@/components/public-document-status";
 import Link from "next/link";
 import { useLocale, useTranslations } from "next-intl";
@@ -10,6 +10,7 @@ import { CustomerDocument } from "@/components/customer-document";
 import { API_BASE_URL } from "@/lib/auth";
 import { formatMoney, type MinorAmount } from "@/lib/money";
 import { receiptDate, type PublicReceiptDocument } from "@/lib/receipts";
+import styles from "./receipt-print.module.css";
 
 export default function ReceiptPage({ params }: { params: Promise<{ publicId: string }> }) {
   const { publicId } = use(params);
@@ -22,6 +23,7 @@ function CustomerReceipt({ publicId }: { publicId: string }) {
   const invoices = useTranslations("invoices");
   const gateway = useTranslations("pendingGateway");
   const locale = useLocale();
+  const [paper, setPaper] = useState("A4");
   const { data: receipt, state, refresh } = usePublicDocument<PublicReceiptDocument>(
     API_BASE_URL + "/receipts/public/" + encodeURIComponent(publicId),
   );
@@ -41,12 +43,26 @@ function CustomerReceipt({ publicId }: { publicId: string }) {
         <dt>{t("currentRemaining")}</dt><dd className="bk-amount ms-auto text-end">{money(receipt.currentRemaining)}</dd>
       </div>;
   const invoiceUrl = receipt.invoicePublicId ? "/i/" + encodeURIComponent(receipt.invoicePublicId) : null;
+  const thermal = receipt.status !== "cancelled" && paper !== "A4";
   const actions = <>
-    {receipt.status !== "cancelled" && <Button type="button" className="min-h-11" onClick={() => window.print()}><Printer aria-hidden="true" />{t("print")}</Button>}
+    {receipt.status !== "cancelled" && <div className="flex w-full flex-wrap items-end gap-2">
+      <label className="flex min-w-36 flex-1 flex-col gap-1 text-sm font-medium">
+        {t("paperSize")}
+        <select className="min-h-11 rounded-md border border-input bg-card px-2 text-base focus-visible:outline-2 focus-visible:outline-ring"
+          value={paper} onChange={event => setPaper(event.target.value)}
+          aria-describedby={thermal ? "receipt-print-hint" : undefined}>
+          <option value="A4">A4</option>
+          {["58", "80"].map(width => <option key={width} value={width}>{t("thermalPaper", { width })}</option>)}
+        </select>
+      </label>
+      <Button type="button" className="min-h-11 grow" onClick={() => window.print()}><Printer aria-hidden="true" />{t("print")}</Button>
+      {thermal && <p id="receipt-print-hint" role="status" className="w-full text-sm text-muted-foreground">{t("thermalHint", { width: paper })}</p>}
+    </div>}
     {invoiceUrl && <Button asChild variant="outline" className="min-h-11"><Link href={invoiceUrl} prefetch={false}>{t("viewInvoice")}<ArrowUpRight aria-hidden="true" /></Link></Button>}
     <Button type="button" variant="ghost" className="min-h-11" onClick={refresh}><RefreshCw aria-hidden="true" />{t("refresh")}</Button>
   </>;
-  return <CustomerDocument receipt={receipt.status !== "cancelled"} actions={actions}>
+  return <div className={thermal ? styles.roll : styles.a4} data-paper={paper}>
+    <CustomerDocument receipt={receipt.status !== "cancelled"} actions={actions}>
       <header className="border-b border-dashed pb-5 text-center">
         <p className="text-xl font-bold tracking-tight">{receipt.businessName}</p>
         <h1 className="mt-3 font-mono text-sm font-bold tracking-widest uppercase">
@@ -102,5 +118,6 @@ function CustomerReceipt({ publicId }: { publicId: string }) {
           <p className="mt-3 font-editorial text-3xl italic">{t("thanks")}</p>
         </footer>}
       </>}
-  </CustomerDocument>;
+    </CustomerDocument>
+  </div>;
 }

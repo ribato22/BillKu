@@ -1,11 +1,13 @@
 import { escapeHtml } from "./escape-html";
-import { Injectable, Logger } from '@nestjs/common';
+import { ConflictException, HttpException, HttpStatus, Injectable, Logger, StreamableFile } from '@nestjs/common';
+import { isDeepStrictEqual } from 'node:util';
 import type { Browser } from 'puppeteer';
 
 @Injectable()
 export class PdfService {
   private readonly logger = new Logger(PdfService.name);
   private browser: Browser | null = null;
+  private publicRenderActive = false;
 
   async getBrowser(): Promise<Browser> {
     if (!this.browser) {
@@ -18,14 +20,41 @@ export class PdfService {
     return this.browser;
   }
 
+  async publicDocument<T>(read: () => Promise<T>, format: (snapshot: T) => { html: string; name: string }) {
+    const snapshot = await read();
+    // Both public endpoints share one slot. Don't queue browser pages on a small server.
+    if (this.publicRenderActive) {
+      throw new HttpException('Pencetakan sedang sibuk. Coba lagi sebentar.', HttpStatus.TOO_MANY_REQUESTS);
+    }
+    this.publicRenderActive = true;
+    try {
+      const { html, name } = format(snapshot);
+      const bytes = await this.generatePdf(html, true);
+      // A payment, expiry or revocation may have occurred while Chromium was starting.
+      if (!isDeepStrictEqual(snapshot, await read())) {
+        throw new ConflictException('Dokumen telah berubah. Muat ulang sebelum mengunduh.');
+      }
+      const filename = name.replace(/[^a-zA-Z0-9_-]+/g, '-').slice(0, 88);
+      return new StreamableFile(bytes, {
+        type: 'application/pdf', disposition: `attachment; filename="${filename}.pdf"`, length: bytes.length,
+      });
+    } finally {
+      this.publicRenderActive = false;
+    }
+  }
+
   /**
    * Generate PDF from raw HTML string
    */
-  async generatePdf(html: string): Promise<Buffer> {
+  async generatePdf(html: string, offline = false): Promise<Buffer> {
     const browser = await this.getBrowser();
     const page = await browser.newPage();
 
     try {
+      if (offline) {
+        await page.setJavaScriptEnabled(false);
+        await page.setOfflineMode(true);
+      }
       await page.setContent(html, { waitUntil: 'load' });
       await page.waitForNetworkIdle();
 

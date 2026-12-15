@@ -3,7 +3,7 @@ import type { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { ReceivablesService } from '../receivables/receivables.service';
 import { pendingCount } from '../payment-gateway/pending-payment';
-import { getInvoiceBalance, invoiceBalanceRelations } from '../invoices/invoice-balance';
+import { getInvoiceBalance, invoiceBalanceRelations, invoiceBalanceSelect } from '../invoices/invoice-balance';
 import { currencyScale, reportCurrency } from './report-currency';
 import { jakartaDateKey, jakartaDateRange, jakartaDay } from '../common/jakarta-calendar';
 import { reportDateRange as dateRange, inPeriod, reportEndExclusive, returnActivity } from './report-period';
@@ -304,20 +304,28 @@ export class ReportsService {
     const { currencyCode, currencyMinorUnit } = await reportCurrency(this.prisma, businessId, requested);
     const invoices = await this.prisma.invoice.findMany({
       where: { businessId, currencyCode, customer: { businessId } },
-      include: { customer: { select: { id: true, name: true } }, _count: { select: { paymentLinks: pendingCount } } },
+      select: {
+        ...invoiceBalanceSelect, id: true, invoiceNumber: true, status: true, dueDate: true, currencyMinorUnit: true,
+        customer: { select: { name: true } }, _count: { select: { paymentLinks: pendingCount } },
+      },
       orderBy: { createdAt: 'desc' },
       take: limit,
     });
 
-    return invoices.map((inv) => ({
-      id: inv.id,
-      ...(inv._count.paymentLinks && { pendingPosting: true }),
-      invoiceNumber: inv.invoiceNumber,
-      customer: inv.customer.name,
-      total: documentAmount(inv.total * currencyScale(inv.currencyMinorUnit, currencyMinorUnit)), currencyCode, currencyMinorUnit,
-      status: inv.status,
-      dueDate: inv.dueDate,
-    }));
+    return invoices.map(inv => {
+      const factor = currencyScale(inv.currencyMinorUnit, currencyMinorUnit);
+      const { remaining } = getInvoiceBalance(inv);
+      return {
+        id: inv.id,
+        ...(inv._count.paymentLinks && { pendingPosting: true }),
+        invoiceNumber: inv.invoiceNumber,
+        customer: inv.customer.name,
+        total: documentAmount(inv.total * factor), remaining: documentAmount(remaining * factor),
+        currencyCode, currencyMinorUnit,
+        status: inv.status,
+        dueDate: inv.dueDate,
+      };
+    });
   }
 
   /**

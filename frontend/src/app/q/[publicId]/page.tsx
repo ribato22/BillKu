@@ -5,6 +5,7 @@ import { useLocale, useTranslations } from "next-intl";
 import { Button } from "@/components/ui/button";
 import { CustomerDocument, DocumentHeader } from "@/components/customer-document";
 import { PublicDocumentStatus, usePublicDocument } from "@/components/public-document-status";
+import { PublicPdfButton } from "@/components/public-pdf-button";
 import { API_BASE_URL } from "@/lib/auth";
 import { formatMoney } from "@/lib/money";
 
@@ -83,7 +84,8 @@ function CustomerOffer({ publicId }: { publicId: string }) {
   if (!offer) return <PublicDocumentStatus state={state} retry={refresh} missing={t("missing")} />;
   const money = (value: string) => formatMoney(value, offer.currencyCode, offer.currencyMinorUnit);
   const date = new Intl.DateTimeFormat(locale, { day: "numeric", month: "long", year: "numeric", timeZone: "Asia/Jakarta" });
-  return <CustomerDocument>
+  return <CustomerDocument actions={offer.state !== "expired" &&
+    <PublicPdfButton endpoint={endpoint} number={offer.quotationNumber} refresh={refresh} disabled={saving} />}>
     <DocumentHeader business={offer.businessName}
       status={<p className="text-sm text-muted-foreground">{t("forCustomer", { name: offer.customerName })}</p>}>
       <h1><span className="bk-title">{t("title")}</span>{" "}

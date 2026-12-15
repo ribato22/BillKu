@@ -481,6 +481,9 @@ describe('receivables across reports', () => {
     const chart = await reports.getChartData(businessId, 1);
     const balance = await reports.getBalanceSheet(businessId);
     expect(dashboard.revenue.outstanding).toBe(600_000);
+    expect(await reports.getRecentInvoices(businessId)).toContainEqual(expect.objectContaining({
+      id: invoice.id, status: 'partial', total: 1_000_000, remaining: 600_000,
+    }));
     expect(summary).toMatchObject({
       totalOutstanding: 600_000, totalOverdue: 600_000, totalCurrent: 0, invoiceCount: 1, customerCount: 1,
       topDebtors: [{ customerId, customerName: 'Pelanggan', invoiceCount: 1, remainingAmount: 600_000, oldestDueDate: invoice.dueDate }],
@@ -496,11 +499,31 @@ describe('receivables across reports', () => {
     } });
     expect((await reports.getBalanceSheet(businessId)).assets).toMatchObject({ cash: 1_000_000, receivables: 0 });
     expect((await receivables.getSummary(businessId)).invoiceCount).toBe(0);
+    expect(await reports.getRecentInvoices(businessId)).toContainEqual(expect.objectContaining({
+      id: invoice.id, status: 'paid', total: 1_000_000, remaining: 0,
+    }));
+  });
+
+  it('flags a pending gateway payment without subtracting it from the posted balance', async () => {
+    const invoice = await createInvoice('PENDING', 'partial', 1_250_000, 4, 500_000);
+    const paidAt = new Date();
+    await db.paymentLink.create({ data: {
+      invoice: { connect: { id: invoice.id } },
+      config: { create: { businessId, provider: 'MIDTRANS', serverKey: 'test' } },
+      externalId: 'pending', amount: 750_000, expiresAt: paidAt, paidAt, status: 'PAID', paymentUrl: 'https://example.test/pay',
+      pendingPayment: { create: { externalId: 'pending', paidAt, amount: 750_000, isSandbox: true } },
+    } });
+    expect(await reports.getRecentInvoices(businessId)).toMatchObject([{
+      id: invoice.id, status: 'partial', total: 1_250_000, remaining: 750_000, pendingPosting: true,
+    }]);
   });
 
   it('keeps invoices due today current and excludes legacy fully covered balances even with an open status', async () => {
     await createInvoice('DUE-TODAY', 'sent', 80_000, 0);
     await createInvoice('COVERED', 'partial', 100_000, 20, 120_000);
+    expect(await reports.getRecentInvoices(businessId)).toContainEqual(expect.objectContaining({
+      invoiceNumber: 'COVERED', status: 'partial', remaining: 0,
+    }));
     const summary = await receivables.getSummary(businessId);
     expect(summary).toMatchObject({ totalCurrent: 80_000, totalOverdue: 0, totalOutstanding: 80_000, invoiceCount: 1, overdueCount: 0 });
     expect((await reports.getDashboard(businessId)).invoices.overdue).toBe(0);
@@ -558,6 +581,9 @@ describe('receivables across reports', () => {
     const other = await db.customer.create({ data: { businessId, name: 'Large legacy balance' } });
     const historical = await createInvoice('LEGACY-LARGE', 'sent', 0, 20, undefined, { businessId, customerId: other.id });
     await db.invoice.update({ where: { id: historical.id }, data: { total: 9007199254740995n } });
+    expect(await reports.getRecentInvoices(businessId)).toContainEqual(expect.objectContaining({
+      id: historical.id, remaining: '9007199254740995',
+    }));
     const { groups, buckets } = await receivables.getAging(businessId, undefined, true);
     expect(groups![1].totalAmount).toBe('9007199254740993');
     expect(groups![1].invoices.map(row => row.remaining)).toEqual([Number.MAX_SAFE_INTEGER, 2]);
@@ -592,8 +618,10 @@ describe('receivables across reports', () => {
     expect((await reports.getDashboard(businessId)).revenue).toMatchObject({ total: 400_000, outstanding: 400_000 });
     const recent = await reports.getRecentInvoices(businessId);
     expect(recent.map(row => row.id).sort()).toEqual([invoice.id, legacy.id].sort());
+    expect(recent.find(row => row.id === invoice.id)).toMatchObject({ total: 1_000_000, remaining: 400_000 });
+    expect(recent.find(row => row.id === legacy.id)).toMatchObject({ status: 'paid', remaining: 150_000 });
     expect(await reports.getRecentInvoices(businessId, 1, 'USD')).toMatchObject([
-      { id: usd.id, total: 9_900, currencyCode: 'USD', currencyMinorUnit: 2 },
+      { id: usd.id, total: 9_900, remaining: 7_400, currencyCode: 'USD', currencyMinorUnit: 2 },
     ]);
     expect((await reports.getCashFlowStatement(businessId)).netCashFlow).toBe(400_000);
     expect((await reports.getBalanceSheet(businessId)).assets).toMatchObject({ cash: 400_000, receivables: 400_000 });
@@ -901,6 +929,9 @@ describe('receivables across reports', () => {
     const aging = await reports.getAgingReport(businessId, 'USD');
     expect(aging.summary.days1_30).toBe(1271);
     expect(aging.aging.days1_30.find(row => row.id === old.id)).toMatchObject({ total: 1000, remaining: 600 });
+    expect(await reports.getRecentInvoices(businessId, 5, 'USD')).toContainEqual(expect.objectContaining({
+      id: old.id, total: 1000, remaining: 600, currencyMinorUnit: 2,
+    }));
     expect((await reports.getDashboard(businessId, 'USD')).revenue).toMatchObject({ total: 300, outstanding: 1271 });
     expect((await reports.getChartData(businessId, 1, 'USD')).topDebtors).toMatchObject([
       { id: customerId, total: 651 }, { id: other.id, total: 620 },
@@ -1069,6 +1100,8 @@ describe('receivables across reports', () => {
     });
     const detail = (await receivables.getAging(businessId, 'IDR', true)).groups!;
     expect(detail.flatMap(group => group.invoices.map(row => row.invoiceNumber)).sort()).toEqual(['ADDITIONAL', 'INSTALLMENT', 'UNPAID']);
+    const recent = await reports.getRecentInvoices(businessId);
+    expect(recent.map(row => row.invoiceNumber).sort()).toEqual(['ADDITIONAL', 'INSTALLMENT', 'UNPAID']);
     const balance = await reports.getBalanceSheet(businessId);
     expect(balance.assets).toMatchObject({ cash: 475_000, receivables: 175_000 });
   });

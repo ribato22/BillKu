@@ -6,14 +6,14 @@ import { lineAmount } from '../invoices/line-amount';
 import { InvoicesService } from '../invoices/invoices.service';
 import { Prisma, QuotationItem } from '@prisma/client';
 import { escapeHtml } from '../pdf/escape-html';
-import { documentDate, documentHtml, documentItems } from '../pdf/document';
+import { documentDate, documentHtml, documentItems, publicCurrency, publicDocumentLine } from '../pdf/document';
 import { uploadedLogo } from '../pdf/business-logo';
 import { PdfService } from '../pdf/pdf.service';
 import { EmailService } from '../email/email.service';
 import { WhatsAppService } from '../whatsapp/whatsapp.service';
 import { AuditService } from '../audit/audit.service';
 import { createHash, randomBytes } from 'node:crypto';
-import { listQuotationLinks, publishSnapshot } from './quotation-approval';
+import { listQuotationLinks, publishSnapshot, readPublicQuotation } from './quotation-approval';
 import { jakartaDateKey } from '../common/jakarta-calendar';
 import { publicQuotationUrl } from '../invoices/public-invoice-url';
 
@@ -44,6 +44,20 @@ function revisionIdFor(sourceId: string, requestId: string, dto: CreateQuotation
 }
 
 export type QuotationExport = Awaited<ReturnType<QuotationsService['findOneForExport']>>;
+
+function customerLayout(snapshot: Awaited<ReturnType<typeof readPublicQuotation>>) {
+  const label = snapshot.state === 'archived' ? 'Arsip' : snapshot.state === 'accepted' ? 'Disetujui'
+    : snapshot.state === 'rejected' ? 'Ditolak' : snapshot.state === 'converted' ? 'Sudah menjadi faktur' : 'Menunggu persetujuan';
+  return {
+    label, quotationNumber: snapshot.quotationNumber, notes: snapshot.notes,
+    business: { name: snapshot.businessName, address: null, phone: null, email: null },
+    customer: { name: snapshot.customerName, address: null, phone: null, email: null },
+    currencyCode: snapshot.currencyCode, currency: publicCurrency(snapshot.currencyCode, snapshot.currencyMinorUnit),
+    issueDate: new Date(snapshot.issueDate), validUntil: new Date(snapshot.validUntil),
+    items: snapshot.items.map(publicDocumentLine), total: BigInt(snapshot.total),
+  };
+}
+
 const revisionLinks = {
   previousRevision: { select: { id: true, quotationNumber: true } },
   nextRevision: { select: { id: true, quotationNumber: true } },
@@ -543,6 +557,20 @@ export class QuotationsService {
    * Generate HTML for quotation PDF
    */
   getQuotationHtml(quotation: QuotationExport, logoUrl?: string | null): string {
+    return this.quotationHtml(quotation, logoUrl);
+  }
+
+  publicPdf(publicId: string) {
+    return this.pdfService.publicDocument(async () => {
+      const offer = await readPublicQuotation(this.prisma, publicId);
+      if (offer.state === 'expired') throw new NotFoundException('Tautan penawaran tidak ditemukan.');
+      return offer;
+    }, offer => ({
+      html: this.quotationHtml(customerLayout(offer)), name: 'quotation-' + offer.quotationNumber,
+    }));
+  }
+
+  private quotationHtml(quotation: QuotationExport | ReturnType<typeof customerLayout>, logoUrl?: string | null) {
     const { business, customer } = quotation;
     const money = documentMoney(quotation.currency);
     return documentHtml({
@@ -570,6 +598,7 @@ export class QuotationsService {
         </section>
         <section class="highlight">
           <div><h2>Nilai penawaran</h2><strong>${escapeHtml(money.format(quotation.total))}</strong></div>
+          ${'label' in quotation ? `<b>${escapeHtml(quotation.label)}</b>` : ''}
         </section>
         ${documentItems(quotation.items, money.format)}
         <table class="totals"><tbody>
@@ -577,10 +606,10 @@ export class QuotationsService {
         </tbody></table>
         ${quotation.notes ? `<section class="notes"><h2>Catatan</h2><p>${escapeHtml(quotation.notes)}</p></section>` : ''}
         <div class="keep">
-          <section class="notes">
+          ${'label' in quotation ? '' : `<section class="notes">
             <h2>Syarat dan ketentuan</h2>
             <p>Harga sudah termasuk pajak kecuali disebutkan lain. Penawaran ini berlaku sampai tanggal yang tertera di atas. Pembayaran sesuai kesepakatan bersama.</p>
-          </section>
+          </section>`}
           <div class="signatures">
             <div>Hormat kami<p>${escapeHtml(business.name)}</p></div>
           </div>

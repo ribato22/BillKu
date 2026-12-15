@@ -157,15 +157,7 @@ export class InvoicesController {
     @CurrentUser() user: CurrentUserData,
     @Body() dto: CreateInvoiceDto,
   ) {
-    const invoice = await this.invoicesService.create(user.businessId, dto);
-    await this.auditService.log({
-      businessId: user.businessId,
-      userId: user.userId,
-      action: 'create',
-      resource: 'invoice',
-      resourceId: invoice.id,
-      changes: { customerId: dto.customerId, items: dto.items?.length },
-    });
+    const invoice = await this.invoicesService.create(user.businessId, dto, user.userId);
     return { data: invoice };
   }
 
@@ -248,6 +240,14 @@ export class InvoicesController {
   async findByPublicId(@Param('publicId') publicId: string) {
     const invoice = await this.invoicesService.findByPublicId(publicId);
     return { data: invoice };
+  }
+
+  @Public()
+  @Header('Cache-Control', 'private, no-store')
+  @Header('X-Robots-Tag', 'noindex, nofollow')
+  @Get('public/:publicId/pdf')
+  publicPdf(@Param('publicId') publicId: string) {
+    return this.invoicePdf.renderPublic(() => this.invoicesService.findByPublicId(publicId));
   }
 }
 

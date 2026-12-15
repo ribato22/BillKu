@@ -29,7 +29,7 @@ async function fixture(page: Page, baseURL: string) {
     date: "2026-01-05", amount: 50000, method: "cash", idempotencyKey: randomUUID(),
   });
   const quote = await api("POST", "quotations", { ...sale, validUntil: "2099-01-01" });
-  await api("POST", "quotations/" + quote.id + "/approval-link", { expectedVersion: 0 });
+  const approval = await api("POST", "quotations/" + quote.id + "/approval-link", { expectedVersion: 0 });
   const path = "customers/" + customer.id + "/links";
   const dialog = page.getByRole("dialog");
   const action = (name: string) => dialog.getByRole("button", { name, exact: true });
@@ -42,8 +42,56 @@ async function fixture(page: Page, baseURL: string) {
     await manage.click();
     await expect(dialog.getByRole("heading", { name: "Tautan pelanggan" })).toBeVisible();
   };
-  return { api, path, invoice, alternate, dialog, action, item, open };
+  return { api, path, invoice, approval, alternate, dialog, action, item, open };
 }
+
+test("a guest can download current PDFs but an already open page cannot download after revocation", async ({ page, browser, baseURL }) => {
+  const { api, path, invoice, approval } = await fixture(page, baseURL!);
+  const buyer = await browser.newContext({ baseURL, viewport: { width: 360, height: 640 }, serviceWorkers: "block" });
+  try {
+    await buyer.addCookies([{ name: "NEXT_LOCALE", value: "id", url: baseURL! }]);
+    const documents = [
+      { url: "/i/" + invoice.publicId, pdf: "/api/v1/invoices/public/" + invoice.publicId + "/pdf" },
+      { url: "/q/" + approval.publicId, pdf: "/api/v1/quotation-approvals/" + approval.publicId + "/pdf" },
+    ];
+    for (const { url, pdf } of documents) {
+      const tab = await buyer.newPage();
+      await tab.goto(url);
+      const button = tab.getByRole("button", { name: "Unduh PDF" });
+      await tab.route("**" + pdf, route => route.fulfill({ status: 429 }), { times: 1 });
+      await button.click();
+      await expect(tab.getByText("Gagal mengunduh PDF. Coba lagi.")).toBeVisible();
+      const [download, response] = await Promise.all([
+        tab.waitForEvent("download"),
+        tab.waitForResponse(r => new URL(r.url()).pathname === pdf),
+        button.click(),
+      ]);
+      expect(response.status()).toBe(200);
+      expect(response.headers()["content-type"]).toMatch(/^application\/pdf/);
+      expect(response.headers()["cache-control"]).toContain("no-store");
+      expect(response.headers()["x-robots-tag"]).toContain("noindex");
+      expect(await response.request().headerValue("authorization")).toBeNull();
+      expect(await response.request().headerValue("cookie")).toBeNull();
+      const content = await response.body();
+      expect(content.toString("ascii", 0, 5)).toBe("%PDF-");
+      expect(content.includes("InstrumentSerif")).toBe(true);
+      expect(download.suggestedFilename()).toMatch(/\.pdf$/);
+      expect(await download.failure()).toBeNull();
+    }
+    const links = await api("GET", path);
+    await api("POST", path, { action: "revoke-all", expectedVersion: links.version });
+    for (const [index, { pdf }] of documents.entries()) {
+      const tab = buyer.pages()[index];
+      const button = tab.getByRole("button", { name: "Unduh PDF" });
+      const [denied] = await Promise.all([tab.waitForResponse(r => new URL(r.url()).pathname === pdf), button.click()]);
+      expect(denied.status()).toBe(404);
+      await expect(button).toHaveCount(0);
+      await expect(tab.getByRole("alert")).toBeVisible();
+    }
+  } finally {
+    await buyer.close();
+  }
+});
 
 test("the mobile owner sets a Jakarta expiry, copies a replacement and revokes this customer's links across tabs", async ({ page, context, baseURL }) => {
   await context.grantPermissions(["clipboard-read", "clipboard-write"], { origin: new URL(baseURL!).origin });

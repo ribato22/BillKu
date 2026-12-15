@@ -38,15 +38,17 @@ Setelah layanan siap, buka [pendaftaran di komputer ini](http://localhost:4001/r
 
 Anda bisa menjalankan pemasang lagi dari folder yang sama. Simpan `.env` beserta kunci sesi di tempat privat. Jika membawa volume dari BillKu v1.1.1, ikuti [prosedur peningkatan versi](https://github.com/ribato22/BillKu#upgrading-a-v111-sqlite-volume) lebih dahulu.
 
-## Image Docker v2.1.0
+## Image Docker v2.2.0
 
-Untuk beralih dari v2.0.0 ke v2.1.0, perbarui layanan `api` dan `frontend`. API menyediakan desain PDF baru untuk faktur dan penawaran. Font sudah disertakan dan template khusus tetap dipakai. Halaman awal web menampilkan simulasi cicilan dan pelunasan. Untuk beralih antara tema terang dan gelap, buka menu nama usaha di bagian bawah navigasi.
+Pada v2.2.0, pasang pembaruan `api` sebelum `frontend`. API menambahkan tabel `invoice_create_requests` untuk mengenali percobaan simpan yang sama. Bila sambungan terputus setelah menekan **Simpan draf**, buka formulir di peramban yang sama dan tekan tombol itu lagi. BillKu akan membuka hasil penyimpanan sebelumnya jika sudah tercatat.
 
-Untuk memakai image siap pakai di server Linux AMD64, gunakan berkas Compose dari tag `v2.1.0`. Untuk **instalasi baru**, ambil tag dengan `git clone --branch v2.1.0 https://github.com/ribato22/BillKu.git`, masuk ke folder `BillKu`, lalu salin `.env.example` menjadi `.env`. Ganti `JWT_SECRET` di dalamnya dengan nilai acak privat, misalnya 32 byte yang dibuat oleh pengelola kata sandi. Untuk server dengan HTTPS, atur juga `FRONTEND_URL` dan `COOKIE_SECURE=true`.
+Untuk memakai image siap pakai di server Linux AMD64, gunakan berkas Compose dari tag `v2.2.0`. Untuk **instalasi baru**, ambil tag dengan `git clone --branch v2.2.0 https://github.com/ribato22/BillKu.git`, masuk ke folder `BillKu`, lalu salin `.env.example` menjadi `.env`. Ganti `JWT_SECRET` di dalamnya dengan nilai acak privat, misalnya 32 byte yang dibuat oleh pengelola kata sandi. Untuk server dengan HTTPS, atur juga `FRONTEND_URL` dan `COOKIE_SECURE=true`.
 
-Jika sudah menggunakan **v1.2.0 hingga v2.0.0**, [buat cadangan SQLite dan uji pemulihannya](pemulihan-cadangan.md) terlebih dahulu. Simpan salinan di luar volume aplikasi. Di folder instalasi yang sama, jalankan `git fetch origin tag v2.1.0` lalu `git switch --detach v2.1.0`. Pertahankan berkas `.env` dan volume. Jalankan kedua perintah Compose di bawah untuk memperbarui API dan web.
+Jika sudah menggunakan **v1.2.0 hingga v2.1.0**, [buat cadangan SQLite dan uji pemulihannya](pemulihan-cadangan.md) terlebih dahulu. Simpan salinan di luar volume aplikasi. Di folder instalasi yang sama, jalankan `git fetch origin tag v2.2.0` lalu `git switch --detach v2.2.0`. Pertahankan berkas `.env` dan volume. Jalankan kedua perintah Compose di bawah untuk memperbarui API dan web.
 
-Pembaruan dari v1.50.0 tidak memerlukan migrasi baru. Arsip tutup buku yang sudah ada tetap tersimpan dalam format asal.
+Formulir faktur baru menyimpan satu isian per pengguna dan usaha di peramban ini. Tekan **Buang isian** untuk membersihkannya. Isian lokal belum masuk cadangan server. Di Ringkasan, pemilik dapat mencatat cicilan dari Faktur terbaru dan kembali ke mata uang yang sama.
+
+Pelanggan dapat mengunduh PDF dari tautan faktur dan penawaran yang masih berlaku. PDF pelanggan memakai tata letak standar dengan informasi yang sudah tampil di tautan. Untuk mencetak kuitansi, pilih A4 atau rol termal 58 mm atau 80 mm. Samakan ukuran rol di dialog cetak, gunakan skala 100%, lalu matikan kepala dan kaki halaman.
 
 Saat **Tutup Buku**, masukkan saldo akhir dari rekening koran setiap bank. Bandingkan dengan saldo buku dan hasil impor. Periksa dan konfirmasi jika saldo berbeda atau belum diisi. BillKu menyimpan hasil pemeriksaan tanpa mengubah saldo. Dari Buku Kas atau pemeriksaan bulan, buka mutasi rekening terkait dan saring berdasarkan tanggal WIB, nominal, arah transaksi, keterangan, referensi, atau potensi duplikat.
 
@@ -141,7 +143,7 @@ docker compose -f docker-compose.yaml -f compose.release.yaml pull api frontend
 docker compose -f docker-compose.yaml -f compose.release.yaml up -d --no-build --wait
 ```
 
-Buka `/register` di alamat web instalasi. Kedua image menggunakan tag `v2.1.0`. Web menghubungi layanan `api` di jaringan Compose pada port 4000.
+Buka `/register` di alamat web instalasi. Kedua image menggunakan tag `v2.2.0`. Web menghubungi layanan `api` di jaringan Compose pada port 4000.
 
 ## Upgrade dari v1.1.1 ke v1.2.0
 
