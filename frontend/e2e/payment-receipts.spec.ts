@@ -276,7 +276,7 @@ async function losePaymentResponse(page: Page, path: string) {
   await lost;
 }
 
-test("retrying the payment form after a lost response and a page reload records one installment", async ({ page }) => {
+test("a reload resolves an interrupted installment without another POST", async ({ page }) => {
   const { invoice, headers } = await issueInvoice(page);
   const path = "/api/v1/invoices/" + invoice.id + "/payments";
   await page.goto("/dashboard/payments/new?invoiceId=" + invoice.id);
@@ -290,10 +290,6 @@ test("retrying the payment form after a lost response and a page reload records 
   expect(rows).toHaveLength(1);
 
   await page.reload();
-  await expect(amount).toBeEnabled();
-  await amount.fill("400000");
-  await page.locator("#paymentDate").fill("2026-12-02");
-  await page.getByRole("button", { name: /simpan pembayaran|save payment/i }).click();
   await expect(page.getByRole("heading", { name: confirmed })).toBeVisible();
   await expect(receiptLinks(page)).toHaveAttribute("href", "/r/" + rows[0].receiptPublicId);
   const after = await page.request.get(path, { headers });
@@ -304,11 +300,12 @@ test("retrying the payment form after a lost response and a page reload records 
   expect(final.receipts.map((r: { publicId: string }) => r.publicId)).toEqual([rows[0].receiptPublicId]);
 });
 
-test("after losing a final payment response the seller can recover the receipt from history on reload", async ({ page, context }) => {
+test("after losing a final payment response the seller can check history when lookup fails and recover the receipt on reload", async ({ page, context }) => {
   const { invoice, headers } = await issueInvoice(page);
   const path = "/api/v1/invoices/" + invoice.id + "/payments";
   await page.goto("/dashboard/payments/new?invoiceId=" + invoice.id);
   await expect(page.locator("#amount")).toHaveValue("1000000");
+  await page.route("**" + path + "/attempts/*", route => route.fulfill({ status: 503, json: {} }));
   await losePaymentResponse(page, path);
   const history = page.getByRole("link", { name: /periksa riwayat faktur|check invoice history/i });
   await expect(history).toHaveAttribute("href", "/dashboard/invoices/" + invoice.id);
@@ -322,4 +319,8 @@ test("after losing a final payment response the seller can recover the receipt f
   const { data } = await paymentList.json();
   expect(data).toHaveLength(1);
   await expect(receiptLinks(invoicePage)).toHaveAttribute("href", "/r/" + data[0].receiptPublicId);
+  await page.unroute("**" + path + "/attempts/*");
+  await page.reload();
+  await expect(page.getByRole("heading", { name: confirmed })).toBeVisible();
+  await expect(receiptLinks(page)).toHaveAttribute("href", "/r/" + data[0].receiptPublicId);
 });

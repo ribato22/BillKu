@@ -56,12 +56,9 @@ test("mobile manual excess requires explicit consent and survives a lost respons
     await route.abort("connectionreset");
   }, { times: 1 });
   await save.click();
-  await expect(page.getByRole("link", { name: "Periksa riwayat faktur" })).toBeVisible();
-  await save.click();
   await expect(page.getByRole("heading", { name: "Pembayaran tercatat" })).toBeVisible();
-  expect(payloads).toHaveLength(2);
+  expect(payloads).toHaveLength(1);
   expect(payloads[0]).toMatchObject({ amount: 1400000, saveExcess: true, expectedRemaining: 1000000, idempotencyKey: expect.any(String) });
-  expect(payloads[1]).toEqual(payloads[0]);
   const credited = page.locator("dt").filter({ hasText: "Ditambahkan ke saldo pelanggan" }).locator("../dd");
   await expect(credited).toContainText(/400\.000/);
   await expect(page.locator("dt").filter({ hasText: "Untuk pelunasan faktur" }).locator("../dd")).toContainText(/1\.000\.000/);
@@ -118,6 +115,19 @@ test("manual excess opt-in is discarded when the owner returns to a normal insta
   await expect(page.getByRole("heading", { name: /pembayaran tercatat|payment recorded/i })).toBeVisible();
   expect(payloads).toHaveLength(1);
   expect(payloads[0]).not.toHaveProperty("saveExcess");
-  expect(payloads[0]).not.toHaveProperty("expectedRemaining");
+  expect(payloads[0].expectedRemaining).toBe(1000000);
   expect(await summary()).toMatchObject({ remaining: 550000, overpaid: 0, paymentCount: 1 });
+});
+
+test("a normal installment stops when a different device already recorded it", async ({ page }) => {
+  const { amount, payments, save, headers, summary } = await setup(page);
+  await expect(amount).toHaveValue("1000000");
+  await amount.fill("400000");
+  expect((await page.request.post(payments, { headers, data: { amount: 400000, date: "2026-01-02", method: "cash" } })).ok()).toBe(true);
+  const conflict = page.waitForResponse(r => r.url().endsWith(payments) && r.request().method() === "POST");
+  await save.click();
+  expect((await conflict).status()).toBe(409);
+  await expect(page.getByRole("alert").filter({ hasText: /sisa tagihan berubah|balance changed/i })).toBeVisible();
+  await expect(save).toBeDisabled();
+  expect(await summary()).toMatchObject({ paymentCount: 1, remaining: 600000 });
 });

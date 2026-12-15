@@ -1,4 +1,9 @@
-import { BadRequestException } from '@nestjs/common';
+import { BadRequestException, ValidationPipe } from '@nestjs/common';
+import { JwtService } from '@nestjs/jwt';
+import { Test } from '@nestjs/testing';
+import { JwtStrategy } from '../auth/jwt.strategy';
+import { getJwtSecret } from '../auth/session-token';
+import { PaymentsController } from './payments.controller';
 import { randomUUID } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -57,6 +62,79 @@ describe('invoice payments', () => {
   function transfer(invoiceId: string, amount: number) {
     return payments.create(businessId, invoiceId, { date, amount, method: 'transfer' });
   }
+
+  async function paymentApp() {
+    const module = await Test.createTestingModule({ controllers: [PaymentsController], providers: [
+      JwtStrategy, { provide: PrismaService, useValue: db }, { provide: PaymentsService, useValue: payments },
+    ] }).compile();
+    const app = module.createNestApplication();
+    app.useGlobalPipes(new ValidationPipe({ transform: true, whitelist: true, forbidNonWhitelisted: true,
+      transformOptions: { enableImplicitConversion: true } }));
+    return app;
+  }
+
+  it('lets only the invoice owner check a missing, recorded or cancelled attempt without posting it again', async () => {
+    const app = await paymentApp();
+    try {
+      await app.listen(0, '127.0.0.1');
+      const id = await draft();
+      const key = randomUUID();
+      const endpoint = (await app.getUrl()) + '/invoices/' + id + '/payments/attempts/';
+      const jwt = new JwtService({ secret: getJwtSecret() });
+      const lookup = (attempt: string = key, sub = actor.userId, shop = businessId, membershipId?: string) =>
+        fetch(endpoint + attempt, { headers: { Authorization: 'Bearer ' + jwt.sign({
+          sub, businessId: shop, membershipId, sessionVersion: 0, type: 'access',
+        }) } });
+      expect((await fetch(endpoint + key)).status).toBe(401);
+      expect((await lookup('invalid')).status).toBe(400);
+      expect(await (await lookup()).json()).toEqual({ data: { state: 'missing' } });
+      const paid = await payments.create(businessId, id, { idempotencyKey: key, amount: 1000000, date, method: 'cash' });
+      const response = await lookup(key.toUpperCase());
+      expect(response.status).toBe(200);
+      expect(response.headers.get('cache-control')).toContain('no-store');
+      expect(await response.json()).toEqual({ data: { state: 'recorded', payment: JSON.parse(JSON.stringify(paid)) } });
+      expect(await (await lookup(randomUUID())).json()).toEqual({ data: { state: 'missing' } });
+      const other = await db.business.create({ data: {
+        name: 'Other', user: { create: { email: randomUUID() + '@example.test', passwordHash: 'fixture' } },
+      } });
+      expect((await lookup(key, other.userId, other.id)).status).toBe(404);
+      const member = await db.businessMember.create({ data: { businessId, userId: other.userId, role: 'admin', acceptedAt: new Date() } });
+      expect((await lookup(key, other.userId, businessId, member.id)).status).toBe(403);
+      expect(await payments.getSummary(businessId, id)).toMatchObject({ paymentCount: 1, remaining: 0 });
+      await payments.cancel(businessId, id, paid.id, actor, { reason: 'Batal' });
+      expect(await (await lookup()).json()).toEqual({ data: { state: 'cancelled' } });
+      expect(await payments.getSummary(businessId, id)).toMatchObject({ paymentCount: 0, remaining: 1000000 });
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('rejects a different key at a stale balance but replays an existing installment even after settlement', async () => {
+    const app = await paymentApp();
+    try {
+      await app.listen(0, '127.0.0.1');
+      const id = await draft(1250000);
+      const url = (await app.getUrl()) + '/invoices/' + id + '/payments';
+      const token = new JwtService({ secret: getJwtSecret() }).sign({
+        sub: actor.userId, businessId, sessionVersion: 0, type: 'access',
+      });
+      const headers = { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' };
+      const post = (key: string) => fetch(url, { method: 'POST', headers, body: JSON.stringify({
+        date, method: 'transfer', amount: 500000, expectedRemaining: 1250000, idempotencyKey: key,
+      }) });
+      const keys = [randomUUID(), randomUUID()];
+      const responses = await Promise.all(keys.map(post));
+      expect(responses.map(r => r.status).sort()).toEqual([201, 409]);
+      const winner = responses.findIndex(r => r.ok);
+      const first = await responses[winner].json();
+      expect(await responses[1 - winner].json()).toMatchObject({ code: 'PAYMENT_BALANCE_CHANGED' });
+      expect(await payments.getSummary(businessId, id)).toMatchObject({ remaining: 750000, paymentCount: 1 });
+      await transfer(id, 750000); // Legacy callers may omit the reviewed balance.
+      expect((await post(keys[1 - winner])).status).toBe(409);
+      expect(await (await post(keys[winner])).json()).toEqual(first);
+      expect(await payments.getSummary(businessId, id)).toMatchObject({ remaining: 0, paymentCount: 2 });
+    } finally { await app.close(); }
+  });
 
   it('posts a payment to its selected account once, respecting WIB and keeping the account private', async () => {
     const id = await draft();

@@ -7,6 +7,7 @@ import {
   Post,
   Delete,
   Param,
+  ParseUUIDPipe,
   Query,
   Body,
   UseGuards,
@@ -49,6 +50,16 @@ export class PaymentsListController {
 @UseGuards(JwtAuthGuard)
 export class PaymentsController {
   constructor(private readonly paymentsService: PaymentsService) {}
+
+  @Get('attempts/:key')
+  @Header('Cache-Control', 'private, no-store')
+  async findAttempt(
+    @CurrentUser() user: CurrentUserData,
+    @Param('invoiceId') invoiceId: string,
+    @Param('key', new ParseUUIDPipe({ version: '4' })) key: string,
+  ) {
+    return { data: await this.paymentsService.findAttempt(user.businessId, invoiceId, key) };
+  }
 
   /**
    * GET /invoices/:invoiceId/payments

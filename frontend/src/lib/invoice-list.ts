@@ -4,6 +4,7 @@ export interface InvoiceListItem {
   id: string;
   invoiceNumber: string;
   status: string;
+  updatedAt?: string;
   issueDate: string;
   dueDate: string;
   total: number;
@@ -18,6 +19,21 @@ export interface InvoiceListItem {
 }
 
 export const payableStatuses = ["draft", "sent", "partial"];
+
+export async function changeInvoiceStatus(invoice: Pick<InvoiceListItem, "id" | "updatedAt">, status: "sent" | "paid") {
+  // Never fall back to an unversioned write if the displayed invoice is incomplete.
+  if (!invoice.updatedAt || !Number.isFinite(Date.parse(invoice.updatedAt))) return null;
+  return authService.fetchWithAuth(`/invoices/${invoice.id}/status`, {
+    method: "PATCH",
+    body: JSON.stringify({ status, expectedUpdatedAt: invoice.updatedAt }),
+  });
+}
+
+export async function isInvoiceVersionConflict(response: Response) {
+  if (response.status !== 409) return false;
+  const error = await response.json().catch(() => null);
+  return (error?.code ?? error?.error?.code) === "INVOICE_VERSION_CONFLICT";
+}
 
 export function invoiceListHref(status: string | null, currency: string, searchQuery = "") {
   const query = new URLSearchParams();
@@ -46,7 +62,7 @@ export async function getInvoiceList(statuses: string[] = [], signal?: AbortSign
   const invoices: InvoiceListItem[] = [];
   for (let page = 1; ; page++) {
     query.set("page", String(page));
-    const response = await authService.fetchWithAuth(`/invoices?${query}`, { signal });
+    const response = await authService.fetchWithAuth(`/invoices?${query}`, { signal, cache: "no-store" });
     if (!response.ok) throw new Error("Failed to load invoices");
     const { data, meta } = await response.json();
     invoices.push(...data);

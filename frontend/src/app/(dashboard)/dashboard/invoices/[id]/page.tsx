@@ -31,6 +31,7 @@ import { toast } from "sonner";
 import { ReminderHistory } from "@/components/reminder-preview";
 import { whatsappService } from "@/lib/services/whatsapp";
 import { authService } from "@/lib/auth";
+import { changeInvoiceStatus, isInvoiceVersionConflict } from "@/lib/invoice-list";
 import { onCustomerLinksChange } from "@/lib/customer-link-events";
 import { useAuth } from "@/components/auth-provider";
 import { paymentGatewayService } from "@/lib/services/payment-gateway";
@@ -186,6 +187,7 @@ function InvoiceDetail({ id, owner }: { id: string; owner: boolean }) {
   const [downloading, setDownloading] = useState(false);
   const t = useTranslations("invoiceDetail");
   const tLedger = useTranslations("billingLedger");
+  const tEdit = useTranslations("invoiceEdit");
   const tReceipt = useTranslations("paymentReceipt");
   const tInvoice = useTranslations("invoices");
   const gateway = useTranslations("pendingGateway");
@@ -203,6 +205,7 @@ function InvoiceDetail({ id, owner }: { id: string; owner: boolean }) {
   const [detailRevision, setDetailRevision] = useState(0);
   const [sendingReminder, setSendingReminder] = useState(false);
   const [changingStatus, setChangingStatus] = useState(false);
+  const [statusWarning, setStatusWarning] = useState("");
   const [justIssued, setJustIssued] = useState(false);
 
   useEffect(() => {
@@ -282,16 +285,21 @@ function InvoiceDetail({ id, owner }: { id: string; owner: boolean }) {
 
     try {
       setChangingStatus(true);
-      const res = await authService.fetchWithAuth(`/invoices/${id}/status`, {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ status }),
-      });
+      setStatusWarning("");
+      const res = await changeInvoiceStatus(invoice, status);
+      if (!res || await isInvoiceVersionConflict(res)) {
+        setStatusWarning(res ? tEdit("issueConflict") : t("failedLoadInvoice"));
+        // The read in finally must succeed before status actions become available again.
+        setInvoice(null);
+        setLoading(true);
+        return;
+      }
       if (res.ok) {
         const body = await res.json().catch(() => null);
         const updated = body?.data;
         if (updated?.id === id && updated.status === status) {
-          setInvoice({ ...invoice, status: updated.status, publicId: updated.publicId === undefined ? invoice.publicId : updated.publicId });
+          setInvoice({ ...invoice, status: updated.status, updatedAt: updated.updatedAt,
+            publicId: updated.publicId === undefined ? invoice.publicId : updated.publicId });
         }
         if (status === "sent") setJustIssued(true);
         toast.success(status === "paid" ? t("markedPaid") : tLedger("issuedInvoice"));
@@ -356,6 +364,7 @@ function InvoiceDetail({ id, owner }: { id: string; owner: boolean }) {
 
   if (!invoice) {
     return <div className="space-y-4 py-8">
+      {statusWarning && <p role="alert">{statusWarning}</p>}
       <p role="alert">{t(notFound ? "invoiceNotFound" : "failedLoadInvoice")}</p>
       <div className="flex flex-wrap gap-2">
         {!notFound && <Button onClick={() => { setLoading(true); void loadData(); }}>{t("retry")}</Button>}
@@ -387,6 +396,7 @@ function InvoiceDetail({ id, owner }: { id: string; owner: boolean }) {
     <div className="min-w-0 space-y-6">
       {/* Header - Hidden on print */}
       <header className="space-y-4 print:hidden">
+        {statusWarning && <p role="alert" className="border-l-2 border-destructive pl-3 text-sm font-medium">{statusWarning}</p>}
         <div className="flex flex-col gap-4 md:flex-row md:flex-wrap md:items-center md:justify-between">
           <div className="flex min-w-0 items-start gap-2">
             <Button variant="ghost" size="icon" className="size-11" asChild>

@@ -43,10 +43,13 @@ export class InvoiceTemplateService {
   }
 
   generatePublicHtml(invoice: CustomerInvoice): string {
-    return this.invoiceHtml(customerLayout(invoice));
+    return this.invoiceHtml(customerLayout(invoice), invoice.salesReturns);
   }
 
-  private invoiceHtml(invoice: InvoiceWithRelations | ReturnType<typeof customerLayout>): string {
+  private invoiceHtml(
+    invoice: InvoiceWithRelations | ReturnType<typeof customerLayout>,
+    returns: CustomerInvoice['salesReturns'] = [],
+  ): string {
     const { business, customer, status, remaining } = invoice;
     const money = (amount: bigint) => escapeHtml(invoiceMoney(invoice, amount));
     const draft = status === 'draft';
@@ -65,16 +68,34 @@ export class InvoiceTemplateService {
     const line = (label: string, amount: bigint, style = '') =>
       `<tr class="${style}"><td>${label}</td><td>${amount < 0n ? '-' + money(-amount) : money(amount)}</td></tr>`;
     const rate = invoice.taxRateBps === null ? null : (invoice.taxRateBps / 100).toLocaleString('id-ID', { maximumFractionDigits: 2 });
+    // The invoice balance already includes return credits. Cash refunds only reduce the net payment shown here.
+    const creditLabel = returns.some(row => BigInt(row.creditAmount) > 0n) ? 'Nota kredit termasuk retur' : 'Nota kredit';
+    const refunded = returns.reduce((sum, row) => sum + BigInt(row.refundAmount), 0n);
     const totals = [
       line('Subtotal', invoice.subtotal),
       invoice.discountAmount > 0n && line('Diskon', -invoice.discountAmount),
       invoice.taxAmount > 0n && line(rate === null ? 'Pajak' : `Pajak (${rate}%)`, invoice.taxAmount),
       line('Total', invoice.total, 'total'),
       !draft && line('Pembayaran diterima', invoice.totalPaid),
-      invoice.totalCredited > 0n && line('Nota kredit', invoice.totalCredited),
+      invoice.totalCredited > 0n && line(creditLabel, invoice.totalCredited),
+      refunded > 0n && line('Dana dikembalikan', refunded),
+      refunded > 0n && line('Pembayaran setelah pengembalian dana', invoice.totalPaid - refunded),
       !draft && !review && line('Sisa tagihan', remaining, 'balance'),
       invoice.overpaid > 0n && line('Kelebihan bayar', invoice.overpaid),
     ].filter(Boolean).join('');
+
+    const returnTable = returns.length ? `<table class="items">
+      <thead><tr>
+        <th>No. retur</th><th>Tanggal retur</th><th class="num">Pengurang tagihan</th>
+        <th class="num">Dana dikembalikan</th><th class="num">Nilai retur</th>
+      </tr></thead>
+      <tbody>${returns.map(row => `<tr>
+        <td>${escapeHtml(row.returnNumber)}</td><td>${documentDate(row.createdAt)}</td>
+        <td class="num">${money(BigInt(row.creditAmount))}</td>
+        <td class="num">${money(BigInt(row.refundAmount))}</td>
+        <td class="num">${money(BigInt(row.total))}</td>
+      </tr>`).join('')}</tbody>
+    </table>` : '';
 
     const bank = collectible && business.bankName && business.bankAccountNumber
       ? `<section class="notes">
@@ -111,6 +132,7 @@ export class InvoiceTemplateService {
         <section class="highlight">${highlight}</section>
         ${documentItems(invoice.items, amount => invoiceMoney(invoice, amount))}
         <table class="totals"><tbody>${totals}</tbody></table>
+        ${returnTable}
         ${bank}
         ${invoice.notes ? `<section class="notes"><h2>Catatan</h2><p>${escapeHtml(invoice.notes)}</p></section>` : ''}
         <div class="keep">

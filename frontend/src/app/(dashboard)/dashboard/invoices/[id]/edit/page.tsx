@@ -1,6 +1,8 @@
 "use client";
 
-import { useEffect, useState, use } from "react";
+import { useEffect, useRef, useState, use } from "react";
+import { z } from "zod";
+import { useAuth } from "@/components/auth-provider";
 import { useRouter } from "next/navigation";
 import Link from "next/link";
 import { useTranslations } from "next-intl";
@@ -21,28 +23,68 @@ import { ArrowLeft, Plus, Trash2, Save, Loader2 } from "lucide-react";
 import { toast } from "sonner";
 import { formatMoney, lineTotal, toMinorUnits } from "@/lib/money";
 import { useBusinessCurrency, type InvoiceCurrency } from "@/components/use-business-currency";
-import { InvoiceCatalogPicker, type CatalogCustomer, type CatalogProduct } from "@/components/invoice-catalog-picker";
+import { InvoiceCatalogPicker, type CatalogProduct } from "@/components/invoice-catalog-picker";
 import { authService } from "@/lib/auth";
 import { generateId } from "@/lib/id";
 import { InvoiceTaxField } from "@/components/invoice-tax-field";
 import { percentFromBps, percentToBps, taxInMinorUnits } from "@/lib/invoice-tax";
 
-interface LineItem {
-  tempId: string;
-  productId: string;
-  description: string;
-  qty: string;
-  priceInput: string;
-  unitPrice: number;
-  total: number;
+const fieldsSchema = z.object({
+  customer: z.object({ id: z.string(), name: z.string() }).nullable(),
+  issueDate: z.string(), dueDate: z.string(), notes: z.string(), overrideRate: z.string().nullable(),
+  items: z.array(z.object({
+    tempId: z.string(), productId: z.string(), description: z.string(), qty: z.string(),
+    priceInput: z.string(), manualPrice: z.boolean().optional(), unitPrice: z.int().nonnegative(), total: z.int().nonnegative(),
+  })),
+});
+type EditFields = z.infer<typeof fieldsSchema>;
+type LineItem = EditFields["items"][number];
+const recoveredEdit = z.object({ version: z.iso.datetime(), fields: fieldsSchema });
+type EditStatus = "clean" | "saved" | "restored" | "storage" | "conflict" | "changed";
+
+export default function EditInvoicePage({ params }: { params: Promise<{ id: string }> }) {
+  const { id } = use(params);
+  const { user, business } = useAuth();
+  if (!user || !business) return null;
+  const storageKey = `billku:invoice-edit:v1:${user.id}:${business.id}:${id}`;
+  return <EditDraft key={storageKey} id={id} storageKey={storageKey} />;
 }
 
-export default function EditInvoicePage({
-  params,
-}: {
-  params: Promise<{ id: string }>;
-}) {
-  const { id } = use(params);
+function EditDraft({ id, storageKey }: { id: string; storageKey: string }) {
+  const lastCopy = useRef<string | null>(null);
+  const [version, setVersion] = useState("");
+  const [status, setStatus] = useState<EditStatus>("clean");
+  const [fields, setFields] = useState<EditFields>({
+    customer: null, issueDate: "", dueDate: "", notes: "", overrideRate: null, items: [],
+  });
+  const { customer, issueDate, dueDate, notes, overrideRate, items } = fields;
+  const stale = status === "changed" || status === "conflict";
+  const readOnly = stale || !version;
+
+  function edit(patch: Partial<EditFields>) {
+    if (readOnly || saving) return;
+    const next = { ...fields, ...patch };
+    setFields(next);
+    try {
+      if (localStorage.getItem(storageKey) !== lastCopy.current) {
+        setStatus("changed");
+        return;
+      }
+      const raw = JSON.stringify({ version, fields: fieldsSchema.parse(next) });
+      localStorage.setItem(storageKey, raw);
+      lastCopy.current = raw;
+      setStatus("saved");
+    } catch {
+      setStatus("storage");
+    }
+  }
+
+  function clearLocal() {
+    try {
+      if (localStorage.getItem(storageKey) === lastCopy.current) localStorage.removeItem(storageKey);
+    } catch { /* The server version check protects a later recovery. */ }
+  }
+
   const t = useTranslations("invoiceEdit");
   const common = useTranslations("common");
   const tax = useTranslations("settings.tax");
@@ -58,14 +100,8 @@ export default function EditInvoicePage({
   const [saving, setSaving] = useState(false);
   const [invoiceNumber, setInvoiceNumber] = useState("");
 
-  const [customer, setCustomer] = useState<CatalogCustomer | null>(null);
-  const [issueDate, setIssueDate] = useState("");
-  const [dueDate, setDueDate] = useState("");
-  const [notes, setNotes] = useState("");
   const [invoiceRateBps, setInvoiceRateBps] = useState(0);
-  const [overrideRate, setOverrideRate] = useState<string | null>(null);
   const rateBps = overrideRate === null ? invoiceRateBps : percentToBps(overrideRate);
-  const [items, setItems] = useState<LineItem[]>([]);
   const [originalItems, setOriginalItems] = useState<LineItem[]>([]);
   const replacingItems = items.length !== originalItems.length || items.some((item, index) => {
     const original = originalItems[index];
@@ -73,7 +109,10 @@ export default function EditInvoicePage({
       Number(item.qty) !== Number(original.qty) || item.unitPrice !== original.unitPrice;
   });
   // A metadata edit keeps the stored amounts. Replacing the list reprices every line on the server.
-  const amountFor = (item: LineItem) => replacingItems ? lineTotal(Number(item.qty), item.unitPrice) : item.total;
+  const amountFor = (item: LineItem, index: number) =>
+    replacingItems ? lineTotal(Number(item.qty), item.unitPrice) : originalItems[index].total;
+  const incompletePrice = currency && items.some(item =>
+    (separatePrices || item.manualPrice) && !Number.isSafeInteger(toMinorUnits(item.priceInput, currency.minorUnit)));
 
   useEffect(() => {
     const controller = new AbortController();
@@ -97,38 +136,36 @@ export default function EditInvoicePage({
         setCurrency({ code: invoiceData.currencyCode, minorUnit: invoiceData.currencyMinorUnit });
         setDiscount({ type: invoiceData.discountType, value: invoiceData.discountValue ?? 0 });
 
-        // Populate form from server invoice
-        setInvoiceNumber(invoiceData.invoiceNumber || "");
-        setCustomer(invoiceData.customer);
-
-        // Safe date parsing with fallback
-        const parseDate = (d: string | undefined | null): string => {
-          if (!d) return new Date().toISOString().split("T")[0];
-          const parsed = new Date(d);
-          if (isNaN(parsed.getTime())) return new Date().toISOString().split("T")[0];
-          return parsed.toISOString().split("T")[0];
+        const version = invoiceData.updatedAt;
+        if (!version || !Number.isFinite(Date.parse(version))) throw new Error("Missing draft revision");
+        const form: EditFields = {
+          customer: invoiceData.customer && { id: invoiceData.customer.id, name: invoiceData.customer.name },
+          issueDate: invoiceData.issueDate.slice(0, 10),
+          dueDate: invoiceData.dueDate.slice(0, 10),
+          notes: invoiceData.notes ?? "",
+          overrideRate: null,
+          items: invoiceData.items.map((item: { productId?: string; description: string; product?: CatalogProduct;
+            qty: number; unitPrice: number; total: number }) => ({
+            tempId: generateId(), productId: item.productId || "",
+            description: item.description || item.product?.name || "", qty: String(item.qty),
+            unitPrice: item.unitPrice, priceInput: String(item.unitPrice / 10 ** invoiceData.currencyMinorUnit),
+            total: item.total,
+          })),
         };
-        setIssueDate(parseDate(invoiceData.issueDate));
-        setDueDate(parseDate(invoiceData.dueDate));
-        setNotes(invoiceData.notes || "");
-
+        setInvoiceNumber(invoiceData.invoiceNumber);
         setInvoiceRateBps(invoiceData.taxEnabled ? invoiceData.taxRateBps : 0);
-        setOverrideRate(null);
-
-        // Convert items
-        const serverItems = invoiceData.items || [];
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        const loadedItems = serverItems.map((item: any) => ({
-          tempId: generateId(),
-          productId: item.productId || "",
-          description: item.description || item.product?.name || "",
-          qty: String(item.qty),
-          unitPrice: item.unitPrice,
-          priceInput: String(item.unitPrice / 10 ** invoiceData.currencyMinorUnit),
-          total: item.total,
-        }));
-        setItems(loadedItems);
-        setOriginalItems(loadedItems);
+        setOriginalItems(form.items);
+        setVersion(version);
+        setFields(form);
+        try {
+          lastCopy.current = localStorage.getItem(storageKey);
+          if (lastCopy.current !== null) {
+            const copy = recoveredEdit.parse(JSON.parse(lastCopy.current));
+            setFields(copy.fields);
+            setStatus(copy.version === version ? "restored" : "conflict");
+          }
+        } catch { setStatus("storage"); }
+        if (invoiceData.status !== "draft") setStatus("conflict");
       } catch (error) {
         if (controller.signal.aborted) return;
         console.error("Failed to load invoice:", error);
@@ -139,10 +176,18 @@ export default function EditInvoicePage({
     }
     void loadData();
     return () => controller.abort();
-  }, [id, router, t]);
+  }, [id, router, t, storageKey]);
+
+  useEffect(() => {
+    function onStorage(event: StorageEvent) {
+      if (event.key === storageKey && event.newValue !== lastCopy.current) setStatus("changed");
+    }
+    window.addEventListener("storage", onStorage);
+    return () => window.removeEventListener("storage", onStorage);
+  }, [storageKey]);
 
   function addItem() {
-    setItems([
+    edit({ items: [
       ...items,
       {
         tempId: generateId(),
@@ -153,40 +198,39 @@ export default function EditInvoicePage({
         priceInput: "",
         total: 0,
       },
-    ]);
+    ] });
   }
 
   function selectProduct(tempId: string, product: CatalogProduct) {
     if (!currency || !catalog) return;
     const unitPrice = separatePrices ? 0 : product.price;
     const priceInput = separatePrices ? "" : String(unitPrice / 10 ** currency.minorUnit);
-    setItems(current => current.map(item => item.tempId === tempId ? {
-      ...item, productId: product.id, description: product.name, unitPrice, priceInput,
-    } : item));
+    edit({ items: items.map(item => item.tempId === tempId ? {
+      ...item, productId: product.id, description: product.name, unitPrice, priceInput, manualPrice: separatePrices,
+    } : item) });
   }
 
   function updateItem(tempId: string, field: "qty" | "priceInput", value: string) {
-    setItems(current =>
-      current.map((item) => {
+    edit({ items: items.map((item) => {
         if (item.tempId !== tempId) return item;
 
         const updated = { ...item, [field]: value };
 
         if (field === "priceInput" && currency) {
           const minor = toMinorUnits(String(value), currency.minorUnit);
+          updated.manualPrice = true;
           updated.unitPrice = Number.isFinite(minor) ? minor : 0;
         }
         return updated;
-      })
-    );
+      }) });
   }
 
   function removeItem(tempId: string) {
-    setItems(items.filter((item) => item.tempId !== tempId));
+    edit({ items: items.filter((item) => item.tempId !== tempId) });
   }
 
   function calculateSubtotal(): number {
-    return items.reduce((sum, item) => sum + amountFor(item), 0);
+    return items.reduce((sum, item, index) => sum + amountFor(item, index), 0);
   }
 
   function calculateDiscount(): number {
@@ -203,8 +247,8 @@ export default function EditInvoicePage({
   }
 
   async function handleSubmit() {
-    if (saving || !currency || !catalog || rateBps === null || !Number.isSafeInteger(calculateTotal())) return;
-    if (separatePrices && items.some(item => !Number.isFinite(toMinorUnits(item.priceInput, currency.minorUnit)))) {
+    if (readOnly || saving || !currency || !catalog || rateBps === null || !Number.isSafeInteger(calculateTotal())) return;
+    if (incompletePrice) {
       toast.error(t("completeAllItems"));
       return;
     }
@@ -226,9 +270,14 @@ export default function EditInvoicePage({
     }
 
     try {
+      if (status !== "storage" && localStorage.getItem(storageKey) !== lastCopy.current) {
+        setStatus("changed");
+        return;
+      }
       setSaving(true);
 
       const payload = {
+        expectedUpdatedAt: version,
         customerId: customer.id,
         issueDate,
         dueDate,
@@ -249,11 +298,13 @@ export default function EditInvoicePage({
       });
 
       if (!res.ok) {
-        const data = await res.json().catch(() => ({}));
-        toast.error(data.message || t("failedUpdate"));
+        const data = await res.json().catch(() => null);
+        if (res.status === 409 && data?.code === "INVOICE_VERSION_CONFLICT") setStatus("conflict");
+        else toast.error(data?.message || t("failedUpdate"));
         setSaving(false);
         return;
       }
+      clearLocal();
       toast.success(t("invoiceUpdated"));
       router.replace(detailHref);
     } catch (error) {
@@ -290,7 +341,18 @@ export default function EditInvoicePage({
         </div>
       </div>
 
-      <div className="grid grid-cols-1 gap-6 lg:grid-cols-3">
+      {status !== "clean" && <div role={stale || status === "storage" ? "alert" : "status"}
+        className="flex flex-wrap items-center gap-x-4 gap-y-2 border-y border-dashed py-2 text-sm">
+        <p className="grow basis-60">{t(status)}</p>
+        {stale && <Link href={detailHref} target="_blank" rel="noopener"
+          className="inline-flex min-h-11 items-center font-semibold text-primary underline">{t("review")}</Link>}
+        <Button variant="outline" type="button" className="min-h-11" disabled={saving} onClick={() => {
+          if (!window.confirm(t("discardConfirm"))) return;
+          clearLocal();
+          window.location.reload();
+        }}>{t("discardLocal")}</Button>
+      </div>}
+      <fieldset disabled={saving || readOnly} className="grid min-w-0 grid-cols-1 gap-6 lg:grid-cols-3">
         {/* Main Form */}
         <div className="lg:col-span-2 space-y-6">
           {/* Customer & Dates */}
@@ -302,7 +364,7 @@ export default function EditInvoicePage({
               <div className="space-y-2">
                 <Label htmlFor="customer">{t("customerLabel")}</Label>
                 <InvoiceCatalogPicker id="customer" kind="customer" selectedId={customer?.id}
-                  label={customer?.name} onChoose={setCustomer} />
+                  label={customer?.name} onChoose={value => edit({ customer: { id: value.id, name: value.name } })} />
               </div>
 
               <div className="grid grid-cols-2 gap-4">
@@ -312,7 +374,7 @@ export default function EditInvoicePage({
                     id="issueDate"
                     type="date"
                     value={issueDate}
-                    onChange={(e) => setIssueDate(e.target.value)}
+                    onChange={(e) => edit({ issueDate: e.target.value })}
                   />
                 </div>
                 <div className="space-y-2">
@@ -321,7 +383,7 @@ export default function EditInvoicePage({
                     id="dueDate"
                     type="date"
                     value={dueDate}
-                    onChange={(e) => setDueDate(e.target.value)}
+                    onChange={(e) => edit({ dueDate: e.target.value })}
                   />
                 </div>
               </div>
@@ -353,7 +415,7 @@ export default function EditInvoicePage({
                     </TableRow>
                   </TableHeader>
                   <TableBody>
-                    {items.map((item) => (
+                    {items.map((item, index) => (
                       <TableRow key={item.tempId}>
                         <TableCell>
                           <InvoiceCatalogPicker kind="product" currency={catalog}
@@ -380,7 +442,7 @@ export default function EditInvoicePage({
                           />
                         </TableCell>
                         <TableCell className="text-right">
-                          {separatePrices && currency ? (
+                          {(separatePrices || item.manualPrice) && currency ? (
                             <Input
                               aria-label={`${t("priceColumn")} (${currency.code})`}
                               type="number"
@@ -393,7 +455,7 @@ export default function EditInvoicePage({
                           ) : formatPrice(item.unitPrice)}
                         </TableCell>
                         <TableCell className="text-right font-medium">
-                          {formatPrice(amountFor(item))}
+                          {formatPrice(amountFor(item, index))}
                         </TableCell>
                         <TableCell>
                           <Button
@@ -423,7 +485,7 @@ export default function EditInvoicePage({
                 placeholder={t("notesPlaceholder")}
                 maxLength={4000}
                 value={notes}
-                onChange={(e) => setNotes(e.target.value)}
+                onChange={(e) => edit({ notes: e.target.value })}
                 rows={3}
               />
             </CardContent>
@@ -448,7 +510,7 @@ export default function EditInvoicePage({
                   <span>−{formatPrice(calculateDiscount())}</span>
                 </div>
               )}
-              <InvoiceTaxField value={overrideRate ?? percentFromBps(invoiceRateBps)} onChange={setOverrideRate}
+              <InvoiceTaxField value={overrideRate ?? percentFromBps(invoiceRateBps)} onChange={value => edit({ overrideRate: value })}
                 invalid={rateBps === null} amount={formatPrice(calculateTax())} />
               {rateBps !== null && !Number.isSafeInteger(calculateTotal()) &&
                 <p role="alert" className="text-sm text-destructive">{tax("amountTooLarge")}</p>}
@@ -464,7 +526,7 @@ export default function EditInvoicePage({
                 className="min-h-11 w-full"
                 size="lg"
                 onClick={handleSubmit}
-                disabled={saving || !currency || !catalog || rateBps === null || !Number.isSafeInteger(calculateTotal())}
+                disabled={saving || !!incompletePrice || !currency || !catalog || rateBps === null || !Number.isSafeInteger(calculateTotal())}
                 aria-busy={saving}
               >
                 <Save className="mr-2 h-4 w-4" />
@@ -473,7 +535,7 @@ export default function EditInvoicePage({
             </CardContent>
           </Card>
         </div>
-      </div>
+      </fieldset>
     </div>
   );
 }

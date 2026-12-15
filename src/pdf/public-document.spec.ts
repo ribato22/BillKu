@@ -9,6 +9,14 @@ import { PdfService } from './pdf.service';
 
 jest.mock('../whatsapp/whatsapp.service', () => ({ WhatsAppService: class {} }));
 
+function saleReturn(returnNumber: string, creditAmount: bigint, refundAmount: bigint) {
+  return {
+    returnNumber, businessId: 'shop', currencyCode: 'IDR', createdAt: new Date('2026-12-15T17:00:00Z'),
+    publicId: 'proof-key', accessRevokedAt: null as Date | null, accessExpiresAt: null,
+    creditAmount, refundAmount, total: creditAmount + refundAmount,
+  };
+}
+
 function setup() {
   const buyer = { name: 'Kedai & Co', businessId: 'shop', email: 'private@example.test' };
   const invoice = {
@@ -21,7 +29,7 @@ function setup() {
     items: [{ description: 'Katalog', qty: 2.5, unitPrice: 500000n, total: 1250000n }],
     payments: [{ date: new Date(), amount: 500000n, currencyCode: 'IDR', accessRevokedAt: new Date(), accessExpiresAt: null }],
     creditNotes: [{ businessId: 'shop', customerId: 'buyer', status: 'applied', currencyCode: 'IDR', appliedAmount: 50000n }],
-    balanceUses: [], paymentLinks: [], salesReturns: [], _count: { paymentLinks: 0 },
+    balanceUses: [], paymentLinks: [], salesReturns: [] as ReturnType<typeof saleReturn>[], _count: { paymentLinks: 0 },
   };
   const offer = {
     quotationNumber: 'QUO-17', customerName: 'Kedai <A>', businessName: 'Studio',
@@ -65,6 +73,60 @@ describe('public PDF downloads', () => {
     await downloadInvoice();
     expect(print.mock.calls[1][0]).toContain('Lunas');
     expect(print.mock.calls[1][0]).not.toContain('Transfer bank');
+  });
+
+  it('shows each active return and the net payment without applying return credit or refunds twice', async () => {
+    const { invoice, invoiceRead, print, downloadInvoice } = setup();
+    invoice.creditNotes.push({ ...invoice.creditNotes[0], appliedAmount: 100000n });
+    invoice.salesReturns.push(saleReturn('RT-0', 100000n, 0n));
+    await downloadInvoice();
+    const partial = print.mock.calls[0][0];
+    expect(partial).toContain('Nota kredit termasuk retur</td><td>Rp150.000</td>');
+    expect(partial).toContain('Sisa tagihan</td><td>Rp600.000</td>');
+    expect(partial).not.toContain('Pembayaran setelah pengembalian dana');
+
+    invoice.status = 'paid';
+    invoice.creditNotes.push({ ...invoice.creditNotes[0], appliedAmount: 600000n });
+    invoice.salesReturns.push(
+      { ...saleReturn('RT-1', 600000n, 80000n), accessRevokedAt: new Date() },
+      saleReturn('RT-2 & Co', 0n, 20000n),
+    );
+    await downloadInvoice();
+    expect(invoiceRead).toHaveBeenCalledWith(expect.objectContaining({ select: expect.objectContaining({
+      salesReturns: expect.objectContaining({ where: { reversedAt: null } }),
+    }) }));
+    const html = print.mock.calls[1][0];
+    for (const [label, amount] of [
+      ['Pembayaran diterima', 'Rp500.000'], ['Nota kredit termasuk retur', 'Rp750.000'],
+      ['Dana dikembalikan', 'Rp100.000'], ['Pembayaran setelah pengembalian dana', 'Rp400.000'],
+      ['Sisa tagihan', 'Rp0'],
+    ]) expect(html).toContain(`${label}</td><td>${amount}</td>`);
+    expect(html).toMatch(/RT-1[\s\S]*16 Desember 2026[\s\S]*Rp600\.000[\s\S]*Rp80\.000[\s\S]*Rp680\.000/);
+    expect(html).toMatch(/RT-2 &amp; Co[\s\S]*Rp20\.000/);
+    expect(html).not.toMatch(/proof-key|Transfer bank|Kelebihan bayar/);
+  });
+
+  it('discards a PDF changed mid-render and shows only the replacement until it too is reversed', async () => {
+    const { invoice, print, downloadInvoice } = setup();
+    invoice.status = 'paid';
+    invoice.payments[0].amount = 1200000n;
+    invoice.salesReturns.push(saleReturn('RT-original', 0n, 100000n));
+    print.mockImplementationOnce(async () => {
+      invoice.salesReturns = [saleReturn('RT-replacement', 0n, 60000n)];
+      return Buffer.from('outdated');
+    });
+    await expect(downloadInvoice()).rejects.toMatchObject({ status: 409 });
+    await downloadInvoice();
+    const corrected = print.mock.calls[1][0];
+    expect(corrected).toContain('RT-replacement');
+    expect(corrected).toContain('Pembayaran setelah pengembalian dana</td><td>Rp1.140.000</td>');
+    expect(corrected).not.toMatch(/RT-original|Nota kredit termasuk retur/);
+    invoice.salesReturns = [];
+    await downloadInvoice();
+    const reversed = print.mock.calls[2][0];
+    expect(reversed).toContain('Nota kredit</td><td>Rp50.000</td>');
+    expect(reversed).toContain('Sisa tagihan</td><td>Rp0</td>');
+    expect(reversed).not.toMatch(/RT-replacement|Dana dikembalikan|Pembayaran setelah pengembalian dana/);
   });
 
   it('returns the exact shared quotation snapshot, including stored rounding and archive status', async () => {

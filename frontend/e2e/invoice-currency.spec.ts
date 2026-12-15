@@ -31,6 +31,14 @@ test("catalog prices follow the business currency and a foreign draft requires i
   const stored = await page.request.get("/api/v1/invoices", { headers });
   expect((await stored.json()).data).toEqual([expect.objectContaining({ currencyCode: "USD", currencyMinorUnit: 2, total: 1250, notes: "Bayar sebelum jatuh tempo" })]);
 
+  // Re-adding the exact original line must not reset its stored total to zero.
+  await page.goto("/dashboard/invoices/" + newInvoice.id + "/edit");
+  await page.getByRole("row").last().getByRole("button").last().click();
+  await page.getByRole("button", { name: /tambah item|add item/i }).click();
+  await page.getByRole("row").last().getByRole("button", { name: /pilih produk|choose a product/i }).click();
+  await page.getByRole("dialog").getByRole("button", { name: /Catalog item/ }).click();
+  await expect(page.getByRole("row").last().getByRole("cell").nth(3)).toContainText(/12[.,]50/);
+
   const draft = await page.request.post("/api/v1/invoices", { headers, data: {
     customerId, currencyCode: "EUR", issueDate: "2026-01-01", dueDate: "2026-02-01",
     items: [{ description: "Original", qty: 1, unitPrice: 425 }],
@@ -44,6 +52,12 @@ test("catalog prices follow the business currency and a foreign draft requires i
   await page.getByRole("dialog").getByRole("button", { name: /Catalog item/ }).click();
   const price = row.getByRole("spinbutton", { name: /EUR/ });
   await expect(price).toHaveValue("");
+  // An unpriced line stays incomplete even after the catalog switches to EUR.
+  expect((await page.request.patch("/api/v1/business", { headers, data: { defaultCurrencyCode: "EUR" } })).ok()).toBe(true);
+  await page.reload();
+  await expect(page.getByRole("button", { name: "Catalog item", exact: true })).toBeEnabled();
+  await expect(price).toHaveValue("");
+  await expect(page.getByRole("button", { name: /simpan perubahan|save changes/i })).toBeDisabled();
   await price.fill("9.99");
   await page.getByRole("button", { name: /simpan perubahan|save changes/i }).click();
   await expect(page).toHaveURL(url => url.pathname === "/dashboard/invoices/" + id);

@@ -19,6 +19,19 @@ import { pendingCount, requireNoPendingPayment } from '../payment-gateway/pendin
 import { matchesCheckoutMode } from '../payment-gateway/checkout-mode';
 import { lineAmount } from './line-amount';
 
+function invoiceConflict() {
+  return new ConflictException({
+    statusCode: 409, error: 'Conflict', code: 'INVOICE_VERSION_CONFLICT',
+    message: 'Faktur telah berubah. Muat ulang dan periksa perubahan sebelum melanjutkan.',
+  });
+}
+
+function nextRevision(current: Date, expectedUpdatedAt?: string) {
+  if (expectedUpdatedAt !== undefined && current.toISOString() !== expectedUpdatedAt) throw invoiceConflict();
+  // Two writes within the same millisecond must not share a revision.
+  return new Date(Math.max(Date.now(), current.getTime() + 1));
+}
+
 function invoiceItems(items: InvoiceItemDto[], amountFor = (item: InvoiceItemDto, _index: number) => lineAmount(item.qty, item.unitPrice)) {
   return items.map((item, index) => ({
     productId: item.productId || null,
@@ -357,6 +370,7 @@ export class InvoicesService {
         throw new NotFoundException('Invoice not found');
       }
 
+      const updatedAt = nextRevision(existing.updatedAt, data.expectedUpdatedAt);
       if (existing.status !== 'draft') {
         throw new BadRequestException('Can only edit draft invoices');
       }
@@ -401,8 +415,9 @@ export class InvoicesService {
       }
 
       return tx.invoice.update({
-        where: { id, businessId, status: 'draft' },
+        where: { id, businessId, status: 'draft', updatedAt: existing.updatedAt },
         data: {
+          updatedAt,
           customerId: data.customerId,
           notes: data.notes,
           issueDate: data.issueDate ? new Date(data.issueDate) : undefined,
@@ -422,6 +437,7 @@ export class InvoicesService {
       });
     }).catch((error) => {
       if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2025') {
+        if (data.expectedUpdatedAt !== undefined) throw invoiceConflict();
         throw new BadRequestException('The draft or a related record changed. Reload the invoice.');
       }
       throw error;
@@ -433,12 +449,13 @@ export class InvoicesService {
   /**
    * Update invoice status
    */
-  async updateStatus(businessId: string, id: string, status: string) {
+  async updateStatus(businessId: string, id: string, status: string, expectedUpdatedAt?: string) {
     const invoice = await this.prisma.$transaction(async (tx) => {
       const existing = await tx.invoice.findFirst({
-        where: { id, businessId }, select: { total: true, status: true, _count: { select: { paymentLinks: pendingCount } } },
+        where: { id, businessId }, select: { total: true, status: true, updatedAt: true, _count: { select: { paymentLinks: pendingCount } } },
       });
       if (!existing) throw new NotFoundException('Invoice not found');
+      const updatedAt = nextRevision(existing.updatedAt, expectedUpdatedAt);
       requireNoPendingPayment(existing._count.paymentLinks);
       if (status === 'paid' && existing.total !== 0n) {
         throw new BadRequestException('Record a payment to settle this invoice');
@@ -450,10 +467,13 @@ export class InvoicesService {
       }
       await captureIssuedCosts(tx, id, businessId, existing.status);
       return tx.invoice.update({
-        where: { id, businessId, status: existing.status },
-        data: { status: status as InvoiceStatus },
+        where: { id, businessId, status: existing.status, updatedAt: existing.updatedAt },
+        data: { status: status as InvoiceStatus, updatedAt },
         include: { customer: true, currency: true },
       });
+    }).catch((error) => {
+      if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2025') throw invoiceConflict();
+      throw error;
     });
 
     return this.serializeInvoice(invoice);

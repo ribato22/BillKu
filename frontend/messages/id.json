@@ -390,6 +390,8 @@
     "connectionError": "Status koneksi WhatsApp belum dapat diperiksa."
   },
   "paymentReceipt": {
+    "checking": "Memeriksa kuitansi…",
+    "changed": "Kuitansi berubah. Periksa kembali nominal dan sisa tagihan, lalu tekan Cetak kuitansi jika sudah sesuai.",
     "paperSize": "Ukuran kertas",
     "thermalPaper": "Termal {width} mm",
     "thermalHint": "Di dialog cetak, pilih rol {width} mm dan skala 100%. Matikan kepala dan kaki halaman.",
@@ -2766,6 +2768,15 @@
     "statusCancelled": "Dibatalkan"
   },
   "invoiceEdit": {
+    "issueConflict": "Draf sudah berubah. Periksa rincian terbaru sebelum melanjutkan.",
+    "saved": "Perubahan tersimpan di perangkat ini. Simpan perubahan untuk memperbarui draf di server.",
+    "restored": "Perubahan yang belum dikirim dipulihkan dari perangkat ini.",
+    "storage": "Salinan lokal tidak tersedia. Simpan perubahan sebelum menutup halaman.",
+    "conflict": "Draf sudah berubah atau diterbitkan. Periksa versi terbaru dan salin isian yang masih diperlukan sebelum memuat ulang.",
+    "changed": "Isian di tab lain berubah. Periksa kembali sebelum melanjutkan.",
+    "review": "Lihat faktur terbaru",
+    "discardLocal": "Buang edit dan muat ulang",
+    "discardConfirm": "Buang perubahan di halaman ini dan muat ulang? Draf di server tetap tersimpan.",
     "editTitle": "Edit {invoiceNumber}",
     "subtitle": "Ubah detail invoice",
     "invoiceInfo": "Informasi Invoice",
@@ -2797,7 +2808,16 @@
     "failedUpdate": "Gagal mengupdate invoice"
   },
   "paymentNew": {
-    "saveUnconfirmed": "Konfirmasi dari server belum diterima. Periksa riwayat faktur sebelum mencoba lagi.",
+    "balanceChanged": "Sisa tagihan berubah. Periksa riwayat sebelum mencatat pembayaran baru.",
+    "settled": "Faktur sudah lunas dari pembayaran lain. Isian di perangkat ini belum tercatat.",
+    "discard": "Buang isian",
+    "discardConfirm": "Buang isian pembayaran di perangkat ini? Pembayaran yang sudah tercatat tetap tersimpan.",
+    "checking": "Memeriksa apakah pembayaran sudah tercatat…",
+    "missing": "Pembayaran belum ditemukan. Periksa isian sebelum menyimpan ulang dengan referensi yang sama.",
+    "unknown": "Status pembayaran belum bisa diperiksa. Coba lagi saat terhubung untuk menghindari pembayaran ganda.",
+    "cancelled": "Pembayaran ini telah dibatalkan. Periksa riwayat sebelum mencatat pembayaran baru.",
+    "changed": "Pembayaran berubah di tab lain. Muat ulang untuk memeriksa status terakhir.",
+    "storage": "Aktifkan penyimpanan browser agar pembayaran bisa dipulihkan. Belum ada data yang dikirim.",
     "checkInvoice": "Periksa riwayat faktur",
     "confirmedTitle": "Pembayaran tercatat",
     "continueOverdue": "Lanjut ke faktur terlambat",

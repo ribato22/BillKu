@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.5.0] - 2026-12-15
+
+- Recover interrupted manual payments on the same browser. BillKu checks the original reference, opens the existing receipt, or restores the form for an explicit retry. A status check never posts money.
+- Restore unsaved edits to a draft by user, business and invoice. Check the revision on save, issue and zero-balance settlement so another device's changes require review.
+- Recheck public receipts on return and before printing. Review a changed balance before printing. Inactive links and cancelled receipts cannot print an active proof through BillKu.
+- Show refunds and net payments on customer invoice PDFs. Credits and cash refunds are listed separately without applying the same return twice.
+- No schema change from v2.2.0. Verify a backup and update the API before the web service. Reload older tabs to use the new revision checks and payment recovery.
+
 ## [2.2.0] - 2026-12-15
 
 - Recover an unfinished invoice on the same browser per user and business. Retrying a save after a lost response reuses the original invoice and number.

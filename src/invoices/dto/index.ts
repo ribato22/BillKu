@@ -96,7 +96,15 @@ export class CreateInvoiceDto {
   items!: InvoiceItemDto[];
 }
 
-export class UpdateInvoiceDto {
+class InvoiceRevisionDto {
+  // Echo the ISO timestamp from GET. Older clients can still omit it.
+  @ValidateIf((_, value) => value !== undefined)
+  @IsDateString({ strict: true, strictSeparator: true })
+  @Matches(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/)
+  expectedUpdatedAt?: string;
+}
+
+export class UpdateInvoiceDto extends InvoiceRevisionDto {
   @IsOptional()
   @IsString()
   @MaxLength(4000)
@@ -142,7 +150,7 @@ export class UpdateInvoiceDto {
   items?: InvoiceItemDto[];
 }
 
-export class UpdateInvoiceStatusDto {
+export class UpdateInvoiceStatusDto extends InvoiceRevisionDto {
   @IsIn(['sent', 'paid'])
   status!: 'sent' | 'paid';
 }
