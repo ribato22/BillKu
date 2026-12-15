@@ -14,6 +14,8 @@ import { PaymentsService } from './payments.service';
 import { bankHistory } from './bank-history';
 import { allocate, allocationCandidates, type AllocationInput } from './bank-allocations';
 import { findRecords, linkRecord, type RecordSelection } from './bank-records';
+import { statementPage, type BankFilters } from './bank-filters';
+import { expenseFromStatement, type BankExpenseInput, type ConfirmBankExpense } from './bank-expense';
 
 function pageOptions(page: number, pageSize: number) {
   if (!Number.isSafeInteger(page) || page < 1 || page > 1000000 || !Number.isInteger(pageSize) || pageSize < 1 || pageSize > 100) {
@@ -136,17 +138,12 @@ export class BankReconciliationService {
     }, { timeout: 30000 });
   }
 
-  async list(businessId: string, page: number, pageSize: number, status?: string) {
+  async list(businessId: string, page: number, pageSize: number, status?: string, filters: BankFilters = {}) {
     const options = pageOptions(page, pageSize);
     if (status !== undefined && status !== 'unmatched') throw new BadRequestException('Filter status tidak sah.');
-    const pending = { businessId, invoiceId: null, recordId: null, allocations: { none: {} } };
-    const where = status === 'unmatched' ? pending : { businessId };
-    const [rows, total, unmatched] = await this.prisma.$transaction([
-      this.prisma.bankStatementEntry.findMany({ where, include: withReceipt, orderBy: [{ date: 'desc' }, { id: 'desc' }], ...options }),
-      this.prisma.bankStatementEntry.count({ where }),
-      this.prisma.bankStatementEntry.count({ where: pending }),
-    ]);
-    return { data: rows.map(rowView), meta: { total, page, pageSize, unmatched } };
+    const { data, total, unmatched } = await this.prisma.$transaction(tx =>
+      statementPage(tx, businessId, filters, status === 'unmatched', options));
+    return { data, meta: { total, page, pageSize, unmatched } };
   }
 
   private async entry(tx: Prisma.TransactionClient, businessId: string, id: string) {
@@ -167,6 +164,13 @@ export class BankReconciliationService {
     const records = await this.prisma.$transaction(async tx => findRecords(tx, await this.entry(tx, businessId, id)));
     const matches = records.filter(r => r.label.toLowerCase().includes(query.trim().toLowerCase()));
     return { data: matches.slice(skip, skip + take), meta: { total: matches.length, page, pageSize } };
+  }
+
+  async expense(user: CurrentUserData, id: string, input: BankExpenseInput, confirm?: ConfirmBankExpense) {
+    return this.prisma.$transaction(async tx => {
+      await bankOwner(tx, user);
+      return expenseFromStatement(tx, user.userId, await this.entry(tx, user.businessId, id), input, confirm);
+    });
   }
 
   async record(user: CurrentUserData, id: string, input: RecordSelection) {

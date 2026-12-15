@@ -19,6 +19,7 @@ export interface CloseRequest {
   expectedVersion: string;
   acknowledgeWarnings?: boolean;
   cashCounts?: { accountId: string; amount: string }[];
+  bankBalances?: { accountId: string; amount: string }[];
   reason?: string;
 }
 
@@ -112,7 +113,7 @@ export class MonthlyCloseService {
           accounts.some(a => a.statementBalance !== undefined && BigInt(a.statementBalance) !== BigInt(a.balance))) {
         reviewRequired = true;
       }
-      checks.push({ currencyCode, currencyMinorUnit: book.currencyMinorUnit, accounts, cashReconciliation,
+      checks.push({ currencyCode, currencyMinorUnit: book.currencyMinorUnit, accounts, cashReconciliation, bankVerification: true,
         stock: stockIssues.sort((a, b) => a.id.localeCompare(b.id)), unassignedCount,
         unassignedBalance: book.unassigned.balance, difference: book.difference });
       reports.push({ currencyCode, currencyMinorUnit: profitLoss.currencyMinorUnit, profitLoss, cashFlow, ledger, balanceSheet });
@@ -158,9 +159,16 @@ export class MonthlyCloseService {
           !/^(0|[1-9]\d{0,29})$/.test(row.amount)) throw new BadRequestException('Periksa nominal kas aktual per rekening.');
       actual.set(row.accountId, row.amount);
     }
+    const bank = new Map<string, string>();
+    for (const row of input.bankBalances ?? []) {
+      if (action !== 'close' || !row?.accountId || bank.has(row.accountId) || typeof row.amount !== 'string' ||
+          !/^(0|-?[1-9]\d{0,29})$/.test(row.amount)) throw new BadRequestException('Periksa saldo akhir per rekening bank.');
+      bank.set(row.accountId, row.amount);
+    }
     // Keep the original hash for exact retries from older clients.
     const payloadHash = hash([userId, action, month, expectedVersion, acknowledgeWarnings === true, reason,
-      ...(actual.size ? [[...actual].sort(([a], [b]) => a.localeCompare(b))] : [])]);
+      ...(actual.size ? [[...actual].sort(([a], [b]) => a.localeCompare(b))] : []),
+      ...(bank.size ? [{ bank: [...bank].sort(([a], [b]) => a.localeCompare(b)) }] : [])]);
     return this.db.$transaction(async tx => {
       const business = await owner(tx, user);
       const prior = await tx.monthlyClosure.findUnique({ where: { businessId_requestId: { businessId, requestId } },
@@ -185,13 +193,18 @@ export class MonthlyCloseService {
       const { missingCostCount, unmatchedCount, draftCount } = reviewed;
       let reviewRequired = reviewed.reviewRequired;
       const checks = reviewed.checks.map(check => ({ ...check, accounts: check.accounts.map(a => {
-        const amount = actual.get(a.id);
-        if (amount === undefined || a.kind !== 'cash') return a;
-        actual.delete(a.id);
+        const amounts = a.kind === 'bank' ? bank : actual;
+        const amount = amounts.get(a.id);
+        if (amount === undefined) {
+          if (closing && a.kind === 'bank') reviewRequired = true;
+          return a;
+        }
+        amounts.delete(a.id);
         if (BigInt(amount) !== BigInt(a.balance)) reviewRequired = true;
         return { ...a, actual: amount };
       }) }));
       if (actual.size) throw new BadRequestException('Rekening kas tidak ada di periode ini.');
+      if (bank.size) throw new BadRequestException('Rekening bank tidak ada di periode ini.');
       if (closing && (missingCostCount || unmatchedCount || draftCount || reviewRequired) && acknowledgeWarnings !== true) {
         throw new ConflictException('Periksa dan konfirmasi catatan yang belum lengkap.');
       }

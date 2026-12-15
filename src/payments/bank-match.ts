@@ -1,6 +1,6 @@
 import { BankStatementEntry, Prisma } from '@prisma/client';
 import { createHash } from 'node:crypto';
-import { jakartaDay } from '../common/jakarta-calendar';
+import { jakartaDateKey, jakartaDay } from '../common/jakarta-calendar';
 import { getInvoiceBalance, invoiceBalanceSelect } from '../invoices/invoice-balance';
 import { documentAmount, receiptAccessSelect, receiptNumber, visibleReceiptId } from './payment-receipt';
 
@@ -49,7 +49,7 @@ export function allocationExcess(_row: EntryWithReceipt, allocation: EntryWithRe
 
 export function rowView(row: EntryWithReceipt) {
   return {
-    id: row.id, account: row.account, date: row.date.toISOString().slice(0, 10), reference: row.reference,
+    id: row.id, account: row.account, date: jakartaDateKey(row.date), reference: row.reference,
     description: row.description, amount: Number(row.amount), currencyCode: row.currencyCode, currencyMinorUnit: row.currencyMinorUnit,
     version: entryVersion(row), createdPayment: row.createdPayment,
     direction: row.direction, recordKind: row.recordKind, recordId: row.recordId, recordLabel: row.recordLabel,

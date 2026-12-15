@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { useLocale } from "next-intl";
+import Link from "next/link";
 import { ArrowLeftRight, Landmark, Plus } from "lucide-react";
 import { toast } from "sonner";
 import { useAuth } from "@/components/auth-provider";
@@ -302,6 +303,12 @@ function Accounts({ book, edit, assign, correct, saving, online, reload, transfe
         <p className="text-xs text-muted-foreground">{t(`${row.statement.count} mutasi diimpor sejak tanggal awal, ${row.statement.unmatched} belum dicocokkan.`,
           `${row.statement.count} imported entries since the opening date, ${row.statement.unmatched} unmatched.`)}</p>
         <Compare label={t("Saldo rekening aktual", "Actual bank balance")} expected={row.statement.balance} book={book} />
+        <Button asChild variant="outline" className="min-h-11 w-full">
+          <Link href={{ pathname: "/dashboard/payments/reconciliation",
+            query: { accountId: row.id, from: row.date, to: jakartaDay.format(new Date()) } }}>
+            {t("Telusuri mutasi", "Review entries")}
+          </Link>
+        </Button>
       </div> : <p>{t("Mutasi belum tersedia.", "No imported statement available.")}</p>)}
       {row.kind === "cash" && row.book && <Compare label={t("Kas aktual", "Actual cash")} expected={row.book.balance} book={book} />}
       {row.history.length > 0 && <details>

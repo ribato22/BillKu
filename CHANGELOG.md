@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.53.0] - 2026-12-15
+
+- Compare each bank's actual ending balance with the account book and imported statements at month-end. Missing or different balances require review. Closing archives the comparison without posting adjustments.
+- Follow account links to the statement ledger and filter by bank, WIB dates, amount, direction, reference, description, unmatched status or potential duplicates across accounts.
+- Preview and record an expense directly from an unmatched debit. The expense and statement match are saved together. BillKu checks existing records, changed previews and closed periods, and reuses the same result after a lost response.
+- No new SQLite migrations from v1.50.0. Back up and verify a restore before updating both API and web.
+
 ## [1.50.0] - 2026-12-15
 
 - Preserve older supplier payments without individual records when new installments, corrections and returns arrive. Use the order date for undated payments. Monthly closing now compares prior cash, new opening balances and net cash flow with the closing balance sheet in each currency.

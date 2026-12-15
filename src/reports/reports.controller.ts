@@ -25,6 +25,11 @@ class CashCountDto {
   @Transform(({ obj }) => obj.amount) @Matches(/^(0|[1-9]\d{0,29})$/) amount!: string;
 }
 
+class BankBalanceDto {
+  @IsString() @MaxLength(128) accountId!: string;
+  @Transform(({ obj }) => obj.amount) @Matches(/^(0|-?[1-9]\d{0,29})$/) amount!: string;
+}
+
 class SaveClosureDto implements CloseRequest {
   @IsIn(['close', 'reopen']) action!: 'close' | 'reopen';
   @IsString() @Matches(/^[1-9]\d{3}-(0[1-9]|1[0-2])$/) month!: string;
@@ -32,6 +37,7 @@ class SaveClosureDto implements CloseRequest {
   @IsString() @Matches(/^[a-f0-9]{64}$/) expectedVersion!: string;
   @Transform(({ obj }) => obj.acknowledgeWarnings) @IsOptional() @IsBoolean() acknowledgeWarnings?: boolean;
   @IsOptional() @IsArray() @ValidateNested({ each: true }) @Type(() => CashCountDto) cashCounts?: CashCountDto[];
+  @IsOptional() @IsArray() @ValidateNested({ each: true }) @Type(() => BankBalanceDto) bankBalances?: BankBalanceDto[];
   @IsOptional() @IsString() @MaxLength(300) reason?: string;
 }
 
