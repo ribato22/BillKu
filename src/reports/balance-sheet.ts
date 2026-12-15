@@ -27,10 +27,8 @@ export async function balanceSheet(db: Tx, businessId: string, requested?: strin
   // Apply the same exclusive cutoff to both sides of a credit transfer. A later
   // reversal of a return or credit must not erase it from an earlier period.
   const creditWhere: Prisma.CreditNoteWhereInput = {
-    AND: [
-      { OR: [{ appliedAt: through }, { appliedAt: null, issueDate: through }] },
-      { OR: [{ status: 'applied' }, { status: 'cancelled', cancelledAt: { gte: end } }] },
-    ],
+    businessId, currencyCode,
+    OR: [{ status: 'applied' }, { status: 'cancelled', cancelledAt: { gte: end } }],
   };
   const [invoices, spent, openings, suppliers, inventory] = await Promise.all([
     db.invoice.findMany({
@@ -41,18 +39,14 @@ export async function balanceSheet(db: Tx, businessId: string, requested?: strin
       },
       select: { businessId: true, customerId: true, currencyCode: true, issueDate: true,
         currencyMinorUnit: true, total: true, taxAmount: true, status: true,
-        _count: { select: {
-          payments: { where: { currencyCode, date: { gte: end } } },
-          creditNotes: { where: { businessId, currencyCode, status: 'applied', appliedAmount: { gt: 0 },
-            OR: [{ appliedAt: { gte: end } }, { appliedAt: null, issueDate: { gte: end } }] } },
-        } },
         salesReturns: { where: { businessId, currencyCode, createdAt: through,
           OR: [{ reversedAt: null }, { reversedAt: { gte: end } }] },
           select: { refundAmount: true } },
-        payments: { where: { date: through }, select: invoiceBalanceRelations.payments.select },
-        creditNotes: { where: creditWhere, select: invoiceBalanceRelations.creditNotes.select },
-        balanceUses: { where: { businessId, currencyCode, date: through },
-          select: { ...invoiceBalanceRelations.balanceUses.select, kind: true } } },
+        payments: { where: { currencyCode }, select: { ...invoiceBalanceRelations.payments.select, date: true } },
+        creditNotes: { where: creditWhere,
+          select: { ...invoiceBalanceRelations.creditNotes.select, appliedAt: true, issueDate: true } },
+        balanceUses: { where: { businessId, currencyCode },
+          select: { ...invoiceBalanceRelations.balanceUses.select, kind: true, date: true } } },
     }),
     db.expense.findMany({ where: { businessId, currencyCode, date: through }, select: { amount: true } }),
     db.openingBalance.findMany({ where: { businessId, currencyCode, date: through },
@@ -70,11 +64,14 @@ export async function balanceSheet(db: Tx, businessId: string, requested?: strin
   let outstanding = 0, paid = 0;
   for (const invoice of invoices) {
     const factor = currencyScale(invoice.currencyMinorUnit, currencyMinorUnit);
+    const balanceUses = invoice.balanceUses.filter(row => row.date < end);
     const { totalPaid, remaining, overpaid } = getInvoiceBalance({
-      ...invoice, creditNotes: invoice.creditNotes.map(note => ({ ...note, status: 'applied' })),
+      ...invoice, balanceUses, payments: invoice.payments.filter(row => row.date < end),
+      creditNotes: invoice.creditNotes.filter(note => (note.appliedAt ?? note.issueDate) < end)
+        .map(note => ({ ...note, status: 'applied' })),
     });
     const refunded = invoice.salesReturns.reduce((sum, row) => sum + row.refundAmount, 0n);
-    const returnedExcess = invoice.balanceUses.reduce((sum, row) => row.kind === 'refund' ? sum + row.amount : sum, 0n);
+    const returnedExcess = balanceUses.reduce((sum, row) => row.kind === 'refund' ? sum + row.amount : sum, 0n);
     customerRefunds += (refunded + returnedExcess) * factor;
     // Money received before the invoice date is still held for the customer.
     if ((historical && invoice.issueDate >= end) || invoice.status === 'draft') {
@@ -91,9 +88,8 @@ export async function balanceSheet(db: Tx, businessId: string, requested?: strin
     collectedTax += saleTax(invoice, paidBase) * factor;
     // Legacy paid flags without settlement evidence stay in reconciliation.
     // A settlement after the cutoff explains why a historical debt is now paid.
-    const settledLater = invoice._count.payments > 0 || invoice._count.creditNotes > 0;
     if (remaining === 0n && (historical || invoice.status === 'paid')) paid++;
-    if (remaining > 0n && (invoice.status !== 'paid' || settledLater)) {
+    if (remaining > 0n && (invoice.status !== 'paid' || getInvoiceBalance(invoice).remaining === 0n)) {
       outstanding++;
       open += remaining * factor;
       openTax += (saleTax(invoice, paidBase + remaining) - saleTax(invoice, paidBase)) * factor;

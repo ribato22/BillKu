@@ -147,15 +147,17 @@ describe('WIB monthly closing', () => {
     const { businessId } = owner;
     const { id: customerId } = await db.customer.create({ data: { businessId, name: 'Pembeli' } });
     const tomorrow = new Date(Date.now() + 86_400_000);
-    for (const kind of ['legacy', 'payment', 'credit']) {
+    const other = await db.customer.create({ data: { businessId, name: 'Pelanggan lain' } });
+    for (const kind of ['legacy', 'payment', 'credit', 'wrong-customer']) {
       const invoice = await db.invoice.create({ data: {
         businessId, customerId, invoiceNumber: kind, publicId: randomUUID(), issueDate: last, dueDate: next,
         currencyCode: 'IDR', currencyMinorUnit: 0, total: 400, status: 'paid',
         payments: kind === 'payment' ? { create: { date: tomorrow, amount: 400, currencyCode: 'IDR', method: 'cash' } } : undefined,
       } });
-      if (kind === 'credit') await db.creditNote.create({ data: {
-        businessId, customerId, invoiceId: invoice.id, currencyCode: 'IDR', issueDate: last, appliedAt: next,
-        status: 'applied', appliedAmount: 400, creditNoteNumber: 'CREDIT',
+      if (kind === 'credit' || kind === 'wrong-customer') await db.creditNote.create({ data: {
+        businessId, customerId: kind === 'credit' ? customerId : other.id, invoiceId: invoice.id,
+        currencyCode: 'IDR', issueDate: last, appliedAt: next,
+        status: 'applied', appliedAmount: 400, creditNoteNumber: kind,
       } });
     }
     const service = new ReportsService(db, new ReceivablesService(db));
