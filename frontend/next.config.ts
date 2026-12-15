@@ -21,16 +21,6 @@ const nextConfig: NextConfig = {
     ];
     return ['/i/:publicId', '/r/:publicId', '/retur/:publicId', '/s/:publicId', '/q/:publicId', '/pay/:linkId', '/accept-invite'].map(source => ({ source, headers }));
   },
-  // Proxy API requests to backend (same-origin for cookies)
-  async rewrites() {
-    const apiUrl = process.env.BACKEND_URL || 'http://localhost:4000';
-    return [
-      {
-        source: '/api/:path*',
-        destination: `${apiUrl}/api/:path*`,
-      },
-    ];
-  },
 };
 
 export default async function configureNext(phase: string): Promise<NextConfig> {

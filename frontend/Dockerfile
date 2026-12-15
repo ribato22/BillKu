@@ -1,5 +1,6 @@
 # ===== FRONTEND DOCKERFILE =====
 # BillKu Frontend - Next.js 16 with React 19
+ARG BACKEND_URL=http://localhost:4000
 
 # Stage 1: Dependencies
 FROM node:22-alpine AS deps
@@ -17,7 +18,7 @@ COPY --from=deps /app/node_modules ./node_modules
 COPY . .
 
 # Set environment variables for build
-ARG BACKEND_URL=http://localhost:4000
+ARG BACKEND_URL
 ENV NEXT_TELEMETRY_DISABLED=1 \
   NODE_ENV=production \
   BACKEND_URL=${BACKEND_URL}
@@ -28,8 +29,10 @@ RUN npm run build
 # Stage 3: Runner
 FROM node:22-alpine AS runner
 WORKDIR /app
+ARG BACKEND_URL
 
 ENV NODE_ENV=production \
+  BACKEND_URL=${BACKEND_URL} \
   NEXT_TELEMETRY_DISABLED=1
 
 RUN addgroup --system --gid 1001 nodejs && \

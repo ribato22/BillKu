@@ -50,6 +50,7 @@ jobs:
         run: |
           npm ci --legacy-peer-deps
           npm run build
+          node --test tests/api-readiness.test.mjs
           npm run build:site
 
       - name: Test account and invoice payment flows in Chromium
