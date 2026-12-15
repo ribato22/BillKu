@@ -551,9 +551,9 @@ describe('bank reconciliation over HTTP', () => {
       columns: { date: 'date', reference: 'reference', description: 'description', amount: 'amount', currency: 'currency' },
       mode: 'signed', dateFormat: 'iso', numberFormat: 'plain', defaultCurrency: 'IDR', includeOutgoing: true,
     };
-    async function statement(reference: string, amount: string, currency = 'IDR') {
-      const csv = [header, [day, reference, 'Transfer', amount, currency].join(',')].join('\n');
-      const imported = await call('/import', 'POST', { account, csv, mapping });
+    async function statement(reference: string, amount: string, currency = 'IDR', bank = account, on = day) {
+      const csv = [header, [on, reference, 'Transfer', amount, currency].join(',')].join('\n');
+      const imported = await call('/import', 'POST', { account: bank, csv, mapping });
       expect(imported.body.data).toMatchObject({ imported: 1, excluded: 0 });
       const entry = await getRow(reference);
       return { entry, path: '/' + entry.id };
@@ -776,6 +776,47 @@ describe('bank reconciliation over HTTP', () => {
       expect((await match(full)).status).toBe(409);
       expect((await match(delta)).body.data.status).toBe('matched');
       expect((await bankPostings()).find(p => p.id === increased.id)?.amount).toBe(-50000);
+    });
+
+    it('matches the remaining portions of revised refunds once, using each original account and WIB date', async () => {
+      const issued = await invoice('REFUND-PARTS', 400000n, 'paid');
+      const bank = (name: string) => db.openingBalance.create({ data: { businessId, account: name,
+        accountKey: name.toLowerCase(), kind: 'bank', date: first, currencyCode: 'IDR', currencyMinorUnit: 0, amount: 200000 } });
+      const a = await bank('BANK-A'), b = await bank('BANK-B');
+      const later = new Date(last.getTime() + 1);
+      const refund = (returnNumber: string, refundAmount: number, createdAt: Date, cashAccountId?: string, replacementId?: string) =>
+        db.salesReturn.create({ data: {
+          businessId, invoiceId: issued.id, publicId: 'proof-' + returnNumber, requestId: returnNumber, payloadHash: 'test',
+          returnNumber, reason: 'Retur', actorId: 'owner', currencyCode: 'IDR', total: refundAmount, creditAmount: 0,
+          refundAmount, remainingAfter: 0, refundMethod: 'transfer', cashAccountId, createdAt, replacementId,
+          reversedAt: replacementId ? later : null,
+        } });
+      const lower = await refund('RT-PART-3', 130000, later);
+      const more = await refund('RT-PART-2', 150000, later, b.id, lower.id);
+      const initial = await refund('RT-PART-1', 100000, last, a.id, more.id);
+      const nextDay = '2026-02-02';
+      const rows = await Promise.all([
+        statement('PART-A', '-100000', 'IDR', a.account),
+        statement('PART-B', '-30000', 'IDR', b.account, nextDay),
+        statement('PART-OTHER', '-100000', 'IDR', b.account),
+        statement('PART-STALE', '-50000', 'IDR', b.account, nextDay),
+        statement('PART-DATE', '-100000', 'IDR', a.account, nextDay),
+        statement('PART-TWICE', '-100000', 'IDR', a.account),
+      ]);
+      for (const row of rows.slice(2, 5)) expect((await call(row.path + '/records')).body.data).toEqual([]);
+      for (const [row, id, amount] of [[rows[0], initial.id, 100000], [rows[1], more.id, 30000]] as const) {
+        expect((await call(row.path + '/records')).body.data).toMatchObject([{ kind: 'customerRefund', id, amount }]);
+        const request = { kind: 'customerRefund', id, expectedVersion: row.entry.version };
+        expect((await call(row.path + '/record', 'POST', request)).body.data.status).toBe('matched');
+        expect((await call(row.path + '/record', 'POST', request)).body.data.status).toBe('matched');
+      }
+      expect((await call(rows[5].path + '/records')).body.data).toEqual([]);
+      const report = await cashBook(db, businessId, { currencyCode: 'IDR', currencyMinorUnit: 0,
+        catalogMinorUnit: 0, assets: { cash: 0 } }, new Date('2026-02-04'));
+      expect(report.accounts.find(r => r.id === a.id)?.book).toMatchObject({ balance: 100000, entries: [
+        { id: initial.id, linked: true, correctable: false },
+      ] });
+      expect(report.accounts.find(r => r.id === b.id)?.book.balance).toBe(170000);
     });
 
     it('links only unreversed customer bank refunds and converts historical invoice precision exactly', async () => {

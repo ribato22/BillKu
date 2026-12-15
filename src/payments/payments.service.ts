@@ -153,11 +153,15 @@ export class PaymentsService {
       const where = { invoiceId_idempotencyKey: { invoiceId, idempotencyKey: key } };
       const existing = await tx.payment.findUnique({ where, select: paymentViewSelect });
       if (existing) {
-        const assignedAfterwards = existing.cashAccountId && !data.cashAccountId && await tx.auditLog.findFirst({
-          where: { businessId, resource: 'cash-account', action: 'assign', resourceId: existing.id }, select: { id: true },
+        // Compare the original request even when the owner has since moved the payment.
+        const firstChange = existing.cashAccountId && await tx.auditLog.findFirst({
+          where: { businessId, resource: 'cash-account', resourceId: existing.id, action: { in: ['assign', 'correct'] } },
+          orderBy: [{ createdAt: 'asc' }, { id: 'asc' }], select: { action: true, changes: true },
         });
+        const originalAccount = firstChange ? (firstChange.action === 'assign' ? null
+          : JSON.parse(firstChange.changes!).source.id) : existing.cashAccountId;
         if (existing.amount !== amount || existing.method !== data.method ||
-            (!assignedAfterwards && existing.cashAccountId !== (data.cashAccountId ?? null)) ||
+            originalAccount !== (data.cashAccountId ?? null) ||
             Boolean(existing.receiptExcessAmount) !== (data.saveExcess === true) ||
             (existing.receiptExcessAmount && Number(amount - existing.receiptExcessAmount) !== data.expectedRemaining) ||
             existing.date.getTime() !== date.getTime() || existing.note !== (data.note ?? null)) {

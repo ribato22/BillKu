@@ -12,13 +12,16 @@ import { authService } from "@/lib/auth";
 import { generateId } from "@/lib/id";
 import { jakartaDay } from "@/lib/jakarta-date";
 import { exactMinorUnits, formatMoney, reportUnits, toMinorUnits, type MinorAmount } from "@/lib/money";
+import { AccountCorrection, CorrectionHistory, correctionEndpoint, readCorrection,
+  type CorrectionAttempt, type CorrectionRecord, type Selection } from "./account-correction";
 import { InternalTransfers, readTransfer, type TransferAttempt, transferEndpoint } from "./internal-transfers";
 
 const endpoint = "/reports/opening-balances";
 type Props = { currencyCode: string; onChange: () => void };
 type Entry = { kind: "cash" | "bank"; account: string; date: string; amount: number };
-type CashRow = {
+export type CashRow = {
   id: string; kind: string; date: string; label: string; amount: MinorAmount; balance: MinorAmount; assignable: boolean;
+  correctable: boolean; linked: boolean; net: MinorAmount;
 };
 type Ledger = { balance: MinorAmount; entries: CashRow[] };
 type Assign = (row: CashRow, cashAccountId: string) => void;
@@ -30,7 +33,7 @@ type Account = Entry & {
 };
 export type Book = {
   currencyCode: string; currencyMinorUnit: number; catalogMinorUnit: number; cash: MinorAmount; accounts: Account[];
-  unassigned?: Ledger; difference?: MinorAmount;
+  unassigned?: Ledger; difference?: MinorAmount; corrections?: CorrectionRecord[];
 };
 type Attempt = Entry & { requestId: string; currencyCode: string; id?: string; expectedVersion?: number; reason?: string };
 
@@ -58,6 +61,9 @@ function Control({ currencyCode, storageKey, onChange }: Props & { storageKey: s
   const { isOnline } = useSync();
   const [open, setOpen] = useState(false);
   const [pending, setPending] = useState(() => readAttempt(storageKey, currencyCode));
+  const correctionKey = "account-correction:" + storageKey;
+  const [pendingCorrection, setPendingCorrection] = useState(() => readCorrection(correctionKey, currencyCode));
+  const [correction, setCorrection] = useState<Selection | null>(null);
   const transferKey = "transfer:" + storageKey;
   const [unconfirmed, setUnconfirmed] = useState(() => readTransfer(transferKey));
   const [transfer, setTransfer] = useState(false);
@@ -91,6 +97,7 @@ function Control({ currencyCode, storageKey, onChange }: Props & { storageKey: s
     setError("");
     setBook(null);
     setEdit(null);
+    setCorrection(null);
     setTransfer(false);
     setRevision(n => n + 1);
   }
@@ -101,21 +108,48 @@ function Control({ currencyCode, storageKey, onChange }: Props & { storageKey: s
     setSaving(true);
     try { sessionStorage.setItem(transferKey, JSON.stringify(attempt)); } catch { /* Keep the same request in memory. */ }
     try {
-      const response = await authService.fetchWithAuth(transferEndpoint, { method: "POST", body: JSON.stringify(attempt.body) });
+      const path = "transferId" in attempt ? transferEndpoint + "/" + encodeURIComponent(attempt.transferId) + "/correction" : transferEndpoint;
+      const response = await authService.fetchWithAuth(path, { method: "POST", body: JSON.stringify(attempt.body) });
       const result = await response.json().catch(() => null);
       if (response.ok && result?.data?.id) {
-        toast.success(attempt.body.outgoingId ? t("Mutasi transfer dicocokkan.", "Transfer matched.") :
-          t("Transfer tercatat.", "Transfer recorded."));
+        const message = "transferId" in attempt
+          ? attempt.body.action === "cancel" ? t("Transfer dibatalkan.", "Transfer cancelled.") : t("Transfer dikoreksi.", "Transfer corrected.")
+          : attempt.body.outgoingId ? t("Mutasi transfer dicocokkan.", "Transfer matched.") : t("Transfer tercatat.", "Transfer recorded.");
+        toast.success(message);
         changed.current = true;
         reload();
       } else if ([400, 403, 404, 409, 422].includes(response.status)) {
-        const fallback = t("Periksa kembali rekening, mutasi dan periode terkunci.", "Check the accounts, statements and closed months.");
+        const fallback = t("Muat ulang dan periksa rekening, mutasi serta periode terkunci.", "Reload and check accounts, bank matches and closed months.");
         setError(typeof result?.message === "string" ? t(result.message, fallback) : fallback);
       } else throw Error();
       try { sessionStorage.removeItem(transferKey); } catch { /* Already handled in memory. */ }
       setUnconfirmed(null);
     } catch {
       setUnconfirmed(attempt);
+    } finally { sending.current = false; setSaving(false); }
+  }
+
+  async function saveCorrection(attempt: CorrectionAttempt) {
+    if (sending.current || !navigator.onLine) return;
+    sending.current = true;
+    setSaving(true);
+    try { sessionStorage.setItem(correctionKey, JSON.stringify(attempt)); } catch { /* Retain the request in memory. */ }
+    try {
+      const response = await authService.fetchWithAuth(correctionEndpoint, { method: "POST", body: JSON.stringify(attempt.body) });
+      const result = await response.json().catch(() => null);
+      if (response.ok && result?.data?.id) {
+        toast.success(t("Rekening transaksi dikoreksi.", "Transaction account corrected."));
+        changed.current = true;
+        reload();
+      } else if ([400, 403, 404, 409, 422].includes(response.status)) {
+        const fallback = t("Muat ulang dan periksa saldo, mutasi serta periode terkunci.", "Reload and check balances, statements and closed months.");
+        setError(typeof result?.message === "string" ? t(result.message, fallback) : fallback);
+        setCorrection(null);
+      } else throw Error();
+      try { sessionStorage.removeItem(correctionKey); } catch { /* Already handled in memory. */ }
+      setPendingCorrection(null);
+    } catch {
+      setPendingCorrection(attempt);
     } finally { sending.current = false; setSaving(false); }
   }
 
@@ -173,13 +207,15 @@ function Control({ currencyCode, storageKey, onChange }: Props & { storageKey: s
     }
   }}>
     <DialogTrigger asChild><Button variant="outline" className="h-auto min-h-11 max-w-full whitespace-normal print:hidden">
-      <Landmark aria-hidden />{pending ? retry : unconfirmed ? t("Periksa transfer", "Check transfer") : label}
+      <Landmark aria-hidden />{pending ? retry : pendingCorrection ? t("Periksa koreksi rekening", "Check account correction")
+        : unconfirmed ? t("Periksa transfer", "Check transfer") : label}
     </Button></DialogTrigger>
     <DialogContent showCloseButton={!saving} className="flex max-h-[92dvh] flex-col gap-0 overflow-hidden p-0 sm:max-w-xl"
       onOpenAutoFocus={e => { e.preventDefault(); title.current?.focus(); }}>
       <DialogHeader className="border-b px-5 py-4 pr-10 text-left">
         <DialogTitle ref={title} tabIndex={-1} className="outline-none">
-          {transfer || unconfirmed ? t("Transfer antar rekening", "Internal transfer") : label}
+          {correction || pendingCorrection ? t("Koreksi rekening", "Correct account")
+            : transfer || unconfirmed ? t("Transfer antar rekening", "Internal transfer") : label}
         </DialogTitle>
         <DialogDescription>{currencyCode} · {t("Posisi hari ini (WIB)", "Current balances (WIB)")}</DialogDescription>
       </DialogHeader>
@@ -191,18 +227,21 @@ function Control({ currencyCode, storageKey, onChange }: Props & { storageKey: s
       </div> : error ? <div className="space-y-3 p-5 text-sm">
         <p role="alert">{error}</p><Button onClick={reload}>{t("Muat ulang", "Reload")}</Button>
       </div> : !book ? <p role="status" className="p-5 text-sm">{t("Memuat saldo…", "Loading balances…")}</p> :
+        correction || pendingCorrection ? <AccountCorrection book={book} selected={correction} pending={pendingCorrection}
+          saving={saving} online={isOnline} back={() => setCorrection(null)} reload={reload} save={saveCorrection} /> :
         transfer || unconfirmed ? <InternalTransfers book={book} pending={unconfirmed} saving={saving} online={isOnline}
           back={() => setTransfer(false)} save={saveTransfer} /> :
         edit ? <Editor book={book} entry={edit === "new" ? null : edit} back={() => setEdit(null)}
           save={save} saving={saving} online={isOnline} /> :
-          <Accounts book={book} edit={setEdit} assign={assign} saving={saving} online={isOnline} reload={reload}
+          <Accounts book={book} edit={setEdit} assign={assign} correct={setCorrection} saving={saving} online={isOnline} reload={reload}
             transfer={() => setTransfer(true)} />}
     </DialogContent>
   </Dialog>;
 }
 
-function Accounts({ book, edit, assign, saving, online, reload, transfer }: {
+function Accounts({ book, edit, assign, correct, saving, online, reload, transfer }: {
   book: Book; edit: (account: Account | "new") => void; assign: Assign; saving: boolean; online: boolean; reload: () => void;
+  correct: (selection: Selection) => void;
   transfer: () => void;
 }) {
   const t = useCopy();
@@ -230,6 +269,7 @@ function Accounts({ book, edit, assign, saving, online, reload, transfer }: {
         {t("Tambahkan dua rekening dalam mata uang yang sama untuk mencatat transfer.", "Add two accounts in the same currency to record a transfer.")}
       </p>}
     </div>
+    {!!book.corrections?.length && <CorrectionHistory rows={book.corrections} currencyCode={book.currencyCode} />}
     {book.unassigned && book.unassigned.entries.length > 0 && <section
       aria-label={t("Belum punya rekening", "Unassigned transactions")} className="rounded-lg border border-amber-400/60 p-4">
       <div className="flex flex-wrap justify-between gap-x-2 font-semibold">
@@ -252,7 +292,8 @@ function Accounts({ book, edit, assign, saving, online, reload, transfer }: {
         <p className="break-all text-xl font-semibold tabular-nums">{money(row.book.balance)}</p>
       </div>}
       <p className="break-words">{t("Saldo awal", "Opening balance")} · <b>{money(row.amount, row.currencyMinorUnit)}</b></p>
-      {row.book && <Transactions ledger={row.book} book={book} />}
+      {row.book && <Transactions ledger={row.book} book={book} disabled={saving || !online}
+        correct={entry => correct({ row: entry, sourceId: row.id })} />}
       {row.kind === "bank" && (row.statement ? <div className="space-y-2 border-t pt-3">
         <p className="break-words">{t("Mutasi neto", "Net movement")} · {money((BigInt(row.statement.balance) -
           reportUnits(row.amount, row.currencyMinorUnit, book.currencyMinorUnit)).toString())}</p>
@@ -286,8 +327,8 @@ function StatementDifference({ book, statement, balance }: { book: Book; stateme
   </p>;
 }
 
-function Transactions({ ledger, book, assign, disabled }: {
-  ledger: Ledger; book: Book; assign?: Assign; disabled?: boolean;
+function Transactions({ ledger, book, assign, correct, disabled }: {
+  ledger: Ledger; book: Book; assign?: Assign; correct?: (row: CashRow) => void; disabled?: boolean;
 }) {
   const t = useCopy();
   const [open, setOpen] = useState(false);
@@ -311,6 +352,11 @@ function Transactions({ ledger, book, assign, disabled }: {
           <span>{t("Saldo setelahnya", "Balance after")} {money(row.balance)}</span>
         </div>
         {assign && row.assignable && <AssignAccount row={row} book={book} assign={assign} disabled={disabled} />}
+        {correct && row.linked ? <p className="pt-1 text-xs text-muted-foreground">
+          {t("Lepas pencocokan mutasi bank sebelum mengoreksi rekening.", "Unmatch the bank statement before correcting the account.")}
+        </p> : correct && row.correctable && <Button className="min-h-11" variant="outline" disabled={disabled} onClick={() => correct(row)}>
+          {t("Koreksi rekening", "Correct account")}
+        </Button>}
       </li>)}
     </ol>}
     {limit < ledger.entries.length && <Button className="min-h-11 w-full" variant="outline" onClick={() => setLimit(n => n + 20)}>

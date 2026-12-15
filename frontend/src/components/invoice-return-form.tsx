@@ -5,9 +5,11 @@ import { useLocale, useTranslations } from "next-intl";
 import { Button } from "@/components/ui/button";
 import { DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
+import { CashAccountPicker } from "@/components/cash-account-picker";
 import { useSync } from "@/components/sync-provider";
 import { authService } from "@/lib/auth";
 import { generateId } from "@/lib/id";
+import { jakartaDay } from "@/lib/jakarta-date";
 import { formatMoney } from "@/lib/money";
 
 interface Preview {
@@ -56,6 +58,7 @@ export type ReturnSubmission = {
   items: { invoiceItemId: string; qty: number; restock: boolean }[];
   reason: string;
   refundMethod?: string;
+  cashAccountId?: string;
 } & ({ revisionId?: never; confirmedRefundAmount: number; confirmedRefundDelta?: never } |
   { revisionId: string; confirmedRefundDelta: number; confirmedRefundAmount?: never });
 
@@ -117,6 +120,7 @@ export function InvoiceReturnForm({ plan, path, save, saving, close, reload, rev
   const [reason, setReason] = useState("");
   const [preview, setPreview] = useState<Preview>();
   const [method, setMethod] = useState("");
+  const [cashAccountId, setCashAccountId] = useState("");
   const [confirmed, setConfirmed] = useState(false);
   const [checking, setChecking] = useState(false);
   const [changed, setChanged] = useState(false);
@@ -141,7 +145,8 @@ export function InvoiceReturnForm({ plan, path, save, saving, close, reload, rev
 
   function submit() {
     if (!preview || !navigator.onLine || busy || (delta !== 0 && !confirmed) || (delta > 0 && !method)) return;
-    const body = { ...request, requestId: generateId(), reason: reason.trim(), refundMethod: delta > 0 ? method : undefined };
+    const body = { ...request, requestId: generateId(), reason: reason.trim(), refundMethod: delta > 0 ? method : undefined,
+      ...(delta > 0 && cashAccountId && { cashAccountId }) };
     save(original ? { ...body, revisionId: original.id, confirmedRefundDelta: delta }
       : { ...body, confirmedRefundAmount: preview.refundAmount });
   }
@@ -166,6 +171,7 @@ export function InvoiceReturnForm({ plan, path, save, saving, close, reload, rev
           data.refundAmount - data.previousRefundAmount !== data.refundDelta || !Array.isArray(data.stockChanges))) throw new Error();
         setPreview(data);
         setMethod("");
+        setCashAccountId("");
         setConfirmed(false);
       }
     } catch { setError(t("previewFailed")); }
@@ -204,6 +210,9 @@ export function InvoiceReturnForm({ plan, path, save, saving, close, reload, rev
                 <option key={value} value={value}>{methods(value)}</option>)}
             </select>
           </label>}
+          {delta > 0 && <CashAccountPicker direction="outgoing" currencyCode={plan.currencyCode}
+            date={jakartaDay.format(new Date())} value={cashAccountId} disabled={busy}
+            onChange={id => { setCashAccountId(id); setConfirmed(false); }} />}
           <label className="flex min-h-11 cursor-pointer items-start gap-3 rounded-lg border p-3 font-medium">
             <input className="size-5 shrink-0 accent-primary" type="checkbox" checked={confirmed}
               disabled={busy || (delta > 0 && !method)} onChange={event => setConfirmed(event.target.checked)} />

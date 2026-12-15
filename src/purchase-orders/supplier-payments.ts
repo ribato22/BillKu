@@ -4,6 +4,7 @@ import { jakartaDateKey, jakartaDay } from '../common/jakarta-calendar';
 import { assertPeriodOpen } from '../common/period-lock';
 import { documentAmount } from '../payments/payment-receipt';
 import { requireUnmatched } from '../payments/bank-record-lock';
+import { assertCashAccount } from '../payments/cash-account';
 import { CorrectSupplierPaymentDto, SupplierPaymentDto } from './dto';
 
 export function purchaseDay(value: string) {
@@ -17,7 +18,7 @@ export function purchaseDay(value: string) {
 export const supplierPayments = {
   // Fold each installment before its signed changes, even if they share a date.
   orderBy: { revision: { sort: 'asc', nulls: 'first' } },
-  select: { id: true, amount: true, kind: true, date: true, note: true, actorName: true,
+  select: { id: true, amount: true, kind: true, date: true, note: true, actorName: true, cashAccountId: true,
     correctsPaymentId: true, revision: true, createdAt: true },
 } satisfies Prisma.SupplierPaymentFindManyArgs;
 
@@ -55,6 +56,16 @@ function expectedBalance(value: string | number) {
   return BigInt(value);
 }
 
+// Attribution can change later. Compare retries to the original request, not
+// the payment's current account. Receipts before this feature had no account.
+export async function verifySupplierAccountRetry(
+  tx: Prisma.TransactionClient, businessId: string, auditId: string, cashAccountId?: string,
+) {
+  const event = await tx.auditLog.findFirst({ where: { id: auditId, businessId }, select: { changes: true } });
+  const original = event?.changes ? JSON.parse(event.changes).cashAccountId : undefined;
+  if (original !== cashAccountId) throw new ConflictException('Referensi sudah dipakai dengan rekening berbeda.');
+}
+
 // Both amounts change in the same transaction as the receipt or payment.
 // A stale payment or a correction below the paid amount must roll everything back.
 export async function setBalance(tx: Prisma.TransactionClient, order: PurchaseOrder, receivedAmount: bigint, paidAmount: bigint) {
@@ -74,6 +85,7 @@ type ReceiptChange = {
   amount: bigint;
   date: Date;
   kind: 'cash' | 'correction';
+  cashAccountId?: string;
   sourceId: string;
   note: string | null;
 };
@@ -87,7 +99,7 @@ export async function applyReceiptAmount(tx: Prisma.TransactionClient, change?: 
   if (cash) {
     await tx.supplierPayment.create({ data: {
       purchaseOrderId: order.id, requestId: kind + ':' + sourceId, kind, amount, date, note,
-      actorId: actor.id, actorName: actor.email,
+      actorId: actor.id, actorName: actor.email, cashAccountId: change.cashAccountId,
     } });
   }
 }
@@ -106,6 +118,7 @@ export async function recordInstallment(
   const actor = order.business.user;
   const amount = BigInt(dto.amount);
   const requestId = 'installment:' + businessId + ':' + dto.requestId.toLowerCase();
+  const auditId = 'pay-supplier:' + requestId;
   const note = dto.note?.trim() || null;
   const now = new Date(Date.now());
   const date = dto.date == null ? now : purchaseDay(dto.date);
@@ -116,12 +129,14 @@ export async function recordInstallment(
         (dto.date != null && jakartaDateKey(prior.date) !== dto.date)) {
       throw new ConflictException('Referensi pembayaran pemasok ini sudah digunakan.');
     }
+    await verifySupplierAccountRetry(tx, businessId, auditId, dto.cashAccountId);
     return;
   }
   if (jakartaDateKey(date) < jakartaDateKey(order.orderDate) || date > now) {
     throw new BadRequestException('Tanggal pembayaran harus antara tanggal pesanan dan hari ini.');
   }
   await assertPeriodOpen(tx, businessId, date);
+  await assertCashAccount(tx, businessId, order.currencyCode, date, dto.cashAccountId);
   if (order.paymentTerms !== 'credit' || order.receivedAmount - order.paidAmount !== expectedRemainingAmount ||
       amount > expectedRemainingAmount) {
     throw new ConflictException('Saldo pembelian berubah atau pembayaran melebihi utang. Periksa kembali pesanan.');
@@ -129,11 +144,12 @@ export async function recordInstallment(
   await setBalance(tx, order, order.receivedAmount, order.paidAmount + amount);
   const payment = await tx.supplierPayment.create({ data: {
     purchaseOrderId: id, requestId, kind: 'installment', amount, expectedRemainingAmount,
-    date, note, actorId: actor.id, actorName: actor.email,
+    date, note, actorId: actor.id, actorName: actor.email, cashAccountId: dto.cashAccountId,
   } });
   await tx.auditLog.create({ data: {
-    businessId, userId: actor.id, action: 'pay-supplier', resource: 'purchase-order', resourceId: id,
-    changes: JSON.stringify({ paymentId: payment.id, amount: dto.amount, currencyCode: order.currencyCode, date, note }),
+    id: auditId, businessId, userId: actor.id, action: 'pay-supplier', resource: 'purchase-order', resourceId: id,
+    changes: JSON.stringify({ paymentId: payment.id, amount: dto.amount, currencyCode: order.currencyCode, date, note,
+      cashAccountId: dto.cashAccountId }),
   } });
 }
 

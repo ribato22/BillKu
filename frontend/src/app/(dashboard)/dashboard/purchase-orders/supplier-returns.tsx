@@ -6,6 +6,7 @@ import { useSync } from "@/components/sync-provider";
 import { Button } from "@/components/ui/button";
 import { DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
+import { CashAccountPicker } from "@/components/cash-account-picker";
 import { generateId } from "@/lib/id";
 import { jakartaDay } from "@/lib/jakarta-date";
 import { exactMinorUnits } from "@/lib/money";
@@ -202,6 +203,7 @@ export function SettleReturnForm({ entry, submit, ...props }: FormProps & { entr
   const { order, saving } = props;
   const t = useTranslations("purchaseOrders"), methods = useTranslations("paymentReceipt.methods");
   const [method, setMethod] = useState("");
+  const [cashAccountId, setCashAccountId] = useState("");
   const [date, setDate] = useState(() => jakartaDay.format(new Date()));
   const [confirmed, setConfirmed] = useState(false);
   const latestReceipt = entry.settlements[0]?.date;
@@ -227,7 +229,7 @@ export function SettleReturnForm({ entry, submit, ...props }: FormProps & { entr
       orderId: order.id, settleReturnId: entry.id,
       label: order.orderNumber + " · " + title + " · " + (refund ? amount : qty + " × " + entry.description),
       body: { requestId: generateId(), date, expectedVersion: entry.settlementVersion,
-        ...(refund ? { amount: value.toString(), refundMethod: method } : { qty }) },
+        ...(refund ? { amount: value.toString(), refundMethod: method, ...(cashAccountId && { cashAccountId }) } : { qty }) },
     })}>
     <div className="space-y-2 break-words rounded-lg bg-muted p-3">
       <p className="font-medium">{entry.qty} × {entry.description}</p>
@@ -262,6 +264,8 @@ export function SettleReturnForm({ entry, submit, ...props }: FormProps & { entr
         onChange={event => { setDate(event.target.value); setConfirmed(false); }} />
     </label>
     {!validDay && <p role="alert" className="text-destructive">{t(latestReceipt ? "invalidPartDate" : "invalidSettlementDate")}</p>}
+    {refund && <CashAccountPicker direction="incoming" currencyCode={order.currencyCode} date={date}
+      value={cashAccountId} onChange={id => { setCashAccountId(id); setConfirmed(false); }} disabled={saving} />}
     {valid && <label className="flex min-h-11 cursor-pointer items-start gap-3 rounded-lg border p-3 font-medium">
       <input type="checkbox" className="size-5 shrink-0 accent-primary" checked={confirmed}
         disabled={saving || !ready} onChange={event => setConfirmed(event.target.checked)} />

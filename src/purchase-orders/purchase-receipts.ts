@@ -3,6 +3,8 @@ import { Prisma } from '@prisma/client';
 import { assertPeriodOpen } from '../common/period-lock';
 import { moveStock } from '../products/stock-ledger';
 import { requireSupplierUnmatched } from '../payments/bank-record-lock';
+import { assertCashAccount } from '../payments/cash-account';
+import { verifySupplierAccountRetry } from './supplier-payments';
 import { CorrectPurchaseReceiptDto, ReceivePurchaseDto, ReceivePurchaseItemDto } from './dto';
 
 const owner = { select: { user: { select: { id: true, email: true } } } };
@@ -26,6 +28,7 @@ export async function receivePurchase(tx: Prisma.TransactionClient, businessId: 
   const legacy = dto.items === undefined && dto.requestId === undefined;
   if (!legacy && (!dto.requestId || !dto.items?.length)) throw new BadRequestException('Lengkapi referensi dan jumlah penerimaan.');
   const receiptId = dto.requestId?.toLowerCase() ?? 'legacy:' + id;
+  const auditId = 'purchase-receipt:' + receiptId;
   const request: ReceivePurchaseItemDto[] = dto.items ?? order.items.map(item => ({ itemId: item.id, qty: item.qty, expectedReceivedQty: 0 }));
   const lines = new Map<string, ReceivePurchaseItemDto>(request.map(line => [line.itemId, line]));
   if (!lines.size || lines.size !== request.length) throw new BadRequestException('Periksa baris penerimaan yang kosong atau berulang.');
@@ -39,6 +42,7 @@ export async function receivePurchase(tx: Prisma.TransactionClient, businessId: 
         })) {
       throw new ConflictException('Referensi penerimaan ini sudah digunakan.');
     }
+    await verifySupplierAccountRetry(tx, businessId, auditId, dto.cashAccountId);
     return;
   }
   if (order.status === 'received' || order.status === 'cancelled' || (legacy && order._count.receipts)) {
@@ -47,6 +51,10 @@ export async function receivePurchase(tx: Prisma.TransactionClient, businessId: 
   const items = new Map(order.items.map(item => [item.id, item]));
   const createdAt = new Date(Date.now());
   await assertPeriodOpen(tx, businessId, createdAt);
+  if (dto.cashAccountId !== undefined && order.paymentTerms !== 'cash') {
+    throw new BadRequestException('Rekening penerimaan barang hanya untuk pembelian tunai.');
+  }
+  await assertCashAccount(tx, businessId, order.currencyCode, createdAt, dto.cashAccountId);
   const receipt = await tx.purchaseReceipt.create({ data: {
     id: receiptId, purchaseOrderId: id, actorId: actor.id, actorName: actor.email, createdAt,
   } });
@@ -79,13 +87,17 @@ export async function receivePurchase(tx: Prisma.TransactionClient, businessId: 
     });
     amount += item.unitPrice * BigInt(qty);
   }
+  if (dto.cashAccountId !== undefined && !amount) {
+    throw new BadRequestException('Tidak ada pembayaran pemasok pada penerimaan ini.');
+  }
   const complete = order.items.every(item => item.receivedQty + (lines.get(item.id)?.qty ?? 0) === item.qty);
   await tx.purchaseOrder.update({ where: { id }, data: { status: complete ? 'received' : 'sent' } });
   await tx.auditLog.create({ data: {
-    businessId, userId: actor.id, action: 'receive', resource: 'purchase-order', resourceId: id,
-    changes: JSON.stringify({ receiptId, items: request }),
+    id: auditId, businessId, userId: actor.id, action: 'receive', resource: 'purchase-order', resourceId: id,
+    changes: JSON.stringify({ receiptId, items: request, cashAccountId: dto.cashAccountId }),
   } });
-  return { order, actor, amount, date: receipt.createdAt, kind: 'cash' as const, sourceId: receiptId, note: null };
+  return { order, actor, amount, date: receipt.createdAt, kind: 'cash' as const, sourceId: receiptId,
+    note: null, cashAccountId: dto.cashAccountId };
 }
 
 export async function correctPurchase(

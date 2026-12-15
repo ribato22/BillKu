@@ -109,6 +109,216 @@ describe('internal cash transfers over HTTP', () => {
     expect(await db.expense.count({ where: { businessId } })).toBe(fee ? 1 : 0);
   }
 
+  const correctionPath = (id: string) => url + '/' + id + '/correction';
+  const reason = 'Salah mencatat transfer';
+  const change = (revision = 0) => ({ action: 'correct', revision, sourceId, targetId, amount: 125000, fee: 3000 });
+  const cancel = (revision = 0) => ({ action: 'cancel', revision });
+  async function review(id: string, input: object) {
+    const result = await call(correctionPath(id) + '/preview', input);
+    expect(result.status).toBe(201);
+    expect(result.data.reviewVersion).toEqual(expect.any(String));
+    return { plan: result.data, body: { ...input, requestId: randomUUID(), reason, reviewVersion: result.data.reviewVersion } };
+  }
+  async function apply(id: string, body: object) {
+    const response = await call(correctionPath(id), body);
+    expect(response.status).toBe(201);
+    expect(response.data.id).toBe(id);
+  }
+  async function reject(id: string, input: object, submit = false, token = owner) {
+    const result = await call(correctionPath(id) + (submit ? '' : '/preview'), input, token);
+    expect([400, 404, 409]).toContain(result.status);
+  }
+  async function checkReports(fee: number, principal: number) {
+    const reports = async (path: string) => (await call('/reports/' + path + '?currencyCode=IDR&from=' + date + '&to=' + date)).data;
+    expect(await reports('profit-loss')).toMatchObject({ revenue: 0, totalExpenses: fee, netProfit: -fee || 0 });
+    expect((await reports('cash-flow')).netCashFlow).toBe(-fee || 0);
+    const ledger = await reports('general-ledger');
+    const rows = (type: string) => ledger.entries.filter((row: { type: string }) => row.type === type);
+    expect(rows('EXPENSE')).toMatchObject(fee ? [{ debit: fee, credit: 0 }] : []);
+    expect(rows('INTERNAL_TRANSFER')).toMatchObject(principal ? [{ debit: principal, credit: principal }] : []);
+  }
+
+  it('moves principal and fee to the revised accounts, then cancels both without losing either audit trail', async () => {
+    const till = await account('Laci', 400000, 'cash');
+    const initial = transfer();
+    const id = await post(initial);
+    const before = { sourceId, targetId, amount: 200000, fee: 2500 };
+    const after = { sourceId: till, targetId: sourceId, amount: 125000, fee: 3000 };
+    const input = { ...change(), ...after };
+    expect((await preview()).history).toMatchObject([{ id, revision: 0, cancelled: false, cancelledAt: null, feeLinked: false, changes: [] }]);
+    const first = await review(id, input);
+    expect(first.plan).toMatchObject({ date, currencyCode: 'IDR', catalogMinorUnit: 0, currencyMinorUnit: 0,
+      before, after, accounts: expect.arrayContaining([
+        expect.objectContaining({ id: sourceId, account: 'BCA', before: 797500, after: 1125000 }),
+        expect.objectContaining({ id: targetId, account: 'BRI', before: 250000, after: 50000 }),
+        expect.objectContaining({ id: till, account: 'Laci', before: 400000, after: 272000 }),
+      ]) });
+    expect((await books()).cash).toBe(1447500);
+    await apply(id, first.body);
+    await apply(id, first.body);
+    await reject(id, { ...first.body, reason: 'Alasan lain' }, true);
+    await reject(id, { ...first.body, requestId: randomUUID() }, true);
+    expect(await books()).toMatchObject({ cash: 1447000, difference: 0, accounts: [
+      { id: sourceId, book: { balance: 1125000 } }, { id: targetId, book: { balance: 50000 } }, { id: till, book: { balance: 272000 } },
+    ] });
+    expect(await db.expense.findMany({ where: { businessId } })).toMatchObject([{ amount: 3000n, cashAccountId: till }]);
+    await checkReports(3000, 125000);
+    const undo = await review(id, cancel(1));
+    expect(undo.plan).toMatchObject({ before: after, after: null, accounts: expect.arrayContaining([
+      expect.objectContaining({ id: sourceId, before: 1125000, after: 1000000 }),
+      expect.objectContaining({ id: till, before: 272000, after: 400000 }),
+    ]) });
+    await apply(id, undo.body);
+    await apply(id, undo.body);
+    await apply(id, first.body);
+    expect(await post(initial)).toBe(id);
+    await reject(id, cancel(2));
+    await reject(id, change(2));
+    const audit = { reason, actorName: expect.any(String), createdAt: expect.any(String) };
+    const history = (await preview()).history;
+    expect(history).toMatchObject([{ id, revision: 2, cancelled: true, cancelledAt: expect.any(String) }]);
+    expect(history[0].changes).toHaveLength(2);
+    expect(history[0].changes).toEqual(expect.arrayContaining([
+      expect.objectContaining({ ...audit, action: 'correct', before: expect.objectContaining(before), after: expect.objectContaining(after) }),
+      expect.objectContaining({ ...audit, action: 'cancel', before: expect.objectContaining(after), after: null }),
+    ]));
+    expect(await books()).toMatchObject({ cash: 1450000, difference: 0, accounts: [
+      { book: { balance: 1000000, entries: [] } }, { book: { balance: 50000, entries: [] } },
+      { book: { balance: 400000, entries: [] } },
+    ] });
+    expect(await db.expense.count({ where: { businessId } })).toBe(0);
+    await checkReports(0, 0);
+  });
+
+  it('adds, amends and removes only the fee, keeping a single principal and no orphan expenses', async () => {
+    const id = await post({ ...transfer(), fee: 0 });
+    for (const [revision, fee] of [1500, 2500, 0].entries()) {
+      const input = { ...change(revision), amount: 200000, fee };
+      const { body } = await review(id, input);
+      await apply(id, body);
+      await reject(id, { ...input, revision: revision + 1 });
+      const updated = await db.internalTransfer.findUniqueOrThrow({ where: { id }, include: { feeExpense: true } });
+      expect(updated).toMatchObject({ amount: 200000n, fee: BigInt(fee), revision: revision + 1,
+        feeExpense: fee ? { amount: BigInt(fee), cashAccountId: sourceId } : null });
+      expect(await db.expense.count({ where: { businessId } })).toBe(fee ? 1 : 0);
+      expect(await books()).toMatchObject({ cash: 1050000 - fee, difference: 0,
+        accounts: [{ book: { balance: 800000 - fee } }, { book: { balance: 250000 } }] });
+    }
+    await checkReports(0, 200000);
+    const undo = await review(id, cancel(3));
+    await apply(id, undo.body);
+    const pair = await statements(0);
+    expect((await preview()).suggestions).toMatchObject([{ ...pair, amount: 200000, fee: 0 }]);
+    expect((await preview()).suggestions[0].existingId).toBeUndefined();
+    await checkReports(0, 0);
+  });
+
+  it('keeps principal and fee in catalog units while previewing large balances at historical precision', async () => {
+    const from = await account('USD One', 0, 'bank', 'USD');
+    const to = await account('USD Two', 2000, 'bank', 'USD');
+    const initial = 90071992547419990n;
+    await db.openingBalance.update({ where: { id: from }, data: { amount: initial, currencyMinorUnit: 3 } });
+    const id = await post({ ...transfer(), sourceId: from, targetId: to, amount: 2000, fee: 10 });
+    const { plan, body } = await review(id, { ...change(), sourceId: from, targetId: to, amount: 1000, fee: 5 });
+    expect(plan).toMatchObject({ currencyCode: 'USD', currencyMinorUnit: 3, catalogMinorUnit: 2,
+      before: { amount: 2000, fee: 10 }, after: { amount: 1000, fee: 5 },
+      accounts: expect.arrayContaining([
+        expect.objectContaining({ id: from, before: String(initial - 20100n), after: String(initial - 10050n) }),
+        expect.objectContaining({ id: to, before: 40000, after: 30000 }),
+      ]) });
+    await apply(id, body);
+    expect((await call('/reports/opening-balances?currencyCode=USD')).data).toMatchObject({
+      cash: String(initial + 20000n - 50n), difference: 0, currencyMinorUnit: 3,
+      accounts: [{ book: { balance: String(initial - 10050n) } }, { book: { balance: 30000 } }],
+    });
+  });
+
+  it('denies other owners, staff, cross-currency or late accounts and invalid or incomplete changes', async () => {
+    const id = await post(transfer());
+    const { body } = await review(id, change());
+    const other = await shop();
+    const foreign = await account('BRI', 0, 'bank', 'IDR', other.businessId);
+    const usd = await account('USD1', 0, 'bank', 'USD');
+    const usd2 = await account('USD2', 0, 'bank', 'USD');
+    const late = await account('Baru');
+    await db.openingBalance.update({ where: { id: late }, data: { date: new Date('2025-02-02') } });
+    const path = correctionPath(id);
+    expect((await call(path + '/preview', change(), '')).status).toBe(401);
+    await reject(id, change(), false, other.owner);
+    await reject(id, body, true, other.owner);
+    const member = await db.businessMember.create({ data: { role: 'staff', acceptedAt: start, business: { connect: { id: businessId } },
+      user: { create: { email: randomUUID() + '@example.test', passwordHash: 'test' } } } });
+    const token = jwt.sign({ sub: member.userId, businessId, membershipId: member.id, sessionVersion: 0, type: 'access' });
+    expect((await call(path + '/preview', change(), token)).status).toBe(403);
+    expect((await call(path, body, token)).status).toBe(403);
+    for (const patch of [{ sourceId: foreign }, { targetId: foreign }, { targetId: usd }, { sourceId: usd, targetId: usd2 },
+      { sourceId: late }, { targetId: sourceId }, { amount: 0 }, { amount: 1.5 }, { amount: '1' }, { fee: true }, { fee: -1 },
+      { amount: Number.MAX_SAFE_INTEGER, fee: 1 }, { fee: undefined }, { sourceId: undefined }, { targetId: undefined },
+      { amount: undefined }, { revision: -1 }, { revision: '0' }, { action: 'cancel' }, { date: '2025-02-02' }]) {
+      await reject(id, { ...change(), ...patch });
+    }
+    for (const patch of [{ reason: '' }, { reason: true }, { reason: '  ' }, { reason: 'a'.repeat(501) },
+      { requestId: 'bad' }, { reviewVersion: undefined }, { reviewVersion: '0'.repeat(64) }, { amount: 126000 }]) {
+      await reject(id, { ...body, ...patch }, true);
+    }
+    expect((await preview()).history).toMatchObject([{ id, revision: 0, cancelled: false, changes: [] }]);
+    expect((await books()).cash).toBe(1047500);
+  });
+
+  it('rechecks balances, revision and the WIB closing period while permitting the original retry', async () => {
+    const id = await post(transfer());
+    const stale = await review(id, change());
+    await db.expense.create({ data: { businessId, amount: 500, cashAccountId: targetId,
+      categoryType: 'other', date: end, description: 'Listrik' } });
+    await reject(id, stale.body, true);
+    const outdated = await review(id, cancel());
+    const valid = await review(id, change());
+    await apply(id, valid.body);
+    await reject(id, outdated.body, true);
+    await reject(id, cancel());
+    const reverse = await review(id, cancel(1));
+    const revise = await review(id, { ...change(1), fee: 0 });
+    await db.business.update({ where: { id: businessId }, data: { closedThrough: '2025-02' } });
+    await reject(id, reverse.body, true);
+    await reject(id, revise.body, true);
+    await apply(id, valid.body);
+    expect((await preview()).history).toMatchObject([{ id, revision: 1, cancelled: false, amount: 125000, fee: 3000 }]);
+    expect(await books()).toMatchObject({ cash: 1046500, difference: 0 });
+  });
+
+  it.each(['principal', 'fee'])('rechecks a newly matched %s before confirming correction or cancellation', async component => {
+    const id = await post(transfer());
+    const amend = await review(id, change());
+    const reverse = await review(id, cancel());
+    if (component === 'principal') {
+      const pair = await statements();
+      expect(await post({ ...transfer(), ...pair, existingId: id })).toBe(id);
+    } else {
+      const pair = await statements(0);
+      expect(await post({ ...transfer(), ...pair, existingId: id })).toBe(id);
+      const { userId } = await db.business.findUniqueOrThrow({ where: { id: businessId } });
+      const { feeExpenseId } = await db.internalTransfer.findUniqueOrThrow({ where: { id } });
+      const entry = await db.bankStatementEntry.create({ data: {
+        businessId, currencyCode: 'IDR', currencyMinorUnit: 0, description: 'Biaya',
+        account: 'BCA', accountKey: 'bca', direction: 'outgoing', reference: 'FEE', amount: 2500, date: start,
+      }, include: withReceipt });
+      await db.$transaction(tx => linkRecord(tx, entry, userId, {
+        kind: 'expense', id: feeExpenseId!, expectedVersion: entryVersion(entry),
+      }));
+      const debit = await db.bankStatementEntry.findUniqueOrThrow({ where: { id: pair.outgoingId }, include: withReceipt });
+      await db.$transaction(tx => linkRecord(tx, debit, userId, { reason: 'Lepas pokok', expectedVersion: entryVersion(debit) }));
+    }
+    await reject(id, amend.body, true);
+    await reject(id, reverse.body, true);
+    await reject(id, change());
+    await reject(id, cancel());
+    expect((await preview()).history).toMatchObject([{ id, revision: 0, paired: component === 'principal',
+      feeLinked: component === 'fee', changes: [], cancelled: false }]);
+    expect(await db.bankStatementEntry.count({ where: { businessId, recordId: { not: null } } })).toBe(component === 'fee' ? 1 : 2);
+    expect(await books()).toMatchObject({ cash: 1047500, difference: 0 });
+    await checkReports(2500, 200000);
+  });
+
   it('moves money from bank to cash once, permits exact replays and locks new transfers after closing', async () => {
     const till = await account('Laci', 0, 'cash');
     const body = { ...transfer(), targetId: till, fee: 0 };

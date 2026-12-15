@@ -68,6 +68,52 @@ describe('sales return settlement', () => {
     return deliveries.confirm(b, note.id, actor, {});
   };
 
+  it('attaches accounts only to new refund outflows and keeps them off public proofs', async () => {
+    const account = (accountKey: string) => db.openingBalance.create({ data: {
+      businessId: b, kind: 'bank', account: accountKey, accountKey, currencyCode: 'IDR', currencyMinorUnit: 0,
+      amount: 10000, date: new Date('2020-01-01'),
+    } });
+    const first = await account('utama'), second = await account('cadangan');
+    await expect(commit({ ...await request(1, false), cashAccountId: first.id })).rejects.toThrow('Konfirmasikan');
+    await pay(322);
+    const input = { ...await request(1, false, 107), cashAccountId: first.id };
+    await expect(commit({ ...input, cashAccountId: 'missing' })).rejects.toThrow('rekening');
+    const saved = await commit(input);
+    expect(await commit(input)).toEqual(saved);
+    await expect(commit({ ...input, cashAccountId: second.id })).rejects.toThrow('digunakan');
+    expect(JSON.stringify(await returns.publicProof(saved.publicId!))).not.toContain(first.id);
+    const stale = await revision(2, 108, false);
+    await db.salesReturn.update({ where: { id: saved.id }, data: { cashAccountId: second.id } });
+    await expect(revise(saved.id, stale)).rejects.toThrow('berubah');
+    expect(await commit(input)).toEqual(saved);
+    await db.salesReturn.update({ where: { id: saved.id }, data: { cashAccountId: first.id } });
+    const increase = { ...await revision(2, 108, false), cashAccountId: second.id };
+    const missing = { ...increase, cashAccountId: 'missing' };
+    await expect(revise(saved.id, missing)).rejects.toThrow('rekening');
+    await revise(saved.id, increase);
+    const duplicate = { ...increase, cashAccountId: first.id };
+    await expect(revise(saved.id, duplicate)).rejects.toThrow('digunakan');
+    const replacement = await db.salesReturn.findFirstOrThrow({ where: { invoiceId, reversedAt: null } });
+    expect(replacement).toMatchObject({ refundAmount: 215n, cashAccountId: second.id });
+    const decrease = await revision(1, -108, false);
+    const invalid = { ...decrease, cashAccountId: first.id };
+    await expect(revise(replacement.id, invalid)).rejects.toThrow('selisih');
+    await revise(replacement.id, decrease);
+    const reduced = await db.salesReturn.findFirstOrThrow({ where: { invoiceId, reversedAt: null } });
+    expect(reduced).toMatchObject({ refundAmount: 107n, cashAccountId: null });
+    const cancel = await revision(0, -107, false);
+    const match = await db.bankStatementEntry.create({ data: {
+      businessId: b, account: first.account, accountKey: first.accountKey, date: reduced.createdAt,
+      currencyCode: 'IDR', currencyMinorUnit: 0, amount: 107, description: 'Retur', reference: 'RT-1',
+      direction: 'outgoing', recordKind: 'customerRefund', recordId: saved.id,
+    } });
+    await expect(revise(reduced.id, cancel)).rejects.toThrow('pencocokan');
+    await db.bankStatementEntry.update({ where: { id: match.id }, data: { recordId: null, recordKind: null } });
+    await revise(reduced.id, cancel);
+    expect(await db.salesReturn.findUnique({ where: { id: saved.id } })).toMatchObject({ cashAccountId: first.id });
+    expect(await db.salesReturn.count({ where: { invoiceId, reversedAt: null } })).toBe(0);
+  });
+
   it('allocates rounded totals, credit and cash exactly once across three partial returns', async () => {
     const shipment = await deliver(3);
     const payment = await pay(200);

@@ -1,6 +1,6 @@
 import { Body, Controller, Get, Header, Param, Post, UseGuards } from '@nestjs/common';
 import { Transform } from 'class-transformer';
-import { IsBoolean, IsIn, IsInt, IsNotEmpty, IsOptional, IsString, IsUUID, Matches, Max, MaxLength, Min } from 'class-validator';
+import { IsBoolean, IsIn, IsInt, IsNotEmpty, IsOptional, IsString, IsUUID, Matches, Max, MaxLength, Min, ValidateIf } from 'class-validator';
 import { CurrentUser, CurrentUserData } from '../auth/decorators';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { CustomerBalanceService, type BalanceInput, type ChangeInput } from './customer-balance.service';
@@ -11,6 +11,8 @@ class BalanceDto implements BalanceInput {
   @Transform(({ obj }) => obj.amount) @IsInt() @Min(1) @Max(Number.MAX_SAFE_INTEGER)
   amount!: number;
   @Matches(/^\d{4}-\d{2}-\d{2}$/) date!: string;
+  @Transform(({ obj }) => obj.cashAccountId)
+  @ValidateIf((_, value) => value !== undefined) @IsString() @IsNotEmpty() @MaxLength(128) cashAccountId?: string;
   @Transform(({ obj }) => typeof obj.reason === 'string' ? obj.reason.trim() : obj.reason)
   @IsString() @IsNotEmpty() @MaxLength(500) reason!: string;
   @IsOptional() @IsIn(['cash', 'transfer']) method?: 'cash' | 'transfer';

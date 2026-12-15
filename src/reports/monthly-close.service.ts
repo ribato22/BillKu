@@ -88,7 +88,7 @@ export class MonthlyCloseService {
         id: row.id, account: row.account, kind: row.kind, balance: row.book.balance,
         ...(row.statement?.count && { statementBalance: row.statement.balance }),
       }));
-      const unassignedCount = book.unassigned.entries.length;
+      const unassignedCount = new Set(book.unassigned.entries.filter(r => BigInt(r.net) !== 0n).map(r => r.group)).size;
       if (stockIssues.length || BigInt(book.difference) !== 0n ||
           (accounts.length && unassignedCount) ||
           accounts.some(a => a.statementBalance !== undefined && BigInt(a.statementBalance) !== BigInt(a.balance))) {

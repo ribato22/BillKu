@@ -1,10 +1,14 @@
 import type { Prisma } from '@prisma/client';
 import { jakartaDateKey, jakartaDay } from '../common/jakarta-calendar';
+import { refundPortions } from '../invoices/refund-portions';
 import { documentAmount } from '../payments/payment-receipt';
 import { currencyScale } from './report-currency';
 
 type Scope = { currencyCode: string; currencyMinorUnit: number; catalogMinorUnit: number; assets: { cash: number | string } };
-type Posting = { id: string; kind: string; date: Date; amount: bigint; label: string; assignable: boolean };
+export const accountKinds = ['payment', 'expense', 'supplierPayment', 'supplierRefund', 'legacyPurchase', 'saleRefund', 'balanceRefund'] as const;
+export type AccountKind = typeof accountKinds[number];
+type Posting = { id: string; kind: string; date: Date; amount: bigint; label: string;
+  assignable: boolean; correctable: boolean; group: string; linked: boolean };
 
 // The statement attributes existing postings to accounts. It must never create a second cash movement.
 export async function cashBook(tx: Prisma.TransactionClient, businessId: string, sheet: Scope, end: Date) {
@@ -21,16 +25,16 @@ export async function cashBook(tx: Prisma.TransactionClient, businessId: string,
       select: { id: true, amount: true, date: true, cashAccountId: true,
         invoice: { select: { invoiceNumber: true, currencyMinorUnit: true } } } }),
     tx.expense.findMany({ where: { ...where, date },
-      select: { id: true, date: true, cashAccountId: true, description: true, amount: true } }),
+      select: { id: true, date: true, cashAccountId: true, description: true, amount: true, transferFee: { select: { id: true } } } }),
     tx.purchaseOrder.findMany({ where, select: { id: true, orderNumber: true, currencyMinorUnit: true, orderDate: true,
-      paidAmount: true, _count: { select: { payments: true } }, payments: { where: { date },
-        select: { id: true, date: true, amount: true, correctsPaymentId: true, requestId: true, kind: true } } } }),
+      paidAmount: true, legacyCashAccountId: true, _count: { select: { payments: true } }, payments: { where: { date },
+        select: { id: true, date: true, amount: true, cashAccountId: true, correctsPaymentId: true, requestId: true, kind: true } } } }),
     tx.salesReturn.findMany({ where: { ...where, invoice, createdAt: date, refundAmount: { gt: 0n } },
-      select: { id: true, returnNumber: true, replacementId: true, refundAmount: true, createdAt: true, reversedAt: true,
+      select: { id: true, invoiceId: true, cashAccountId: true, returnNumber: true, replacementId: true, refundAmount: true, createdAt: true, reversedAt: true,
         invoice: { select: { currencyMinorUnit: true } } } }),
     tx.customerBalanceUse.findMany({ where: { ...where, date, kind: 'refund', sourceInvoice: invoice },
-      select: { id: true, date: true, amount: true, sourceInvoice: { select: { invoiceNumber: true, currencyMinorUnit: true } } } }),
-    tx.internalTransfer.findMany({ where: { ...where, date }, select: { id: true, sourceId: true, targetId: true,
+      select: { id: true, cashAccountId: true, date: true, amount: true, sourceInvoice: { select: { invoiceNumber: true, currencyMinorUnit: true } } } }),
+    tx.internalTransfer.findMany({ where: { ...where, date, cancelledAt: null }, select: { id: true, sourceId: true, targetId: true,
       date: true, amount: true } }),
   ]);
   const currencyMinorUnit = bank.reduce((digits, x) => Math.max(digits, x.currencyMinorUnit), sheet.currencyMinorUnit);
@@ -55,20 +59,25 @@ export async function cashBook(tx: Prisma.TransactionClient, businessId: string,
   }
 
   const groups = new Map<string, Posting[]>();
+  const totals = new Map<string, bigint>();
   let posted = 0n;
-  function add(kind: string, id: string, when: Date, amount: bigint, label: string, selected?: string | null, link = id) {
-    const key = kind + ':' + link;
+  function add(kind: string, id: string, when: Date, amount: bigint, label: string, selected?: string | null, link = id, editable = true) {
+    const group = kind + ':' + link;
+    const key = kind === 'saleRefund' || kind === 'balanceRefund' ? 'customerRefund:' + link : group;
     const account = byId.get(selected ?? links.get(key) ?? '');
     const target = account && jakartaDay(account.date) <= jakartaDay(when) ? account.id : '';
-    const assignable = !target && !selected && !links.has(key) && (kind === 'payment' || kind === 'expense');
+    const linked = links.has(key);
+    const eligible = editable && id === link && !linked && accountKinds.some(value => value === kind);
+    const assignable = eligible && !target && !selected;
+    totals.set(group, (totals.get(group) ?? 0n) + amount);
     const list = groups.get(target) ?? [];
-    list.push({ kind, id, date: when, amount, label, assignable });
+    list.push({ kind, id, date: when, amount, label, assignable, correctable: eligible && !!target, group, linked });
     groups.set(target, list);
     posted += amount;
   }
   for (const p of payments) add('payment', p.id, p.date, scaled(p.amount, p.invoice.currencyMinorUnit),
     p.invoice.invoiceNumber, p.cashAccountId);
-  for (const e of expenses) add('expense', e.id, e.date, -scaled(e.amount, catalogMinorUnit), e.description, e.cashAccountId);
+  for (const e of expenses) add('expense', e.id, e.date, -scaled(e.amount, catalogMinorUnit), e.description, e.cashAccountId, e.id, !e.transferFee);
   for (const t of transfers) {
     const amount = scaled(t.amount, catalogMinorUnit);
     const label = (byId.get(t.sourceId)?.account ?? '—') + ' → ' + (byId.get(t.targetId)?.account ?? '—');
@@ -95,35 +104,37 @@ export async function cashBook(tx: Prisma.TransactionClient, businessId: string,
   }
   for (const order of suppliers) {
     if (!order._count.payments && order.paidAmount && order.orderDate < end) {
-      add('supplierPayment', order.id, order.orderDate, -scaled(order.paidAmount, order.currencyMinorUnit), order.orderNumber);
+      add('legacyPurchase', order.id, order.orderDate, -scaled(order.paidAmount, order.currencyMinorUnit), order.orderNumber, order.legacyCashAccountId);
     }
     const paymentIds = new Map(order.payments.map(p => [p.requestId, p.id]));
+    const originals = new Map(order.payments.map(p => [p.id, p]));
     for (const p of order.payments) {
       const link = p.correctsPaymentId ?? paymentIds.get(corrections.get(p.requestId) ?? '') ?? p.id;
-      const kind = links.has('supplierRefund:' + link) ? 'supplierRefund' : 'supplierPayment';
-      add(kind, p.id, p.date, -scaled(p.amount, order.currencyMinorUnit), order.orderNumber, null, link);
+      const original = originals.get(link);
+      const kind = original?.kind === 'supplier_refund' ? 'supplierRefund' : 'supplierPayment';
+      add(kind, p.id, p.date, -scaled(p.amount, order.currencyMinorUnit), order.orderNumber, original?.cashAccountId, link,
+        !!original && ['supplier_refund', 'cash', 'installment'].includes(original.kind));
     }
   }
-  // A replacement refund includes money already returned. Its bank match
-  // covers only the difference, even when the original was paid in cash.
-  const returned = new Map(returns.map(r => [r.id, r.refundAmount]));
-  const replaced = new Map(returns.filter(r => r.reversedAt && r.reversedAt < end && r.replacementId)
-    .map(r => [r.replacementId, r.refundAmount]));
-  for (const r of returns) {
-    const amount = scaled(r.refundAmount - (replaced.get(r.id) ?? 0n), r.invoice.currencyMinorUnit);
-    if (amount) add('customerRefund', r.id, r.createdAt, -amount, r.returnNumber);
-    if (r.reversedAt && r.reversedAt < end && (!r.replacementId || !returned.has(r.replacementId))) {
-      add('reversal', r.id, r.reversedAt, scaled(r.refundAmount, r.invoice.currencyMinorUnit), r.returnNumber);
+  for (const { origin, amount, reversals } of refundPortions(returns, end)) {
+    const units = origin.invoice.currencyMinorUnit;
+    add('saleRefund', origin.id, origin.createdAt, -scaled(amount, units), origin.returnNumber, origin.cashAccountId);
+    for (const reversal of reversals) {
+      add('saleRefund', reversal.row.id + ':' + origin.id, reversal.date, scaled(reversal.amount, units),
+        reversal.row.returnNumber, origin.cashAccountId, origin.id);
     }
   }
-  for (const r of refunds) add('customerRefund', r.id, r.date, -scaled(r.amount, r.sourceInvoice.currencyMinorUnit), r.sourceInvoice.invoiceNumber);
+  for (const r of refunds) add('balanceRefund', r.id, r.date, -scaled(r.amount, r.sourceInvoice.currencyMinorUnit),
+    r.sourceInvoice.invoiceNumber, r.cashAccountId);
 
   function book(id: string, initial: bigint) {
     let balance = initial;
     const entries = (groups.get(id) ?? []).sort((a, b) => a.date.getTime() - b.date.getTime() ||
       a.kind.localeCompare(b.kind) || a.id.localeCompare(b.id)).map(row => {
       balance += row.amount;
-      return { ...row, date: jakartaDateKey(row.date), amount: documentAmount(row.amount), balance: documentAmount(balance) };
+      const net = totals.get(row.group)!;
+      return { ...row, assignable: row.assignable && net !== 0n, correctable: row.correctable && net !== 0n,
+        net: documentAmount(net), date: jakartaDateKey(row.date), amount: documentAmount(row.amount), balance: documentAmount(balance) };
     }).reverse();
     return { entries, balance: documentAmount(balance) };
   }

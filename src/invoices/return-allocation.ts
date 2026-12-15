@@ -71,7 +71,7 @@ export async function returnState(tx: Prisma.TransactionClient, businessId: stri
       availableQty: item.qty.minus(returned), restockableQty, deliveries };
   });
   const version = digest([invoiceId, invoice.status, invoice.currencyCode, invoice.total, invoice.payments, invoice.creditNotes, balance.overpaid,
-    invoice.salesReturns.map(row => [row.id, row.reversedAt]), lines]);
+    invoice.salesReturns.map(row => [row.id, row.reversedAt, ...(row.cashAccountId ? [row.cashAccountId] : [])]), lines]);
   const activeReturns = invoice.salesReturns.filter(row => !row.reversedAt && row.id !== exclude?.id);
   return { invoice, version, lines, balance, subtotal, activeReturns };
 }

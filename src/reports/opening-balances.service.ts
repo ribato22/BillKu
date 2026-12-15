@@ -2,11 +2,14 @@ import { BadRequestException, ConflictException, ForbiddenException, Injectable,
 import { Prisma } from '@prisma/client';
 import { Transform } from 'class-transformer';
 import { IsIn, IsInt, IsOptional, IsString, IsUUID, Matches, MaxLength, Min } from 'class-validator';
+import { IntersectionType } from '@nestjs/swagger';
 import { createHash } from 'node:crypto';
 import type { CurrentUserData } from '../auth/decorators';
 import { jakartaDateKey, jakartaDateRange, jakartaDay } from '../common/jakarta-calendar';
 import { assertPeriodOpen } from '../common/period-lock';
-import { cashBook } from './cash-book';
+import { digest } from '../payments/bank-match';
+import { documentAmount } from '../payments/payment-receipt';
+import { accountKinds, type AccountKind, cashBook } from './cash-book';
 import { PrismaService } from '../prisma/prisma.service';
 import { catalogCurrency } from './report-currency';
 import { ReportsService } from './reports.service';
@@ -25,10 +28,25 @@ export class OpeningInput {
 
 export class AssignInput {
   @IsUUID() requestId!: string;
-  @IsIn(['payment', 'expense']) kind!: 'payment' | 'expense';
+  @IsIn(accountKinds) kind!: AccountKind;
   @IsString() @MaxLength(128) id!: string;
   @IsString() @MaxLength(128) cashAccountId!: string;
 }
+
+export class AccountTarget {
+  @IsIn(accountKinds) kind!: AccountKind;
+  @IsString() @MaxLength(128) id!: string;
+  @IsString() @MaxLength(128) sourceId!: string;
+  @IsString() @MaxLength(128) cashAccountId!: string;
+}
+
+export class ReviewConfirmation {
+  @IsUUID() requestId!: string;
+  @IsString() @Matches(/^[a-f0-9]{64}$/) reviewVersion!: string;
+  @Transform(({ obj }) => obj.reason) @IsString() @MaxLength(500) reason!: string;
+}
+
+export class CorrectInput extends IntersectionType(AccountTarget, ReviewConfirmation) {}
 
 type Tx = Prisma.TransactionClient;
 export async function assertOwner(tx: Tx, { businessId, userId }: CurrentUserData) {
@@ -37,6 +55,22 @@ export async function assertOwner(tx: Tx, { businessId, userId }: CurrentUserDat
   return owner.user.email;
 }
 const resource = 'opening-balance';
+
+// Only an eligible source posting from the owner's book can be reassigned.
+// Correction rows follow their source, preserving dates and original amounts.
+function movePosting(tx: Tx, kind: AccountKind, id: string, from: string | null, cashAccountId: string) {
+  const args = { where: { id, cashAccountId: from }, data: { cashAccountId } };
+  switch (kind) {
+    case 'payment': return tx.payment.updateMany(args);
+    case 'expense': return tx.expense.updateMany(args);
+    case 'saleRefund': return tx.salesReturn.updateMany(args);
+    case 'balanceRefund': return tx.customerBalanceUse.updateMany(args);
+    case 'supplierPayment':
+    case 'supplierRefund': return tx.supplierPayment.updateMany(args);
+    case 'legacyPurchase': return tx.purchaseOrder.updateMany({ where: { id, legacyCashAccountId: from },
+      data: { legacyCashAccountId: cashAccountId } });
+  }
+}
 
 @Injectable()
 export class OpeningBalancesService {
@@ -77,7 +111,8 @@ export class OpeningBalancesService {
       if (original) {
         if (original.kind !== kind || original.accountKey !== accountKey || jakartaDay(date) > jakartaDay(original.date)) {
           const attached = await tx.openingBalance.count({ where: { id: original.id, OR: [
-            { payments: { some: {} } }, { expenses: { some: {} } }, { sent: { some: {} } }, { received: { some: {} } },
+            { supplierPayments: { some: {} } }, { salesReturns: { some: {} } }, { customerRefunds: { some: {} } },
+            { legacyPurchases: { some: {} } }, { payments: { some: {} } }, { expenses: { some: {} } }, { sent: { some: {} } }, { received: { some: {} } },
           ] } });
           const imports = original.kind === 'bank' && await tx.bankStatementEntry.count({
             where: { businessId, currencyCode, accountKey: original.accountKey } });
@@ -109,6 +144,12 @@ export class OpeningBalancesService {
     }).then(rows => rows.map(row => ({ ...row, date: jakartaDateKey(row.date) })));
   }
 
+  async books(tx: Tx, businessId: string, code?: string) {
+    const now = new Date();
+    const sheet = await this.reports.getBalanceSheet(businessId, code, jakartaDateKey(now), tx);
+    return cashBook(tx, businessId, sheet, jakartaDateRange(jakartaDay(now)).lt);
+  }
+
   async assign(user: CurrentUserData, input: AssignInput) {
     const { businessId, userId } = user;
     const { kind, id, cashAccountId } = input;
@@ -123,19 +164,13 @@ export class OpeningBalancesService {
       }
       const account = await tx.openingBalance.findFirst({ where: { businessId, id: cashAccountId } });
       if (!account) throw new NotFoundException('Rekening tidak ditemukan.');
-      const currencyCode = account.currencyCode;
-      const start = jakartaDateRange(jakartaDay(account.date)).gte;
-      const date = { gte: start, lt: jakartaDateRange(jakartaDay(new Date())).lt };
-      const row = kind === 'payment'
-        ? await tx.payment.findFirst({ where: { id, date, currencyCode, cashAccountId: null,
-          invoice: { businessId, currencyCode, customer: { businessId } }, balanceUse: null, bankEntry: null, bankAllocation: null } })
-        : await tx.expense.findFirst({ where: { id, date, currencyCode, cashAccountId: null, businessId } });
-      if (!row || (kind === 'expense' && await tx.bankStatementEntry.count({ where: { businessId, recordKind: 'expense', recordId: id } }))) {
+      const book = await this.books(tx, businessId, account.currencyCode);
+      const row = book.unassigned.entries.find(r => r.kind === kind && r.id === id && r.assignable);
+      if (!row || row.date < jakartaDateKey(account.date)) {
         throw new ConflictException('Periksa tanggal efektif, mata uang dan rekening transaksi. Muat ulang buku kas.');
       }
-      await assertPeriodOpen(tx, businessId, row.date);
-      const args = { where: { id, cashAccountId: null }, data: { cashAccountId } };
-      const updated = kind === 'payment' ? await tx.payment.updateMany(args) : await tx.expense.updateMany(args);
+      await assertPeriodOpen(tx, businessId, new Date(row.date));
+      const updated = await movePosting(tx, kind, id, null, cashAccountId);
       if (!updated.count) throw new ConflictException('Transaksi sudah memiliki rekening.');
       await tx.auditLog.create({ data: { id: key, businessId, userId, action: 'assign', resource: 'cash-account',
         resourceId: id, changes } });
@@ -143,16 +178,68 @@ export class OpeningBalancesService {
     });
   }
 
+  async correct(user: CurrentUserData, input: AccountTarget, confirm?: ReviewConfirmation) {
+    const { businessId, userId } = user;
+    const { kind, id, sourceId, cashAccountId } = input;
+    const reason = confirm?.reason.trim();
+    if (!id || !sourceId || !cashAccountId || sourceId === cashAccountId || (confirm && !reason)) {
+      throw new BadRequestException('Pilih rekening berbeda dan isi alasan koreksi.');
+    }
+    return this.db.$transaction(async tx => {
+      const actorName = await assertOwner(tx, user);
+      const auditId = confirm && 'move:' + businessId + ':' + confirm.requestId.toLowerCase();
+      const payloadHash = digest([kind, id, sourceId, cashAccountId, reason, confirm?.reviewVersion]);
+      if (auditId) {
+        const prior = await tx.auditLog.findUnique({ where: { id: auditId } });
+        if (prior) {
+          if (prior.businessId !== businessId || !prior.changes || JSON.parse(prior.changes).payloadHash !== payloadHash) {
+            throw new ConflictException('Referensi koreksi sudah dipakai.');
+          }
+          return { id };
+        }
+      }
+      const account = await tx.openingBalance.findFirst({ where: { businessId, id: sourceId } });
+      if (!account) throw new NotFoundException('Rekening asal tidak ditemukan.');
+      const { accounts, currencyCode, currencyMinorUnit } = await this.books(tx, businessId, account.currencyCode);
+      const from = accounts.find(a => a.id === sourceId), to = accounts.find(a => a.id === cashAccountId);
+      if (!from || !to) throw new NotFoundException('Pilih rekening usaha dengan mata uang yang sama.');
+      const row = from.book.entries.find(r => r.kind === kind && r.id === id && r.correctable);
+      if (!row) throw new ConflictException('Periksa rekening asal dan lepaskan pencocokan bank sebelum mengoreksi.');
+      const affected = from.book.entries.filter(r => r.group === row.group);
+      if (affected.some(r => r.date < to.date)) throw new BadRequestException('Transaksi mendahului saldo awal rekening tujuan.');
+      await assertPeriodOpen(tx, businessId, ...affected.map(r => new Date(r.date)));
+      const delta = BigInt(row.net);
+      const change = (a: typeof from, diff: bigint) => ({ id: a.id, account: a.account, before: a.book.balance,
+        after: documentAmount(BigInt(a.book.balance) + diff) });
+      const preview = { label: row.label, date: row.date, amount: row.net, currencyCode, currencyMinorUnit,
+        source: change(from, -delta), target: change(to, delta) };
+      const sequence = await tx.auditLog.count({ where: { businessId, resource: 'cash-account', resourceId: id, action: 'correct' } });
+      const reviewVersion = digest([businessId, kind, id, preview, affected, from.version, to.version, sequence]);
+      if (!confirm || !auditId) return { ...preview, reviewVersion };
+      if (confirm.reviewVersion !== reviewVersion) throw new ConflictException('Saldo atau transaksi berubah. Tinjau ulang koreksi.');
+      const updated = await movePosting(tx, kind, id, sourceId, cashAccountId);
+      if (updated.count !== 1) throw new ConflictException('Rekening transaksi sudah berubah.');
+      await tx.auditLog.create({ data: { id: auditId, businessId, userId, action: 'correct', resource: 'cash-account',
+        resourceId: id, changes: JSON.stringify({ ...preview, kind, actorName, reason, payloadHash, sequence: sequence + 1 }) } });
+      return { id };
+    }, { timeout: 30000 });
+  }
+
   async list(user: CurrentUserData, code?: string) {
     const { businessId } = user;
-    const now = new Date();
     return this.db.$transaction(async tx => {
       await assertOwner(tx, user);
-      const sheet = await this.reports.getBalanceSheet(businessId, code, jakartaDateKey(now), tx);
-      const book = await cashBook(tx, businessId, sheet, jakartaDateRange(jakartaDay(now)).lt);
+      const book = await this.books(tx, businessId, code);
       const changes = await tx.auditLog.findMany({ where: { businessId, resource, resourceId: { in: book.accounts.map(a => a.id) } },
         select: { resourceId: true, createdAt: true, changes: true } });
-      return { ...book, accounts: book.accounts.map(a => {
+      const moves = await tx.auditLog.findMany({ where: { businessId, resource: 'cash-account', action: 'correct' },
+        select: { resourceId: true, createdAt: true, changes: true }, orderBy: { createdAt: 'desc' } });
+      const corrections = moves.flatMap(event => {
+        const { kind, source, target, actorName, reason, amount, label, currencyCode, currencyMinorUnit } = JSON.parse(event.changes!);
+        return currencyCode === book.currencyCode ? [{ id: event.resourceId, kind, source: source.account, target: target.account,
+          actorName, reason, amount, label, currencyCode, currencyMinorUnit, createdAt: event.createdAt }] : [];
+      });
+      return { ...book, corrections, accounts: book.accounts.map(a => {
         const history = changes.filter(c => c.resourceId === a.id).map(c => {
           const { version, actorName, reason, account, kind, date, amount } = JSON.parse(c.changes!);
           return { version, actorName, reason, account, kind, date, amount, createdAt: c.createdAt };

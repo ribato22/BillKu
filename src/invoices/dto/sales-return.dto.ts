@@ -22,6 +22,7 @@ export class CreateSalesReturnDto extends PreviewSalesReturnDto {
   @raw() @IsUUID('4') requestId!: string;
   @raw() @IsString() @Length(1, 300) reason!: string;
   @raw() @ValidateIf((_, value) => value !== undefined) @IsIn(refundMethods) refundMethod?: string;
+  @raw() @ValidateIf((_, value) => value !== undefined) @IsString() @Length(1, 128) cashAccountId?: string;
   @raw() @IsInt() @Min(0) @Max(Number.MAX_SAFE_INTEGER) confirmedRefundAmount!: number;
 }
 
@@ -36,5 +37,6 @@ export class SaveReturnRevisionDto extends PreviewReturnRevisionDto {
   @raw() @IsUUID('4') requestId!: string;
   @raw() @IsString() @Length(1, 300) reason!: string;
   @raw() @ValidateIf((_, value) => value !== undefined) @IsIn(refundMethods) refundMethod?: string;
+  @raw() @ValidateIf((_, value) => value !== undefined) @IsString() @Length(1, 128) cashAccountId?: string;
   @raw() @IsInt() @Min(-Number.MAX_SAFE_INTEGER) @Max(Number.MAX_SAFE_INTEGER) confirmedRefundDelta!: number;
 }

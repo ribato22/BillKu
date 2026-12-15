@@ -1,6 +1,7 @@
 import { BadRequestException, ConflictException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { jakartaDateKey, jakartaDateRange, jakartaDay } from '../common/jakarta-calendar';
+import { refundPortions } from '../invoices/refund-portions';
 import { digest, EntryWithReceipt, entryVersion, inInvoiceUnits, rowView, withReceipt } from './bank-match';
 import { matchAuditId } from './bank-correction';
 import { documentAmount } from './payment-receipt';
@@ -19,6 +20,7 @@ export async function findRecords(tx: Tx, entry: EntryWithReceipt) {
   if (entry.invoiceId || entry.recordId || entry.allocations.length) return results;
   const outgoing = direction === 'outgoing';
   const date = jakartaDateRange(jakartaDay(entry.date));
+  const account = { OR: [{ cashAccountId: null }, { cashAccount: { kind: 'bank', accountKey: entry.accountKey, businessId, currencyCode } }] };
   function add(kind: Kind, id: string, label: string, when: Date, amount: bigint, currencyMinorUnit: number) {
     if (amount > 0n && inInvoiceUnits(entry, { currencyCode, currencyMinorUnit }) === amount) {
       results.push({ kind, id, label, date: jakartaDateKey(when), amount: documentAmount(amount), currencyCode, currencyMinorUnit });
@@ -29,7 +31,7 @@ export async function findRecords(tx: Tx, entry: EntryWithReceipt) {
     const amount = inInvoiceUnits(entry, { currencyCode, currencyMinorUnit: currency.minorUnit });
     if (amount && amount <= 9223372036854775807n) {
       const expenses = await tx.expense.findMany({ where: { businessId, currencyCode, date, amount,
-        OR: [{ cashAccountId: null }, { cashAccount: { kind: 'bank', accountKey: entry.accountKey } }] },
+        ...account },
         select: { id: true, date: true, description: true, vendorName: true, transferFee: { select: { id: true, amount: true } } } });
       const fees = expenses.flatMap(e => e.transferFee ? [e.transferFee.id] : []);
       const debits = fees.length ? await tx.bankStatementEntry.findMany({ where: { businessId, currencyCode,
@@ -43,7 +45,7 @@ export async function findRecords(tx: Tx, entry: EntryWithReceipt) {
       }
     }
     const returnedBalances = await tx.customerBalanceUse.findMany({
-      where: { businessId, currencyCode, kind: 'refund', method: 'transfer', date,
+      where: { businessId, currencyCode, kind: 'refund', method: 'transfer', date, ...account,
         sourceInvoice: { businessId, currencyCode, customer: { businessId } } },
       select: { id: true, date: true, amount: true,
         sourceInvoice: { select: { invoiceNumber: true, customer: { select: { name: true } }, currencyMinorUnit: true } } },
@@ -53,28 +55,27 @@ export async function findRecords(tx: Tx, entry: EntryWithReceipt) {
         row.date, row.amount, row.sourceInvoice.currencyMinorUnit);
     }
     const refunds = await tx.salesReturn.findMany({
-      where: { businessId, currencyCode, createdAt: date, reversedAt: null, refundMethod: 'transfer', refundAmount: { gt: 0n },
+      where: { businessId, currencyCode, createdAt: date, refundMethod: 'transfer', refundAmount: { gt: 0n }, ...account,
         invoice: { businessId, currencyCode, customer: { businessId } } },
-      select: { id: true, invoiceId: true, returnNumber: true, createdAt: true, refundAmount: true,
+      select: { id: true, invoiceId: true, returnNumber: true, createdAt: true,
         invoice: { select: { currencyMinorUnit: true, customer: { select: { name: true } } } } },
     });
-    // A replacement contains the full revised refund. Only a positive
-    // difference represents a new transfer to the customer on this date.
-    const prior = refunds.length ? await tx.salesReturn.findMany({
-      where: { businessId, currencyCode, replacementId: { in: refunds.map(r => r.id) }, reversedAt: { not: null } },
-      select: { replacementId: true, invoiceId: true, refundAmount: true },
+    // Follow revisions across dates and accounts, then match on the original transfer only.
+    const candidates = new Map(refunds.map(r => [r.id, r]));
+    const related = refunds.length ? await tx.salesReturn.findMany({
+      where: { businessId, currencyCode, invoiceId: { in: [...new Set(refunds.map(r => r.invoiceId))] } },
+      select: { id: true, invoiceId: true, replacementId: true, createdAt: true, reversedAt: true, refundAmount: true },
     }) : [];
-    const previous = new Map(prior.map(r => [r.replacementId, r]));
-    for (const row of refunds) {
-      const original = previous.get(row.id);
-      if (original && original.invoiceId !== row.invoiceId) continue;
+    for (const { origin, remaining } of refundPortions(related)) {
+      const row = candidates.get(origin.id);
+      if (!row || !remaining) continue;
       add('customerRefund', row.id, row.returnNumber + ' · ' + row.invoice.customer.name,
-        row.createdAt, row.refundAmount - (original?.refundAmount ?? 0n), row.invoice.currencyMinorUnit);
+        row.createdAt, remaining, row.invoice.currencyMinorUnit);
     }
   }
   const purchaseOrder = { businessId, currencyCode };
   const payments = await tx.supplierPayment.findMany({
-    where: { purchaseOrder, date, kind: { in: outgoing ? ['installment', 'cash'] : ['supplier_refund'] } },
+    where: { purchaseOrder, date, ...account, kind: { in: outgoing ? ['installment', 'cash'] : ['supplier_refund'] } },
     select: { id: true, requestId: true, date: true, kind: true, amount: true, purchaseOrderId: true,
       corrections: { select: { amount: true } },
       purchaseOrder: { select: { orderNumber: true, vendorName: true, currencyMinorUnit: true } } },

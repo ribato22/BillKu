@@ -17,8 +17,8 @@ import { CurrentUser, CurrentUserData } from '../auth/decorators';
 import { IsArray, IsBoolean, IsIn, IsOptional, IsString, IsUUID, Matches, MaxLength, ValidateNested } from 'class-validator';
 import { Type, Transform } from 'class-transformer';
 import { MonthlyCloseService, type CloseRequest } from './monthly-close.service';
-import { AssignInput, OpeningBalancesService, OpeningInput } from './opening-balances.service';
-import { InternalTransfersService, TransferInput } from './internal-transfers.service';
+import { AccountTarget, CorrectInput, AssignInput, OpeningBalancesService, OpeningInput } from './opening-balances.service';
+import { ConfirmTransferChange, InternalTransfersService, TransferChange, TransferInput } from './internal-transfers.service';
 
 class CashCountDto {
   @IsString() @MaxLength(128) accountId!: string;
@@ -52,6 +52,16 @@ export class ReportsController {
     return { data: await this.transfers.save(user, dto) };
   }
 
+  @Post('internal-transfers/:id/correction/preview')
+  async previewTransfer(@CurrentUser() user: CurrentUserData, @Param('id') id: string, @Body() dto: TransferChange) {
+    return { data: await this.transfers.revise(user, id, dto) };
+  }
+
+  @Post('internal-transfers/:id/correction')
+  async reviseTransfer(@CurrentUser() user: CurrentUserData, @Param('id') id: string, @Body() dto: ConfirmTransferChange) {
+    return { data: await this.transfers.revise(user, id, dto, dto) };
+  }
+
   @Get('cash-accounts')
   @Header('Cache-Control', 'private, no-store')
   async accounts(@CurrentUser() user: CurrentUserData, @Query('currencyCode') code: string) {
@@ -61,6 +71,16 @@ export class ReportsController {
   @Post('cash-accounts/assign')
   async assign(@CurrentUser() user: CurrentUserData, @Body() dto: AssignInput) {
     return { data: await this.openings.assign(user, dto) };
+  }
+
+  @Post('cash-accounts/correction/preview')
+  async previewMove(@CurrentUser() user: CurrentUserData, @Body() dto: AccountTarget) {
+    return { data: await this.openings.correct(user, dto) };
+  }
+
+  @Post('cash-accounts/correction')
+  async move(@CurrentUser() user: CurrentUserData, @Body() dto: CorrectInput) {
+    return { data: await this.openings.correct(user, dto, dto) };
   }
 
   @Get('opening-balances')

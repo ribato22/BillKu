@@ -26,7 +26,11 @@ async function shop(page: Page) {
       requestId: randomUUID(), items: [{ itemId: order.items[0].id, qty: 1, expectedReceivedQty: 0, expectedStockProductId: null }],
     });
   }
-  return { api, unpaid };
+  const opening = (currencyCode: string) => api("POST", "reports/opening-balances", {
+    requestId: randomUUID(), kind: "bank", account: "Bank pemasok", currencyCode, date: "2020-01-01", amount: 100000,
+  });
+  const book = (currencyCode: string) => api("GET", "reports/opening-balances?currencyCode=" + currencyCode);
+  return { api, unpaid, opening, book };
 }
 
 async function startOrder(page: Page, vendor: string, quantity: string, price: string) {
@@ -71,7 +75,8 @@ test("supplier balances add historical and current orders with different USD pre
 });
 
 test("a mobile owner pays a supplier in installments with one entry after a lost response", async ({ page }) => {
-  const { api, unpaid } = await shop(page);
+  const { api, unpaid, opening, book } = await shop(page);
+  const bank = await opening("USD");
   await unpaid("Sumber Kopi", 70000);
   await api("PATCH", "business", { defaultCurrencyCode: "USD" });
   await unpaid("Sumber Kopi", 1200);
@@ -87,6 +92,7 @@ test("a mobile owner pays a supplier in installments with one entry after a lost
   await action("Terima barang").click();
   await dialog.getByLabel("Jumlah diterima kali ini").fill("4");
   await expect(dialog.getByRole("status")).toContainText(/Utang bertambah .*25,00/);
+  await expect(dialog.getByRole("combobox", { name: "Rekening sumber" })).toHaveCount(0);
   await action("Simpan penerimaan").click();
   await expect(dialog).toContainText("4 dari 5 diterima");
   await expect(dialog).toContainText(/Terlambat .*2 Jan 2020/);
@@ -115,6 +121,7 @@ test("a mobile owner pays a supplier in installments with one entry after a lost
   await dialog.getByLabel("Tanggal pembayaran (WIB)").fill("2019-12-31");
   await expect(action("Simpan pembayaran")).toBeDisabled();
   await dialog.getByLabel("Tanggal pembayaran (WIB)").fill("2020-01-04");
+  await dialog.getByRole("combobox", { name: "Rekening sumber" }).selectOption(bank.id);
   await dialog.getByLabel("Catatan (opsional)").fill("Cicilan pertama");
   await expect(action("Simpan pembayaran")).toBeInViewport({ ratio: 1 });
   const endpoint = "**/api/v1/purchase-orders/" + order.id + "/payments";
@@ -128,6 +135,7 @@ test("a mobile owner pays a supplier in installments with one entry after a lost
   }, { times: 1 });
   await action("Simpan pembayaran").click();
   await expect(action("Periksa penyimpanan")).toBeVisible();
+  expect(original).toMatchObject({ cashAccountId: bank.id });
   await page.reload();
   const replay = page.waitForRequest(endpoint);
   await action("Periksa penyimpanan").click();
@@ -155,10 +163,12 @@ test("a mobile owner pays a supplier in installments with one entry after a lost
   const stored = await api("GET", "purchase-orders/" + order.id);
   expect(stored).toMatchObject({ receivedAmount: 2500, paidAmount: 2500, remainingAmount: 0 });
   expect(stored.payments).toHaveLength(2);
+  expect(await book("USD")).toMatchObject({ accounts: [{ id: bank.id, book: { balance: 99075 } }] });
 });
 
 test("cash deliveries and corrections update payments automatically and legacy receipts stay separate", async ({ page }) => {
-  const { api } = await shop(page);
+  const { api, opening, book } = await shop(page);
+  const bank = await opening("IDR");
   await api("POST", "products", { name: "Kopi Tunai", price: 20000, currentStock: 1, unitCost: 9000, trackStock: true });
   const { dialog, action, save } = await startOrder(page, "Kedai", "2", "12000");
   await dialog.getByLabel(/Jatuh tempo pembayaran/).fill("2020-01-02");
@@ -170,8 +180,10 @@ test("cash deliveries and corrections update payments automatically and legacy r
   await action("Isi semua sisa").click();
   await expect(dialog.getByRole("status")).toContainText(/24.000 .*tunai/);
   await expect(dialog).toContainText(/rata-rata setelah penerimaan .*11\.000/);
+  await dialog.getByRole("combobox", { name: "Rekening sumber" }).selectOption(bank.id);
   await action("Simpan penerimaan").click();
   await expect(dialog).toContainText("Tunai saat diterima");
+  expect(await book("IDR")).toMatchObject({ accounts: [{ id: bank.id, book: { balance: 76000 } }] });
   await expect(action("Catat pembayaran")).toHaveCount(0);
   await action("Koreksi penerimaan").click();
   await dialog.getByLabel("Jumlah yang sebenarnya diterima").fill("1");
@@ -179,6 +191,7 @@ test("cash deliveries and corrections update payments automatically and legacy r
   await expect(dialog.getByRole("status")).toContainText(/Pembayaran tunai berkurang .*12\.000/);
   await action("Simpan koreksi").click();
   await expect(dialog).toContainText("Koreksi tunai");
+  expect(await book("IDR")).toMatchObject({ accounts: [{ id: bank.id, book: { balance: 88000 } }] });
   await expect(action("Koreksi cicilan")).toHaveCount(0);
   await action("Tutup").click();
   const path = "purchase-orders/" + order.id;
@@ -476,8 +489,9 @@ test("supplier replacement corrections adjust stock, reopen claims and protect r
 
 test("partial supplier settlements support returning a replacement and retrying a USD refund once", async ({ page }) => {
   test.setTimeout(120_000);
-  const { api } = await shop(page);
+  const { api, opening, book } = await shop(page);
   await api("PATCH", "business", { defaultCurrencyCode: "USD" });
+  const bank = await opening("USD");
   const product = await api("POST", "products", { name: "Kain", price: 2000, unit: "pak", currentStock: 0, trackStock: true });
   const order = await api("POST", "purchase-orders", {
     requestId: randomUUID(), orderDate: "2020-01-01", paymentTerms: "cash", vendorName: "Pemasok Kain",
@@ -505,6 +519,7 @@ test("partial supplier settlements support returning a replacement and retrying 
   const save = button("Simpan penerimaan");
   await button("Terima pengganti").click();
   await expect(replacement).toHaveValue("4");
+  await expect(dialog.getByRole("combobox", { name: "Rekening penerima" })).toHaveCount(0);
   await replacement.fill("5");
   await expect(dialog.getByRole("alert")).toContainText("1 dan 4");
   await expect(save).toBeDisabled();
@@ -544,6 +559,9 @@ test("partial supplier settlements support returning a replacement and retrying 
   await expect(dialog.getByRole("status")).toContainText(/Sisa dana yang ditunggu US\$\s*8,25/);
   await method.selectOption("transfer");
   await dialog.getByRole("checkbox", { name: /sudah menerima US\$\s*4,25/ }).check();
+  await dialog.getByRole("combobox", { name: "Rekening penerima" }).selectOption(bank.id);
+  await expect(save).toBeDisabled();
+  await dialog.getByRole("checkbox", { name: /sudah menerima US\$\s*4,25/ }).check();
   await amount.fill("4.25");
   await expect(save).toBeDisabled();
   await dialog.getByRole("checkbox", { name: /sudah menerima US\$\s*4,25/ }).check();
@@ -559,7 +577,7 @@ test("partial supplier settlements support returning a replacement and retrying 
   }, { times: 1 });
   await save.click();
   await expect(button("Periksa penyimpanan")).toBeVisible();
-  expect(original).toMatchObject({ amount: "425", expectedVersion: claim.settlementVersion });
+  expect(original).toMatchObject({ amount: "425", expectedVersion: claim.settlementVersion, cashAccountId: bank.id });
   await page.reload();
   const retry = page.waitForRequest(endpoint);
   await button("Periksa penyimpanan").click();
@@ -569,6 +587,7 @@ test("partial supplier settlements support returning a replacement and retrying 
   expect(partial).toMatchObject({ pendingRefundAmount: 825, pendingReplacementQty: 2, remainingAmount: 0, netPaidAmount: 4575 });
   expect(partial.returns[0].settlements).toHaveLength(1);
   expect(partial.payments).toHaveLength(2);
+  expect(await book("USD")).toMatchObject({ accounts: [{ id: bank.id, book: { balance: 100425 } }] });
   await button("Tutup").click();
   await expect(row).toContainText(/Menunggu dana dari pemasok US\$\s*8,25/);
   await expect(row).toContainText("Menunggu 2 unit pengganti");

@@ -1,25 +1,24 @@
 import { useEffect, useState } from "react";
-import { useLocale } from "next-intl";
 import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
 import { authService } from "@/lib/auth";
 import { generateId } from "@/lib/id";
-import { jakartaDay } from "@/lib/jakarta-date";
-import { formatMoney, reportUnits, toMinorUnits } from "@/lib/money";
+import { formatMoney, reportUnits } from "@/lib/money";
 import type { Book } from "./opening-cash";
+import { parseTransfer, transferDraft, TransferFields, useTransferCopy, type Transfer } from "./transfer-fields";
+import { TransferChange, TransferHistory, type ChangeAttempt, type ChangeSelection, type RecordedTransfer } from "./transfer-change";
 
 export const transferEndpoint = "/reports/internal-transfers";
-type Transfer = { sourceId: string; targetId: string; date: string; amount: number; fee: number };
 type Pair = { outgoingId: string; incomingId: string; existingId?: string };
 type References = { outgoingReference: string; incomingReference: string };
 type Data = {
   suggestions: (Transfer & Pair & References)[];
-  history: (Transfer & { id: string; paired: boolean })[];
+  history: RecordedTransfer[];
 };
-export type TransferAttempt = {
+type NewTransfer = {
   body: Transfer & Partial<Pair> & { requestId: string };
   references?: References;
 };
+export type TransferAttempt = NewTransfer | ChangeAttempt;
 type Props = {
   book: Book; saving: boolean; online: boolean; pending: TransferAttempt | null;
   back: () => void; save: (attempt: TransferAttempt) => void;
@@ -28,41 +27,30 @@ type Props = {
 export function readTransfer(key: string): TransferAttempt | null {
   try {
     const item = JSON.parse(sessionStorage.getItem(key) ?? "null");
-    return item?.body?.requestId ? item : null;
+    if (!item?.body?.requestId) return null;
+    if (item.transferId && (!item.review?.accounts?.length || item.body.reviewVersion !== item.review.reviewVersion)) return null;
+    return item;
   } catch { return null; }
 }
 
 export function InternalTransfers({ book, saving, online, pending, back, save }: Props) {
-  const id = useLocale() === "id";
-  const t = (indonesian: string, english: string) => id ? indonesian : english;
+  const { t, name, money } = useTransferCopy(book);
   const [data, setData] = useState<Data | null>(null);
   const [failed, setFailed] = useState(false);
   const [revision, setRevision] = useState(0);
   const [tab, setTab] = useState<"manual" | "pairs" | "history" | null>(null);
   const [limit, setLimit] = useState(20);
-  const [sourceId, setSource] = useState("");
-  const [targetId, setTarget] = useState("");
-  const today = jakartaDay.format(new Date());
-  const [date, setDate] = useState(today);
-  const [nominal, setNominal] = useState("");
-  const [charge, setCharge] = useState("");
-  const [preview, setPreview] = useState<TransferAttempt | null>(null);
-  const review = pending ?? preview;
-  const { accounts, currencyCode, catalogMinorUnit: digits } = book;
-  const get = (key: string) => accounts.find(row => row.id === key);
-  const name = (key: string) => {
-    const row = get(key);
-    return row ? (row.kind === "bank" ? "Bank" : t("Kas", "Cash")) + " · " + row.account : "—";
-  };
-  const money = (value: number | string) => formatMoney(value, currencyCode, digits);
-  const amount = toMinorUnits(nominal.trim().replace(",", "."), digits);
-  const fee = charge.trim() ? toMinorUnits(charge.trim().replace(",", "."), digits) : 0;
-  const validDate = !!date && date <= today && date >= (get(sourceId)?.date ?? "") && date >= (get(targetId)?.date ?? "");
-  const validAmount = amount > 0 && Number.isSafeInteger(amount + fee);
-  const valid = sourceId && targetId && sourceId !== targetId && validDate && validAmount;
+  const [draft, setDraft] = useState(() => transferDraft(book.catalogMinorUnit));
+  const [editing, setEditing] = useState<ChangeSelection | null>(null);
+  const [preview, setPreview] = useState<NewTransfer | null>(null);
+  const review = pending && !("transferId" in pending) ? pending : preview;
+  const { currencyCode, catalogMinorUnit: digits } = book;
+  const get = (key: string) => book.accounts.find(row => row.id === key);
+  const { values, valid } = parseTransfer(book, draft);
   const mode = tab ?? (data?.suggestions.length ? "pairs" : "manual");
-  const duplicate = preview && !preview.body.outgoingId && data?.history.some(row => row.sourceId === sourceId &&
-    row.targetId === targetId && row.date === date && row.amount === amount && row.fee === fee);
+  const duplicate = preview && !preview.body.outgoingId && data?.history.some(row => !row.cancelled &&
+    row.sourceId === values.sourceId && row.targetId === values.targetId && row.date === draft.date &&
+    row.amount === values.amount && row.fee === values.fee);
 
   useEffect(() => {
     if (pending) return;
@@ -79,19 +67,10 @@ export function InternalTransfers({ book, saving, online, pending, back, save }:
     return () => controller.abort();
   }, [currencyCode, pending, revision]);
 
-  const select = (source: boolean) => <label className="block min-w-0 space-y-1 font-medium">
-    {source ? t("Rekening asal", "From account") : t("Rekening tujuan", "To account")}
-    <select className="block h-11 w-full min-w-0 rounded-md border bg-background px-2 text-base"
-      value={source ? sourceId : targetId} onChange={event => {
-        if (source) {
-          setSource(event.target.value);
-          if (event.target.value === targetId) setTarget("");
-        } else setTarget(event.target.value);
-      }}>
-      <option value="">{t("Pilih rekening", "Choose account")}</option>
-      {accounts.filter(a => source || a.id !== sourceId).map(a => <option key={a.id} value={a.id}>{name(a.id)}</option>)}
-    </select>
-  </label>;
+  const pendingChange = pending && "transferId" in pending ? pending : null;
+  if (editing || pendingChange) return <TransferChange selected={editing} pending={pendingChange} book={book}
+    endpoint={transferEndpoint} back={() => setEditing(null)} save={save} saving={saving} online={online}
+    reload={() => { setEditing(null); setData(null); setRevision(n => n + 1); }} />;
 
   return <div className="flex min-h-0 min-w-0 flex-col text-sm [overflow-wrap:anywhere]">
     <div key={review ? "review" : mode} className="min-h-0 space-y-4 overflow-y-auto px-5 py-4">
@@ -149,20 +128,7 @@ export function InternalTransfers({ book, saving, online, pending, back, save }:
         {mode === "manual" ? <>
           <p className="text-muted-foreground">{t("Catat perpindahan uang yang sudah dilakukan, termasuk setoran atau penarikan tunai.",
             "Record a completed transfer, cash deposit or withdrawal.")}</p>
-          {select(true)}{select(false)}
-          <label className="block space-y-1 font-medium">{t("Tanggal transfer (WIB)", "Transfer date (WIB)")}
-            <Input type="date" className="h-11" value={date} max={today} onChange={event => setDate(event.target.value)} aria-invalid={!validDate} />
-          </label>
-          {!validDate && <p role="alert">{t("Pilih tanggal sejak kedua rekening aktif sampai hari ini.", "Use a date when both accounts are active, through today.")}</p>}
-          <label className="block space-y-1 font-medium">{t("Nominal transfer", "Transfer amount")} ({currencyCode})
-            <Input className="h-11" inputMode="decimal" maxLength={40} value={nominal} placeholder="0" onChange={event => setNominal(event.target.value)} />
-          </label>
-          <label className="block space-y-1 font-medium">{t("Biaya administrasi", "Bank fee")} ({currencyCode})
-            <Input className="h-11" inputMode="decimal" maxLength={40} value={charge} placeholder="0" onChange={event => setCharge(event.target.value)} />
-          </label>
-          {nominal && !validAmount && <p role="alert">{t(
-            "Nominal harus positif. Masukkan biaya mulai 0. Maksimal " + digits + " desimal tanpa pemisah ribuan.",
-            "Use a positive transfer and a nonnegative fee. Up to " + digits + " decimals without thousands separators.")}</p>}
+          <TransferFields book={book} draft={draft} update={setDraft} />
         </> : mode === "pairs" ? <>
           <p>{data.suggestions.length ? t("Pilih mutasi keluar dan masuk yang sesuai. Periksa kedua referensi sebelum menyetujui.",
             "Choose the matching debit and credit. Check both references before confirming.") :
@@ -180,11 +146,7 @@ export function InternalTransfers({ book, saving, online, pending, back, save }:
             })}>{t("Pilih pasangan", "Select match")}</Button>
           </section>)}
         </> : !data.history.length ? <p>{t("Belum ada transfer.", "No transfers yet.")}</p> :
-          <ol className="divide-y">{data.history.slice(0, limit).map(row => <li key={row.id} className="space-y-1 py-3">
-            <p className="font-semibold">{name(row.sourceId)} → {name(row.targetId)}</p>
-            <p>{row.date} WIB · {money(row.amount)} · {t("Biaya", "Fee")} {money(row.fee)}</p>
-            <p className="text-muted-foreground">{row.id.slice(-8)} · {row.paired ? t("Mutasi cocok", "Matched") : t("Manual", "Manual")}</p>
-          </li>)}</ol>}
+          <TransferHistory book={book} rows={data.history.slice(0, limit)} change={setEditing} disabled={!online || saving} />}
         {mode !== "manual" && limit < (mode === "pairs" ? data.suggestions.length : data.history.length) &&
           <Button className="min-h-11 w-full" variant="outline" onClick={() => setLimit(n => n + 20)}>
             {t("Lihat lebih banyak", "Show more")}
@@ -198,7 +160,7 @@ export function InternalTransfers({ book, saving, online, pending, back, save }:
       {review ? <Button className="h-auto min-h-11 min-w-0 flex-1 whitespace-normal" disabled={saving || !online} onClick={() => save(review)}>
         {pending ? t("Periksa transfer", "Check transfer") : t("Konfirmasi transfer", "Confirm transfer")}
       </Button> : data && mode === "manual" && <Button className="h-auto min-h-11 min-w-0 flex-1 whitespace-normal" disabled={!online || !valid}
-        onClick={() => setPreview({ body: { sourceId, targetId, amount, fee, date, requestId: generateId() } })}>
+        onClick={() => setPreview({ body: { ...values, date: draft.date, requestId: generateId() } })}>
         {t("Tinjau transfer", "Review transfer")}
       </Button>}
     </div>

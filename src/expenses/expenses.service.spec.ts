@@ -55,8 +55,8 @@ describe('expense currency and reporting periods', () => {
     await expect(expenses.update(businessId, saved.id, { date: early })).rejects.toMatchObject({ status: 400 });
     await expect(expenses.update(businessId, saved.id, { cashAccountId: 'missing' })).rejects.toMatchObject({ status: 400 });
     expect((await expenses.update(businessId, saved.id, { amount: 990 })).cashAccountId).toBe(account.id);
-    expect((await expenses.update(businessId, saved.id, { cashAccountId: null })).cashAccountId).toBeNull();
-    expect((await expenses.create(businessId, data)).cashAccountId).toBeNull();
+    await expect(expenses.update(businessId, saved.id, { cashAccountId: null })).rejects.toMatchObject({ status: 409 });
+    expect((await expenses.create(businessId, data)).cashAccountId).toBe(account.id);
     expect((await expenses.update(businessId, saved.id, { cashAccountId: account.id })).cashAccountId).toBe(account.id);
   });
 

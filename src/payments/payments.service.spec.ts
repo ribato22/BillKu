@@ -75,9 +75,19 @@ describe('invoice payments', () => {
     await expect(payments.create(businessId, id, { ...request, cashAccountId: undefined })).rejects.toMatchObject({ status: 409 });
     expect(await db.payment.count({ where: { invoiceId: id, cashAccountId: account.id } })).toBe(1);
     expect(await payments.findPublicReceipt(saved.receiptPublicId)).not.toHaveProperty('cashAccountId');
+    const target = await db.openingBalance.create({ data: {
+      businessId, currencyCode: 'IDR', currencyMinorUnit: 0, account: 'Kedua', accountKey: 'kedua',
+      kind: 'bank', date: new Date(date), amount: 0,
+    } });
+    await db.payment.update({ where: { id: saved.id }, data: { cashAccountId: target.id } });
+    await db.auditLog.create({ data: { resource: 'cash-account', resourceId: saved.id, action: 'correct',
+      businessId, userId: actor.userId, changes: JSON.stringify({ source: { id: account.id }, target: { id: target.id } }) } });
+    expect(await payments.create(businessId, id, request)).toMatchObject({ id: saved.id, cashAccountId: target.id });
+    await expect(payments.create(businessId, id, { ...request, cashAccountId: target.id })).rejects.toMatchObject({ status: 409 });
+    expect(await db.payment.count({ where: { invoiceId: id } })).toBe(1);
     await payments.cancel(businessId, id, saved.id, actor, { reason: 'Salah rekening' });
     expect(await payments.findPublicReceipt(saved.receiptPublicId)).toMatchObject({ status: 'cancelled' });
-    expect(await db.payment.count({ where: { cashAccountId: account.id } })).toBe(0);
+    expect(await db.payment.count({ where: { cashAccountId: target.id } })).toBe(0);
   });
 
   it('requires explicit excess allocation at the reviewed balance, preserves the split and replays once', async () => {

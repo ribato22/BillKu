@@ -7,12 +7,14 @@ import { assertPeriodOpen } from '../common/period-lock';
 import { getInvoiceBalance, invoiceBalanceSelect, statusAfterSettlementChange } from '../invoices/invoice-balance';
 import { pendingCount, requireNoPendingPayment } from '../payment-gateway/pending-payment';
 import { PrismaService } from '../prisma/prisma.service';
+import { assertCashAccount } from './cash-account';
 import { balanceProofNumber } from './customer-balance-proof';
 import { documentAmount, receiptAccessSelect, receiptNumber, visibleReceiptId } from './payment-receipt';
 import { PaymentsService } from './payments.service';
 
 export type BalanceInput = {
   requestId: string; kind: 'apply' | 'refund'; amount: number; date: string; reason: string;
+  cashAccountId?: string;
   method?: 'transfer' | 'cash'; targetInvoiceId?: string; confirmed?: boolean; reviewVersion?: string;
 };
 
@@ -21,7 +23,7 @@ export type ChangeInput = Pick<BalanceInput, 'requestId' | 'reason' | 'method' |
 };
 
 const historySelect = {
-  requestId: true,
+  requestId: true, cashAccountId: true,
   id: true, businessId: true, currencyCode: true, kind: true, amount: true, date: true, method: true, actorName: true, reason: true,
   targetPayment: { select: { ...receiptAccessSelect, id: true, invoiceId: true, invoice: { select: { invoiceNumber: true } } } },
 } as const;
@@ -92,7 +94,7 @@ function validate(input: BalanceInput, commit: boolean) {
     if (!input.method || input.targetInvoiceId !== undefined || (commit && input.confirmed !== true)) {
       throw new BadRequestException('Pilih metode dan konfirmasi bahwa dana sudah dikembalikan.');
     }
-  } else if (input.kind !== 'apply' || !input.targetInvoiceId || input.method !== undefined) {
+  } else if (input.kind !== 'apply' || !input.targetInvoiceId || input.method !== undefined || input.cashAccountId !== undefined) {
     throw new BadRequestException('Pilih faktur tujuan untuk memakai saldo.');
   }
   if (commit && !input.reviewVersion) throw new BadRequestException('Periksa pratinjau sebelum menyimpan.');
@@ -250,6 +252,7 @@ export class CustomerBalanceService {
       };
       const reviewVersion = hash([selection, preview, source.customerId, source.customer.name, source.invoiceNumber,
         source.currencyCode, source.currencyMinorUnit, source.balanceUses.map(u => u.id), original.requestId,
+        ...(original.cashAccountId ? [original.cashAccountId] : []),
         ...[source, old, target].map(invoice => invoice?.payments.map(p => p.id).sort())]);
       if (!commit) return { ...preview, reviewVersion };
       if (reviewVersion !== input.reviewVersion) throw conflict();
@@ -265,6 +268,7 @@ export class CustomerBalanceService {
       }, userId) : null;
       const replacement = cancelling ? null : await tx.customerBalanceUse.create({
         data: { businessId, sourceInvoiceId, requestId: randomUUID(), payloadHash, kind: original.kind, method, date,
+          cashAccountId: original.cashAccountId,
           reason, actorName: user.email, currencyCode: source.currencyCode, amount, targetPaymentId: payment?.id },
         select: historySelect,
       });
@@ -279,6 +283,7 @@ export class CustomerBalanceService {
       } });
       await tx.auditLog.create({ data: { businessId, userId, action, resource: 'customer-balance', resourceId: useId,
         changes: JSON.stringify({ sourceInvoiceId, originalProofNumber, oldPaymentId: oldPayment?.id,
+          cashAccountId: original.cashAccountId,
           replacementId: replacement?.id, oldAmount: Number(original.amount), amount: Number(amount),
           targetInvoiceId, paymentId: payment?.id, currencyCode: source.currencyCode, method, reason }) } });
       return { action, originalProofNumber, replacement: replacement ? proof(replacement) : null };
@@ -288,10 +293,11 @@ export class CustomerBalanceService {
   async review(user: CurrentUserData, sourceInvoiceId: string, input: BalanceInput, commit: boolean) {
     const date = validate(input, commit);
     const { businessId, userId } = user;
-    const { kind, method, targetInvoiceId, reason } = input;
+    const { kind, method, targetInvoiceId, reason, cashAccountId } = input;
     const requestId = input.requestId.toLowerCase();
     const amount = BigInt(input.amount);
-    const selection = [businessId, userId, sourceInvoiceId, kind, method, targetInvoiceId, input.amount, input.date, reason];
+    const selection = [businessId, userId, sourceInvoiceId, kind, method, targetInvoiceId, input.amount, input.date, reason,
+      ...(cashAccountId === undefined ? [] : [cashAccountId])];
     const payloadHash = hash([selection, input.reviewVersion]);
     return this.db.$transaction(async tx => {
       if (commit) {
@@ -312,6 +318,7 @@ export class CustomerBalanceService {
       if (!source) throw new NotFoundException('Faktur asal tidak ditemukan.');
       requireNoPendingPayment(source._count.paymentLinks);
       await assertPeriodOpen(tx, businessId, date);
+      await assertCashAccount(tx, businessId, source.currencyCode, date, cashAccountId);
       if (input.date < earliestDate(source)) throw new ConflictException('Tanggal mendahului terbentuknya saldo atau transaksi saldo terakhir.');
       const available = getInvoiceBalance(source).overpaid;
       if (amount > available) throw new ConflictException('Nominal melebihi saldo pelanggan yang tersedia.');
@@ -344,12 +351,12 @@ export class CustomerBalanceService {
         method: 'other', amount: Number(targetAmount), date: date.toISOString(), note: 'Saldo pelanggan dari ' + source.invoiceNumber,
       }, userId) : null;
       const use = await tx.customerBalanceUse.create({ data: {
-        businessId, sourceInvoiceId, requestId, payloadHash, kind, method, date, reason, actorName: user.email,
+        businessId, sourceInvoiceId, requestId, payloadHash, kind, method, date, reason, actorName: user.email, cashAccountId,
         currencyCode: source.currencyCode, amount, targetPaymentId: payment?.id,
       }, select: historySelect });
       await tx.auditLog.create({ data: { businessId, userId, action: kind, resource: 'customer-balance', resourceId: use.id,
         changes: JSON.stringify({ sourceInvoiceId, targetInvoiceId, targetPaymentId: payment?.id, amount: input.amount,
-          currencyCode: source.currencyCode, date: input.date, method, reason, proofNumber: balanceProofNumber(use.id) }) } });
+          currencyCode: source.currencyCode, date: input.date, method, cashAccountId, reason, proofNumber: balanceProofNumber(use.id) }) } });
       return proof(use);
     });
   }
