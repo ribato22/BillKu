@@ -1,4 +1,6 @@
 import { documentMoney } from '../invoices/invoice-money';
+import { documentDate } from '../pdf/document';
+import { prepareTemplate, uploadedLogo } from '../pdf/business-logo';
 import {
   Controller,
   Get,
@@ -202,17 +204,20 @@ export class QuotationsController {
     }
 
     if (template?.htmlBody) {
-      // Adapt the invoice template for quotation use
-      let tplHtml = template.htmlBody
-        .replace(/INVOICE/gi, 'PENAWARAN')
-        .replace(/Invoice/g, 'Penawaran')
-        .replace(/Jatuh Tempo/g, 'Berlaku Sampai');
+      // Change labels only. Preserve attributes, CSS selectors and {{invoiceNumber}}.
+      const tplHtml = (await prepareTemplate(template.htmlBody, quotation)).replace(
+        /<style\b[^>]*>[\s\S]*?<\/style>|<[^>]*>|\{\{[^}]+\}\}|\binvoice\b|\bjatuh tempo\b/gi,
+        token => {
+          if (token.startsWith('<') || token.startsWith('{')) return token;
+          if (token.toLowerCase() === 'jatuh tempo') return 'Berlaku Sampai';
+          return token === 'INVOICE' ? 'PENAWARAN' : 'Penawaran';
+        },
+      );
 
       const variables = this.buildQuotationVariables(quotation);
       pdfBuffer = await this.pdfService.generateInvoicePdf(tplHtml, variables);
     } else {
-      // Fallback to hardcoded quotation template
-      const html = this.quotationsService.getQuotationHtml(quotation);
+      const html = this.quotationsService.getQuotationHtml(quotation, await uploadedLogo(quotation));
       pdfBuffer = await this.pdfService.generatePdf(html);
     }
 
@@ -232,14 +237,8 @@ export class QuotationsController {
   private buildQuotationVariables(quotation: QuotationExport): Record<string, string> {
     const money = documentMoney(quotation.currency);
 
-    const formatDate = (date: Date) =>
-      new Date(date).toLocaleDateString('id-ID', {
-        day: 'numeric',
-        month: 'long',
-        year: 'numeric',
-      });
-
-    const items = quotation.items.map(item => ({
+    const items = quotation.items.map((item, index) => ({
+      itemNumber: String(index + 1),
       description: item.description || item.product?.name || '',
       qty: item.qty.toString(),
       unitPrice: money.format(item.unitPrice),
@@ -252,11 +251,17 @@ export class QuotationsController {
       businessPhone: quotation.business?.phone || '',
       businessEmail: quotation.business?.email || '',
       invoiceNumber: quotation.quotationNumber || '',
-      issueDate: formatDate(quotation.issueDate),
-      dueDate: quotation.validUntil ? formatDate(quotation.validUntil) : '',
+      issueDate: documentDate(quotation.issueDate),
+      dueDate: quotation.validUntil ? documentDate(quotation.validUntil) : '',
       customerName: quotation.customer?.name || '',
       customerAddress: quotation.customer?.address || '',
       customerEmail: quotation.customer?.email || '',
+      customerPhone: quotation.customer?.phone || '',
+      notes: quotation.notes ?? '',
+      // A quotation has no payments, credits or outstanding balance.
+      totalPaid: '—',
+      totalCredited: '—',
+      remaining: '—',
       currencySymbol: money.symbol,
       subtotal: money.amount(quotation.total),
       taxAmount: '0',

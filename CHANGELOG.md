@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.1.0] - 2026-12-15
+
+- Align the Indonesian and English homepages with BillKu v2. The interactive example pairs each installment with its receipt and shows the outstanding invoice balance.
+- Share an A4 layout, bundled DM Sans and Instrument Serif fonts, and repeated line-item headers across standard invoice and quotation PDFs. Invoices distinguish amounts received, credits, overpayments, and the collectible balance.
+- Keep saved templates and correct quotation numbers, uploaded logo slots, and duplicate currency symbols in the visual template editor's output. Standard documents use the business's local logo upload. External logo URLs are omitted.
+- Use Jakarta dates for PDF documents and the quotation validity date in email and WhatsApp messages. No database migration is required.
+
 ## [2.0.0] - 2026-12-15
 
 - Introduce a ledger-style dashboard, a searchable sidebar with clearer active sections, and light and dark themes selectable from the business menu.

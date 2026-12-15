@@ -11,43 +11,56 @@ import { formatMoney } from "@/lib/money";
 function InvoiceExample() {
   const t = useTranslations("landing.example");
   const [paid, setPaid] = useState(false);
-  const total = 1200000;
-  const received = paid ? total : 400000;
+  const total = 1_250_000;
+  const installment = 500_000;
+  const received = paid ? total : installment;
+  const payment = paid ? total - installment : installment;
 
   return (
-    <figure className="example-desk bx-enter-late relative isolate min-w-0 overflow-hidden rounded-2xl bg-[#123f38] px-4 py-5 text-white sm:px-8 sm:py-7">
-      <figcaption className="relative mb-5 flex items-center gap-2 text-sm font-medium text-white/90">
-        <FileText size={16} aria-hidden /> {t("caption")}
-      </figcaption>
-      <div className="example-paper relative mx-auto max-w-md rounded-sm bg-[#fcfaf4] px-5 py-6 text-[#172d28] sm:px-8 sm:py-8">
-        <div className="flex items-start justify-between gap-4 border-b border-[#bec7b9] pb-5">
-          <div>
-            <p className="font-editorial text-4xl italic leading-none">{t("invoice")}</p>
-            <p className="mt-2 font-mono text-[11px] tracking-wide text-[#4f6256]">INV-024</p>
+    <figure className="example-desk mx-auto w-full min-w-0 max-w-xl">
+      <figcaption className="sr-only">{t("caption")}</figcaption>
+      <div className="example-papers">
+        <div className="example-invoice bk-paper">
+          <div className="bk-weave flex items-center justify-between gap-2 bg-[#064e46] text-white">
+            <span className="flex items-center gap-2 font-semibold">
+              <svg viewBox="0 0 32 32" width="28" height="28" fill="#b6edcf" aria-hidden="true">
+                {[0, 90, 180, 270].map(angle => (
+                  <path key={angle} transform={`rotate(${angle} 16 16)`} d="M15 15C6 15 2 10 2 2c8 0 13 4 13 13Z" />
+                ))}
+              </svg>
+              Studio Sela
+            </span>
+            <div className="text-right">
+              <p className="font-editorial text-4xl leading-none">{t("invoice")}</p>
+              <p className="bk-code mt-1 text-xs text-white/85">INV-024</p>
+            </div>
           </div>
-          <span className="text-right text-sm font-semibold">Studio Sela</span>
+          <dl className="example-rows text-sm">
+            <div><dt>{t("customer")}</dt><dd className="font-semibold">Kedai Sore</dd></div>
+            <div><dt>{t("lineItem")}</dt><dd>{formatMoney(total)}</dd></div>
+            <div><dt>{t("received")}</dt><dd>{formatMoney(received)}</dd></div>
+            <div className="bk-total" aria-live="polite" aria-atomic="true">
+              <dt>{t("balance")}</dt><dd className="text-primary">{formatMoney(total - received)}</dd>
+            </div>
+          </dl>
+          <p className="example-signature font-editorial text-primary italic">{t("thanks")}</p>
         </div>
-        <div className="my-5 flex justify-between gap-4 text-sm">
-          <span>{t("lineItem")}</span><span className="tabular-nums">{formatMoney(total)}</span>
-        </div>
-        <div className="flex justify-between gap-4 text-sm">
-          <span>{t("received")}</span><span className="tabular-nums">{formatMoney(received)}</span>
-        </div>
-        <div aria-hidden className="my-4 h-1 overflow-hidden rounded-full bg-[#d8e2d6]">
-          <div className="example-progress h-full origin-left rounded-full bg-[#19715a]" style={{ transform: paid ? "scaleX(1)" : "scaleX(0.333333)" }} />
-        </div>
-        <div className="flex flex-wrap items-baseline justify-between gap-2" aria-live="polite" aria-atomic="true">
-          <span className="text-sm font-medium">{t("balance")}</span>
-          <strong className="text-2xl tracking-tight tabular-nums sm:text-3xl">{formatMoney(total - received)}</strong>
+        <div className="example-slip">
+          <div className="bk-tear text-center">
+            <p className="bk-code text-xs">{t("receipt")} · {paid ? "002" : "001"}</p>
+            <p className="bk-perforation mt-2 pt-2 text-xs text-muted-foreground">{t(paid ? "finalPayment" : "firstPayment")}</p>
+            <strong data-receipt-amount className="bk-amount block">{formatMoney(payment)}</strong>
+            <span key={String(paid)} className="bk-stamp">{t(paid ? "paid" : "stamp")}</span>
+          </div>
         </div>
       </div>
-      <div className="relative mt-6 flex flex-wrap items-center justify-between gap-3">
-        <span className="text-sm text-white/90" id="example-status">{t("switchLabel")}</span>
-        <div className="flex rounded-lg border border-white/25 p-0.5" role="group" aria-labelledby="example-status">
+      <div className="flex flex-wrap items-center justify-center gap-x-4 gap-y-2">
+        <span className="text-sm font-medium text-muted-foreground" id="example-status">{t("switchLabel")}</span>
+        <div className="flex rounded-md border border-input/75 bg-card p-0.5" role="group" aria-labelledby="example-status">
           {[false, true].map(value => (
             <button key={String(value)} type="button" aria-pressed={paid === value} onClick={() => setPaid(value)}
-              className="example-tab inline-flex min-h-10 items-center gap-1 rounded-md px-3 text-sm font-medium text-white focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white aria-pressed:bg-[#e2f0db] aria-pressed:text-[#173a2f]">
-              <Check size={14} aria-hidden className={paid === value ? "" : "invisible"} />{t(value ? "paid" : "partial")}
+              className="example-tab inline-flex min-h-11 items-center gap-1.5 rounded-sm px-3 text-sm font-semibold hover:bg-secondary focus-visible:z-10 aria-pressed:bg-primary aria-pressed:text-primary-foreground">
+              <Check size={15} aria-hidden className={paid === value ? "" : "invisible"} />{t(value ? "paid" : "partial")}
             </button>
           ))}
         </div>
@@ -76,54 +89,56 @@ export function LandingPage({ languageControl, homeHref = "/", publicSite = fals
 
   return (
     <div className="min-h-screen bg-background">
-      <header className="border-b bg-background">
-        <div className="mx-auto flex min-h-16 max-w-7xl flex-wrap items-center justify-between gap-2 px-4 py-1 sm:px-8 lg:min-h-20 lg:px-12">
+      <header className="border-b bg-card">
+        <div className="mx-auto flex min-h-16 max-w-7xl flex-wrap items-center justify-between gap-1 px-3 py-1 sm:px-8 lg:min-h-20 lg:px-12">
           <Link href={homeHref} className="inline-flex items-center gap-2 rounded-sm text-xl font-bold tracking-tight text-foreground">
             <Image src="/icons/icon-192x192.png" alt="" width={32} height={32} className="rounded-lg" />BillKu
           </Link>
           <nav className="ml-auto flex items-center gap-1 sm:gap-3">
             {languageControl}
-            <Button variant="ghost" className={publicSite ? "px-2 sm:px-4" : undefined} asChild><Link href={accountBase + "/login"}>{t("hero.login")}</Link></Button>
-            <Button className={publicSite ? "px-2 sm:px-4" : undefined} asChild><Link href={accountBase + "/register"}>{t("hero.cta")}</Link></Button>
+            <Button variant="ghost" className="px-2 sm:px-4" asChild><Link href={accountBase + "/login"}>{t("hero.login")}</Link></Button>
+            <Button className="px-2 sm:px-4" asChild><Link href={accountBase + "/register"}>{t("hero.cta")}</Link></Button>
           </nav>
         </div>
       </header>
       <main>
-        <section aria-labelledby="landing-title" className="mx-auto grid max-w-7xl items-center gap-9 px-5 py-10 sm:px-8 sm:py-14 lg:grid-cols-[1.05fr_1fr] lg:gap-16 lg:px-12 lg:py-20">
-          <div className="bx-enter min-w-0">
-            <h1 id="landing-title" className="text-balance text-[clamp(2.85rem,6.3vw,5.75rem)] font-semibold leading-[0.97] tracking-[-0.04em]">
-              {t("hero.title")} <span className="block font-editorial font-normal italic text-primary">{t("hero.titleHighlight")}</span>
-            </h1>
-            <p className="mt-5 max-w-lg text-pretty text-base leading-relaxed text-muted-foreground sm:text-lg">{t("hero.subtitle")}</p>
-            <div className="mt-8 grid max-w-xl gap-4 border-t pt-5 sm:grid-cols-2 sm:gap-6">
-              <div>
-                <Button size="lg" className="h-auto min-h-12 w-full whitespace-normal text-center sm:w-auto" asChild>
-                  <Link href={accountBase + "/register"} aria-describedby="account-details">
-                    {t(publicSite ? "hero.online" : "hero.registerHere")} <ArrowRight aria-hidden />
-                  </Link>
-                </Button>
-                <p id="account-details" className="mt-2 text-sm leading-relaxed text-muted-foreground">{t(publicSite ? "hero.onlineDetails" : "hero.registerHereDetails")}</p>
-              </div>
-              <div>
-                <Button size="lg" variant="outline" className="h-auto min-h-12 w-full whitespace-normal sm:w-auto" asChild>
-                  <a href={publicSite ? "/panduan/" : "https://github.com/ribato22/BillKu#quick-start"} aria-describedby="self-host-details">
-                    {t("hero.selfHost")} <ArrowUpRight aria-hidden />
-                  </a>
-                </Button>
-                <p id="self-host-details" className="mt-2 text-sm leading-relaxed text-muted-foreground">{t("hero.selfHostDetails")}</p>
+        <section aria-labelledby="landing-title" className="landing-hero">
+          <div className="mx-auto grid max-w-7xl items-center gap-9 px-5 py-9 sm:px-8 sm:py-14 lg:grid-cols-[1fr_1.08fr] lg:gap-12 lg:px-12 lg:py-16">
+            <div className="mx-auto w-full min-w-0 max-w-xl">
+              <h1 id="landing-title" className="font-editorial text-[clamp(3.1rem,12.8vw,5.5rem)] leading-[0.98] tracking-[-0.028em] lg:text-[clamp(4.75rem,7.15vw,6rem)]">
+                {t("hero.title")} <span className="block text-primary italic">{t("hero.titleHighlight")}</span>
+              </h1>
+              <p className="mt-5 max-w-md text-pretty text-base leading-relaxed text-muted-foreground sm:text-lg">{t("hero.subtitle")}</p>
+              <div className="mt-7 grid gap-4 sm:grid-cols-[0.93fr_1.07fr] sm:gap-6">
+                <div>
+                  <Button size="lg" className="h-auto min-h-12 w-full whitespace-normal text-center sm:w-auto" asChild>
+                    <Link href={accountBase + "/register"} aria-describedby="account-details">
+                      {t(publicSite ? "hero.online" : "hero.registerHere")} <ArrowRight aria-hidden />
+                    </Link>
+                  </Button>
+                  <p id="account-details" className="mt-2 text-sm leading-snug text-muted-foreground">{t(publicSite ? "hero.onlineDetails" : "hero.registerHereDetails")}</p>
+                </div>
+                <div>
+                  <Button size="lg" variant="outline" className="h-auto min-h-12 w-full whitespace-normal sm:w-auto" asChild>
+                    <a href={publicSite ? "/panduan/" : "https://github.com/ribato22/BillKu#quick-start"} aria-describedby="self-host-details">
+                      {t("hero.selfHost")} <ArrowUpRight aria-hidden />
+                    </a>
+                  </Button>
+                  <p id="self-host-details" className="mt-2 text-sm leading-snug text-muted-foreground">{t("hero.selfHostDetails")}</p>
+                </div>
               </div>
             </div>
+            <InvoiceExample />
           </div>
-          <InvoiceExample />
         </section>
         <section aria-labelledby="features-title" className="border-y bg-card">
-          <div className="mx-auto max-w-7xl px-5 py-12 sm:px-8 lg:px-12 lg:py-16">
-            <h2 id="features-title" className="text-balance text-3xl font-semibold tracking-tight sm:text-4xl">{t("features.title")}</h2>
-            <dl className="mt-5 grid gap-x-10 md:grid-cols-2 lg:grid-cols-3">
+          <div className="mx-auto grid max-w-7xl gap-6 px-5 py-10 sm:px-8 lg:grid-cols-[1fr_2.25fr] lg:gap-14 lg:px-12 lg:py-16">
+            <h2 id="features-title" className="text-balance font-editorial text-4xl leading-[1.08] tracking-tight sm:text-5xl">{t("features.title")}</h2>
+            <dl className="grid gap-x-9 sm:grid-cols-2">
               {features.map(({ key, Icon }) => (
-                <div key={key} className="border-b py-5">
+                <div key={key} className="border-t py-5">
                   <dt className="flex items-center gap-2.5 font-semibold"><Icon size={19} strokeWidth={1.7} className="text-primary" aria-hidden />{t(`features.${key}.title`)}</dt>
-                  <dd className="mt-2 text-sm leading-relaxed text-muted-foreground">{t(`features.${key}.desc`)}</dd>
+                  <dd className="mt-2 text-sm leading-snug text-muted-foreground">{t(`features.${key}.desc`)}</dd>
                 </div>
               ))}
             </dl>

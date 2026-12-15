@@ -1,8 +1,10 @@
 import { Injectable, NotFoundException } from '@nestjs/common';
+import { prepareTemplate, uploadedLogo } from '../pdf/business-logo';
 import type { InvoicesService } from './invoices.service';
 import { InvoiceTemplatesService } from '../invoice-templates/invoice-templates.service';
 import { InvoiceTemplateService } from './invoice-template.service';
 import { PdfService } from '../pdf/pdf.service';
+import { documentDate } from '../pdf/document';
 import { invoiceAmount, invoiceMoney } from './invoice-money';
 
 type InvoiceForPdf = Awaited<ReturnType<InvoicesService['findOneForExport']>>;
@@ -15,8 +17,11 @@ export class InvoicePdfService {
     const template = templateId
       ? await this.templates.findOne(invoice.businessId, templateId).catch(err => { if (err instanceof NotFoundException) return null; throw err; })
       : await this.templates.getDefault(invoice.businessId);
-    if (!template?.htmlBody) return this.pdf.generatePdf(this.standard.generateHtml(invoice));
-    let html = template.htmlBody;
+    if (!template?.htmlBody) {
+      const business = { ...invoice.business, logoUrl: await uploadedLogo(invoice) };
+      return this.pdf.generatePdf(this.standard.generateHtml({ ...invoice, business }));
+    }
+    let html = await prepareTemplate(template.htmlBody, invoice);
     if (!html.includes('{{remaining}}')) {
       const summary = this.standard.settlementHtml(invoice);
       html = /<\/body\s*>/i.test(html) ? html.replace(/<\/body\s*>/i, () => summary + '</body>') : html + summary;
@@ -27,14 +32,8 @@ export class InvoicePdfService {
   private buildInvoiceVariables(invoice: InvoiceForPdf): Record<string, string> {
     const formatCurrency = (amount: bigint) => invoiceAmount(amount, invoice.currencyMinorUnit);
 
-    const formatDate = (date: Date) =>
-      new Date(date).toLocaleDateString('id-ID', {
-        day: 'numeric',
-        month: 'long',
-        year: 'numeric',
-      });
-
-    const items = invoice.items.map(item => ({
+    const items = invoice.items.map((item, index) => ({
+      itemNumber: String(index + 1),
       description: item.description,
       qty: item.qty.toString(),
       unitPrice: invoiceMoney(invoice, item.unitPrice),
@@ -47,11 +46,12 @@ export class InvoicePdfService {
       businessPhone: invoice.business?.phone || '',
       businessEmail: invoice.business?.email || '',
       invoiceNumber: invoice.invoiceNumber,
-      issueDate: formatDate(invoice.issueDate),
-      dueDate: formatDate(invoice.dueDate),
+      issueDate: documentDate(invoice.issueDate),
+      dueDate: documentDate(invoice.dueDate),
       customerName: invoice.customer?.name || '',
       customerAddress: invoice.customer?.address || '',
       customerEmail: invoice.customer?.email || '',
+      customerPhone: invoice.customer?.phone || '',
       currencySymbol: invoice.currency?.symbol || 'Rp',
       subtotal: formatCurrency(invoice.subtotal),
       taxAmount: formatCurrency(invoice.taxAmount),

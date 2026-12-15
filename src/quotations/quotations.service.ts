@@ -6,6 +6,8 @@ import { lineAmount } from '../invoices/line-amount';
 import { InvoicesService } from '../invoices/invoices.service';
 import { Prisma, QuotationItem } from '@prisma/client';
 import { escapeHtml } from '../pdf/escape-html';
+import { documentDate, documentHtml, documentItems } from '../pdf/document';
+import { uploadedLogo } from '../pdf/business-logo';
 import { PdfService } from '../pdf/pdf.service';
 import { EmailService } from '../email/email.service';
 import { WhatsAppService } from '../whatsapp/whatsapp.service';
@@ -185,13 +187,6 @@ export class QuotationsService {
     return publicQuotationUrl(link.publicId);
   }
 
-  /**
-   * Public accessor for generating quotation HTML (used by controller fallback)
-   */
-  getQuotationHtml(quotation: QuotationExport): string {
-    return this.generateQuotationHtml(quotation);
-  }
-
   private async checkReferences(tx: Prisma.TransactionClient, businessId: string, customerId?: string, items?: CreateQuotationDto['items']) {
     if (customerId && !await tx.customer.findFirst({ where: { id: customerId, businessId, deletedAt: null }, select: { id: true } })) {
       throw new BadRequestException('Customer not found');
@@ -361,7 +356,7 @@ export class QuotationsService {
     if (!smtp) return { success: false, error: "SMTP belum dikonfigurasi." };
     const publicUrl = await this.linkForDelivery(quotation);
     // Generate PDF
-    const pdfHtml = this.generateQuotationHtml(quotation);
+    const pdfHtml = this.getQuotationHtml(quotation, await uploadedLogo(quotation));
     const pdfBuffer = await this.pdfService.generatePdf(pdfHtml);
 
     // Send email with PDF attachment
@@ -412,7 +407,7 @@ export class QuotationsService {
         )
         .join('\n\n') +
       `\n\n*Total: ${money.format(quotation.total)}*\n` +
-      `Berlaku s/d: ${quotation.validUntil.toLocaleDateString('id-ID')}\n` +
+      `Berlaku s/d: ${documentDate(quotation.validUntil)}\n` +
       (quotation.notes ? `\nCatatan: ${quotation.notes}\n` : '') +
       (publicUrl ? `\nTinjau penawaran dan berikan keputusan: ${publicUrl}` : '\nMohon konfirmasi persetujuan Anda. Terima kasih!');
 
@@ -420,7 +415,7 @@ export class QuotationsService {
 
     // Try to generate PDF and send as document
     try {
-      const pdfHtml = this.generateQuotationHtml(quotation);
+      const pdfHtml = this.getQuotationHtml(quotation, await uploadedLogo(quotation));
       const pdfBuffer = await this.pdfService.generatePdf(pdfHtml);
 
       result = await this.whatsAppService.sendDocument(
@@ -547,125 +542,51 @@ export class QuotationsService {
   /**
    * Generate HTML for quotation PDF
    */
-  private generateQuotationHtml(quotation: QuotationExport): string {
+  getQuotationHtml(quotation: QuotationExport, logoUrl?: string | null): string {
+    const { business, customer } = quotation;
     const money = documentMoney(quotation.currency);
-
-    const itemRows = quotation.items
-      .map(
-        (item, i) => `
-          <tr style="background:${i % 2 === 0 ? '#ffffff' : '#f8fafc'}">
-            <td style="padding:12px 16px;text-align:center;border-bottom:1px solid #e2e8f0;color:#475569;font-size:13px">${i + 1}</td>
-            <td style="padding:12px 16px;border-bottom:1px solid #e2e8f0;color:#1e293b;font-size:13px;font-weight:500">${escapeHtml(item.description)}</td>
-            <td style="padding:12px 16px;text-align:center;border-bottom:1px solid #e2e8f0;color:#475569;font-size:13px">${item.qty}</td>
-            <td style="padding:12px 16px;text-align:right;border-bottom:1px solid #e2e8f0;color:#475569;font-size:13px">${money.format(item.unitPrice)}</td>
-            <td style="padding:12px 16px;text-align:right;border-bottom:1px solid #e2e8f0;color:#1e293b;font-size:13px;font-weight:600">${money.format(item.total)}</td>
-          </tr>`,
-      )
-      .join('');
-
-    const issueDate = quotation.issueDate.toLocaleDateString('id-ID', { day: 'numeric', month: 'long', year: 'numeric' });
-    const validDate = quotation.validUntil.toLocaleDateString('id-ID', { day: 'numeric', month: 'long', year: 'numeric' });
-
-    return `
-      <div style="font-family:'Inter','Segoe UI','Helvetica Neue',Arial,sans-serif;max-width:800px;margin:0 auto;background:#ffffff">
-        <!-- Header with gradient accent -->
-        <div style="background:linear-gradient(135deg,#1e40af 0%,#3b82f6 100%);padding:32px 40px;color:#ffffff">
-          <table style="width:100%"><tr>
-            <td style="vertical-align:top">
-              <div style="font-size:11px;text-transform:uppercase;letter-spacing:3px;opacity:0.85;margin-bottom:4px;color:#ffffff">Penawaran Harga</div>
-              <div style="font-size:24px;font-weight:700;letter-spacing:-0.5px;color:#ffffff">${escapeHtml(quotation.quotationNumber)}</div>
-            </td>
-            <td style="text-align:right;vertical-align:top">
-              <div style="font-size:20px;font-weight:700;color:#ffffff">${escapeHtml(quotation.business.name)}</div>
-              ${quotation.business.address ? `<div style="font-size:12px;opacity:0.85;margin-top:4px;color:#ffffff">${escapeHtml(quotation.business.address)}</div>` : ''}
-            </td>
-          </tr></table>
-        </div>
-
-        <div style="padding:32px 40px">
-          <!-- Customer & Date info -->
-          <table style="width:100%;margin-bottom:32px"><tr>
-            <td style="vertical-align:top;width:60%">
-              <div style="font-size:10px;text-transform:uppercase;letter-spacing:1.5px;color:#94a3b8;font-weight:600;margin-bottom:8px">Ditujukan Kepada</div>
-              <div style="font-size:16px;font-weight:700;color:#0f172a;margin-bottom:4px">${escapeHtml(quotation.customer.name)}</div>
-              ${quotation.customer.email ? `<div style="font-size:13px;color:#64748b;margin-bottom:2px">${escapeHtml(quotation.customer.email)}</div>` : ''}
-              ${quotation.customer.phone ? `<div style="font-size:13px;color:#64748b;margin-bottom:2px">${escapeHtml(quotation.customer.phone)}</div>` : ''}
-              ${quotation.customer.address ? `<div style="font-size:13px;color:#64748b;line-height:1.4">${escapeHtml(quotation.customer.address)}</div>` : ''}
-            </td>
-            <td style="vertical-align:top;text-align:right">
-              <table style="margin-left:auto">
-                <tr>
-                  <td style="padding:4px 12px 4px 0;font-size:12px;color:#94a3b8;text-align:right">Tanggal</td>
-                  <td style="padding:4px 0;font-size:13px;color:#0f172a;font-weight:600">${issueDate}</td>
-                </tr>
-                <tr>
-                  <td style="padding:4px 12px 4px 0;font-size:12px;color:#94a3b8;text-align:right">Berlaku s/d</td>
-                  <td style="padding:4px 0;font-size:13px;color:#0f172a;font-weight:600">${validDate}</td>
-                </tr>
-              </table>
-            </td>
-          </tr></table>
-
-          <!-- Items Table -->
-          <table style="width:100%;border-collapse:collapse;margin-bottom:24px">
-            <thead>
-              <tr>
-                <th style="padding:14px 16px;text-align:center;font-size:11px;text-transform:uppercase;letter-spacing:1px;color:#64748b;font-weight:600;border-bottom:2px solid #1e40af;background:#f1f5f9;width:50px">No</th>
-                <th style="padding:14px 16px;text-align:left;font-size:11px;text-transform:uppercase;letter-spacing:1px;color:#64748b;font-weight:600;border-bottom:2px solid #1e40af;background:#f1f5f9">Deskripsi</th>
-                <th style="padding:14px 16px;text-align:center;font-size:11px;text-transform:uppercase;letter-spacing:1px;color:#64748b;font-weight:600;border-bottom:2px solid #1e40af;background:#f1f5f9;width:60px">Qty</th>
-                <th style="padding:14px 16px;text-align:right;font-size:11px;text-transform:uppercase;letter-spacing:1px;color:#64748b;font-weight:600;border-bottom:2px solid #1e40af;background:#f1f5f9;width:150px">Harga Satuan</th>
-                <th style="padding:14px 16px;text-align:right;font-size:11px;text-transform:uppercase;letter-spacing:1px;color:#64748b;font-weight:600;border-bottom:2px solid #1e40af;background:#f1f5f9;width:150px">Total</th>
-              </tr>
-            </thead>
-            <tbody>${itemRows}</tbody>
-          </table>
-
-          <!-- Total Section -->
-          <table style="width:100%;margin-bottom:32px"><tr>
-            <td style="width:60%"></td>
-            <td>
-              <table style="width:100%;border-collapse:collapse">
-                <tr>
-                  <td style="padding:16px 20px;text-align:right;font-size:14px;font-weight:600;color:#475569;background:#f1f5f9;border-radius:8px 0 0 8px">Total</td>
-                  <td style="padding:16px 20px;text-align:right;font-size:18px;font-weight:800;color:#1e40af;background:#f1f5f9;border-radius:0 8px 8px 0;white-space:nowrap">${money.format(quotation.total)}</td>
-                </tr>
-              </table>
-            </td>
-          </tr></table>
-
-          ${quotation.notes ? `
-          <!-- Notes -->
-          <div style="margin-bottom:32px;padding:16px 20px;background:#f8fafc;border-left:4px solid #3b82f6;border-radius:0 8px 8px 0">
-            <div style="font-size:11px;text-transform:uppercase;letter-spacing:1px;color:#94a3b8;font-weight:600;margin-bottom:6px">Catatan</div>
-            <div style="font-size:13px;color:#334155;line-height:1.6">${escapeHtml(quotation.notes)}</div>
-          </div>` : ''}
-
-          <!-- Terms -->
-          <div style="margin-bottom:32px;padding:20px;border:1px solid #e2e8f0;border-radius:8px">
-            <div style="font-size:11px;text-transform:uppercase;letter-spacing:1px;color:#94a3b8;font-weight:600;margin-bottom:8px">Syarat & Ketentuan</div>
-            <div style="font-size:12px;color:#64748b;line-height:1.6">
-              1. Harga sudah termasuk pajak kecuali disebutkan lain.<br>
-              2. Penawaran ini berlaku sampai tanggal yang tertera di atas.<br>
-              3. Pembayaran sesuai kesepakatan bersama.
-            </div>
+    return documentHtml({
+      title: 'Penawaran',
+      number: quotation.quotationNumber,
+      logoUrl,
+      businessName: business.name,
+      businessAddress: business.address,
+      businessPhone: business.phone,
+      businessEmail: business.email,
+      body: `
+        <section class="parties">
+          <div>
+            <h2>Ditujukan kepada</h2>
+            <h3>${escapeHtml(customer.name)}</h3>
+            ${customer.address ? `<p>${escapeHtml(customer.address)}</p>` : ''}
+            ${customer.phone ? `<p>${escapeHtml(customer.phone)}</p>` : ''}
+            ${customer.email ? `<p>${escapeHtml(customer.email)}</p>` : ''}
           </div>
-
-          <!-- Signature Area -->
-          <table style="width:100%;margin-top:20px"><tr>
-            <td style="width:50%"></td>
-            <td style="text-align:center;padding:20px">
-              <div style="font-size:13px;color:#475569;margin-bottom:60px">Hormat kami,</div>
-              <div style="font-size:14px;font-weight:700;color:#0f172a">${escapeHtml(quotation.business.name)}</div>
-            </td>
-          </tr></table>
-        </div>
-
-        <!-- Footer -->
-        <div style="border-top:1px solid #e2e8f0;padding:16px 40px;text-align:center">
-          <div style="font-size:10px;color:#94a3b8;letter-spacing:0.5px">Dokumen ini dibuat secara otomatis oleh BillKu • ${escapeHtml(quotation.quotationNumber)}</div>
-        </div>
-      </div>
-    `;
+          <dl>
+            <div><dt>Tanggal terbit</dt><dd>${documentDate(quotation.issueDate)}</dd></div>
+            <div><dt>Berlaku sampai</dt><dd>${documentDate(quotation.validUntil)}</dd></div>
+            <div><dt>Mata uang</dt><dd>${escapeHtml(quotation.currencyCode)}</dd></div>
+          </dl>
+        </section>
+        <section class="highlight">
+          <div><h2>Nilai penawaran</h2><strong>${escapeHtml(money.format(quotation.total))}</strong></div>
+        </section>
+        ${documentItems(quotation.items, money.format)}
+        <table class="totals"><tbody>
+          <tr class="total"><td>Total</td><td>${escapeHtml(money.format(quotation.total))}</td></tr>
+        </tbody></table>
+        ${quotation.notes ? `<section class="notes"><h2>Catatan</h2><p>${escapeHtml(quotation.notes)}</p></section>` : ''}
+        <div class="keep">
+          <section class="notes">
+            <h2>Syarat dan ketentuan</h2>
+            <p>Harga sudah termasuk pajak kecuali disebutkan lain. Penawaran ini berlaku sampai tanggal yang tertera di atas. Pembayaran sesuai kesepakatan bersama.</p>
+          </section>
+          <div class="signatures">
+            <div>Hormat kami<p>${escapeHtml(business.name)}</p></div>
+          </div>
+          <footer><span>Penawaran harga</span><span>${escapeHtml(quotation.quotationNumber)} · billku.id</span></footer>
+        </div>`,
+    });
   }
 
   /**
@@ -689,7 +610,7 @@ export class QuotationsService {
           </tr>
           <tr style="background:#f1f5f9">
             <td style="padding:10px;border:1px solid #ddd"><strong>Berlaku s/d</strong></td>
-            <td style="padding:10px;border:1px solid #ddd">${quotation.validUntil.toLocaleDateString('id-ID')}</td>
+            <td style="padding:10px;border:1px solid #ddd">${documentDate(quotation.validUntil)}</td>
           </tr>
         </table>
         <p>Detail penawaran dapat dilihat pada file PDF terlampir.</p>

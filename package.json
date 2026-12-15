@@ -1,6 +1,6 @@
 {
   "name": "billku",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "description": "Open-Source Billing & Business Management Platform for SMEs — Invoicing, CRM, POS, HR & Payroll, Reports",
   "author": "BillKu <hello@billku.id> (https://billku.id)",
   "private": false,
@@ -46,6 +46,8 @@
     "test:e2e": "jest --config ./test/jest-e2e.json"
   },
   "dependencies": {
+    "@fontsource-variable/dm-sans": "5.3.1",
+    "@fontsource/instrument-serif": "5.3.1",
     "@hapi/boom": "^10.0.1",
     "@nestjs/common": "^11.0.0",
     "@nestjs/core": "^11.0.0",

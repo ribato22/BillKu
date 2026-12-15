@@ -22,12 +22,16 @@ for (const locale of ["id", "en"]) {
     const example = main.getByRole("figure");
     const settled = example.getByRole("button", { name: /lunas|paid in full/i });
     const balance = example.locator('[aria-live="polite"]');
-    await expect(balance).toContainText(/800[.,]000/);
+    const receipt = example.locator("[data-receipt-amount]");
+    await expect(balance).toContainText(/750[.,]000/);
+    await expect(receipt).toContainText(/500[.,]000/);
     await settled.click();
     await expect(settled).toHaveAttribute("aria-pressed", "true");
     await expect(balance).toContainText(/Rp\s*0\b/);
+    await expect(receipt).toContainText(/750[.,]000/);
     await example.getByRole("button", { name: /cicilan|installment/i }).click();
-    await expect(balance).toContainText(/800[.,]000/);
+    await expect(balance).toContainText(/750[.,]000/);
+    await expect(receipt).toContainText(/500[.,]000/);
     await signup.click();
     await expect(page).toHaveURL(baseURL + "/register");
     await expect(page.getByText(/server tempat Anda mendaftar|server where you sign up/i)).toBeVisible();
