@@ -38,13 +38,13 @@ Setelah layanan siap, buka [pendaftaran di komputer ini](http://localhost:4001/r
 
 Anda bisa menjalankan pemasang lagi dari folder yang sama. Simpan `.env` beserta kunci sesi di tempat privat. Jika membawa volume dari BillKu v1.1.1, ikuti [prosedur peningkatan versi](https://github.com/ribato22/BillKu#upgrading-a-v111-sqlite-volume) lebih dahulu.
 
-## Image Docker v1.38.0
+## Image Docker v1.41.0
 
-Untuk memakai image siap pakai di server Linux AMD64, gunakan berkas Compose dari tag `v1.38.0`. Untuk **instalasi baru**, ambil tag dengan `git clone --branch v1.38.0 https://github.com/ribato22/BillKu.git`, masuk ke folder `BillKu`, lalu salin `.env.example` menjadi `.env`. Ganti `JWT_SECRET` di dalamnya dengan nilai acak privat, misalnya 32 byte yang dibuat oleh pengelola kata sandi. Untuk server dengan HTTPS, atur juga `FRONTEND_URL` dan `COOKIE_SECURE=true`.
+Untuk memakai image siap pakai di server Linux AMD64, gunakan berkas Compose dari tag `v1.41.0`. Untuk **instalasi baru**, ambil tag dengan `git clone --branch v1.41.0 https://github.com/ribato22/BillKu.git`, masuk ke folder `BillKu`, lalu salin `.env.example` menjadi `.env`. Ganti `JWT_SECRET` di dalamnya dengan nilai acak privat, misalnya 32 byte yang dibuat oleh pengelola kata sandi. Untuk server dengan HTTPS, atur juga `FRONTEND_URL` dan `COOKIE_SECURE=true`.
 
-Jika sudah menggunakan **v1.2.0 hingga v1.35.0**, [buat cadangan SQLite dan uji pemulihannya](pemulihan-cadangan.md) terlebih dahulu. Simpan salinan di luar volume aplikasi. Di folder instalasi yang sama, jalankan `git fetch origin tag v1.38.0` lalu `git switch --detach v1.38.0`. Pertahankan berkas `.env` dan volume. Jalankan kedua perintah Compose di bawah untuk memperbarui API dan web.
+Jika sudah menggunakan **v1.2.0 hingga v1.38.0**, [buat cadangan SQLite dan uji pemulihannya](pemulihan-cadangan.md) terlebih dahulu. Simpan salinan di luar volume aplikasi. Di folder instalasi yang sama, jalankan `git fetch origin tag v1.41.0` lalu `git switch --detach v1.41.0`. Pertahankan berkas `.env` dan volume. Jalankan kedua perintah Compose di bawah untuk memperbarui API dan web.
 
-Saat API dimulai, v1.38.0 menerapkan tiga migrasi setelah v1.35.0. Migrasi menambahkan rincian kelebihan bayar pada kuitansi baru, riwayat koreksi saldo dan waktu pemeriksaan Midtrans. Faktur dan pembayaran lama tetap tersimpan.
+Saat API dimulai, v1.41.0 menambahkan satu tabel saldo awal kas dan bank setelah v1.38.0. Saldo baru mulai dari nol. Arsip tutup bulan lama tetap dapat dibaca tanpa Neraca. Arsip baru menyimpan posisi akhir bulan WIB untuk setiap mata uang.
 
 Saat mencatat pembayaran atau mencocokkan satu transfer masuk dengan satu faktur, periksa nominal pelunasan dan kelebihannya, lalu konfirmasi untuk menyimpan kelebihan sebagai saldo pelanggan. Rekap pelanggan menampilkan saldo terpisah per mata uang. BillKu tidak memotong saldo secara otomatis.
 
@@ -119,7 +119,7 @@ docker compose -f docker-compose.yaml -f compose.release.yaml pull api frontend
 docker compose -f docker-compose.yaml -f compose.release.yaml up -d --no-build --wait
 ```
 
-Buka `/register` di alamat web instalasi. Kedua image menggunakan tag `v1.38.0`. Web menghubungi layanan `api` di jaringan Compose pada port 4000.
+Buka `/register` di alamat web instalasi. Kedua image menggunakan tag `v1.41.0`. Web menghubungi layanan `api` di jaringan Compose pada port 4000.
 
 ## Upgrade dari v1.1.1 ke v1.2.0
 

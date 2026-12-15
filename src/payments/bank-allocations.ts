@@ -6,13 +6,14 @@ import { assertPeriodOpen } from '../common/period-lock';
 import { getInvoiceBalance } from '../invoices/invoice-balance';
 import { requireNoPendingPayment } from '../payment-gateway/pending-payment';
 import { matchAuditId } from './bank-correction';
-import { digest, EntryWithReceipt, entryVersion, inInvoiceUnits, Invoice, invoiceSelect, rowView, withReceipt } from './bank-match';
+import { allocationExcess, digest, EntryWithReceipt, entryVersion, inInvoiceUnits, Invoice, invoiceSelect, rowView, withReceipt } from './bank-match';
 import { documentAmount } from './payment-receipt';
 import type { PaymentsService } from './payments.service';
 
 type Tx = Prisma.TransactionClient;
 export type AllocationInput = {
   allocations: { invoiceId: string; amount: number }[];
+  excessInvoiceId?: string;
   expectedVersion: string;
   reviewVersion?: string;
   reason?: string;
@@ -50,12 +51,13 @@ export async function allocationCandidates(tx: Tx, row: EntryWithReceipt, query:
     const capacity = (available < max ? available : max) / factor * step;
     if (!capacity) return [];
     return [{ invoiceId: invoice.id, invoiceNumber: invoice.invoiceNumber, customerId: invoice.customerId,
-      customerName: invoice.customer.name, available: documentAmount(capacity), step: Number(step) }];
+      customerName: invoice.customer.name, available: documentAmount(capacity), step: Number(step),
+      canReceiveExcess: available % factor === 0n && available + factor <= max && capacity < row.amount }];
   });
 }
 
 function validate(row: EntryWithReceipt, input: AllocationInput, commit: boolean) {
-  const { allocations, expectedVersion, reason, reviewVersion } = input;
+  const { allocations, expectedVersion, reason, reviewVersion, excessInvoiceId } = input;
   if (!Array.isArray(allocations) || allocations.length === 1 || allocations.length > 20 ||
       typeof expectedVersion !== 'string' || !/^\d{1,10}\.[a-f0-9]{64}$/.test(expectedVersion) ||
       (commit && (typeof reviewVersion !== 'string' || !/^[a-f0-9]{64}$/.test(reviewVersion))) ||
@@ -72,11 +74,17 @@ function validate(row: EntryWithReceipt, input: AllocationInput, commit: boolean
     amounts.set(item.invoiceId, item.amount);
     total += BigInt(item.amount);
   }
-  if (amounts.size && total !== row.amount) throw new BadRequestException('Jumlah pembagian harus tepat sama dengan nilai transfer.');
-  return amounts;
+  if (excessInvoiceId !== undefined) {
+    if (!amounts.has(excessInvoiceId) || total >= row.amount || row.amount > max) {
+      throw new BadRequestException('Pilih satu faktur dalam pembagian untuk menyimpan sisa transfer sebagai saldo pelanggan.');
+    }
+  } else if (amounts.size && total !== row.amount) {
+    throw new BadRequestException('Jumlah pembagian harus tepat sama dengan nilai transfer.');
+  }
+  return { amounts, surplus: excessInvoiceId === undefined ? 0 : Number(row.amount - total) };
 }
 
-async function review(tx: Tx, row: EntryWithReceipt, amounts: Map<string, number>) {
+async function review(tx: Tx, row: EntryWithReceipt, amounts: Map<string, number>, surplus: number, excessInvoiceId?: string) {
   if (!eligible(row) || (!amounts.size && !row.allocations.length)) throw stale();
   await assertPeriodOpen(tx, row.businessId, row.date);
   const ids = [...new Set([...amounts.keys(), ...row.allocations.map(a => a.invoiceId)])].sort();
@@ -89,13 +97,17 @@ async function review(tx: Tx, row: EntryWithReceipt, amounts: Map<string, number
   for (const invoice of invoices) {
     const { id: invoiceId, invoiceNumber, currencyMinorUnit } = invoice;
     const { previous, available } = beforeAllocation(row, invoice);
-    const amount = amounts.get(invoiceId) ?? 0;
+    const applied = amounts.get(invoiceId) ?? 0;
+    const excess = invoiceId === excessInvoiceId ? surplus : 0;
+    const amount = applied + excess;
     if (amount) customers.add(invoice.customerId);
     if (customers.size > 1) throw new BadRequestException('Pilih faktur dari satu pelanggan yang sama.');
     if (invoice.status === 'draft' || invoice.currencyCode !== currencyCode || (!previous && invoice.status === 'paid')) throw stale();
     requireNoPendingPayment(invoice.paymentLinks.length);
     const previousAmount = Number(previous?.amount ?? 0);
-    const receiptEffect = !previous ? 'create' : !amount ? 'cancel' : amount === previousAmount ? 'keep' : 'replace';
+    const previousExcess = previous ? allocationExcess(row, previous) : 0;
+    const unchanged = amount === previousAmount && excess === previousExcess;
+    const receiptEffect = !previous ? 'create' : !amount ? 'cancel' : unchanged ? 'keep' : 'replace';
     const balance = getInvoiceBalance(invoice);
     if (previous) {
       const payment = invoice.payments.find(p => p.id === previous.paymentId);
@@ -111,8 +123,13 @@ async function review(tx: Tx, row: EntryWithReceipt, amounts: Map<string, number
       }
     }
     const posting = amount ? inInvoiceUnits({ ...row, amount: BigInt(amount) }, invoice) : 0n;
-    if (posting === null || posting > max || (posting > available && receiptEffect !== 'keep')) {
+    if (posting === null || posting > max || (!excess && posting > available && receiptEffect !== 'keep')) {
       throw new ConflictException('Nominal melebihi sisa tagihan atau tidak sesuai presisi mata uang.');
+    }
+    // The transfer and the invoice may have different minor units. Require an exact payoff
+    // in the original invoice units before adding the surplus to the same receipt.
+    if (excess && !unchanged && (posting <= available || inInvoiceUnits({ ...row, amount: BigInt(applied) }, invoice) !== available)) {
+      throw new ConflictException('Lunasi faktur yang dipilih sebelum menyimpan kelebihan transfer sebagai saldo pelanggan.');
     }
     if (posting && receiptEffect !== 'keep' && invoice.payments.some(p => p.amount === posting && p.currencyCode === currencyCode &&
         p.method === 'transfer' && !p.gatewayLinkId && !p.bankEntry && !p.bankAllocation && jakartaDay(p.date) === jakartaDay(row.date))) {
@@ -120,7 +137,8 @@ async function review(tx: Tx, row: EntryWithReceipt, amounts: Map<string, number
     }
     lines.push({ invoiceId, invoiceNumber, customerName: invoice.customer.name, currencyMinorUnit, previousAmount, amount,
       remainingBefore: documentAmount(balance.remaining),
-      remainingAfter: documentAmount(receiptEffect === 'keep' ? balance.remaining : available - posting), receiptEffect,
+      remainingAfter: documentAmount(receiptEffect === 'keep' ? balance.remaining : excess ? 0n : available - posting), receiptEffect,
+      ...(previousExcess > 0 && { previousExcess }), ...(excess > 0 && { excess, expectedRemaining: Number(available) }),
       posting: Number(posting), customerId: invoice.customerId });
   }
   if (lines.every(line => line.receiptEffect === 'keep')) throw new BadRequestException('Belum ada perubahan pembagian.');
@@ -129,11 +147,12 @@ async function review(tx: Tx, row: EntryWithReceipt, amounts: Map<string, number
 
 export async function allocate(tx: Tx, payments: PaymentsService, row: EntryWithReceipt, user: CurrentUserData,
   input: AllocationInput, commit: boolean) {
-  const amounts = validate(row, input, commit);
+  const { amounts, surplus } = validate(row, input, commit);
   const { businessId, userId } = user;
   const { id, matchVersion } = row;
   const reason = input.reason?.trim();
-  const signature = digest([input.expectedVersion, [...amounts].sort(([a], [b]) => a.localeCompare(b)), input.reviewVersion, reason]);
+  const signature = digest([input.expectedVersion, [...amounts].sort(([a], [b]) => a.localeCompare(b)), input.reviewVersion, reason,
+    ...(input.excessInvoiceId ? [input.excessInvoiceId] : [])]);
   if (entryVersion(row) !== input.expectedVersion) {
     if (commit && Number(input.expectedVersion.split('.')[0]) + 1 === matchVersion) {
       const prior = await tx.auditLog.findFirst({ where: { id: matchAuditId(id, matchVersion), businessId, userId,
@@ -142,7 +161,7 @@ export async function allocate(tx: Tx, payments: PaymentsService, row: EntryWith
     }
     throw stale();
   }
-  const lines = await review(tx, row, amounts);
+  const lines = await review(tx, row, amounts, surplus, input.excessInvoiceId);
   const reviewVersion = digest([input.expectedVersion, lines]);
   if (!commit) return { reviewVersion, lines };
   if (reviewVersion !== input.reviewVersion) throw stale();
@@ -160,13 +179,15 @@ export async function allocate(tx: Tx, payments: PaymentsService, row: EntryWith
     }
     if (amount) {
       const payment = await payments.recordInTransaction(tx, businessId, invoiceId,
-        { date: row.date.toISOString(), amount: posting, method: 'transfer' }, userId);
+        { date: row.date.toISOString(), amount: posting, method: 'transfer',
+          ...(line.excess && { saveExcess: true, expectedRemaining: line.expectedRemaining }) }, userId);
       await tx.bankAllocation.create({ data: { entryId: id, invoiceId, invoiceNumber, amount, paymentId: payment.id } });
     }
   }
   const mode = !correcting ? 'allocate' : amounts.size ? 'reallocate' : 'unallocate';
   const changes = { mode, reason, allocationSignature: signature,
-    lines: lines.map(({ invoiceNumber, previousAmount, amount, receiptEffect }) => ({ invoiceNumber, previousAmount, amount, receiptEffect })) };
+    lines: lines.map(({ invoiceNumber, previousAmount, amount, previousExcess, excess, receiptEffect }) =>
+      ({ invoiceNumber, previousAmount, amount, previousExcess, excess, receiptEffect })) };
   await tx.auditLog.create({ data: { id: matchAuditId(id, matchVersion + 1), businessId, userId, action: correcting ? 'correct' : 'match',
     resource: 'bank-reconciliation', resourceId: id, changes: JSON.stringify(changes) } });
   return rowView(await tx.bankStatementEntry.findUniqueOrThrow({ where: { id, businessId }, include: withReceipt }));

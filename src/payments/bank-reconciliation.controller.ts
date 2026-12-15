@@ -39,6 +39,8 @@ class ConfirmBankMatchDto {
 }
 
 class CorrectionDto implements CorrectionInput {
+  @Transform(({ obj }) => obj.saveExcess) @IsOptional() @IsBoolean() saveExcess?: boolean;
+  @Transform(({ obj }) => obj.expectedRemaining) @IsOptional() @IsInt() @Min(1) expectedRemaining?: number;
   @IsIn(['unlink', 'relink', 'move']) mode!: CorrectionMode;
   @IsString() @MaxLength(80) expectedVersion!: string;
   @IsOptional() @IsString() @MaxLength(128) invoiceId?: string;
@@ -54,6 +56,7 @@ class AllocationLineDto {
 }
 
 class AllocationDto {
+  @Transform(({ obj }) => obj.excessInvoiceId) @IsOptional() @IsString() @IsNotEmpty() @MaxLength(128) excessInvoiceId?: string;
   @IsArray() @ArrayMaxSize(20) @ValidateNested({ each: true }) @Type(() => AllocationLineDto)
   allocations!: AllocationLineDto[];
   @IsString() @MaxLength(80) expectedVersion!: string;

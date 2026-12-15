@@ -86,6 +86,10 @@ export default function ReconciliationPage() {
                     <Link className="break-all text-primary underline" href={"/dashboard/invoices/" + encodeURIComponent(line.invoiceId)}>{line.invoiceNumber}</Link>
                     <span className="tabular-nums">{money(line.amount, row, locale)}</span>
                   </div>
+                  {!!line.excess && <p className="break-words text-xs tabular-nums">
+                    {locale === "id" ? "Untuk faktur" : "Applied to invoice"} {money(line.amount - line.excess, row, locale)}
+                    {" · "}{locale === "id" ? "Saldo pelanggan" : "Customer credit"} {money(line.excess, row, locale)}
+                  </p>}
                   <p className="break-all text-xs text-muted-foreground">{line.receiptNumber}</p>
                   {line.receiptPublicId && <CustomerDocumentLinks kind="receipt" publicId={line.receiptPublicId} />}
                 </li>)}

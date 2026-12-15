@@ -12,10 +12,10 @@ const confirmCorrection = /konfirmasi koreksi|confirm correction/i;
 const finishCorrection = /^(selesai|done)$/i;
 const privateReason = "Referensi pada bukti bank milik pesanan lain";
 
-async function matchedTransfer(page: Page, origin: "bank" | "manual") {
+async function matchedTransfer(page: Page, origin: "bank" | "manual", targetAmount = 500000) {
   const { api, invoice } = await business(page);
   const source = await invoice(700000);
-  const target = await invoice(500000);
+  const target = await invoice(targetAmount);
   const payment = (id: string) => api("POST", "/invoices/" + id + "/payments", {
     date, amount: 250000, method: "transfer", idempotencyKey: randomUUID(),
   });
@@ -109,6 +109,57 @@ test("a lost bank correction acknowledgement leaves one active receipt on the in
     await guestInvoice(guest, target, 250000, newReceipt);
     await guestReceipt(guest, newReceipt, 250000);
   } finally { await customer.close(); }
+});
+
+test("mobile bank correction requires fresh consent for excess and recovers the replacement receipt after a lost reply", async ({ page, context, baseURL }) => {
+  await context.addCookies([{ name: "NEXT_LOCALE", value: "id", url: baseURL! }]);
+  await page.setViewportSize({ width: 390, height: 844 });
+  const { api, source, target, reference, entryId, oldReceipt } = await matchedTransfer(page, "bank", 200000);
+  await page.goto("/dashboard/payments/reconciliation");
+  const row = page.getByRole("region", { name: reference, exact: true });
+  await row.getByRole("button", { name: correction }).click();
+  const dialog = page.getByRole("dialog");
+  const choose = dialog.getByRole("radio", { name: new RegExp(target.invoiceNumber) });
+  const consent = dialog.getByRole("checkbox", { name: /Simpan kelebihan/ });
+  const review = dialog.getByRole("button", { name: reviewCorrection });
+  await choose.check();
+  await dialog.getByLabel("Alasan koreksi").fill(privateReason);
+  await expect(review).toBeDisabled();
+  await consent.check();
+  await dialog.getByLabel("Cari faktur tujuan").fill(target.invoiceNumber);
+  await choose.check();
+  await expect(consent).not.toBeChecked();
+  await expect(review).toBeDisabled();
+  await consent.check();
+  await review.click();
+  await expect(dialog.getByRole("heading", { name: "Dampak koreksi" })).toBeVisible();
+  await expect(dialog).toContainText("Pelanggan Mutasi");
+  await expect(dialog).toContainText("Saldo lebih faktur");
+  for (const amount of [450000, 700000, 200000, 50000]) await expect(dialog).toContainText(formatRupiah(amount));
+  expect(await api("GET", "/customer-balances")).toEqual([]);
+  const path = base + "/" + entryId + "/correction";
+  let submitted: object | undefined;
+  await page.route("**/api/v1" + path, async route => {
+    submitted = route.request().postDataJSON();
+    const result = await route.fetch();
+    expect(result.ok()).toBe(true);
+    await result.dispose();
+    await route.abort("connectionreset");
+  }, { times: 1 });
+  await dialog.getByRole("button", { name: confirmCorrection }).click();
+  await expect(dialog.getByRole("alert")).toBeVisible();
+  expect(submitted).toMatchObject({ saveExcess: true, expectedRemaining: 200000 });
+  const repeated = page.waitForRequest(request => request.url().endsWith(path));
+  await dialog.getByRole("button", { name: "Periksa hasil koreksi" }).click();
+  expect((await repeated).postDataJSON()).toEqual(submitted);
+  await dialog.getByRole("button", { name: finishCorrection }).click();
+  await expect(row).toContainText(target.invoiceNumber);
+  expect(await api("GET", "/invoices/" + source.id + "/payments")).toHaveLength(0);
+  const records = await api("GET", "/invoices/" + target.id + "/payments");
+  expect(records).toMatchObject([{ amount: 250000, excessAmount: 50000 }]);
+  expect(await api("GET", "/customer-balances")).toMatchObject([{ invoiceId: target.id, available: 50000 }]);
+  await guestReceipt(page, oldReceipt, 700000, true);
+  await guestInvoice(page, target, 0, "/r/" + records[0].receiptPublicId);
 });
 
 test("correcting just the bank link preserves both independently recorded customer receipts", async ({page, context, browser, baseURL}) => {
@@ -357,6 +408,94 @@ test("mobile split transfer supports partial payments, lost replies, receipt rep
   await expect(dialog).toContainText("Kuitansi diganti");
   await expect(dialog).toContainText("Pesanan ketiga belum dimasukkan");
   await expect(dialog).toContainText("Salah rekening");
+});
+
+test("mobile split transfer saves excess on one chosen receipt, recovers a lost reply and reverses the credit", async ({ page, context, baseURL }) => {
+  test.setTimeout(90_000);
+  await context.addCookies([{ name: "NEXT_LOCALE", value: "id", url: baseURL! }]);
+  await page.setViewportSize({ width: 390, height: 844 });
+  const { api, invoice } = await business(page);
+  const a = await invoice(600000), b = await invoice(700000);
+  await api("POST", base + "/import", { account: "Bank A",
+    csv: "date,reference,description,amount,currency\n" + date + ",SPLIT-CREDIT,Dua faktur,1500000,IDR" });
+  const [entry] = await api("GET", base);
+  await page.goto("/dashboard/payments/reconciliation");
+  const row = page.getByRole("region", { name: "SPLIT-CREDIT", exact: true });
+  const dialog = page.getByRole("dialog");
+  const button = (name: string) => dialog.getByRole("button", { name, exact: true });
+  const consent = dialog.getByRole("checkbox", { name: /Simpan sisa/ });
+  const receipt = dialog.getByRole("combobox", { name: /Cantumkan saldo/ });
+  const amount = (number: string) => dialog.getByLabel("Nominal untuk " + number, { exact: true });
+  const impact = (number: string) => dialog.getByRole("region", { name: number, exact: true });
+  const review = button("Tinjau pembagian"), save = button("Simpan pembagian");
+  const correct = row.getByRole("button", { name: "Koreksi pembagian" });
+  await row.getByRole("button", { name: "Bagi transfer" }).click();
+  for (const bill of [a, b]) await button("Pilih faktur " + bill.invoiceNumber).click();
+  await expect(review).toBeDisabled();
+  await consent.check();
+  await expect(review).toBeDisabled();
+  await receipt.selectOption(b.id);
+  await expect(review).toBeEnabled();
+  await amount(a.invoiceNumber).fill("590000");
+  await expect(consent).not.toBeChecked();
+  await expect(review).toBeDisabled();
+  await amount(a.invoiceNumber).fill("600000");
+  await consent.check();
+  await receipt.selectOption(b.id);
+  await review.click();
+  for (const value of [700000, 200000, 900000]) await expect(impact(b.invoiceNumber)).toContainText(formatRupiah(value));
+  await expect(impact(a.invoiceNumber)).not.toContainText("Saldo pelanggan");
+  await expect(save).toBeInViewport({ ratio: 1 });
+  expect(await dialog.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+  const path = base + "/" + entry.id + "/allocations";
+  let submitted: object | undefined;
+  await page.route("**/api/v1" + path, async route => {
+    submitted = route.request().postDataJSON();
+    const result = await route.fetch();
+    expect(result.ok()).toBe(true);
+    await result.dispose();
+    await route.abort("connectionreset");
+  }, { times: 1 });
+  await save.click();
+  await expect(dialog.getByRole("alert")).toContainText("Hasil belum diketahui");
+  expect(submitted).toMatchObject({ excessInvoiceId: b.id, allocations: [{ invoiceId: a.id, amount: 600000 }, { invoiceId: b.id, amount: 700000 }] });
+  const repeated = page.waitForRequest(request => request.url().endsWith(path));
+  await button("Periksa hasil").click();
+  expect((await repeated).postDataJSON()).toEqual(submitted);
+  await expect(row.getByRole("link", { name: openReceipt })).toHaveCount(2);
+  await expect(row).toContainText("Saldo pelanggan");
+  const payments = (id: string) => api("GET", "/invoices/" + id + "/payments");
+  expect(await payments(a.id)).toMatchObject([{ amount: 600000 }]);
+  expect(await payments(b.id)).toMatchObject([{ amount: 900000, excessAmount: 200000 }]);
+  expect(await api("GET", "/customer-balances")).toMatchObject([{ invoiceId: b.id, available: 200000 }]);
+
+  await correct.click();
+  await expect(amount(b.invoiceNumber)).toHaveValue("700000");
+  await dialog.getByLabel("Alasan koreksi").fill("Saldo dipindah ke kuitansi pertama");
+  await consent.check();
+  await receipt.selectOption(b.id);
+  await expect(review).toBeDisabled();
+  await receipt.selectOption(a.id);
+  await review.click();
+  for (const bill of [a, b]) await expect(impact(bill.invoiceNumber)).toContainText("Saldo pelanggan");
+  await save.click();
+  await expect(dialog).toHaveCount(0);
+  expect(await api("GET", "/customer-balances")).toMatchObject([{ invoiceId: a.id, available: 200000 }]);
+  expect(await payments(a.id)).toMatchObject([{ amount: 800000, excessAmount: 200000 }]);
+  expect(await payments(b.id)).toMatchObject([{ amount: 700000 }]);
+
+  await correct.click();
+  await dialog.getByLabel("Batalkan seluruh pembagian").check();
+  await dialog.getByLabel("Alasan koreksi").fill("Mutasi salah rekening");
+  await review.click();
+  await expect(impact(a.invoiceNumber)).toContainText("Saldo pelanggan");
+  await button("Konfirmasi pembatalan").click();
+  await expect(row.getByRole("button", { name: select })).toBeVisible();
+  expect(await api("GET", "/customer-balances")).toEqual([]);
+  for (const bill of [a, b]) expect(await payments(bill.id)).toHaveLength(0);
+  await row.getByRole("button", { name: "Lihat riwayat" }).click();
+  await expect(dialog.getByRole("listitem")).toHaveCount(3);
+  await expect(dialog).toContainText("Saldo pelanggan");
 });
 
 test("a mobile split transfer blocks duplicate manual payments and keeps precision during pagination", async ({ page, context, baseURL }) => {

@@ -9,6 +9,7 @@ import { documentAmount, receiptAccessSelect, visibleReceiptId } from './payment
 
 export type CorrectionMode = 'unlink' | 'relink' | 'move';
 export interface CorrectionInput {
+  saveExcess?: boolean; expectedRemaining?: number;
   expectedVersion: string; mode: CorrectionMode; invoiceId?: string; paymentId?: string; reason?: string; reviewVersion?: string;
 }
 type Effect = 'keep' | 'cancel' | 'cancelled' | 'create';
@@ -27,6 +28,11 @@ function validate(input: CorrectionInput, commit: boolean) {
     throw new BadRequestException('Pilih jenis koreksi dan muat versi mutasi yang sah.');
   }
   const validId = (v: unknown) => typeof v === 'string' && !!v.trim() && v.length <= 128;
+  if (input.saveExcess === true ? (input.mode !== 'move' || input.paymentId !== undefined ||
+      !Number.isSafeInteger(input.expectedRemaining) || input.expectedRemaining! < 1) :
+      ((input.saveExcess !== undefined && input.saveExcess !== false) || input.expectedRemaining !== undefined)) {
+    throw new BadRequestException('Periksa persetujuan saldo dan sisa tagihan tujuan.');
+  }
   if ((input.mode === 'unlink' && (input.invoiceId !== undefined || input.paymentId !== undefined)) ||
       (input.mode !== 'unlink' && !validId(input.invoiceId)) || (input.mode === 'relink' && !validId(input.paymentId)) ||
       (input.paymentId !== undefined && !validId(input.paymentId))) {
@@ -95,19 +101,24 @@ async function preview(tx: Tx, row: EntryWithReceipt, input: CorrectionInput) {
   };
   if (!input.invoiceId) return { source, target: null };
   const destination = await invoiceFor(tx, row.businessId, input.invoiceId);
-  const selected = choices(row, destination).find(choice => choice.paymentId === (input.paymentId ?? null));
-  if (!selected) throw stale();
+  const selected = choices(row, destination, input.saveExcess).find(choice => choice.paymentId === (input.paymentId ?? null));
+  if (!selected || (input.saveExcess && (!selected.excess || selected.remaining !== input.expectedRemaining))) throw stale();
   const existing = destination.payments.find(payment => payment.id === selected.paymentId);
   const remaining = getInvoiceBalance(destination).remaining;
-  const target = side(destination, existing ? remaining : remaining - inInvoiceUnits(row, destination)!,
-    existing ? 'keep' : 'create', visibleReceiptId(existing));
+  const target = {
+    ...side(destination, existing ? remaining : selected.excess ? 0n : remaining - inInvoiceUnits(row, destination)!,
+      existing ? 'keep' : 'create', visibleReceiptId(existing)),
+    ...(selected.excess && { customerName: selected.customerName, excessBefore: 0, excessAfter: selected.excess,
+      candidateVersion: selected.reviewVersion }),
+  };
   return { source, target };
 }
 
 export async function correctBankEntry(tx: Tx, payments: PaymentsService, row: EntryWithReceipt, user: CurrentUserData, input: CorrectionInput, commit: boolean) {
   validate(input, commit);
   const { businessId, userId } = user;
-  const signature = digest([input.expectedVersion, input.mode, input.invoiceId, input.paymentId, input.reviewVersion, input.reason?.trim()]);
+  const signature = digest([input.expectedVersion, input.mode, input.invoiceId, input.paymentId, input.reviewVersion, input.reason?.trim(),
+    ...(input.saveExcess ? [true, input.expectedRemaining] : [])]);
   const nextRevision = Number(input.expectedVersion.split('.')[0]) + 1;
   const auditId = matchAuditId(row.id, nextRevision);
   if (entryVersion(row) !== input.expectedVersion) {
@@ -135,7 +146,8 @@ export async function correctBankEntry(tx: Tx, payments: PaymentsService, row: E
   if (reviewed.target?.receiptEffect === 'create') {
     const amount = Number(inInvoiceUnits(row, reviewed.target));
     paymentId = (await payments.recordInTransaction(tx, businessId, input.invoiceId!,
-      { date: row.date.toISOString(), amount, method: 'transfer' }, userId)).id;
+      { date: row.date.toISOString(), amount, method: 'transfer',
+        ...(input.saveExcess && { saveExcess: true, expectedRemaining: input.expectedRemaining }) }, userId)).id;
   }
   const updated = await tx.bankStatementEntry.update({ where: { id: row.id, businessId },
     data: { invoiceId: reviewed.target?.invoiceId ?? null, invoiceNumber: reviewed.target?.invoiceNumber ?? null,
@@ -144,6 +156,7 @@ export async function correctBankEntry(tx: Tx, payments: PaymentsService, row: E
     changes: JSON.stringify({ mode: input.mode, reason, sourceInvoiceId: row.invoiceId, sourcePaymentId: row.paymentId,
       sourceInvoiceNumber: reviewed.source.invoiceNumber, invoiceId: updated.invoiceId, invoiceNumber: updated.invoiceNumber,
       paymentId, createdPayment: updated.createdPayment, revision: updated.matchVersion,
+      ...(reviewed.target?.excessAfter && { excess: reviewed.target.excessAfter, currencyMinorUnit: reviewed.target.currencyMinorUnit }),
       sourceReceiptEffect: reviewed.source.receiptEffect, targetReceiptEffect: reviewed.target?.receiptEffect ?? null,
       signature, resultVersion: entryVersion(updated) }) } });
   return rowView(updated);

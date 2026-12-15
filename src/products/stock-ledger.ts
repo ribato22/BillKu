@@ -45,6 +45,20 @@ export async function recordOpening(tx: Tx, product: Product, actorId?: string) 
   } });
 }
 
+// These internal markers change whether the item belongs on the balance sheet.
+// They do not alter physical quantities or appear as adjustments on the stock card.
+export const trackingMarkers = ['tracking_on', 'tracking_off'];
+
+export async function recordTracking(tx: Tx, product: Product, enabled: boolean, actorId?: string) {
+  const stockValue = carryingValue(product)?.toString() ?? null;
+  await tx.stockMovement.create({ data: {
+    businessId: product.businessId, productId: product.id, actorId,
+    kind: enabled ? 'tracking_on' : 'tracking_off', previousStock: product.currentStock,
+    currentStock: product.currentStock, delta: 0, previousValue: stockValue, stockValue,
+    unitCost: product.unitCost, currencyCode: product.unitCostCurrencyCode,
+  } });
+}
+
 // The caller claims the source document or request ID in this same transaction.
 export async function moveStock(tx: Tx, change: Change) {
   const { businessId, productId, delta, kind, actorId, sourceId, reference, reason } = change;

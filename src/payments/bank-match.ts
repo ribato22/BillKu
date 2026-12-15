@@ -14,7 +14,7 @@ export function entryVersion(row: BankStatementEntry) {
 
 export const withReceipt = {
   payment: { select: receiptAccessSelect },
-  allocations: { include: { payment: { select: receiptAccessSelect } }, orderBy: { invoiceNumber: 'asc' } },
+  allocations: { include: { payment: { select: { ...receiptAccessSelect, amount: true, receiptExcessAmount: true } } }, orderBy: { invoiceNumber: 'asc' } },
 } as const;
 export type EntryWithReceipt = Prisma.BankStatementEntryGetPayload<{ include: typeof withReceipt }>;
 export const invoiceSelect = {
@@ -37,6 +37,15 @@ export interface Candidate {
 }
 export const rank: Record<Reason, number> = { recorded: 0, reference: 1, amount: 2, manual: 3 };
 
+// Allocation amounts use statement precision, while receipt splits use invoice precision.
+export function allocationExcess(_row: EntryWithReceipt, allocation: EntryWithReceipt['allocations'][number]) {
+  const { amount, receiptExcessAmount } = allocation.payment;
+  if (!receiptExcessAmount) return 0;
+  const scaled = receiptExcessAmount * allocation.amount;
+  if (amount <= receiptExcessAmount || scaled % amount !== 0n) throw new Error('Invalid bank allocation precision');
+  return Number(scaled / amount);
+}
+
 export function rowView(row: EntryWithReceipt) {
   return {
     id: row.id, account: row.account, date: row.date.toISOString().slice(0, 10), reference: row.reference,
@@ -44,10 +53,12 @@ export function rowView(row: EntryWithReceipt) {
     version: entryVersion(row), createdPayment: row.createdPayment,
     direction: row.direction, recordKind: row.recordKind, recordId: row.recordId, recordLabel: row.recordLabel,
     status: row.paymentId || row.recordId || row.allocations.length ? 'matched' : row.invoiceId ? 'reversed' : 'unmatched',
-    allocations: row.allocations.map(({ invoiceId, invoiceNumber, amount, payment }) => ({
-      invoiceId, invoiceNumber, amount: Number(amount), receiptPublicId: visibleReceiptId(payment),
-      receiptNumber: receiptNumber(payment.receiptPublicId, payment.originalReceiptNumber),
-    })),
+    allocations: row.allocations.map(allocation => {
+      const { invoiceId, invoiceNumber, amount, payment } = allocation;
+      const excess = allocationExcess(row, allocation);
+      return { invoiceId, invoiceNumber, amount: Number(amount), receiptPublicId: visibleReceiptId(payment),
+        receiptNumber: receiptNumber(payment.receiptPublicId, payment.originalReceiptNumber), ...(excess && { excess }) };
+    }),
     invoiceId: row.invoiceId, invoiceNumber: row.invoiceNumber, receiptPublicId: visibleReceiptId(row.payment),
   };
 }
@@ -85,8 +96,7 @@ export function choices(row: BankStatementEntry, invoice: Invoice, includeExcess
   if (invoice.paymentLinks.length || invoice.status === 'paid' || remaining <= 0n || amount > BigInt(Number.MAX_SAFE_INTEGER)) return [];
   if (amount > remaining) {
     if (!includeExcess) return [];
-    // Issue a preview only for new matches. Legacy clients, corrections and
-    // split transfers cannot silently create a customer balance.
+    // Only an explicit request can show a candidate requiring a new credit.
     const excess = Number(amount - remaining);
     const reviewVersion = digest([entryVersion(row), common, invoice.customerId, excess, row.date, invoice.payments.map(p => p.id).sort()]);
     return [{ ...common, kind: 'invoice', reason: 'manual', paymentId: null, receiptNumber: null, excess, reviewVersion }];

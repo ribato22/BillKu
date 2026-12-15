@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.41.0] - 2026-12-15
+
+- Owners can review and save surplus credit when splitting a bank transfer or moving one to an invoice with a smaller balance. Retries reuse the original receipts. Corrections keep unchanged receipts and protect credit already used.
+- Set opening balances for cash and bank accounts by currency and effective date. Opening funds are additive and excluded from revenue and operating flows. Review the book total, reconcile imported statements, and correct a balance with a recorded reason in an open period.
+- View a balance sheet at the end of a WIB day and compare it with the prior month. New month-end archives include these positions by currency. Older archives remain unchanged. Inventory uses stock movement dates and indicates gaps in the history.
+- Test restoring an encrypted SQLite backup before updating the API and web together. One migration after v1.38.0 creates an empty opening balances table.
+
 ## [1.38.0] - 2026-12-14
 
 - Owners can explicitly allocate excess from a manual payment or a single incoming bank match to customer credit. Receipts preserve the original split and customer statements show available balances separately by currency.

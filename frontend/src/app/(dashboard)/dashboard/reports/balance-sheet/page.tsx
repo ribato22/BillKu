@@ -2,40 +2,60 @@
 
 import { useEffect, useState } from "react";
 import Link from "next/link";
-import { useTranslations } from "next-intl";
+import { useLocale, useTranslations } from "next-intl";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Separator } from "@/components/ui/separator";
 import { Loader2, Wallet, TrendingUp, Package, DollarSign } from "lucide-react";
-import { toast } from "sonner";
 import { CurrencyPicker, type ReportCurrency } from "@/components/report-currency";
 import { formatMoney, type MinorAmount } from "@/lib/money";
 import { jakartaDay } from "@/lib/jakarta-date";
 import { authService } from "@/lib/auth";
 import { useSync } from "@/components/sync-provider";
 import { MonthlyClose } from "../monthly-close";
-
-interface BalanceSheetData extends ReportCurrency {
-  defaultCurrencyCode: string;
-  inventoryValuation?: { basis: "unitCost"; applicable: boolean; missingCostCount: number };
-  assets: { cash: MinorAmount; receivables: MinorAmount; inventory: MinorAmount; total: MinorAmount;
-    supplierRefundsDue?: MinorAmount; supplierReplacementsDue?: MinorAmount };
-  supplierPayments?: MinorAmount;
-  supplierRefunds?: MinorAmount;
-  customerRefunds?: MinorAmount;
-  liabilities: { expenses: MinorAmount; supplierPayables?: MinorAmount; customerBalances?: MinorAmount; total: MinorAmount };
-  equity: MinorAmount;
-  tax: { collected: MinorAmount; outstanding: MinorAmount };
-  invoiceCounts: { paid: number; outstanding: number };
-}
+import { OpeningCash } from "../opening-cash";
+import { IncompleteStock, PriorMonth, readPosition, type BalanceSheetData } from "../balance-position";
 
 export default function BalanceSheetPage() {
+  const t = useTranslations("reports.balanceSheet");
+  const id = useLocale() === "id";
+  const today = jakartaDay.format(new Date());
   const [currency, setCurrency] = useState("");
-  return <Report key={currency} currency={currency} setCurrency={setCurrency} />;
+  const [asOf, setAsOf] = useState<string | null>(null);
+  const [compare, setCompare] = useState(false);
+  const valid = asOf === null || (asOf >= "1000-01-01" && asOf <= today && asOf.length === 10);
+  return <div className="min-w-0 space-y-5">
+    <header className="space-y-1">
+      <h1 className="text-2xl font-bold tracking-tight">{t("title")}</h1>
+      <p className="max-w-prose text-sm text-muted-foreground">{t("cashScope")}</p>
+    </header>
+    <div className="flex flex-wrap items-center gap-x-4 gap-y-2 rounded-xl border bg-card p-4 text-sm">
+      <label className="flex min-w-0 flex-wrap items-center gap-2 font-medium">
+        {t("asOf")} (WIB)
+        <input className="h-11 min-w-0 max-w-full rounded-md border bg-background px-2"
+          type="date" min="1000-01-01" max={today} value={asOf ?? today} aria-invalid={!valid}
+          onChange={event => setAsOf(event.target.value === today ? null : event.target.value)} />
+      </label>
+      {asOf !== null && <Button variant="outline" className="min-h-11" onClick={() => setAsOf(null)}>
+        {id ? "Hari ini" : "Today"}
+      </Button>}
+      <label className="flex min-h-11 cursor-pointer items-center gap-2">
+        <input type="checkbox" className="size-5 shrink-0 accent-primary" checked={compare}
+          onChange={event => setCompare(event.target.checked)} />
+        {id ? "Bandingkan dengan akhir bulan sebelumnya" : "Compare with previous month-end"}
+      </label>
+    </div>
+    {!valid ? <p role="alert" className="text-sm text-destructive">
+      {id ? "Pilih tanggal hari ini atau sebelumnya dalam WIB." : "Select today or an earlier date in WIB."}
+    </p> : <Report key={currency + ":" + asOf} currency={currency} setCurrency={setCurrency} asOf={asOf ?? ""} compare={compare} />}
+  </div>;
 }
 
-function Report({ currency, setCurrency }: { currency: string; setCurrency: (code: string) => void }) {
+function Report({ currency, setCurrency, asOf, compare }: {
+  currency: string; setCurrency: (code: string) => void; asOf: string; compare: boolean;
+}) {
   const t = useTranslations("reports.balanceSheet");
+  const id = useLocale() === "id";
   const [data, setData] = useState<BalanceSheetData | null>(null);
   const [loading, setLoading] = useState(true);
   const [revision, setRevision] = useState(0);
@@ -46,20 +66,17 @@ function Report({ currency, setCurrency }: { currency: string; setCurrency: (cod
     async function load() {
       try {
         setLoading(true);
-        const res = await authService.fetchWithAuth("/reports/balance-sheet" + (currency ? "?currencyCode=" + currency : ""),
-          { signal: controller.signal });
-        if (!res.ok) throw new Error(t("loadError"));
-        const json = await res.json();
-        if (!controller.signal.aborted) setData(json.data || null);
+        const result = await readPosition(currency, asOf, controller.signal);
+        if (!controller.signal.aborted) setData(result);
       } catch {
-        if (!controller.signal.aborted) toast.error(t("loadError"));
+        if (!controller.signal.aborted) setData(null);
       } finally {
         if (!controller.signal.aborted) setLoading(false);
       }
     }
     void load();
     return () => controller.abort();
-  }, [currency, revision, lastSyncResult, t]);
+  }, [currency, asOf, revision, lastSyncResult]);
 
   function formatCurrency(amount: MinorAmount) {
     return formatMoney(amount, data?.currencyCode, data?.currencyMinorUnit);
@@ -74,34 +91,34 @@ function Report({ currency, setCurrency }: { currency: string; setCurrency: (cod
   }
 
   const valuation = data?.inventoryValuation;
-  const partial = Boolean(valuation?.applicable && valuation.missingCostCount > 0);
+  const missingCost = Boolean(valuation?.applicable && valuation.missingCostCount > 0);
+  const partial = missingCost || !!valuation?.historyIncomplete;
   const inventoryLabel = t(partial ? "knownInventory" : "inventory");
   const equityLabel = t(partial ? "knownEquity" : "equity");
   const inventoryAmount = valuation?.applicable && data ? formatCurrency(data.assets.inventory) : "—";
   const equityAmount = valuation && data ? formatCurrency(data.equity) : "—";
 
   return (
-    <div className="space-y-6">
+    <div className="min-w-0 space-y-6 [overflow-wrap:anywhere]">
       <div className="flex flex-wrap items-start justify-between gap-3">
-        <div>
-          <h1 className="text-2xl font-bold tracking-tight">{t("title")}</h1>
-          {data && <CurrencyPicker value={data.currencyCode} options={data.availableCurrencies} onChange={setCurrency} />}
-          <p className="text-muted-foreground">{t("subtitle")}</p>
-          <p className="mt-1 max-w-prose text-sm text-muted-foreground">{t("cashScope")}</p>
-        </div>
+        {data ? <CurrencyPicker value={data.currencyCode} options={data.availableCurrencies} onChange={setCurrency} /> :
+          <p role="alert" className="text-sm text-destructive">{t("loadError")}</p>}
         <div className="flex flex-wrap items-center gap-2">
-          <Button variant="outline" onClick={() => setRevision(value => value + 1)}>{t("generateReport")}</Button>
-          <MonthlyClose />
+          <Button variant="outline" className="min-h-11" onClick={() => setRevision(value => value + 1)}>{t("generateReport")}</Button>
+          {data && <OpeningCash currencyCode={data.currencyCode} onChange={() => setRevision(value => value + 1)} />}
+          <MonthlyClose initialMonth={asOf.slice(0, 7)} />
         </div>
       </div>
 
       {data && (
         <>
-          {partial && valuation && <div role="status" className="rounded-lg border border-amber-300 bg-amber-50 p-4 text-sm text-amber-950 dark:border-amber-800 dark:bg-amber-950 dark:text-amber-100">
+          {valuation?.historyIncomplete && <IncompleteStock />}
+          {missingCost && valuation && <div role="status" className="rounded-lg border border-amber-300 bg-amber-50 p-4 text-sm text-amber-950 dark:border-amber-800 dark:bg-amber-950 dark:text-amber-100">
             <p>{t("missingCosts", { count: valuation.missingCostCount, currency: data.defaultCurrencyCode })}</p>
-            <Link href="/dashboard/products?filter=missing-cost" className="mt-2 inline-block font-medium underline underline-offset-4">{t("reviewProductCosts")}</Link>
+            {!asOf && <Link href="/dashboard/products?filter=missing-cost" className="mt-2 inline-block font-medium underline underline-offset-4">{t("reviewProductCosts")}</Link>}
           </div>}
-          <div className="grid gap-4 sm:grid-cols-4">
+          {compare && <PriorMonth data={data} />}
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
             <Card>
               <CardHeader className="flex flex-row items-center justify-between pb-2">
                 <CardTitle className="text-sm font-medium text-muted-foreground">{t("cash")}</CardTitle>
@@ -130,7 +147,7 @@ function Report({ currency, setCurrency }: { currency: string; setCurrency: (cod
                   ? t("costBasis") : t("inventoryCurrency", { currency: data.defaultCurrencyCode })}</p>
               </CardContent>
             </Card>
-            <Card className={Number(data.equity) >= 0 ? "border-green-200 bg-green-50/50" : "border-red-200 bg-red-50/50"}>
+            <Card className={Number(data.equity) >= 0 ? "border-green-200 bg-green-50/50 dark:bg-green-950/20" : "border-red-200 bg-red-50/50 dark:bg-red-950/20"}>
               <CardHeader className="flex flex-row items-center justify-between pb-2">
                 <CardTitle className="text-sm font-medium text-muted-foreground">{equityLabel}</CardTitle>
                 <DollarSign className={`h-4 w-4 ${Number(data.equity) >= 0 ? "text-green-500" : "text-red-500"}`} />
@@ -151,8 +168,11 @@ function Report({ currency, setCurrency }: { currency: string; setCurrency: (cod
               <div>
                 <h3 className="text-sm font-semibold text-green-700 uppercase tracking-wider mb-3">{t("assets")}</h3>
                 <div className="space-y-2">
-                  <div className="flex justify-between py-2 border-b">
+                  <div className="flex flex-wrap justify-between gap-x-3 py-2 border-b">
                     <div>{t("cash")}
+                      {data.openingCash != null && Number(data.openingCash) !== 0 && <p className="text-xs text-muted-foreground">
+                        {id ? "Termasuk saldo awal" : "Includes opening balances"} {formatCurrency(data.openingCash)}
+                      </p>}
                       <p className="text-xs text-muted-foreground">{t("deductedExpenses", { amount: formatCurrency(data.liabilities.expenses) })}</p>
                       {data.supplierPayments != null && <p className="text-xs text-muted-foreground">{t(Number(data.supplierRefunds) > 0 ? "paidSuppliersNet" : "paidSuppliers", { amount: formatCurrency(data.supplierPayments) })}</p>}
                       {data.supplierRefunds != null && Number(data.supplierRefunds) > 0 &&
@@ -166,6 +186,11 @@ function Report({ currency, setCurrency }: { currency: string; setCurrency: (cod
                     <span>{t("receivables")} ({data.invoiceCounts.outstanding} invoice)</span>
                     <span className="font-medium text-blue-600">{formatCurrency(data.assets.receivables)}</span>
                   </div>
+                  {data.assets.supplierAdvances != null && Number(data.assets.supplierAdvances) !== 0 &&
+                    <div className="flex flex-wrap justify-between gap-2 border-b py-2">
+                      <span>{id ? "Uang muka pemasok" : "Supplier advances"}</span>
+                      <span className="font-medium tabular-nums">{formatCurrency(data.assets.supplierAdvances)}</span>
+                    </div>}
                   {(["supplierRefundsDue", "supplierReplacementsDue"] as const).map(key => {
                     const amount = data.assets[key];
                     return amount != null && Number(amount) > 0 && <div key={key} className="flex flex-wrap justify-between gap-2 py-2 border-b">
@@ -232,7 +257,7 @@ function Report({ currency, setCurrency }: { currency: string; setCurrency: (cod
               </div>
             </CardContent>
           </Card>
-          <MonthlyCashFlow key={revision} currencyCode={data.currencyCode} />
+          <MonthlyCashFlow key={revision} currencyCode={data.currencyCode} asOf={asOf} />
         </>
       )}
     </div>
@@ -247,15 +272,16 @@ interface CashFlow extends ReportCurrency {
   netCashFlow: MinorAmount;
 }
 
-function MonthlyCashFlow({ currencyCode }: { currencyCode: string }) {
+function MonthlyCashFlow({ currencyCode, asOf }: { currencyCode: string; asOf: string }) {
   const t = useTranslations("reports.balanceSheet");
-  const [month, setMonth] = useState(() => jakartaDay.format(new Date()).slice(0, 7));
+  const [month, setMonth] = useState(() => (asOf || jakartaDay.format(new Date())).slice(0, 7));
+  const through = asOf && month === asOf.slice(0, 7) ? asOf : "";
   const [result, setResult] = useState<CashFlow | "error" | null>(null);
   useEffect(() => {
     if (!month) return;
     const controller = new AbortController();
     const [year, number] = month.split("-").map(Number);
-    const to = new Date(Date.UTC(year, number, 0)).toISOString().slice(0, 10);
+    const to = through || new Date(Date.UTC(year, number, 0)).toISOString().slice(0, 10);
     const params = new URLSearchParams({ from: month + "-01", to, currencyCode });
     async function load() {
       const response = await authService.fetchWithAuth("/reports/cash-flow?" + params, { signal: controller.signal });
@@ -265,13 +291,15 @@ function MonthlyCashFlow({ currencyCode }: { currencyCode: string }) {
     }
     void load().catch(() => { if (!controller.signal.aborted) setResult("error"); });
     return () => controller.abort();
-  }, [month, currencyCode]);
+  }, [month, currencyCode, through]);
   const refunds = result && result !== "error" ? result.operatingActivities.outflows.customerRefunds : undefined;
   const received = result && result !== "error" ? result.operatingActivities.inflows.supplierRefunds : undefined;
   return <Card>
     <CardHeader className="flex flex-wrap items-center justify-between gap-2">
-      <CardTitle>{t("cashFlow")}</CardTitle>
-      <input className="min-h-11 rounded-md border px-3 text-sm" aria-label={t("flowMonth")} type="month"
+      <CardTitle>{t("cashFlow")}{through && <span className="mt-2 block text-xs font-normal text-muted-foreground">
+        {t("asOf")} {through} WIB
+      </span>}</CardTitle>
+      <input className="min-h-11 min-w-0 max-w-full rounded-md border px-3 text-sm" aria-label={t("flowMonth")} type="month"
         value={month} onChange={e => { setMonth(e.target.value); setResult(null); }} />
     </CardHeader>
     <CardContent aria-live="polite">

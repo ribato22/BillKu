@@ -3,7 +3,7 @@ import { Prisma, Product } from '@prisma/client';
 import { AuditService } from '../audit/audit.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { AdjustStockDto, CreateProductDto, StockCountDto, UpdateProductDto } from './dto';
-import { carryingValue, moveStock, recordOpening } from './stock-ledger';
+import { carryingValue, moveStock, recordOpening, recordTracking, trackingMarkers } from './stock-ledger';
 import { documentAmount } from '../payments/payment-receipt';
 
 function serializeProduct(product: Product) {
@@ -146,7 +146,7 @@ export class ProductsService {
           override: revalue ? { unitCost: cost.unitCost!, unitCostCurrencyCode: cost.unitCostCurrencyCode! } : undefined,
         });
       }
-      return tx.product.update({
+      const updated = await tx.product.update({
         where: { id, businessId },
         data: {
           name: data.name,
@@ -156,6 +156,8 @@ export class ProductsService {
           lowStockAlert: data.lowStockAlert,
         },
       });
+      if (updated.trackStock !== existing.trackStock) await recordTracking(tx, updated, updated.trackStock, actorId);
+      return updated;
     });
     return serializeProduct(product);
   }
@@ -193,7 +195,7 @@ export class ProductsService {
   async stockCard(businessId: string, id: string, page = 1, limit = 30) {
     if (!Number.isSafeInteger(page) || !Number.isSafeInteger(limit) || page < 1 || limit < 1 || limit > 100 ||
         (page - 1) * limit > 2147483647) throw new BadRequestException('Halaman tidak valid.');
-    const where = { businessId, productId: id };
+    const where = { businessId, productId: id, kind: { notIn: trackingMarkers } };
     const [product, total, rows] = await this.prisma.$transaction([
       this.prisma.product.findFirst({ where: { businessId, id } }),
       this.prisma.stockMovement.count({ where }),
@@ -241,20 +243,22 @@ export class ProductsService {
    * Delete a product (hard delete since no deletedAt field)
    */
   async remove(businessId: string, id: string) {
-    // Guard the delete itself so a concurrent order cannot lose its product through ON DELETE SET NULL.
-    const removed = await this.prisma.product.deleteMany({
-      where: {
-        id, businessId,
-        purchaseOrderItems: { none: { OR: [
-          { purchaseOrder: { businessId, status: { in: ['draft', 'sent'] } } },
-          { receipts: { some: { stockProductId: id, actualQty: { gt: 0 } } } },
-        ] } },
-      },
+    return this.prisma.$transaction(async tx => {
+      const product = await tx.product.findFirst({ where: { id, businessId } });
+      if (!product) throw new NotFoundException('Product not found');
+      // Guard the delete itself so a concurrent order cannot lose its product through ON DELETE SET NULL.
+      const removed = await tx.product.deleteMany({
+        where: {
+          id, businessId,
+          purchaseOrderItems: { none: { OR: [
+            { purchaseOrder: { businessId, status: { in: ['draft', 'sent'] } } },
+            { receipts: { some: { stockProductId: id, actualQty: { gt: 0 } } } },
+          ] } },
+        },
+      });
+      if (!removed.count) throw new ConflictException('Produk ini masih diperlukan untuk pesanan pembelian atau koreksi penerimaan stok.');
+      if (product.trackStock) await recordTracking(tx, product, false);
+      return { success: true };
     });
-    if (!removed.count) {
-      if (!await this.prisma.product.count({ where: { id, businessId } })) throw new NotFoundException('Product not found');
-      throw new ConflictException('Produk ini masih diperlukan untuk pesanan pembelian atau koreksi penerimaan stok.');
-    }
-    return { success: true };
   }
 }

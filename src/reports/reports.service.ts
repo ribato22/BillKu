@@ -9,15 +9,14 @@ import { jakartaDateKey, jakartaDateRange, jakartaDay } from '../common/jakarta-
 import { reportDateRange as dateRange, inPeriod, reportEndExclusive, returnActivity } from './report-period';
 import { documentAmount } from '../payments/payment-receipt';
 import { balanceProofNumber } from '../payments/customer-balance-proof';
-import { carryingValue } from '../products/stock-ledger';
-import { pendingReturn } from '../purchase-orders/purchase-returns';
+import { balanceSheet } from './balance-sheet';
+import { isSupplierRefund } from './supplier-position';
 import { cashProfit, profitScope } from './cash-profit';
-import { issuedCostSelect, saleTax } from '../invoices/invoice-margin';
+import { issuedCostSelect } from '../invoices/invoice-margin';
 
 interface Period { from?: string; to?: string; currencyCode?: string }
 
 const refundSelect = { createdAt: true, reversedAt: true, refundAmount: true } as const;
-const isSupplierRefund = (kind: string) => kind === 'supplier_refund' || kind === 'supplier_refund_correction';
 
 // Positive amounts are outflows. A reversal offsets the original refund on
 // its posting day. A replacement contributes its own full amount separately.
@@ -323,107 +322,9 @@ export class ReportsService {
     };
   }
 
-  async getBalanceSheet(businessId: string, requested?: string) {
-    const scope = await reportCurrency(this.prisma, businessId, requested);
-    const { currencyCode, currencyMinorUnit } = scope;
-    const catalogScale = currencyScale(scope.catalogMinorUnit, currencyMinorUnit);
-    const defaultCurrency = scope.defaultCurrencyCode === currencyCode;
-    const [invoices, spent, purchases, products] = await this.prisma.$transaction([
-      this.prisma.invoice.findMany({
-        where: { businessId, currencyCode, customer: { businessId } }, select: { businessId: true, customerId: true, currencyCode: true,
-          salesReturns: { where: { businessId, currencyCode, reversedAt: null }, select: { refundAmount: true } },
-          currencyMinorUnit: true, total: true, taxAmount: true, status: true, ...invoiceBalanceRelations,
-          balanceUses: { where: { businessId, currencyCode }, select: { ...invoiceBalanceRelations.balanceUses.select, kind: true } } },
-      }),
-      this.prisma.expense.findMany({ where: { businessId, currencyCode }, select: { amount: true } }),
-      this.prisma.purchaseOrder.findMany({
-        where: { businessId, currencyCode },
-        select: {
-          currencyMinorUnit: true, receivedAmount: true, paidAmount: true,
-          payments: { select: { amount: true, kind: true } },
-          returns: { where: { settledAt: null }, select: {
-            mode: true, total: true, qty: true, refundAmount: true, settlements: { select: { amount: true, qty: true } },
-          } },
-        },
-      }),
-      this.prisma.product.findMany({
-        where: { businessId, trackStock: true, currentStock: { gt: 0 }, ...(!defaultCurrency && { unitCostCurrencyCode: currencyCode }) },
-        select: { currentStock: true, unitCost: true, unitCostCurrencyCode: true, stockValue: true },
-      }),
-    ]);
-    let receipts = 0n, customerRefunds = 0n, customerBalances = 0n, open = 0n, collectedTax = 0n, openTax = 0n;
-    let outstanding = 0, paid = 0;
-    for (const invoice of invoices) {
-      const factor = currencyScale(invoice.currencyMinorUnit, currencyMinorUnit);
-      const { totalPaid, remaining, overpaid } = getInvoiceBalance(invoice);
-      const refunded = invoice.salesReturns.reduce((sum, row) => sum + row.refundAmount, 0n);
-      const returnedExcess = invoice.balanceUses.reduce((sum, row) => row.kind === 'refund' ? sum + row.amount : sum, 0n);
-      customerRefunds += (refunded + returnedExcess) * factor;
-      customerBalances += overpaid * factor;
-      // The source balance already nets refunds and transfers. The matching
-      // target payment offsets a transfer without adding any cash.
-      receipts += (totalPaid - refunded) * factor;
-      const paidBase = totalPaid - overpaid - refunded;
-      collectedTax += saleTax(invoice, paidBase) * factor;
-      if (invoice.status === 'paid' && remaining === 0n) paid++;
-      if ((invoice.status === 'sent' || invoice.status === 'partial') && remaining > 0n) {
-        outstanding++;
-        open += remaining * factor;
-        openTax += (saleTax(invoice, paidBase + remaining) - saleTax(invoice, paidBase)) * factor;
-      }
-    }
-    const expenses = spent.reduce((total, expense) => total + expense.amount, 0n) * catalogScale;
-    let supplierPayments = 0n, supplierPayables = 0n, supplierRefunds = 0n;
-    let supplierRefundsDue = 0n, supplierReplacementsDue = 0n;
-    for (const order of purchases) {
-      const factor = currencyScale(order.currencyMinorUnit, currencyMinorUnit);
-      // A purchase return reallocates paidAmount immediately, while cash
-      // changes only when a signed supplier payment is recorded.
-      supplierPayables += (order.receivedAmount - order.paidAmount) * factor;
-      if (!order.payments.length) supplierPayments += order.paidAmount * factor; // Legacy orders without a payment history.
-      for (const payment of order.payments) {
-        supplierPayments += payment.amount * factor;
-        if (isSupplierRefund(payment.kind)) supplierRefunds -= payment.amount * factor;
-      }
-      for (const claim of order.returns) {
-        // Only the outstanding claim is an asset. Confirmed refunds already
-        // appear in signed payments, and received replacements in inventory.
-        const { remainingRefundAmount, remainingReplacementQty } = pendingReturn(claim);
-        if (claim.mode === 'refund' && remainingRefundAmount > 0n) {
-          supplierRefundsDue += remainingRefundAmount * factor;
-        } else if (claim.mode === 'replacement' && claim.qty > 0 && remainingReplacementQty > 0) {
-          supplierReplacementsDue += claim.total * BigInt(remainingReplacementQty) * factor / BigInt(claim.qty);
-        }
-      }
-    }
-    const cash = receipts - expenses - supplierPayments;
-    let valuedStock = 0n;
-    let missingCostCount = 0;
-    for (const product of products) {
-      if (product.unitCost === null || product.unitCostCurrencyCode !== currencyCode) {
-        missingCostCount++;
-      } else {
-        valuedStock += carryingValue(product)! * catalogScale;
-      }
-    }
-    const total = cash + open + valuedStock + supplierRefundsDue + supplierReplacementsDue;
-    const liabilities = collectedTax + supplierPayables + customerBalances;
-    return {
-      ...scope, asOf: new Date(), assets: {
-        cash: documentAmount(cash), receivables: documentAmount(open), inventory: documentAmount(valuedStock),
-        supplierRefundsDue: documentAmount(supplierRefundsDue), supplierReplacementsDue: documentAmount(supplierReplacementsDue),
-        total: documentAmount(total),
-      },
-      inventoryValuation: { basis: 'unitCost', applicable: defaultCurrency || products.length > 0, missingCostCount },
-      supplierPayments: documentAmount(supplierPayments), supplierRefunds: documentAmount(supplierRefunds),
-      customerRefunds: documentAmount(customerRefunds),
-      liabilities: { expenses: documentAmount(expenses), supplierPayables: documentAmount(supplierPayables),
-        customerBalances: documentAmount(customerBalances),
-        taxCollected: documentAmount(collectedTax), taxFromReceivables: documentAmount(openTax), total: documentAmount(liabilities) },
-      equity: documentAmount(total - liabilities),
-      tax: { collected: documentAmount(collectedTax), outstanding: documentAmount(openTax), totalTaxLiability: documentAmount(collectedTax) },
-      invoiceCounts: { paid, outstanding },
-    };
+  async getBalanceSheet(businessId: string, requested?: string, asOf?: string, tx?: Prisma.TransactionClient) {
+    const read = (client: Prisma.TransactionClient) => balanceSheet(client, businessId, requested, asOf);
+    return tx ? read(tx) : this.prisma.$transaction(read, { timeout: 30000 });
   }
 
   /**
@@ -542,6 +443,16 @@ export class ReportsService {
       debit: bigint;
       credit: bigint;
     }> = [];
+
+    // Initial funds affect the book balance once, never revenue or operating flows.
+    const openings = await db.openingBalance.findMany({
+      where: { businessId, currencyCode, date: dateFilter }, orderBy: { id: 'asc' },
+    });
+    for (const opening of openings) {
+      entries.push({ date: opening.date, type: 'OPENING_BALANCE', reference: opening.account,
+        description: opening.kind === 'bank' ? 'Saldo awal bank' : 'Saldo awal kas',
+        debit: 0n, credit: opening.amount * currencyScale(opening.currencyMinorUnit, currencyMinorUnit) });
+    }
 
     // 1. Invoices created (Debit: Receivables, Credit: Revenue)
     const invoices = await db.invoice.findMany({
