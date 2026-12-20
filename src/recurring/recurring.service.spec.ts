@@ -31,13 +31,13 @@ describe('recurring invoice ownership', () => {
 
   beforeEach(() => jest.resetAllMocks());
 
-  it('connects catalog records to the authenticated business in the same write', async () => {
+  it('connects only active catalog records to the authenticated business in the same write', async () => {
     repository.create.mockResolvedValue(template);
     await service.create(businessId, input);
     const data = repository.create.mock.calls[0][0].data;
     expect(data.currencyCode).toBe("USD");
     expect(data.customer.connect).toEqual({ businessId, id: 'customer', deletedAt: null });
-    expect(data.items.create[0].product.connect).toEqual({ businessId, id: 'product' });
+    expect(data.items.create[0].product.connect).toEqual({ businessId, id: 'product', archivedAt: null });
     expect(data.items.create[1].product).toBeUndefined();
   });
 
