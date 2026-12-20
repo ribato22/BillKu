@@ -1,12 +1,29 @@
 import { escapeHtml } from '../pdf/escape-html';
 import { documentDate, documentHtml, documentItems, publicCurrency, publicDocumentLine } from '../pdf/document';
 import { jakartaDay } from '../common/jakarta-calendar';
+import { csvText } from '../common/csv';
 import { Injectable } from '@nestjs/common';
 import type { InvoicesService } from './invoices.service';
 import { invoiceAmount, invoiceMoney } from './invoice-money';
 
 type InvoiceWithRelations = Awaited<ReturnType<InvoicesService['findOneForExport']>>;
 type CustomerInvoice = Awaited<ReturnType<InvoicesService['findByPublicId']>>;
+
+// Keep the issued amounts in their original minor units across PDF and CSV.
+function pricingRows(invoice: {
+  subtotal: bigint; discountAmount: bigint; taxAmount: bigint; taxEnabled?: boolean; taxRateBps: number | null;
+}, format: 'pdf' | 'csv'): [string, bigint][] {
+  const rows: [string, bigint][] = [['Subtotal', invoice.subtotal]];
+  if (invoice.discountAmount > 0n) {
+    rows.push(['Diskon', -invoice.discountAmount], ['Subtotal setelah diskon', invoice.subtotal - invoice.discountAmount]);
+  }
+  if (invoice.taxAmount > 0n || invoice.discountAmount > 0n) {
+    const rate = invoice.taxEnabled !== false && invoice.taxRateBps ? invoice.taxRateBps / 100 : null;
+    const percent = format === 'pdf' ? rate?.toLocaleString('id-ID', { maximumFractionDigits: 2 }) : rate;
+    rows.push([percent == null ? 'Pajak' : `Pajak (${percent}%)`, invoice.taxAmount]);
+  }
+  return rows;
+}
 
 function customerLayout(invoice: CustomerInvoice) {
   const bank = invoice.bankTransfer;
@@ -67,14 +84,11 @@ export class InvoiceTemplateService {
 
     const line = (label: string, amount: bigint, style = '') =>
       `<tr class="${style}"><td>${label}</td><td>${amount < 0n ? '-' + money(-amount) : money(amount)}</td></tr>`;
-    const rate = invoice.taxRateBps === null ? null : (invoice.taxRateBps / 100).toLocaleString('id-ID', { maximumFractionDigits: 2 });
     // The invoice balance already includes return credits. Cash refunds only reduce the net payment shown here.
     const creditLabel = returns.some(row => BigInt(row.creditAmount) > 0n) ? 'Nota kredit termasuk retur' : 'Nota kredit';
     const refunded = returns.reduce((sum, row) => sum + BigInt(row.refundAmount), 0n);
     const totals = [
-      line('Subtotal', invoice.subtotal),
-      invoice.discountAmount > 0n && line('Diskon', -invoice.discountAmount),
-      invoice.taxAmount > 0n && line(rate === null ? 'Pajak' : `Pajak (${rate}%)`, invoice.taxAmount),
+      ...pricingRows(invoice, 'pdf').map(([label, amount]) => line(label, amount)),
       line('Total', invoice.total, 'total'),
       !draft && line('Pembayaran diterima', invoice.totalPaid),
       invoice.totalCredited > 0n && line(creditLabel, invoice.totalCredited),
@@ -147,10 +161,11 @@ export class InvoiceTemplateService {
 
   generateCsv(invoice: InvoiceWithRelations): string {
     const decimal = (value: bigint) => invoiceAmount(value, invoice.currencyMinorUnit, false);
+    const quotedText = (value: string) => `"${csvText(value).replace(/"/g, '""')}"`;
     const headers = ['No', 'Deskripsi', 'Qty', 'Harga Satuan', 'Jumlah'];
     const rows = invoice.items.map((item, index) => [
       index + 1,
-      `"${item.description.replace(/"/g, '""')}"`,
+      quotedText(item.description),
       item.qty.toString(),
       decimal(item.unitPrice),
       decimal(item.total),
@@ -158,19 +173,16 @@ export class InvoiceTemplateService {
 
     // Add summary rows
     rows.push([]);
-    rows.push(['', '', '', 'Subtotal', decimal(invoice.subtotal)]);
-    if (Number(invoice.discountAmount) > 0) {
-      rows.push(['', '', '', 'Diskon', decimal(-invoice.discountAmount)]);
-    }
-    if (Number(invoice.taxAmount) > 0) {
-      rows.push(['', '', '', `Pajak (${Number(invoice.taxRateBps) / 100}%)`, decimal(invoice.taxAmount)]);
+    for (const [label, amount] of pricingRows(invoice, 'csv')) {
+      rows.push(['', '', '', label, decimal(amount)]);
     }
     rows.push(['', '', '', 'TOTAL', decimal(invoice.total)]);
 
     rows.push(['', '', '', 'Pembayaran diterima', decimal(invoice.totalPaid)]);
     rows.push(['', '', '', 'Nota kredit', decimal(invoice.totalCredited)]);
     rows.push(['', '', '', 'Sisa tagihan', decimal(invoice.remaining)]);
-    rows.push(['', '', '', 'Mata uang', invoice.currencyCode]);
+    rows.push(['', '', '', 'Mata uang', /^[A-Z]{3}$/.test(invoice.currencyCode)
+      ? invoice.currencyCode : quotedText(invoice.currencyCode)]);
 
     const csvContent = [headers.join(','), ...rows.map((row) => row.join(','))].join('\n');
 

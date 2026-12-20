@@ -1,10 +1,53 @@
 import { randomUUID } from "node:crypto";
+import { readFile } from "node:fs/promises";
 import { expect, test } from "@playwright/test";
 
 test.use({ viewport: { width: 360, height: 740 }, isMobile: true, hasTouch: true });
 
 test.beforeEach(async ({ context, baseURL }) => {
   await context.addCookies([{ name: "NEXT_LOCALE", value: "id", url: baseURL! }]);
+});
+
+test("invoice CSV follows mobile overdue, search and currency filters and retains issued amounts", async ({ page }) => {
+  const account = await page.request.post("/api/v1/auth/register", { data: {
+    email: randomUUID() + "@example.test", password: "BillKu-export-test", businessName: "Studio Ekspor",
+  } });
+  const headers = { Authorization: "Bearer " + (await account.json()).data.accessToken };
+  async function write(path: string, data: object, method = "POST") {
+    const response = await page.request.fetch("/api/v1/" + path, { data, method, headers });
+    expect(response.ok(), path).toBe(true);
+    return (await response.json()).data;
+  }
+  const first = await write("customers", { name: "Langit" });
+  const other = await write("customers", { name: "Pagi" });
+  async function issue(customerId: string, currencyCode: string, dueDate = "2025-03-01") {
+    const row = await write("invoices", { customerId, currencyCode, issueDate: "2025-02-25", dueDate,
+      discountType: "percent", discountValue: 10, taxEnabled: true, taxRateBps: 1100,
+      items: [{ description: "Kopi", qty: 1, unitPrice: 100000 }] });
+    await write("invoices/" + row.id + "/status", { status: "sent" }, "PATCH");
+    return row;
+  }
+  const invoice = await issue(first.id, "IDR");
+  await write("invoices/" + invoice.id + "/payments", { date: "2025-03-02", method: "cash", amount: 30000 });
+  await issue(other.id, "IDR");
+  await issue(first.id, "USD");
+  await issue(first.id, "IDR", "2099-03-01");
+  await page.goto("/dashboard/invoices?status=overdue&currencyCode=IDR");
+  await page.getByRole("searchbox").fill("langit");
+  const downloadCsv = page.getByRole("button", { name: "Unduh CSV" });
+  await expect(downloadCsv).toBeVisible();
+  const result = page.waitForEvent("download");
+  await downloadCsv.click();
+  const file = await result;
+  expect(file.suggestedFilename()).toMatch(/IDR.*\.csv$/);
+  const lines = (await readFile((await file.path())!, "utf8")).trim().split(/\r?\n/);
+  expect(lines).toHaveLength(2);
+  expect(lines[0]).toContain("Subtotal,Discount,Subtotal After Discount,Tax,Total");
+  expect(lines[1]).toContain(invoice.invoiceNumber);
+  expect(lines[1]).toContain('"100000","10000","90000","9900","99900","IDR","0","30000","0","69900"');
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(360);
+  await page.getByRole("searchbox").fill("no match");
+  await expect(downloadCsv).toBeDisabled();
 });
 
 test("queued USD discounts sync in cents and edits reject finer precision", async ({ page, context }) => {

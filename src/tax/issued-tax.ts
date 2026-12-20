@@ -1,6 +1,7 @@
 import { BadRequestException, ConflictException } from '@nestjs/common';
 import { createHash } from 'node:crypto';
 import { jakartaDateKey } from '../common/jakarta-calendar';
+import { csvText } from '../common/csv';
 import { invoiceAmount } from '../invoices/invoice-money';
 import { documentAmount } from '../payments/payment-receipt';
 import { PrismaService } from '../prisma/prisma.service';
@@ -75,7 +76,7 @@ const header = [
 ].join(',');
 
 function textCell(value: string) {
-  const safe = /^(?:[\t\r\n]|\s*[=+@\-＝＋＠－])/u.test(value) ? "'" + value : value;
+  const safe = csvText(value);
   return /[,;"\r\n]/.test(safe) ? '"' + safe.replaceAll('"', '""') + '"' : safe;
 }
 

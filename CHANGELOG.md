@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.11.0] - 2026-12-20
+
+- Refresh checkout when a customer returns from a bank app or browser history. Hide the previous balance and payment action until a fresh read succeeds. Automatic refresh never repeats a Midtrans check.
+- Return confirmed deliveries on zero-total invoices without a cash refund or credit note. Track restocks, damage, corrections and cancellations. Count free goods once in cost of goods sold on delivery, using the issued costs and WIB dates.
+- Download filtered invoice CSVs from the invoice list. The new Discount and Subtotal After Discount columns follow Subtotal. Amounts in this report remain integer minor units per row. Standard invoices, PDF, individual CSV and checkout show the stored discounts and tax breakdown.
+- Verify a SQLite backup, upgrade the API and web, then refresh existing tabs. No schema migration is needed from v2.8.0. Previously saved month-end archives remain unchanged.
+
 ## [2.8.0] - 2026-12-15
 
 - Set a whole percentage or a fixed discount on invoices, quotations and recurring schedules. Preview tax on the discounted subtotal. Approval, PDF and invoice conversion use the agreed amounts.

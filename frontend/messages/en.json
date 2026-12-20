@@ -430,6 +430,9 @@
     "failed": "Unable to load the receipt"
   },
   "publicReturn": {
+    "freeInvoice": "Invoice total {amount}",
+    "goodsOnly": "No refund or credit note applies.",
+    "goodsArchive": "This receipt is no longer valid. The items below are shown for reference only.",
     "title": "Return receipt",
     "correctedTitle": "Return receipt corrected",
     "cancelledTitle": "Return receipt cancelled",
@@ -488,6 +491,7 @@
     "blocksClose": "{count, plural, one {# Midtrans payment must be posted before this month can close.} other {# Midtrans payments must be posted before this month can close.}}"
   },
   "customerInvoice": {
+    "afterDiscount": "Subtotal after discount",
     "accountNumber": "Account number",
     "copyAccountNumber": "Copy account number",
     "accountCopied": "Account number copied.",
@@ -1068,6 +1072,9 @@
     "issueDate": "Date",
     "dueDate": "Due Date",
     "searchPlaceholder": "Search invoice number or customer",
+    "exportCsv": "Download CSV",
+    "csvFailed": "Could not download the CSV. Check your connection and try again.",
+    "csvChanged": "The invoices changed. Review the refreshed list before downloading again.",
     "clearFilter": "Clear filter",
     "noOverdue": "No overdue invoices in {currency}.",
     "lateDays": "{days, plural, one {# day overdue} other {# days overdue}}",
@@ -1759,6 +1766,8 @@
       "breakdown": "Profit and loss breakdown",
       "knownCosts": "Known cost of goods sold",
       "costOfGoodsSold": "Cost of goods sold (COGS)",
+      "freeGoods": "Of which, cost of free goods",
+      "freeGoodsBasis": "Free goods count toward COGS when delivery is confirmed. Restocking a return reduces COGS on the return date.",
       "invoiceCount": "{count, plural, one {# invoice} other {# invoices}}",
       "taxCollected": "Tax collected {amount}",
       "costBasis": "COGS uses the costs recorded when each invoice was issued. Each installment recognizes a proportional share of those costs. Supplier payments do not reduce profit a second time.",
@@ -2525,6 +2534,9 @@
     "settings": "Email settings"
   },
   "invoiceReturns": {
+    "noDeliveredGoods": "No items are available to return. You can only return goods already delivered and not yet returned.",
+    "goodsHint": "Enter the quantity received back. Leave the restock option unchecked for damaged goods.",
+    "goodsArchive": "The items below are shown for reference only.",
     "correctReturn": "Correct return",
     "cancelReturn": "Cancel return",
     "confirmCancellation": "Yes, cancel return",

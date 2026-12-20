@@ -1,5 +1,6 @@
 import { BadRequestException, Injectable } from '@nestjs/common';
-import type { Prisma } from '@prisma/client';
+import { InvoiceStatus, type Prisma } from '@prisma/client';
+import { csvText } from '../common/csv';
 import { PrismaService } from '../prisma/prisma.service';
 import { ReceivablesService } from '../receivables/receivables.service';
 import { pendingCount } from '../payment-gateway/pending-payment';
@@ -213,17 +214,30 @@ export class ReportsService {
    */
   async exportInvoicesCSV(
     businessId: string,
-    options: { startDate?: string; endDate?: string; status?: string; currencyCode?: string } = {},
+    options: { startDate?: string; endDate?: string; status?: string; currencyCode?: string; search?: string } = {},
   ) {
-    const where: any = { businessId, customer: { businessId }, currencyCode: options.currencyCode, issueDate: dateRange(options.startDate, options.endDate) };
-    if (options.status) {
-      where.status = options.status;
+    const where: Prisma.InvoiceWhereInput = { businessId, customer: { businessId }, currencyCode: options.currencyCode, issueDate: dateRange(options.startDate, options.endDate) };
+    const open = options.status === 'open' || options.status === 'overdue';
+    if (open) {
+      where.status = { in: ['sent', 'partial'] };
+      where.paymentLinks = { none: pendingCount.where };
+      if (options.status === 'overdue') {
+        // Due dates are calendar days. Today in Jakarta is not overdue.
+        where.dueDate = { lt: new Date(jakartaDay(new Date()) * 86400000) };
+      }
+    } else if (options.status) {
+      if (!Object.values(InvoiceStatus).includes(options.status as InvoiceStatus)) {
+        throw new BadRequestException('Status faktur tidak valid.');
+      }
+      where.status = options.status as InvoiceStatus;
     }
+    if (options.search !== undefined && typeof options.search !== 'string') throw new BadRequestException('Pencarian tidak valid.');
+    const search = options.search?.trim().toLowerCase();
 
     const invoices = await this.prisma.invoice.findMany({
       where,
-      include: { customer: true, ...invoiceBalanceRelations },
-      orderBy: { issueDate: 'desc' },
+      include: { customer: { select: { name: true } }, ...invoiceBalanceRelations },
+      orderBy: options.status === 'overdue' ? [{ dueDate: 'asc' }, { invoiceNumber: 'asc' }] : { issueDate: 'desc' },
     });
 
     // Generate CSV content
@@ -234,27 +248,32 @@ export class ReportsService {
       'Due Date',
       'Status',
       'Subtotal',
+      'Discount',
+      'Subtotal After Discount',
       'Tax',
       'Total', 'Currency', 'Minor Unit', 'Paid', 'Applied Credit', 'Remaining',
     ];
 
-    const rows = invoices.map((inv) => {
+    const rows = [];
+    for (const inv of invoices) {
+      if (search && !inv.invoiceNumber.toLowerCase().includes(search) && !inv.customer.name.toLowerCase().includes(search)) continue;
       const balance = getInvoiceBalance(inv);
+      if (open && balance.remaining <= 0n) continue;
       // Each CSV row carries its original precision. Preserve the exact integer
       // strings even when the document exceeds Number.MAX_SAFE_INTEGER.
-      return [
-        inv.invoiceNumber, inv.customer.name, jakartaDateKey(inv.issueDate), jakartaDateKey(inv.dueDate), inv.status,
-        inv.subtotal, inv.taxAmount, inv.total, inv.currencyCode, inv.currencyMinorUnit,
+      rows.push([
+        csvText(inv.invoiceNumber), csvText(inv.customer.name), jakartaDateKey(inv.issueDate), jakartaDateKey(inv.dueDate), inv.status,
+        inv.subtotal, inv.discountAmount, inv.subtotal - inv.discountAmount, inv.taxAmount, inv.total, csvText(inv.currencyCode), inv.currencyMinorUnit,
         balance.totalPaid, balance.totalCredited, balance.remaining,
-      ];
-    });
+      ]);
+    }
 
     const csv = [
       headers.join(','),
       ...rows.map(row => row.map(value => '"' + String(value).replaceAll('"', '""') + '"').join(',')),
     ].join('\n');
 
-    return { csv, count: invoices.length };
+    return { csv, count: rows.length };
   }
 
   /**

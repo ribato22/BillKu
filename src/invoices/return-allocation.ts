@@ -64,11 +64,17 @@ export async function returnState(tx: Prisma.TransactionClient, businessId: stri
     });
     const tracked = !!item.product?.trackStock || deliveries.some(d => d.stockProductId !== null);
     const restockableQty = deliveries.reduce((n, d) => d.eligible ? n.plus(d.available) : n, new Prisma.Decimal(0));
+    // A zero-price invoice can only have a physical return. An undelivered
+    // unit has no receivable to cancel and must never add stock.
+    const outstanding = item.qty.minus(returned);
+    const availableQty = invoice.total === 0n
+      ? Prisma.Decimal.min(outstanding, deliveries.reduce((n, d) => n.plus(d.available), new Prisma.Decimal(0)))
+      : outstanding;
     const issued = item.issuedCost;
     const cost = issued && issued.invoiceId === invoiceId && issued.currencyCode === invoice.currencyCode && issued.unitCost !== null
       ? (issued.lineCost === null ? lineAmount(item.qty, issued.unitCost) : BigInt(issued.lineCost)) : null;
     return { id: item.id, description: item.description, gross, cost, qty: item.qty, returned, tracked, allocatedGross, allocatedCost,
-      availableQty: item.qty.minus(returned), restockableQty, deliveries };
+      availableQty, restockableQty, deliveries };
   });
   const version = digest([invoiceId, invoice.status, invoice.currencyCode, invoice.total, invoice.payments, invoice.creditNotes, balance.overpaid,
     invoice.salesReturns.map(row => [row.id, row.reversedAt, ...(row.cashAccountId ? [row.cashAccountId] : [])]), lines]);
@@ -101,7 +107,11 @@ export function allocateReturn(state: Awaited<ReturnType<typeof returnState>>, d
   if (!dto.items.length || new Set(dto.items.map(i => i.invoiceItemId)).size !== dto.items.length) {
     throw new BadRequestException('Pilih minimal satu baris faktur tanpa duplikasi.');
   }
-  if (invoice.total <= 0n || invoice.subtotal !== state.subtotal || invoice.subtotal <= 0n ||
+  const freeInvoice = invoice.total === 0n;
+  if (invoice.total < 0n || invoice.subtotal !== state.subtotal || invoice.subtotal < 0n ||
+      (!freeInvoice && invoice.subtotal === 0n) ||
+      (freeInvoice && (invoice.discountAmount !== invoice.subtotal || invoice.taxAmount !== 0n ||
+        balance.totalCredited !== 0n || balance.totalPaid !== 0n)) ||
       !Number.isSafeInteger(Number(invoice.total)) || balance.overpaid || (invoice.status === 'paid' && balance.remaining)) {
     throw new ConflictException('Periksa rincian dan saldo faktur sebelum membuat retur.');
   }
@@ -139,7 +149,7 @@ export function allocateReturn(state: Awaited<ReturnType<typeof returnState>>, d
       take(Prisma.Decimal.min(delivery.available, pending), delivery);
     }
     if (pending.gt(0)) {
-      if (row.restock) throw new ConflictException('Tidak ada penyerahan untuk stok ini.');
+      if (row.restock || freeInvoice) throw new ConflictException('Tidak ada penyerahan untuk stok ini.');
       take(pending);
     }
   }

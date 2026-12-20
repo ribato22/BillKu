@@ -68,6 +68,39 @@ describe('sales return settlement', () => {
     return deliveries.confirm(b, note.id, actor, {});
   };
 
+  it('returns only delivered free goods, with no refund, credit or duplicate stock', async () => {
+    await db.invoice.update({ where: { id: invoiceId }, data: {
+      status: 'paid', discountType: 'percent', discountValue: 100, discountAmount: 300, taxAmount: 0, total: 0,
+    } });
+    expect(await list()).toMatchObject({ freeInvoice: true, items: [{ availableQty: 0 }] });
+    await expect(commit(await request(1, false))).rejects.toThrow('Jumlah');
+    const note = await deliver(2);
+    expect(await list()).toMatchObject({ items: [{ availableQty: 2, restockableQty: 2 }] });
+    await expect(commit(await request(3, false))).rejects.toThrow('Jumlah');
+    await expect(commit(await request(1, true, 1))).rejects.toThrow('Konfirmasikan');
+    const input = await request(2, true);
+    const saved = await commit(input);
+    expect(await commit(input)).toEqual(saved);
+    expect(await returns.publicProof(saved.publicId!)).toMatchObject({
+      freeInvoice: true, total: 0, creditAmount: 0, refundAmount: 0, remainingAfter: 0, status: 'active',
+    });
+    expect((await stock()).currentStock).toBe(3);
+    const correction = await revision(1, 0, false);
+    await revise(saved.id, correction);
+    const replacement = (await list()).history.find(row => row.status === 'active')!;
+    expect((await stock()).currentStock).toBe(1);
+    await revise(replacement.id, await revision(0, 0));
+    await deliveries.correctItem(b, note.id, note.items[0].id, actor, {
+      requestId: randomUUID(), expectedQty: 2, actualQty: 1, reason: 'One unit was never delivered',
+    });
+    expect(await list()).toMatchObject({ items: [{ availableQty: 1, restockableQty: 1 }] });
+    await expect(commit(await request(2, true))).rejects.toThrow('Jumlah');
+    expect((await stock()).currentStock).toBe(2);
+    expect(await db.creditNote.count({ where: { invoiceId } })).toBe(0);
+    expect(await db.payment.count({ where: { invoiceId } })).toBe(0);
+    expect(await db.invoice.findUnique({ where: { id: invoiceId } })).toMatchObject({ status: 'paid', total: 0n });
+  });
+
   it('attaches accounts only to new refund outflows and keeps them off public proofs', async () => {
     const account = (accountKey: string) => db.openingBalance.create({ data: {
       businessId: b, kind: 'bank', account: accountKey, accountKey, currencyCode: 'IDR', currencyMinorUnit: 0,

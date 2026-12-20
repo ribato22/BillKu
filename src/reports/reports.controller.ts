@@ -159,21 +159,24 @@ export class ReportsController {
    * Export invoices as CSV
    */
   @Get('export/invoices')
+  @Header('Cache-Control', 'private, no-store')
   async exportInvoices(
     @CurrentUser() user: CurrentUserData,
     @Query('currencyCode') currencyCode?: string,
     @Query('startDate') startDate?: string,
     @Query('endDate') endDate?: string,
     @Query('status') status?: string,
+    @Query('q') search?: string,
     @Res() res?: Response,
   ) {
     const { csv, count } = await this.reportsService.exportInvoicesCSV(
       user.businessId,
-      { startDate, endDate, status, currencyCode },
+      { startDate, endDate, status, currencyCode, search },
     );
 
     if (res) {
-      res.setHeader('Content-Type', 'text/csv');
+      res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+      res.setHeader('X-Invoice-Count', String(count));
       res.setHeader(
         'Content-Disposition',
         `attachment; filename="invoices-${jakartaDateKey(new Date())}.csv"`,

@@ -58,7 +58,7 @@ export class SalesReturnsService {
     const state = await returnState(this.prisma, businessId, invoiceId, actorId);
     const { invoice, version, lines, balance } = state;
     return { version, currencyCode: invoice.currencyCode, currencyMinorUnit: invoice.currencyMinorUnit,
-      invoiceNumber: invoice.invoiceNumber, remaining: Number(balance.remaining),
+      invoiceNumber: invoice.invoiceNumber, freeInvoice: invoice.total === 0n, remaining: Number(balance.remaining),
       items: lines.map(line => ({ invoiceItemId: line.id, description: line.description, qty: line.qty.toNumber(),
         availableQty: line.availableQty.toNumber(), restockableQty: line.restockableQty.toNumber(), tracked: line.tracked })),
       history: invoice.salesReturns.map(row => history(row, state)) };
@@ -124,7 +124,7 @@ export class SalesReturnsService {
       await moveStock(tx, { businessId, productId: saved.stockProductId, actorId, kind: 'return', delta: saved.qty.toNumber(),
         sourceId: saved.id, reference: returnNumber, reason, reverseSource: saved.deliveryItemId, previouslyReversed });
     }
-    if (credit || meta.revision) await tx.invoice.update({ where: { id: invoiceId }, data: {
+    if (state.invoice.total > 0n && (credit || meta.revision)) await tx.invoice.update({ where: { id: invoiceId }, data: {
       status: credit ? (remainingAfter === 0n ? 'paid' : 'partial') : statusAfterSettlementChange(state.invoice) } });
     await this.audit.log({ businessId, userId: actorId, action: 'create', resource: 'sales-return', resourceId: row.id,
       changes: { invoiceId, returnNumber, currencyCode, ...amounts(row), reason, refundMethod: row.refundMethod, cashAccountId } }, tx);
@@ -174,7 +174,7 @@ export class SalesReturnsService {
         cashAccountId: dto.cashAccountId,
         refundMethod: plan.refundAmount ? dto.refundMethod ?? prior.refundMethod ?? 'other' : undefined,
       }) : null;
-      if (!replacement) await tx.invoice.update({ where: { id: invoiceId }, data: { status: statusAfterSettlementChange(state.invoice) } });
+      if (!replacement && state.invoice.total > 0n) await tx.invoice.update({ where: { id: invoiceId }, data: { status: statusAfterSettlementChange(state.invoice) } });
       for (const change of changes.sort((a, b) => b.delta - a.delta)) {
         await moveStock(tx, { businessId, productId: change.productId, actorId, delta: change.delta, reason,
           kind: 'return_correction', sourceId: prior.id + ':' + change.deliveryId, reference: prior.returnNumber,
@@ -195,7 +195,7 @@ export class SalesReturnsService {
     const now = new Date();
     const row = await this.prisma.salesReturn.findFirst({
       where: { publicId, ...activeLinkWhere(now) },
-      include: { ...proofItems, invoice: { select: { ...linkAccessSelect, publicId: true, invoiceNumber: true,
+      include: { ...proofItems, invoice: { select: { ...linkAccessSelect, publicId: true, invoiceNumber: true, total: true,
         businessId: true, currencyCode: true, currencyMinorUnit: true, business: { select: { name: true } },
         customer: { select: { businessId: true, name: true } } } } },
     });
@@ -206,7 +206,7 @@ export class SalesReturnsService {
       where: { id: row.replacementId, invoiceId: row.invoiceId, businessId: row.businessId }, select: { returnNumber: true },
     });
     return { ...proof(row, replacement ? replacement.returnNumber : null), businessName: invoice.business.name, customerName: invoice.customer.name,
-      invoiceNumber: invoice.invoiceNumber, invoicePublicId: hasLinkAccess(invoice, now) ? invoice.publicId : null,
+      invoiceNumber: invoice.invoiceNumber, freeInvoice: invoice.total === 0n, invoicePublicId: hasLinkAccess(invoice, now) ? invoice.publicId : null,
       currencyCode: row.currencyCode, currencyMinorUnit: invoice.currencyMinorUnit };
   }
 }

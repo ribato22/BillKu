@@ -100,6 +100,27 @@ describe('Midtrans invoice checkout', () => {
     await expect(publicView()).rejects.toMatchObject({ status: 404 });
   });
 
+  it('keeps the issued discount and tax separate from the amount on a partial checkout', async () => {
+    const invoices = new InvoicesService(db, new InvoiceNumberingService(db));
+    const invoice = await invoices.create('legacy-business', {
+      customerId: 'legacy-customer', issueDate: '2026-12-01', dueDate: '2026-12-20',
+      discountType: 'percent', discountValue: 10, taxEnabled: true, taxRateBps: 1100,
+      items: [{ description: 'Cetak', qty: 2, unitPrice: 50000 }],
+    });
+    await new PaymentsService(db).create('legacy-business', invoice.id, { date: '2026-12-02', method: 'cash', amount: 30000 });
+    const link = await db.paymentLink.create({ data: {
+      invoiceId: invoice.id, configId: 'config', amount: 69900, expiresAt: new Date(Date.now() + 60000),
+      paymentUrl: 'https://app.sandbox.midtrans.com/snap/v4/redirection/local-token',
+    } });
+    expect(await service.getPaymentLinkById(link.id)).toMatchObject({
+      status: 'ACTIVE', amount: '69900', invoice: {
+        subtotal: '100000', discountAmount: '10000', subtotalAfterDiscount: '90000', taxAmount: '9900',
+        total: '99900', totalPaid: '30000', remaining: '69900',
+      },
+    });
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
   it('preserves large historical minor units on shared documents and disables an unsafe legacy provider link', async () => {
     const invoices = new InvoicesService(db, new InvoiceNumberingService(db));
     const payments = new PaymentsService(db);
@@ -117,7 +138,10 @@ describe('Midtrans invoice checkout', () => {
       items: [{ qty: 2, unitPrice: price.toString(), total: (price * 2n).toString() }] });
     expect(await payments.findPublicReceipt(prepaid.receiptPublicId)).toMatchObject({ amount: price.toString(), currentRemaining: price.toString() });
     expect(await payments.findByInvoice('legacy-business', invoice.id)).toMatchObject([{ amountExact: price.toString() }]);
-    expect(await service.getPaymentLinkById(old.id)).toMatchObject({ status: 'CANCELLED', paymentUrl: null, amount: price.toString() });
+    expect(await service.getPaymentLinkById(old.id)).toMatchObject({
+      status: 'CANCELLED', paymentUrl: null, amount: price.toString(),
+      invoice: { discountAmount: '0', subtotalAfterDiscount: (price * 2n).toString(), taxAmount: '0' },
+    });
     expect(fetch).not.toHaveBeenCalled();
   });
 

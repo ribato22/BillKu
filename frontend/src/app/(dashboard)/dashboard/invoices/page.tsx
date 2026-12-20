@@ -1,6 +1,6 @@
 "use client";
 
-import { Suspense, useEffect, useState } from "react";
+import { Suspense, useEffect, useRef, useState } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
 import Link from "next/link";
 import { useFormatter, useTranslations } from "next-intl";
@@ -24,6 +24,7 @@ import {
 } from "@/components/ui/dropdown-menu";
 import {
   Plus,
+  Download,
   Search,
   FileText,
   Loader2,
@@ -100,6 +101,9 @@ function InvoiceList({ currency, initialSearch, statusFilter, select }: {
   const [statusWarning, setStatusWarning] = useState("");
   const [revision, setRevision] = useState(0);
   const [searchQuery, setSearchQuery] = useState(initialSearch);
+  const [exporting, setExporting] = useState(false);
+  const download = useRef<AbortController | null>(null);
+  useEffect(() => () => { download.current?.abort(); }, [searchQuery, statusFilter, currency, revision]);
   const [stats, setStats] = useState({
     total: 0,
     totalAmount: "0",
@@ -193,6 +197,42 @@ function InvoiceList({ currency, initialSearch, statusFilter, select }: {
     filteredInvoices.sort((a, b) => a.dueDate.localeCompare(b.dueDate) || a.invoiceNumber.localeCompare(b.invoiceNumber));
   }
 
+  async function exportCsv() {
+    if (!owner || !report || !filteredInvoices.length || download.current) return;
+    const controller = new AbortController();
+    download.current = controller;
+    setExporting(true);
+    try {
+      const query = new URLSearchParams({ currencyCode: report.currencyCode });
+      if (statusFilter) query.set("status", statusFilter);
+      if (needle) query.set("q", needle);
+      const response = await authService.fetchWithAuth("/reports/export/invoices?" + query, {
+        cache: "no-store", signal: controller.signal,
+      });
+      if (controller.signal.aborted) return;
+      if (!response.ok || !response.headers.get("Content-Type")?.startsWith("text/csv")) throw new Error("CSV unavailable");
+      const count = response.headers.get("X-Invoice-Count");
+      if (count === null) throw new Error("Missing export count");
+      if (Number(count) !== filteredInvoices.length) {
+        toast.error(t("csvChanged"));
+        loadData();
+        return;
+      }
+      const file = await response.blob();
+      if (controller.signal.aborted) return;
+      const link = document.createElement("a");
+      link.href = URL.createObjectURL(file);
+      link.download = `BillKu-${new Date(report.today * 86400000).toISOString().slice(0, 10)}-${report.currencyCode}.csv`;
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+    } catch {
+      if (!controller.signal.aborted) toast.error(t("csvFailed"));
+    } finally {
+      download.current = null;
+      setExporting(false);
+    }
+  }
+
   async function handleDelete(invoice: InvoiceListItem) {
     if (!confirm(t("deleteConfirm", { number: invoice.invoiceNumber }))) return;
 
@@ -242,9 +282,16 @@ function InvoiceList({ currency, initialSearch, statusFilter, select }: {
     <div className="@container min-w-0 space-y-4">
       <header className="flex flex-wrap items-center justify-between gap-2">
         <h1 className="text-2xl font-bold tracking-tight">{t("title")}</h1>
-        {owner && <Button asChild className="min-h-11">
-          <Link href="/dashboard/invoices/new"><Plus aria-hidden />{t("createInvoice")}</Link>
-        </Button>}
+        {owner && <div className="ms-auto flex flex-wrap items-center justify-end gap-2">
+          <Button type="button" className="min-h-11 min-w-11 px-3" variant="outline" onClick={exportCsv}
+            disabled={loading || failed || !filteredInvoices.length || exporting} aria-label={t("exportCsv")} title={t("exportCsv")}>
+            {exporting ? <Loader2 aria-hidden className="motion-safe:animate-spin" /> : <Download aria-hidden />}
+            <span className="hidden @lg:inline">{t("exportCsv")}</span>
+          </Button>
+          <Button asChild className="min-h-11">
+            <Link href="/dashboard/invoices/new"><Plus aria-hidden />{t("createInvoice")}</Link>
+          </Button>
+        </div>}
       </header>
 
       {statusWarning && <p role="alert" className="wrap-anywhere border-l-2 border-destructive pl-3 text-sm font-medium">{statusWarning}</p>}

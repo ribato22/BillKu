@@ -66,6 +66,39 @@ for (const scenario of [
 
 test.use({ viewport: { width: 390, height: 844 } });
 
+test("a discounted checkout prints the issued breakdown separately from its remaining balance", async ({ page, baseURL }) => {
+  await page.context().addCookies([{ name: "NEXT_LOCALE", value: "id", url: baseURL! }]);
+  await page.setViewportSize({ width: 360, height: 640 });
+  await page.route("**/api/v1/pay/mobile-checkout", route => route.fulfill({ json: {
+    id: "mobile-checkout", status: "ACTIVE", provider: "MIDTRANS", isSandbox: true,
+    paymentUrl: "https://payments.example.test/checkout", amount: "69900", expiresAt: "2099-01-01T00:00:00Z",
+    invoice: {
+      invoiceNumber: "INV-DISKON", issueDate: "2026-12-01", dueDate: "2026-12-20", status: "partial",
+      subtotal: "100000", discountAmount: "10000", subtotalAfterDiscount: "90000", taxAmount: "9900", total: "99900",
+      totalPaid: "30000", totalCredited: "0", remaining: "69900", currencyCode: "IDR", currencyMinorUnit: 0,
+      items: [{ description: "Cetak", qty: "2", unitPrice: "50000", total: "100000" }],
+    },
+    business: { name: "Studio Cetak" }, customer: { name: "Toko" },
+  } }));
+  await page.goto(checkoutPath);
+  const pay = page.getByRole("button", { name: payButton });
+  await expect(pay).toBeInViewport({ ratio: 1 });
+  const value = (name: string) => page.locator("dt").filter({ hasText: new RegExp("^" + name + "$") }).locator("+ dd");
+  for (const media of ["screen", "print"] as const) {
+    await page.emulateMedia({ media });
+    for (const [label, amount] of [
+      ["Subtotal", /^Rp\s*100\.000$/], ["Diskon", /^-Rp\s*10\.000$/],
+      ["Subtotal setelah diskon", /^Rp\s*90\.000$/], ["Pajak", /^Rp\s*9\.900$/],
+      ["Total", /^Rp\s*99\.900$/], ["Pembayaran diterima", /^Rp\s*30\.000$/],
+      ["Sisa tagihan", /^Rp\s*69\.900$/],
+    ] as const) {
+      await expect(value(label)).toBeVisible();
+      await expect(value(label)).toHaveText(amount);
+    }
+  }
+  await expect(pay).toBeHidden();
+});
+
 test("printing a sandbox checkout retains the simulation label", async ({ page }) => {
   await serveCheckout(page, "paid");
   await page.goto(checkoutPath);

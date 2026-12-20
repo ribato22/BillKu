@@ -430,6 +430,9 @@
     "failed": "Kuitansi belum dapat dimuat"
   },
   "publicReturn": {
+    "freeInvoice": "Total faktur {amount}",
+    "goodsOnly": "Tidak ada pengembalian dana atau nota kredit.",
+    "goodsArchive": "Bukti ini sudah tidak berlaku. Rincian barang di bawah hanya untuk arsip.",
     "title": "Bukti retur",
     "correctedTitle": "Bukti retur dikoreksi",
     "cancelledTitle": "Bukti retur dibatalkan",
@@ -488,6 +491,7 @@
     "blocksClose": "Ada {count} pembayaran Midtrans yang harus dibukukan sebelum bulan ini bisa ditutup."
   },
   "customerInvoice": {
+    "afterDiscount": "Subtotal setelah diskon",
     "accountNumber": "Nomor rekening",
     "copyAccountNumber": "Salin nomor rekening",
     "accountCopied": "Nomor rekening tersalin.",
@@ -1068,6 +1072,9 @@
     "issueDate": "Tanggal terbit",
     "dueDate": "Jatuh Tempo",
     "searchPlaceholder": "Cari nomor faktur atau pelanggan",
+    "exportCsv": "Unduh CSV",
+    "csvFailed": "CSV belum dapat diunduh. Periksa koneksi lalu coba lagi.",
+    "csvChanged": "Daftar faktur berubah. Periksa daftar terbaru sebelum mengunduh lagi.",
     "clearFilter": "Hapus filter",
     "noOverdue": "Tidak ada faktur terlambat dalam {currency}.",
     "lateDays": "Terlambat {days} hari",
@@ -1759,6 +1766,8 @@
       "breakdown": "Rincian laba rugi",
       "knownCosts": "HPP yang diketahui",
       "costOfGoodsSold": "Harga pokok penjualan (HPP)",
+      "freeGoods": "Termasuk HPP barang gratis",
+      "freeGoodsBasis": "HPP barang gratis dihitung saat penyerahan dikonfirmasi. Retur yang masuk kembali ke stok mengurangi HPP pada tanggal retur.",
       "invoiceCount": "{count} faktur",
       "taxCollected": "Pajak diterima {amount}",
       "costBasis": "HPP memakai harga pokok saat faktur terbit. Setiap cicilan mengakui HPP sesuai porsi yang dibayar. Pembayaran ke pemasok tidak mengurangi laba untuk kedua kalinya.",
@@ -2526,6 +2535,9 @@
     "settings": "Pengaturan email"
   },
   "invoiceReturns": {
+    "noDeliveredGoods": "Belum ada barang yang bisa diretur. Hanya barang yang sudah diserahkan dan belum diretur yang bisa dipilih.",
+    "goodsHint": "Masukkan jumlah barang yang sudah diterima kembali. Untuk barang rusak, biarkan pilihan stok kosong.",
+    "goodsArchive": "Rincian barang berikut hanya untuk arsip.",
     "correctReturn": "Koreksi retur",
     "cancelReturn": "Batalkan retur",
     "confirmCancellation": "Ya, batalkan retur",

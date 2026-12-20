@@ -68,6 +68,104 @@ describe('owner supplied historical invoice costs', () => {
     }, include: { items: true, payments: true } });
   }
 
+  async function giveaway() {
+    const { id, items: [line] } = await sale(0);
+    await db.invoice.update({ where: { id }, data: {
+      total: 0, discountType: 'percent', discountValue: 100, discountAmount: 300,
+      items: { update: { where: { id: line.id }, data: { qty: 3, unitPrice: 100 } } },
+    } });
+    const ship = async (qty: number, confirmedAt: Date | null) => {
+      const note = await db.deliveryNote.create({ data: {
+        businessId, invoiceId: id, noteNumber: randomUUID(), recipient: 'Buyer', deliveryDate: first, confirmedAt,
+        items: { create: { invoiceItemId: line.id, description: line.description, qty, stockProductId: line.productId, stockDeducted: qty } },
+      }, include: { items: true } });
+      return note.items[0].id;
+    };
+    const giveBack = (deliveryItemId: string, createdAt: Date, reversedAt: Date | null, restock: boolean, costAmount: string | null) =>
+      db.salesReturn.create({ data: {
+        businessId, invoiceId: id, actorId: actor, reason: 'Retur barang gratis', requestId: randomUUID(),
+        publicId: randomUUID(), returnNumber: randomUUID(), payloadHash: 'test', currencyCode: 'IDR',
+        total: 0, creditAmount: 0, refundAmount: 0, remainingAfter: 0, createdAt, reversedAt,
+        items: { create: { deliveryItemId, invoiceItemId: line.id, stockProductId: line.productId,
+          description: line.description, qty: 1, amount: 0, costAmount, restock } },
+      } });
+    return { id, line, ship, giveBack };
+  }
+
+  it('recognises free goods on confirmed deliveries, corrections, restocks and their cancellations in each WIB month', async () => {
+    const { id, line, ship, giveBack } = await giveaway();
+    await captureIssuedCosts(db, id, businessId, 'draft');
+    await db.product.update({ where: { id: line.productId! }, data: { unitCost: 800 } });
+    await ship(1, null);
+    expect(await reports.getProfitLoss(businessId)).toMatchObject({ invoiceCount: 0, freeGoodsCost: 0 });
+    const deliveryItemId = await ship(2, first);
+    await db.deliveryCorrection.create({ data: {
+      deliveryItemId, id: randomUUID(), previousQty: 2, actualQty: 1, stockRestored: 1, reason: 'Jumlah aktual',
+      actorId: actor, actorEmail: 'owner@example.test', createdAt: second,
+    } });
+    await giveBack(deliveryItemId, new Date('2026-02-28T17:00:00Z'), new Date('2026-03-31T17:00:00Z'), true, '150');
+    for (const [period, change] of [
+      [january, 300], [february, -150], [{ from: '2026-03-01', to: '2026-03-31' }, -150], [{ from: '2026-04-01' }, 150], [{}, 150],
+    ] as const) {
+      expect(await reports.getProfitLoss(businessId, period)).toMatchObject({
+        freeGoodsCost: change, costOfGoodsSold: change, netProfit: -change, revenue: 0, taxCollected: 0,
+        totalExpenses: 0, returns: 0, customerRefunds: 0, missingCostCount: 0,
+      });
+    }
+    expect(await reports.getCashFlowStatement(businessId)).toMatchObject({ netCashFlow: 0 });
+    expect(await reports.getProfitLoss(businessId, { currencyCode: 'USD' })).toMatchObject({ freeGoodsCost: 0 });
+  });
+
+  it('allocates free goods from the frozen line cost and never charges a damaged return twice', async () => {
+    const { id, line, ship, giveBack } = await giveaway();
+    await captureIssuedCosts(db, id, businessId, 'draft');
+    await db.invoiceItemCost.update({ where: { itemId: line.id }, data: { lineCost: '100' } });
+    const one = await ship(1, first);
+    const two = await ship(2, second);
+    await giveBack(one, new Date('2026-03-01'), null, false, '33');
+    await giveBack(two, new Date('2026-04-01'), null, true, '34');
+    for (const [period, change] of [
+      [january, 33], [february, 67], [{ from: '2026-03-01', to: '2026-03-31' }, 0], [{ from: '2026-04-01' }, -34], [{}, 66],
+    ] as const) {
+      expect(await reports.getProfitLoss(businessId, period)).toMatchObject({ freeGoodsCost: change, costOfGoodsSold: change });
+    }
+    expect(await readInvoiceMargin(db, id, businessId, actor)).toMatchObject({ totalCost: 66 });
+  });
+
+  it('invalidates free goods previews on delivery and protects only lines with closed activity', async () => {
+    const { id, line, ship } = await giveaway();
+    const pending = await db.invoiceItem.create({ data: { invoiceId: id, description: 'Barang kedua', qty: 1 } });
+    const stale = draftInput((await detail(id)).version, line.id, 25);
+    await ship(1, first);
+    await expect(save(id, stale)).rejects.toThrow('Faktur berubah');
+    await db.business.update({ where: { id: businessId }, data: { closedThrough: '2026-01' } });
+    const version = (await detail(id)).version;
+    await expect(save(id, draftInput(version, line.id, 25))).rejects.toThrow('2026-01 WIB');
+    await save(id, draftInput(version, pending.id, 12));
+    expect(await reports.getProfitLoss(businessId, january)).toMatchObject({ missingCostCount: 1, freeGoodsCost: 0 });
+  });
+
+  it('flags only affected unknown free goods costs, replays their corrections and protects closed deliveries', async () => {
+    const { id, line, ship, giveBack } = await giveaway();
+    await db.invoiceItem.create({ data: { invoiceId: id, description: 'Belum diserahkan', qty: 1 } });
+    const delivery = await ship(1, first);
+    await giveBack(delivery, second, null, true, null);
+    for (const period of [january, february]) {
+      expect(await reports.getProfitLoss(businessId, period)).toMatchObject({ missingInvoiceCount: 1, missingCostCount: 1 });
+      expect(await costs.list(businessId, actor, period)).toMatchObject({ total: 1, invoices: [{ id, missingCostCount: 1 }] });
+    }
+    await save(id, draftInput((await detail(id)).version, line.id, 0));
+    expect(await reports.getProfitLoss(businessId, january)).toMatchObject({ missingInvoiceCount: 0, freeGoodsCost: 0 });
+    const change = correction((await detail(id)).version, line.id, 40);
+    const result = await save(id, change);
+    expect(await reports.getProfitLoss(businessId, january)).toMatchObject({ freeGoodsCost: 40 });
+    expect(await reports.getProfitLoss(businessId, february)).toMatchObject({ freeGoodsCost: -40 });
+    expect((await costs.list(businessId, actor, january)).total).toBe(0);
+    await db.business.update({ where: { id: businessId }, data: { closedThrough: '2026-01' } });
+    expect(await save(id, change)).toEqual(result);
+    await expect(save(id, correction((await detail(id)).version, line.id, 50))).rejects.toThrow('2026-01 WIB');
+  });
+
   it('previews known figures, freezes costs only in the snapshot and replays a lost response exactly once', async () => {
     const original = await sale(120);
     const { id, items: [line] } = original;

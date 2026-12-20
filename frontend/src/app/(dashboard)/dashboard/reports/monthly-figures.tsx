@@ -8,6 +8,7 @@ export interface CurrencyReport {
   profitLoss: {
     revenue: MinorAmount;
     costOfGoodsSold: MinorAmount;
+    freeGoodsCost?: MinorAmount;
     totalExpenses: MinorAmount;
     netProfit: MinorAmount;
     missingCostCount: number;
@@ -28,6 +29,8 @@ export function MonthFigures({ reports, archived }: { reports: CurrencyReport[];
       const rows: [string, MinorAmount, boolean?][] = [
         [profit("revenue"), profitLoss.revenue],
         [profit(partial ? "knownCosts" : "costOfGoodsSold"), profitLoss.costOfGoodsSold],
+        ...(profitLoss.freeGoodsCost != null && BigInt(profitLoss.freeGoodsCost) !== BigInt(0)
+          ? [[profit("freeGoods"), profitLoss.freeGoodsCost] as [string, MinorAmount]] : []),
         [profit("totalExpenses"), profitLoss.totalExpenses],
         [profit(partial ? "provisionalNet" : "netProfit"), profitLoss.netProfit, true],
         [balance("netFlow"), cashFlow.netCashFlow, true],

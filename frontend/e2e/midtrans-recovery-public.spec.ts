@@ -79,6 +79,25 @@ test("a lost Midtrans check never reoffers payment and a manual refresh respects
   expect(state.checks).toBe(2);
 });
 
+test("restoring a Midtrans tab after the cooldown reads status without repeating the check", async ({ page }) => {
+  await page.clock.setFixedTime(new Date("2026-12-01T10:00:00Z"));
+  const state = await simulate(page);
+  await page.route(endpoint + "/check", route => {
+    state.checks++;
+    return route.fulfill({ json: { data: { status: "PENDING" } } });
+  });
+  await page.goto(returned);
+  await expect(page.getByText(/menunggu konfirmasi pembayaran|awaiting payment confirmation/i)).toBeVisible();
+  expect(state.checks).toBe(1);
+  const before = state.reads;
+  await page.clock.setFixedTime(new Date("2026-12-01T10:00:20Z"));
+  await page.evaluate(() => window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true })));
+  await expect.poll(() => state.reads).toBeGreaterThan(before);
+  await expect(page.getByText(warning)).toBeVisible();
+  await expect(page.getByRole("button", { name: pay })).toHaveCount(0);
+  expect(state.checks).toBe(1);
+});
+
 test("a failed Midtrans attempt cannot be marked paid by query parameters", async ({ page }) => {
   const state = await simulate(page);
   await page.route(endpoint + "/check", route => {
