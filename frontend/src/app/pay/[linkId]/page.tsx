@@ -10,6 +10,7 @@ import { DocumentHeader, InvoiceItems } from '@/components/customer-document';
 import { readPublicJson, type PublicReadState } from '@/lib/public-read';
 import { checkoutInvoicePath } from '@/lib/checkout-origin';
 import { formatMoney } from '@/lib/money';
+import { InvoiceRefundSummary } from '@/components/invoice-refund-summary';
 import { receiptPath } from '@/lib/receipts';
 import { useLocale, useTranslations } from 'next-intl';
 import { Clock, CheckCircle, XCircle, Loader2, ArrowLeft, ExternalLink, ReceiptText } from 'lucide-react';
@@ -39,6 +40,8 @@ interface PaymentLinkData {
     total: string;
     status: string;
     totalPaid: string;
+    refundAmount?: string;
+    netPaid?: string;
     totalCredited: string;
     remaining: string;
     currencyMinorUnit: number;
@@ -398,6 +401,7 @@ function PublicPayment({ linkId }: { linkId: string }) {
             {error && <p role="alert" className="mt-2 text-sm text-destructive">{error}</p>}
           </div>
 
+          {showBalance && <InvoiceRefundSummary invoice={data.invoice} />}
           <div className="mt-4 border-t border-dashed pt-3 text-sm">
             <div className="flex flex-wrap justify-between gap-x-3">
               <span className="text-muted-foreground">{t('method')}</span><span>{data.provider}</span>

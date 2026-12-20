@@ -135,7 +135,7 @@ export interface OrderAction {
   paymentId?: string;
   status?: "sent" | "cancelled";
   label: string;
-  body?: object;
+  body?: { requestId: string; [field: string]: unknown };
 }
 
 export type SubmitOrder = (action: OrderAction) => void;
@@ -174,4 +174,18 @@ export function orderPath(action: OrderAction) {
   if (action.payment) return path + "/payments";
   if (action.receiptItemId) return path + "/receipts/" + encodeURIComponent(action.receiptItemId) + "/corrections";
   return path + "/receive";
+}
+
+export function orderRequestPath(action: OrderAction) {
+  if (!action.body?.requestId || action.status) throw new Error("Missing purchase reference");
+  const query = new URLSearchParams();
+  if (action.orderId) query.set("orderId", action.orderId);
+  const target = action.paymentId ?? action.receiptItemId ?? action.returnReceiptId ?? action.settlementId ?? action.settleReturnId;
+  if (target) query.set("targetId", target);
+  if (action.settlementId && action.settleReturnId) query.set("returnId", action.settleReturnId);
+  const kind = !action.orderId ? "create" : action.paymentId ? "payment-correction" : action.payment ? "payment"
+    : action.receiptItemId ? "receipt-correction" : action.returnReceiptId ? "return"
+    : action.settlementId ? "settlement-correction" : action.settleReturnId ? "settlement" : "receive";
+  return "/purchase-orders/requests/" + kind + "/" + encodeURIComponent(action.body.requestId) +
+    (query.size ? "?" + query.toString() : "");
 }

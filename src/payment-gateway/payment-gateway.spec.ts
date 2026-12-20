@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { PrismaService } from '../prisma/prisma.service';
@@ -7,6 +7,8 @@ import { MidtransAdapter, PaymentAdapterFactory } from './adapters';
 import { PaymentGatewayService } from './payment-gateway.service';
 import { MidtransRecovery } from './midtrans-recovery';
 import { PaymentsService } from '../payments/payments.service';
+import { AuditService } from '../audit/audit.service';
+import { SalesReturnsService } from '../invoices/sales-returns.service';
 import { CreditNotesService } from '../credit-notes/credit-notes.service';
 import { InvoicesService } from '../invoices/invoices.service';
 import { InvoiceNumberingService } from '../invoice-numbering/invoice-numbering.service';
@@ -53,6 +55,7 @@ describe('Midtrans invoice checkout', () => {
   beforeEach(async () => {
     jest.spyOn(global, 'fetch').mockRejectedValue(new Error('Unexpected provider request in a local test'));
     await db.paymentLink.deleteMany();
+    await db.salesReturn.deleteMany();
     await db.creditNote.deleteMany();
     await db.payment.deleteMany({ where: { id: { not: 'legacy-payment' } } });
     await db.invoice.update({ where: { id: 'legacy-invoice' }, data: { status: 'partial', accessRevokedAt: null } });
@@ -138,9 +141,17 @@ describe('Midtrans invoice checkout', () => {
       items: [{ qty: 2, unitPrice: price.toString(), total: (price * 2n).toString() }] });
     expect(await payments.findPublicReceipt(prepaid.receiptPublicId)).toMatchObject({ amount: price.toString(), currentRemaining: price.toString() });
     expect(await payments.findByInvoice('legacy-business', invoice.id)).toMatchObject([{ amountExact: price.toString() }]);
+    for (const [businessId, currencyCode] of [['legacy-business', 'USD'], ['other', 'IDR']]) {
+      await db.salesReturn.create({ data: {
+        businessId, currencyCode, invoiceId: invoice.id, actorId: 'legacy-user', requestId: randomUUID(),
+        payloadHash: 'legacy', returnNumber: 'mismatch', publicId: randomUUID(), reason: 'Legacy mismatch',
+        total: 100, refundAmount: 100, creditAmount: 0, remainingAfter: price,
+      } });
+    }
     expect(await service.getPaymentLinkById(old.id)).toMatchObject({
       status: 'CANCELLED', paymentUrl: null, amount: price.toString(),
-      invoice: { discountAmount: '0', subtotalAfterDiscount: (price * 2n).toString(), taxAmount: '0' },
+      invoice: { discountAmount: '0', subtotalAfterDiscount: (price * 2n).toString(), taxAmount: '0',
+        refundAmount: '0', netPaid: price.toString() },
     });
     expect(fetch).not.toHaveBeenCalled();
   });
@@ -266,6 +277,45 @@ describe('Midtrans invoice checkout', () => {
     await expect(view()).rejects.toMatchObject({ status: 404 });
     expect(await db.payment.count({ where: { gatewayLinkId: id } })).toBe(1);
     expect(await db.invoice.findUnique({ where: { id: 'legacy-invoice' } })).toMatchObject({ status: 'paid' });
+  });
+
+  it('shows only active refunds after corrections and cancellations without changing the checkout receipt or balance', async () => {
+    const link = await existingLink();
+    jest.mocked(fetch).mockResolvedValueOnce(Response.json({ ...notification, fraud_status: 'accept', payment_type: 'qris' }));
+    await service.processWebhook(provider, notification);
+    const receipt = await db.payment.findUniqueOrThrow({ where: { gatewayLinkId: link.id } });
+    const returns = new SalesReturnsService(db, new AuditService(db));
+    const business = 'legacy-business', actor = 'legacy-user';
+    const request = async (qty: number) => ({
+      expectedVersion: (await returns.list(business, link.invoiceId, actor)).version,
+      requestId: randomUUID(), reason: 'Retur barang',
+      items: qty ? [{ invoiceItemId: 'legacy-item', qty, restock: false }] : [],
+    });
+    const refund = async () => returns.create(business, link.invoiceId, actor, {
+      ...await request(1), confirmedRefundAmount: 100000, refundMethod: 'cash',
+    });
+    const check = async (refundAmount: string, netPaid: string) => {
+      expect(await service.getPaymentLinkById(link.id)).toMatchObject({
+        status: 'PAID', amount: '125000', receiptPublicId: receipt.receiptPublicId,
+        invoice: { totalPaid: '200000', remaining: '0', totalCredited: '0', refundAmount, netPaid },
+      });
+    };
+    const first = await refund();
+    await db.salesReturn.update({ where: { id: first.id }, data: { accessRevokedAt: new Date() } });
+    await check('100000', '100000');
+    const second = await refund();
+    await check('200000', '0');
+    await returns.revise(business, link.invoiceId, second.id, actor, {
+      ...await request(0), confirmedRefundDelta: -100000,
+    });
+    await check('100000', '100000');
+    await returns.revise(business, link.invoiceId, first.id, actor, {
+      ...await request(2), confirmedRefundDelta: 100000, refundMethod: 'cash',
+    });
+    await check('200000', '0');
+    expect(await new PaymentsService(db).findPublicReceipt(receipt.receiptPublicId)).toMatchObject({
+      amount: 125000, remainingAfter: 0, currentRemaining: 0,
+    });
   });
 
   it('posts one receipt for concurrent deliveries and retains the settled link on later delivery', async () => {

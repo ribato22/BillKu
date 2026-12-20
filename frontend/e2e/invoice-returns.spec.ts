@@ -119,6 +119,8 @@ test("mixed invoice credit, refund and restock survive a lost response once and 
   expect(state.remaining).toBe(0);
   expect(state.history).toMatchObject([{ creditAmount: 11000, refundAmount: 11000, remainingAfter: 0 }]);
   await checkExports(path, 11000, 33000, 11000, 0);
+  await expect(page.getByText("Dana dikembalikan", { exact: true }).locator("..")).toContainText(/Rp\s?11\.000/);
+  await expect(page.getByText("Pembayaran setelah pengembalian dana", { exact: true }).locator("..")).toContainText(/Rp\s?33\.000/);
   expect(await book()).toMatchObject({ cash: 33000, accounts: [{ id: bank.id, book: { balance: -11000 } }] });
   expect(state.items[0]).toMatchObject({ availableQty: 3, restockableQty: 1 });
   expect((await api(path)).status).toBe("paid");
@@ -264,6 +266,7 @@ test("a corrected return only moves the refund and stock difference, and cancell
   ]);
   await expect(returns).toContainText("Diganti dengan " + updated.history[0].returnNumber);
   await checkExports(path, 20000, 20000, 10000, 0);
+  await expect(page.getByText("Pembayaran setelah pengembalian dana", { exact: true }).locator("..")).toContainText(/Rp\s?20\.000/);
   expect((await api("products/" + product.id)).currentStock).toBe(8);
   await expect(edit).toHaveCount(1);
   await edit.click();
@@ -303,6 +306,7 @@ test("a corrected return only moves the refund and stock difference, and cancell
   await expect(page.getByRole("link", { name: "Catat Pembayaran" }).first()).toBeVisible();
   expect(await api(path)).toMatchObject({ remaining: 10000, totalCredited: 0 });
   await checkExports(path, 0, 40000, 0, 10000);
+  await expect(page.getByText("Pembayaran setelah pengembalian dana", { exact: true })).toHaveCount(0);
   expect((await api("products/" + product.id)).currentStock).toBe(5);
   const guest = await browser.newPage({ baseURL, viewport: { width: 390, height: 844 } });
   try {

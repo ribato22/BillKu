@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { expect, test, type Page } from "@playwright/test";
+import { expect, test, type Page, type Request } from "@playwright/test";
 
 test.use({ viewport: { width: 390, height: 844 }, timezoneId: "America/Los_Angeles" });
 test.beforeEach(async ({ context, baseURL }) => {
@@ -31,6 +31,26 @@ async function shop(page: Page) {
   });
   const book = (currencyCode: string) => api("GET", "reports/opening-balances?currencyCode=" + currencyCode);
   return { api, unpaid, opening, book };
+}
+
+async function checkRecorded(page: Page, kind: string, original: unknown) {
+  const { requestId } = original as { requestId: string };
+  const calls: string[] = [];
+  const check = page.getByRole("dialog").getByRole("button", { name: "Periksa penyimpanan" });
+  await expect(check).toBeVisible();
+  const watch = (req: Request) => {
+    const { pathname } = new URL(req.url());
+    if (pathname.startsWith("/api/v1/purchase-orders/") &&
+        (req.method() !== "GET" || pathname.includes("/requests/"))) calls.push(req.method() + " " + pathname);
+  };
+  page.on("request", watch);
+  try {
+    await check.click();
+    await expect(page.getByRole("heading", { name: "Penyimpanan belum terkonfirmasi" })).toBeHidden();
+    expect(calls).toEqual(["GET /api/v1/purchase-orders/requests/" + kind + "/" + requestId]);
+  } finally {
+    page.off("request", watch);
+  }
 }
 
 async function startOrder(page: Page, vendor: string, quantity: string, price: string) {
@@ -159,9 +179,7 @@ test("a mobile owner pays a supplier in installments with one entry after a lost
   await expect(action("Periksa penyimpanan")).toBeVisible();
   expect(original).toMatchObject({ cashAccountId: bank.id });
   await page.reload();
-  const replay = page.waitForRequest(endpoint);
-  await action("Periksa penyimpanan").click();
-  expect((await replay).postDataJSON()).toEqual(original);
+  await checkRecorded(page, "payment", original);
   await expect(dialog.getByText("Cicilan pertama")).toHaveCount(1);
   await expect(dialog).toContainText("4 Jan 2020");
   await expect(dialog).toContainText("15,75");
@@ -186,6 +204,54 @@ test("a mobile owner pays a supplier in installments with one entry after a lost
   expect(stored).toMatchObject({ receivedAmount: 2500, paidAmount: 2500, remainingAmount: 0 });
   expect(stored.payments).toHaveLength(2);
   expect(await book("USD")).toMatchObject({ accounts: [{ id: bank.id, book: { balance: 99075 } }] });
+});
+
+test("a missing supplier installment in a new tab requires a successful lookup and explicit resend", async ({ page, context }) => {
+  const { api, unpaid, opening, book } = await shop(page);
+  const account = await opening("IDR");
+  const order = await unpaid("Pemasok A", 60000);
+  const path = "purchase-orders/" + order.id;
+  const endpoint = "/api/v1/" + path + "/payments";
+  const posts: { requestId: string; amount: number }[] = [];
+  context.on("request", request => {
+    if (request.method() === "POST" && request.url().endsWith(endpoint)) posts.push(request.postDataJSON());
+  });
+  await page.goto("/dashboard/purchase-orders");
+  await page.getByRole("button", { name: /Pemasok A/ }).click();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByRole("button", { name: "Catat pembayaran" }).click();
+  await dialog.getByLabel("Nominal pembayaran (IDR)").fill("15000");
+  await dialog.getByRole("combobox", { name: "Rekening sumber" }).selectOption(account.id);
+  await page.route("**" + endpoint, route => route.abort("connectionreset"), { times: 1 });
+  await dialog.getByRole("button", { name: "Simpan pembayaran" }).click();
+  await expect(dialog.getByRole("button", { name: "Periksa penyimpanan" })).toBeVisible();
+  await page.close();
+  const reopened = await context.newPage();
+  await reopened.goto("/dashboard/payables");
+  const recovered = reopened.getByRole("dialog");
+  const check = recovered.getByRole("button", { name: "Periksa penyimpanan" });
+  const retry = recovered.getByRole("button", { name: "Kirim ulang" });
+  const lookup = "/api/v1/purchase-orders/requests/payment/" + posts[0].requestId;
+  await reopened.route(url => url.pathname === lookup, route => route.abort("connectionreset"), { times: 1 });
+  const failedLookup = reopened.waitForEvent("requestfailed", req => new URL(req.url()).pathname === lookup);
+  await check.click();
+  expect((await failedLookup).method()).toBe("GET");
+  await expect(check).toBeEnabled();
+  await expect(retry).toHaveCount(0);
+  const read = reopened.waitForRequest(req => new URL(req.url()).pathname === lookup);
+  await check.click();
+  expect((await read).method()).toBe("GET");
+  await expect(retry).toBeEnabled();
+  expect(posts).toHaveLength(1);
+  expect(await api("GET", path)).toMatchObject({ paidAmount: 0, remainingAmount: 60000 });
+  await retry.click();
+  await expect(recovered.getByText("Pembayaran pemasok", { exact: true })).toHaveCount(1);
+  expect(posts).toHaveLength(2);
+  expect(posts[1]).toEqual(posts[0]);
+  const stored = await api("GET", path);
+  expect(stored).toMatchObject({ paidAmount: 15000, remainingAmount: 45000 });
+  expect(stored.payments).toHaveLength(1);
+  expect(await book("IDR")).toMatchObject({ accounts: [{ id: account.id, book: { balance: 85000 } }] });
 });
 
 test("cash deliveries and corrections update payments automatically and legacy receipts stay separate", async ({ page }) => {
@@ -283,9 +349,7 @@ test("a settled supplier installment can be corrected once after a lost response
   await save.click();
   await expect(action("Periksa penyimpanan")).toBeVisible();
   await page.reload();
-  const retry = page.waitForRequest(endpoint);
-  await action("Periksa penyimpanan").click();
-  expect((await retry).postDataJSON()).toEqual(original);
+  await checkRecorded(page, "payment-correction", original);
   await expect(balance).toContainText("4,25");
   await expect(dialog.getByText("Salah nominal transfer")).toHaveCount(1);
   await expect(dialog).toContainText(/Revisi 1 dari .*12,50 menjadi .*8,25/);
@@ -411,9 +475,7 @@ test("a supplier refund correction survives a lost response and cancellation reo
   await expect(action("Periksa penyimpanan")).toBeVisible();
   expect(original).toMatchObject({ actualAmount: "1690", expectedVersion: entry.settlementVersion });
   await page.reload();
-  const retry = page.waitForRequest(endpoint);
-  await action("Periksa penyimpanan").click();
-  expect((await retry).postDataJSON()).toEqual(original);
+  await checkRecorded(page, "settlement-correction", original);
   await expect(history).toContainText(/Dana masuk US\$\s*25,00 → US\$\s*16,90/);
   await expect(history.getByText("Biaya kirim tidak dikembalikan")).toHaveCount(1);
   await expect(dialog).toContainText("Koreksi dana dari pemasok");
@@ -601,9 +663,7 @@ test("partial supplier settlements support returning a replacement and retrying 
   await expect(button("Periksa penyimpanan")).toBeVisible();
   expect(original).toMatchObject({ amount: "425", expectedVersion: claim.settlementVersion, cashAccountId: bank.id });
   await page.reload();
-  const retry = page.waitForRequest(endpoint);
-  await button("Periksa penyimpanan").click();
-  expect((await retry).postDataJSON()).toEqual(original);
+  await checkRecorded(page, "settlement", original);
   await expect(history).toContainText(/Diterima US\$\s*4,25 · Transfer bank/);
   const partial = await details();
   expect(partial).toMatchObject({ pendingRefundAmount: 825, pendingReplacementQty: 2, remainingAmount: 0, netPaidAmount: 4575 });
@@ -740,9 +800,7 @@ test("a mobile owner follows supplier refunds and replacements separately from d
   await action("Simpan penerimaan").click();
   await expect(action("Periksa penyimpanan")).toBeVisible();
   await page.reload();
-  const replay = page.waitForRequest(settle);
-  await action("Periksa penyimpanan").click();
-  expect((await replay).postDataJSON()).toEqual(original);
+  await checkRecorded(page, "settlement", original);
   await expect(history).toContainText("Dana sudah diterima · Transfer bank");
   await expect(action("Catat dana masuk")).toHaveCount(0);
   await expect(dialog).toContainText(/Kas keluar bersihRp\s?30\.000/);

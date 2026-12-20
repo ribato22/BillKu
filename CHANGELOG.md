@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.17.0] - 2026-12-20
+
+- Recover internal transfers, corrections and cancellations after closing the tab. Check the original request without posting another transfer or fee.
+- Recover purchase orders, receipts, supplier payments, returns and corrections in the original browser. Review the action before resending a missing request or discarding its local draft.
+- Show active cash refunds and net payments on invoice details and customer payment links. Corrections replace the prior refund. Cancellations remove it. The original receipt and outstanding balance stay intact.
+- Verify a SQLite backup and update the API before the web service. No schema change from v2.14.0. Reload tabs and retain browser storage while saves are unresolved.
+
 ## [2.14.0] - 2026-12-20
 
 - Recover an unconfirmed expense after closing a tab. Check the original request without writing and resend a missing expense only on explicit confirmation. A deleted expense stays deleted.

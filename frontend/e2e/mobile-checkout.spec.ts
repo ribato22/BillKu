@@ -10,7 +10,7 @@ const items = Array.from({ length: 24 }, (_, i) => ({
 
 type State = "unpaid" | "partial" | "paid" | "expired";
 
-async function serveCheckout(page: Page, state: State, expiresAt?: string) {
+async function serveCheckout(page: Page, state: State, expiresAt?: string, refunded = false) {
   const paid = state === "paid";
   const expired = state === "expired";
   const partial = state === "partial";
@@ -25,6 +25,7 @@ async function serveCheckout(page: Page, state: State, expiresAt?: string) {
       publicId: paid ? "mobile-customer-invoice" : null, invoiceNumber: "INV-MOB-24",
       issueDate: "2026-11-20", dueDate: "2026-12-20", status: paid ? "paid" : partial ? "partial" : "sent",
       subtotal: "240000", total: "240000", totalPaid: paid ? "240000" : partial ? "65000" : "0",
+      ...(refunded ? { refundAmount: "60000", netPaid: "180000" } : {}),
       totalCredited: "0", remaining: paid ? "0" : amount, currencyCode: "IDR", currencyMinorUnit: 0, items,
     },
     business: { name: "Toko Contoh" }, customer: { name: "Pelanggan Contoh" },
@@ -106,6 +107,24 @@ test("printing a sandbox checkout retains the simulation label", async ({ page }
   await expect(notice).toBeVisible();
   await page.emulateMedia({ media: "print" });
   await expect(notice).toBeVisible({ timeout: 2000 });
+});
+
+test("a refund keeps the paid link and receipt intact and shows the cash kept without reopening the balance", async ({ page, baseURL }) => {
+  await page.context().addCookies([{ name: "NEXT_LOCALE", value: "id", url: baseURL! }]);
+  await page.setViewportSize({ width: 360, height: 640 });
+  await serveCheckout(page, "paid", undefined, true);
+  await page.goto(checkoutPath);
+  const row = (name: string) => page.getByText(name, { exact: true }).locator("..").locator("dd");
+  await expect(row("Dana dikembalikan")).toHaveText(/^Rp\s*60\.000$/);
+  await expect(row("Pembayaran setelah pengembalian dana")).toHaveText(/^Rp\s*180\.000$/);
+  await expect(row("Sisa tagihan")).toHaveText(/^Rp\s*0$/);
+  await expect(page.locator('a[href="/r/mobile-receipt"]')).toBeInViewport({ ratio: 1 });
+  await expect(page.getByRole("button", { name: payButton })).toHaveCount(0);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(360);
+  await serveCheckout(page, "paid");
+  await page.reload();
+  await expect(row("Sisa tagihan")).toHaveText(/^Rp\s*0$/);
+  await expect(row("Pembayaran setelah pengembalian dana")).toHaveCount(0);
 });
 
 test("a settled checkout shows the matching receipt in the first viewport", async ({ page }) => {

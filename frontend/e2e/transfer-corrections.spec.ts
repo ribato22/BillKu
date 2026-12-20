@@ -48,8 +48,8 @@ test("mobile transfer correction and cancellation recover the same request after
   const targetId = await account("Cadangan", 100000);
   await account("Terlambat", 0, day());
   await open();
-  const saveAndRetry = async (label: string, expected: object) => {
-    let sent: unknown;
+  const saveAndCheck = async (label: string, expected: object) => {
+    let sent: { requestId: string } | undefined;
     await page.route(path, async route => {
       sent = route.request().postDataJSON();
       const result = await route.fetch();
@@ -62,11 +62,23 @@ test("mobile transfer correction and cancellation recover the same request after
     await button(label).click();
     await expect(dialog.getByRole("alert")).toContainText("belum diketahui");
     expect(sent).toEqual({ ...expected, reviewVersion: expect.any(String), requestId: expect.any(String) });
+    const resumed = await page.context().newPage();
+    const actions: string[] = [];
+    resumed.on("request", req => {
+      const pathname = new URL(req.url()).pathname;
+      if (pathname.includes("/correction/requests/") || (req.method() === "POST" && pathname.includes(endpoint))) {
+        actions.push(req.method() + " " + pathname);
+      }
+    });
+    await resumed.goto("/dashboard/reports/balance-sheet");
+    await resumed.getByRole("button", { name: "Periksa transfer" }).click();
+    const recovery = resumed.getByRole("dialog");
+    await recovery.getByRole("button", { name: "Periksa transfer" }).click();
+    await expect(recovery.getByRole("button", { name: "Transfer antar rekening" })).toBeVisible();
+    expect(actions).toEqual(["GET " + path.slice(2) + "/requests/" + sent!.requestId]);
+    await resumed.close();
     await page.reload();
-    await page.getByRole("button", { name: "Periksa transfer" }).click();
-    const replay = page.waitForRequest(path);
-    await button("Periksa transfer").click();
-    expect((await replay).postDataJSON()).toEqual(sent);
+    await page.getByRole("button", { name: /Buku kas/ }).click();
     await expect(button("Transfer antar rekening")).toBeVisible();
   };
   await button("Koreksi transfer").click();
@@ -88,7 +100,7 @@ test("mobile transfer correction and cancellation recover the same request after
   await expect(balances).toContainText(/Cabang.*170\.000.*50\.000/);
   await expect(balances).toContainText(/Cadangan.*100\.000.*250\.000/);
   expect((await transfer()).history).toMatchObject([{ revision: 0, changes: [], cancelled: false }]);
-  await saveAndRetry("Simpan koreksi", { action: "correct", revision: 0, reason, sourceId: original.sourceId, targetId, amount: 150000, fee: 3000 });
+  await saveAndCheck("Simpan koreksi", { action: "correct", revision: 0, reason, sourceId: original.sourceId, targetId, amount: 150000, fee: 3000 });
   expect(await book()).toMatchObject({ cash: 647000, difference: 0 });
   expect((await transfer()).history).toMatchObject([{ targetId, revision: 1, amount: 150000, fee: 3000,
     changes: [{ reason, action: "correct" }] }]);
@@ -102,7 +114,7 @@ test("mobile transfer correction and cancellation recover the same request after
   await button("Tinjau pembatalan").click();
   await expect(balances).toContainText(/Utama.*347\.000.*500\.000/);
   await expect(balances).toContainText(/Cadangan.*250\.000.*100\.000/);
-  await saveAndRetry("Ya, batalkan transfer", { action: "cancel", revision: 1, reason: cancellation });
+  await saveAndCheck("Ya, batalkan transfer", { action: "cancel", revision: 1, reason: cancellation });
   expect(await book()).toMatchObject({ cash: 650000, difference: 0 });
   expect((await transfer()).history).toMatchObject([{ cancelled: true, revision: 2, changes: [
     { action: "cancel", reason: cancellation, after: null }, { action: "correct", reason },

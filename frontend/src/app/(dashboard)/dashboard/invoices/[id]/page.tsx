@@ -37,6 +37,7 @@ import { useAuth } from "@/components/auth-provider";
 import { paymentGatewayService } from "@/lib/services/payment-gateway";
 
 import { formatMoney, minorUnits } from "@/lib/money";
+import { InvoiceRefundSummary } from "@/components/invoice-refund-summary";
 import { InvoiceCreditNotes } from "@/components/invoice-credit-notes";
 import { InvoiceDeliveryProgress } from "../../delivery-notes/invoice-delivery-progress";
 import { InvoiceMarginCard } from "@/components/invoice-margin";
@@ -509,6 +510,7 @@ function InvoiceDetail({ id, owner }: { id: string; owner: boolean }) {
                       <span>{t("remainingBalance")}</span>
                       <span style={{ color: remainingBalance > 0 ? '#ea580c' : '#16a34a' }}>{money(remainingBalance)}</span>
                     </div>
+                    <InvoiceRefundSummary invoice={invoice} />
                   </div>
                 </div>
               </div>
@@ -610,6 +612,7 @@ function InvoiceDetail({ id, owner }: { id: string; owner: boolean }) {
                 <div><span>{t("alreadyPaid")}</span><span>- {money(totalPaid)}</span></div>
                 {totalCredited > 0 && <div><span>{tLedger("appliedAmount")}</span><span>− {money(totalCredited)}</span></div>}
                 <div className="bk-total pt-3 text-base text-primary"><span>{t("remainingBalance")}</span><span>{money(remainingBalance)}</span></div>
+                <InvoiceRefundSummary invoice={invoice} />
               </>}
             </div>
 

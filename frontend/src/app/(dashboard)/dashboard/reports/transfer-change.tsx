@@ -27,6 +27,7 @@ export type ChangeAttempt = {
 };
 type Props = {
   selected: ChangeSelection | null; pending: ChangeAttempt | null; book: Book; saving: boolean; online: boolean; endpoint: string;
+  recovery: React.ReactNode; missing: boolean;
   back: () => void; reload: () => void; save: (attempt: ChangeAttempt) => void;
 };
 
@@ -97,7 +98,7 @@ function validReview(review: Review, book: Book, row: RecordedTransfer, query: Q
     [a.before, a.after].every(value => typeof value === "string" ? /^-?\d+$/.test(value) : Number.isSafeInteger(value)));
 }
 
-export function TransferChange({ selected, pending, book, saving, online, endpoint, back, reload, save }: Props) {
+export function TransferChange({ selected, pending, book, saving, online, endpoint, back, reload, save, recovery, missing }: Props) {
   const { t } = useTransferCopy(book);
   const [draft, setDraft] = useState(() => transferDraft(book.catalogMinorUnit, selected?.row));
   const [reason, setReason] = useState("");
@@ -115,7 +116,7 @@ export function TransferChange({ selected, pending, book, saving, online, endpoi
 
   async function submit(event: FormEvent) {
     event.preventDefault();
-    if (!ready || !online || !navigator.onLine || busy) return;
+    if (pending || !ready || !online || !navigator.onLine || busy) return;
     if (attempt) return save(attempt);
     if (!selected) return;
     const { id, revision } = selected.row;
@@ -142,7 +143,8 @@ export function TransferChange({ selected, pending, book, saving, online, endpoi
   return <form onSubmit={submit} className="flex min-h-0 min-w-0 flex-col text-sm [overflow-wrap:anywhere]">
     <div key={review ? "review" : "edit"} className="min-h-0 space-y-4 overflow-y-auto px-5 py-4">
       {pending && <p role="alert" className="font-medium">
-        {t("Hasil perubahan belum diketahui. Periksa permintaan yang sama.", "Save status unknown. Retry the same request.")}
+        {missing ? t("Perubahan belum ditemukan. Periksa rincian sebelum mengirim ulang.", "Change not found. Review the details before resending.")
+          : t("Hasil perubahan belum diketahui. Periksa status tanpa mengirim ulang.", "Change status unknown. Check without resending.")}
       </p>}
       <div>
         <h3 className="font-semibold">{cancelling ? t("Batalkan transfer", "Cancel transfer") : t("Koreksi transfer", "Correct transfer")}</h3>
@@ -186,12 +188,12 @@ export function TransferChange({ selected, pending, book, saving, online, endpoi
       {!pending && <Button type="button" variant="outline" className="min-h-11" disabled={busy} onClick={() => preview ? setPreview(null) : back()}>
         {t("Kembali", "Back")}
       </Button>}
-      <Button type="submit" className="h-auto min-h-11 min-w-0 flex-1 whitespace-normal" disabled={!ready || busy || !online}
-        variant={review && cancelling && !pending ? "destructive" : "default"}>
-        {pending ? t("Periksa transfer", "Check transfer") : review ?
+      {pending ? recovery : <Button type="submit" className="h-auto min-h-11 min-w-0 flex-1 whitespace-normal" disabled={!ready || busy || !online}
+        variant={review && cancelling ? "destructive" : "default"}>
+        {review ?
           cancelling ? t("Ya, batalkan transfer", "Yes, cancel transfer") : t("Simpan koreksi", "Save correction") :
           cancelling ? t("Tinjau pembatalan", "Review cancellation") : t("Tinjau koreksi", "Review correction")}
-      </Button>
+      </Button>}
     </div>
   </form>;
 }
