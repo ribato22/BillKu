@@ -109,6 +109,50 @@ function scope(user: CurrentUserData) {
 export class CustomerBalanceService {
   constructor(private db: PrismaService, private payments: PaymentsService) {}
 
+  findRequest(user: CurrentUserData, key: string, expected: {
+    sourceInvoiceId?: string; useId?: string; targetInvoiceId?: string;
+  }) {
+    const requestId = key.toLowerCase();
+    const owned = { businessId: user.businessId, sourceInvoice: scope(user) };
+    const mismatch = () => new ConflictException('Referensi saldo sudah digunakan untuk transaksi berbeda.');
+    return this.db.$transaction(async tx => {
+      // Changes archive the original key. A corrected use has a separate, server-generated
+      // key, so follow its replacement ID and never replay an archived receipt URL.
+      const reversal = await tx.customerBalanceReversal.findFirst({
+        where: { ...owned, OR: [{ requestId }, { originalRequestId: requestId }] },
+        select: { id: true, sourceInvoiceId: true, requestId: true, replacementId: true },
+      });
+      const findUse = (where: Prisma.CustomerBalanceUseWhereInput) => tx.customerBalanceUse.findFirst({
+        where: {
+          ...owned, ...where,
+          OR: [{ targetPaymentId: null }, { targetPayment: { invoice: scope(user) } }],
+        },
+        select: { ...historySelect, sourceInvoiceId: true },
+      });
+      if (!reversal) {
+        const use = await findUse({ requestId });
+        if (!use) return { status: 'missing' };
+        if (expected.useId !== undefined ||
+            (expected.sourceInvoiceId !== undefined && expected.sourceInvoiceId !== use.sourceInvoiceId) ||
+            (expected.targetInvoiceId !== undefined && expected.targetInvoiceId !== use.targetPayment?.invoiceId)) throw mismatch();
+        return { status: 'saved', sourceInvoiceId: use.sourceInvoiceId, useId: use.id, result: proof(use) };
+      }
+
+      const { sourceInvoiceId, id: useId, replacementId } = reversal;
+      if ((expected.sourceInvoiceId !== undefined && expected.sourceInvoiceId !== sourceInvoiceId) ||
+          (expected.useId !== undefined && expected.useId !== useId)) throw mismatch();
+      const archived = { status: 'deleted', sourceInvoiceId, useId };
+      if (reversal.requestId !== requestId) return archived;
+      const replacement = replacementId ? await findUse({ id: replacementId, sourceInvoiceId }) : null;
+      if (replacementId && !replacement) return archived;
+      if (expected.targetInvoiceId !== undefined && expected.targetInvoiceId !== replacement?.targetPayment?.invoiceId) throw mismatch();
+      return { status: 'saved', sourceInvoiceId, useId, result: {
+        action: replacement ? 'correct' : 'cancel', originalProofNumber: balanceProofNumber(useId),
+        replacement: replacement ? proof(replacement) : null,
+      } };
+    });
+  }
+
   async list(user: CurrentUserData) {
     const invoices = await this.db.invoice.findMany({
       where: { ...scope(user), status: { not: 'draft' } },

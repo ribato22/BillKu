@@ -33,12 +33,16 @@ test("mobile customer balances record one partial refund after a lost response a
     preview = request.request().postDataJSON();
     return request.fulfill({ json: { data: { availableBefore: 400000, availableAfter: 250000, reviewVersion } } });
   });
+  await page.route(route + "/requests/**", request => {
+    expect(request.request().method()).toBe("GET");
+    expect(request.request().url()).toContain("/requests/" + (committed as { requestId: string }).requestId);
+    return request.fulfill({ json: { data: { status: "saved", sourceInvoiceId: source.invoiceId, useId: entry.id, result: entry } } });
+  });
   await page.route(route + "/source", request => {
     const data = request.request().postDataJSON();
     expect(data).toEqual({ ...preview as object, reviewVersion, confirmed: true });
     if (!committed) { committed = data; return request.abort("connectionreset"); }
-    expect(data).toEqual(committed);
-    return request.fulfill({ json: { data: entry } });
+    throw Error("Checking a refund must not post it again");
   });
   await page.goto("/dashboard/payments");
   await page.getByRole("link", { name: "Saldo pelanggan" }).click();

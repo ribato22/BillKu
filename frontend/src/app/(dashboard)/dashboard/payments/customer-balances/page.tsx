@@ -14,16 +14,18 @@ import { authService } from "@/lib/auth";
 import { refreshReminderLedger } from "@/lib/db/remote-cache";
 import { formatMoney } from "@/lib/money";
 import { receiptDate, receiptPath } from "@/lib/receipts";
-import { endpoint, groupByCustomer, type Change, type Source, type Use } from "./balance";
+import { endpoint, groupByCustomer, type Source, type Use } from "./balance";
+import { readBalanceAttempt, type Selection } from "./balance-attempt";
 import { UseBalanceDialog } from "./use-balance-dialog";
 
 export default function CustomerBalances() {
-  const { business, role } = useAuth();
-  if (!business || role !== "owner") return null;
-  return <Suspense><Balances key={business.id} business={business.name} /></Suspense>;
+  const { business, user, role } = useAuth();
+  if (!business || !user || role !== "owner") return null;
+  const storageKey = `customer-balance:${business.id}:${user.id}`;
+  return <Suspense><Balances key={storageKey} storageKey={storageKey} business={business.name} /></Suspense>;
 }
 
-function Balances({ business }: { business: string }) {
+function Balances({ business, storageKey }: { business: string; storageKey: string }) {
   const t = useTranslations("customerBalances");
   const common = useTranslations("common");
   const locale = useLocale();
@@ -32,7 +34,8 @@ function Balances({ business }: { business: string }) {
   const [revision, setRevision] = useState(0);
   const [result, setResult] = useState<{ revision: number; rows: Source[]; error?: boolean } | null>(null);
   const [search, setSearch] = useState("");
-  const [selection, setSelection] = useState<{ source: Source; kind: Use["kind"]; change?: Change } | null>(null);
+  const [pending, setPending] = useState(() => readBalanceAttempt(storageKey));
+  const [selection, setSelection] = useState<Selection | null>(pending);
   const [proof, setProof] = useState<{ source: Source; item: Use; saved?: string } | null>(null);
   const [cancelled, setCancelled] = useState<string | null>(null);
   const reload = () => setRevision(value => value + 1);
@@ -74,6 +77,10 @@ function Balances({ business }: { business: string }) {
         <RefreshCw aria-hidden />{t("refresh")}
       </Button>
     </header>
+    {pending && !selection && <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border p-3 text-sm">
+      <p className="break-words">{pending.source.invoiceNumber} · {t("uncertain")}</p>
+      <Button variant="outline" className="min-h-11" onClick={() => setSelection(pending)}>{t("retry")}</Button>
+    </div>}
     {cancelled && <p role="status" className="rounded-lg border p-3 text-sm font-medium">{t("cancelledStatus", { proof: cancelled })}</p>}
     {sourceId ? <Link className="text-sm text-primary underline" href="/dashboard/payments/customer-balances">{t("all")}</Link>
       : rows.length > 0 && <Input className="min-h-11 max-w-md" type="search" value={search} aria-label={t("search")}
@@ -100,7 +107,7 @@ function Balances({ business }: { business: string }) {
                 href={"/dashboard/invoices/" + encodeURIComponent(source.invoiceId)}>{source.invoiceNumber}</Link></h3>
               <p className="break-all font-medium tabular-nums">{formatMoney(source.available, source.currencyCode, source.currencyMinorUnit)}</p>
             </div>
-            {BigInt(source.available) > BigInt(0) && !source.pendingPosting && <div className="flex flex-wrap gap-2">
+            {!pending && BigInt(source.available) > BigInt(0) && !source.pendingPosting && <div className="flex flex-wrap gap-2">
               {source.targets.length > 0 && <Button className="min-h-11" onClick={() => setSelection({ source, kind: "apply" })}>{t("apply")}</Button>}
               <Button variant="outline" className="min-h-11" onClick={() => setSelection({ source, kind: "refund" })}>{t("refund")}</Button>
             </div>}
@@ -126,7 +133,7 @@ function Balances({ business }: { business: string }) {
                   <Button className="min-h-11" variant="outline" onClick={() => setProof({ source, item })}>
                     {t(item.reversal ? "changeDetail" : "proof")}
                   </Button>
-                  {!item.reversal && !source.pendingPosting && (["correct", "cancel"] as const).map(action =>
+                  {!pending && !item.reversal && !source.pendingPosting && (["correct", "cancel"] as const).map(action =>
                     <Button key={action} variant="ghost" className={"min-h-11 px-2" + (action === "cancel" ? " text-destructive" : "")}
                       onClick={() => setSelection({ source, kind: item.kind, change: { action, original: item } })}>
                       {t(action)}
@@ -137,11 +144,17 @@ function Balances({ business }: { business: string }) {
           </details>}
         </article>)}
       </section>)}
-    {selection && <UseBalanceDialog {...selection} onClose={check => { setSelection(null); if (check) reload(); }}
+    {selection && <UseBalanceDialog {...selection} storageKey={storageKey} initial={pending}
+      onClose={check => {
+        setSelection(null);
+        setPending(readBalanceAttempt(storageKey));
+        if (check) reload();
+      }}
       onSaved={item => {
         const original = selection.change?.original.proofNumber;
         setCancelled(item ? null : original ?? null);
         if (item) setProof({ source: selection.source, item, saved: original ? t("correctedStatus", { proof: original }) : t("saved") });
+        setPending(readBalanceAttempt(storageKey));
         setSelection(null);
         reload();
         void refreshReminderLedger().catch(() => {});

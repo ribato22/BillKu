@@ -23,6 +23,10 @@ export class DeliveryNoteItemDto {
 }
 
 export class CreateDeliveryNoteDto {
+  @IsOptional()
+  @IsUUID('4')
+  requestId?: string;
+
   @IsString()
   invoiceId!: string;
 

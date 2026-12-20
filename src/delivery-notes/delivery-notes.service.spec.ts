@@ -1,14 +1,22 @@
+import { INestApplication, ValidationPipe } from '@nestjs/common';
+import { JwtService } from '@nestjs/jwt';
+import { Test } from '@nestjs/testing';
 import { execFileSync } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { PrismaService } from '../prisma/prisma.service';
-import { AuditService } from '../audit/audit.service';
+import { JwtStrategy } from '../auth/jwt.strategy';
+import { getJwtSecret } from '../auth/session-token';
+import { PrismaModule } from '../prisma/prisma.module';
 import { PaymentsService } from '../payments/payments.service';
 import { InvoicesService } from '../invoices/invoices.service';
 import { InvoiceNumberingService } from '../invoice-numbering/invoice-numbering.service';
 import { DeliveryNotesService } from './delivery-notes.service';
+import { DeliveryNotesModule } from './delivery-notes.module';
 
 describe('confirmed delivery stock', () => {
+  const jwt = new JwtService({ secret: getJwtSecret() });
+  let app: INestApplication, url: string;
   let dir: string, db: PrismaService, deliveries: DeliveryNotesService;
   let businessId: string, userId: string, invoiceId: string, itemId: string, serviceId: string, productId: string;
   beforeAll(async () => {
@@ -18,7 +26,15 @@ describe('confirmed delivery stock', () => {
       env: { ...process.env, DATABASE_URL: datasourceUrl }, stdio: 'pipe',
     });
     db = new PrismaService({ datasourceUrl });
-    deliveries = new DeliveryNotesService(db, new AuditService(db));
+    const module = await Test.createTestingModule({ imports: [PrismaModule, DeliveryNotesModule], providers: [JwtStrategy] })
+      .overrideProvider(PrismaService).useValue(db).compile();
+    deliveries = module.get(DeliveryNotesService);
+    app = module.createNestApplication();
+    // Match the API's BigInt serialization for the invoice on a note's detail page.
+    app.getHttpAdapter().getInstance().set('json replacer', (_: string, value: unknown) => typeof value === 'bigint' ? String(value) : value);
+    app.useGlobalPipes(new ValidationPipe({ whitelist: true, forbidNonWhitelisted: true, transform: true }));
+    await app.listen(0, '127.0.0.1');
+    url = await app.getUrl() + '/delivery-notes';
     await db.currency.create({ data: { code: 'IDR', name: 'Rupiah', symbol: 'Rp', minorUnit: 0, symbolPosition: 'prefix' } });
   }, 30000);
   beforeEach(async () => {
@@ -36,13 +52,85 @@ describe('confirmed delivery stock', () => {
     itemId = inv.items.find(i => i.productId)!.id;
     serviceId = inv.items.find(i => !i.productId)!.id;
   });
-  afterAll(async () => { if (db) await db.$disconnect(); if (dir) rmSync(dir, { recursive: true, force: true }); });
+  afterAll(async () => {
+    if (app) await app.close();
+    if (db) await db.$disconnect();
+    if (dir) rmSync(dir, { recursive: true, force: true });
+  });
   function create(items: { invoiceItemId?: string; qty: number; description: string }[]) {
     return deliveries.create(businessId, { invoiceId, recipient: 'Receiver', deliveryDate: '2027-01-02', items });
   }
   const stock = async () => (await db.product.findUniqueOrThrow({ where: { id: productId } })).currentStock;
   const first = () => create([{ invoiceItemId: itemId, qty: 2, description: 'Kain' }]);
   const confirm = (id: string) => deliveries.confirm(businessId, id, userId, {});
+  const draft = () => ({ invoiceId, recipient: 'Receiver', deliveryDate: '2027-01-02', requestId: crypto.randomUUID(),
+    items: [{ invoiceItemId: itemId, qty: 2, description: 'Kain' }] });
+  async function call(path: string, method = 'GET', data?: object, owner = { id: businessId, userId }) {
+    const token = jwt.sign({ sub: owner.userId, businessId: owner.id, type: 'access', sessionVersion: 0 });
+    const response = await fetch(url + path, { method, headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+      body: data && JSON.stringify(data) });
+    return { status: response.status, data: (await response.json()).data };
+  }
+
+  it('creates one note and one stock movement for a retried 2 of 10 shipment, but allows another distinct partial shipment', async () => {
+    await db.invoiceItem.update({ where: { id: itemId }, data: { qty: 10, total: 500000 } });
+    await db.invoice.update({ where: { id: invoiceId }, data: { total: 500000 } });
+    await db.product.update({ where: { id: productId }, data: { currentStock: 10 } });
+    const body = draft();
+    const path = '/requests/' + body.requestId + '?invoiceId=' + invoiceId;
+    const [first, retry] = await Promise.all([call('', 'POST', body), call('', 'POST', { ...body, requestId: body.requestId.toUpperCase() })]);
+    expect([first.status, retry.status]).toEqual([201, 201]);
+    const { id, noteNumber } = first.data;
+    expect(retry.data).toMatchObject({ id, noteNumber });
+    expect(await call(path)).toMatchObject({ status: 200, data: {
+      status: 'saved', deliveryNoteId: id, noteNumber, invoiceId, confirmedAt: null,
+    } });
+    expect(await stock()).toBe(10);
+    expect(await db.auditLog.count({ where: { action: 'create', resourceId: id } })).toBe(1);
+    const [a, b] = await Promise.all([confirm(id), confirm(id)]);
+    expect(a.confirmedAt).toEqual(b.confirmedAt);
+    expect((await call(path)).data.confirmedAt).toEqual(a.confirmedAt?.toISOString());
+    expect((await call('', 'POST', body)).data.id).toEqual(id);
+    expect(await db.deliveryNote.count({ where: { invoiceId } })).toBe(1);
+    expect(await db.stockMovement.count({ where: { productId, kind: 'delivery' } })).toBe(1);
+    expect(await stock()).toBe(8);
+    const next = await call('', 'POST', draft());
+    expect(next.data.noteNumber).not.toBe(noteNumber);
+    await confirm(next.data.id);
+    expect(await stock()).toBe(6);
+    expect((await deliveries.invoiceLines(businessId, invoiceId)).items.find(i => i.id === itemId)?.remaining).toBe('6');
+  });
+
+  it('keeps deleted notes deleted, checks invoice and tenant boundaries and accepts legacy requests without a key', async () => {
+    const body = draft();
+    const path = '/requests/' + body.requestId;
+    expect((await call('', 'POST', { ...body, items: [{ ...body.items[0], invoiceItemId: 'unknown' }] })).status).toBe(400);
+    expect((await call(path)).data).toEqual({ status: 'missing', deliveryNoteId: null });
+    const saved = await call('', 'POST', body);
+    expect(saved.status).toBe(201);
+    const other = await db.business.create({ data: { name: 'Other', user: { create: { email: 'other@example.test', passwordHash: 'test' } } } });
+    expect((await call(path, 'GET', undefined, other)).data).toEqual({ status: 'missing', deliveryNoteId: null });
+    expect((await call('', 'POST', body, other)).status).toBe(404);
+    expect((await call(path + '?invoiceId=other')).status).toBe(409);
+    expect((await call('', 'POST', { ...body, items: [{ ...body.items[0], qty: 1 }] })).status).toBe(409);
+    await deliveries.remove(businessId, saved.data.id);
+    const legacy = await call('', 'POST', { ...body, requestId: undefined });
+    expect(legacy.status).toBe(201);
+    expect(legacy.data.id).not.toBe(saved.data.id);
+    expect((await call(path)).data).toEqual({ status: 'deleted', deliveryNoteId: null });
+    expect((await call('', 'POST', body)).status).toBe(409);
+    expect(await db.deliveryNote.count({ where: { businessId } })).toBe(1);
+    expect(await stock()).toBe(5);
+  });
+
+  it('rolls back the new note and its number when the actor cannot be recorded in the audit', async () => {
+    const body = draft();
+    await expect(deliveries.create(businessId, body, 'unknown-actor')).rejects.toMatchObject({ code: 'P2003' });
+    expect(await db.deliveryNote.count({ where: { businessId } })).toBe(0);
+    expect((await call('/requests/' + body.requestId)).data.status).toBe('missing');
+    const saved = await deliveries.create(businessId, body, userId);
+    expect(saved.noteNumber).toMatch(/-0001$/);
+  });
 
   it('blocks new handovers and corrections in closed periods but allows a replay', async () => {
     const current = await first();
@@ -128,6 +216,7 @@ describe('confirmed delivery stock', () => {
     expect(repeat.items[0].corrections).toEqual(corrected.items[0].corrections);
     const correction = corrected.items[0].corrections[0];
     expect(correction).toMatchObject({ actorId: userId, stockRestored: 1, reason: input.reason });
+    expect((await call('/' + original.id)).data.items[0].corrections[0].id).toBe(input.requestId);
     expect(corrected.items[0].qty.toString()).toBe('2');
     expect(await stock()).toBe(4);
     expect(await db.auditLog.count({ where: { resourceId: original.id, action: 'correct' } })).toBe(1);

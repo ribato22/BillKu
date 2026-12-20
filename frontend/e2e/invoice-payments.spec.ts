@@ -29,6 +29,129 @@ async function createInvoice(page: Page, { total, firstPayment }: { total: numbe
 
 const partialInvoice = { total: 1000000, firstPayment: 400000 };
 
+async function startCredit(page: Page, baseURL: string, amount = "20000") {
+  await page.setViewportSize({ width: 360, height: 740 });
+  await page.context().addCookies([{ name: "NEXT_LOCALE", value: "id", url: baseURL }]);
+  const { headers, id } = await createInvoice(page, { total: 100000, firstPayment: 0 });
+  const api = "/api/v1/invoices/" + id;
+  expect((await page.request.patch(api + "/status", { headers, data: { status: "sent" } })).ok()).toBeTruthy();
+  const path = "/dashboard/invoices/" + id;
+  await page.goto(path);
+  await page.getByRole("button", { name: "Buat nota kredit" }).click();
+  await page.getByLabel("Jumlah kredit").fill(amount);
+  await page.getByLabel("Alasan kredit").fill("Koreksi ongkir");
+  const read = async () => (await (await page.context().request.get(api, { headers })).json()).data;
+  return { read, path, id, headers };
+}
+
+test("mobile credit note creation, application and reversal each survive a lost response once", async ({ page, context, baseURL }) => {
+  const { path, read, id } = await startCredit(page, baseURL!);
+  const writes: string[] = [];
+  const prefix = "/api/v1/credit-notes";
+  await context.route("**" + prefix + "**", async route => {
+    if (route.request().method() === "GET") return route.continue();
+    writes.push(new URL(route.request().url()).pathname);
+    const res = await route.fetch();
+    expect(res.ok()).toBeTruthy();
+    await res.dispose();
+    await route.abort("connectionreset");
+  });
+  await page.getByRole("button", { name: "Simpan draf" }).click();
+  const check = (p: Page) => p.getByRole("button", { name: "Periksa penyimpanan", exact: true });
+  await expect(check(page)).toBeEnabled();
+  await page.close();
+  const next = await context.newPage();
+  await next.setViewportSize({ width: 360, height: 740 });
+  await next.goto(path);
+  await check(next).click();
+  await next.getByRole("button", { name: "Terapkan kredit" }).click();
+  await expect(check(next)).toBeEnabled();
+  await next.reload();
+  await check(next).click();
+  const reverse = next.getByRole("button", { name: "Batalkan kredit" });
+  await expect(reverse).toBeEnabled();
+  const invoice = await read();
+  expect(invoice).toMatchObject({ totalCredited: 20000, remaining: 80000, creditNotes: [{ status: "applied" }] });
+  const note = prefix + "/" + invoice.creditNotes[0].id;
+  next.once("dialog", d => d.accept());
+  await reverse.click();
+  await expect(check(next)).toBeEnabled();
+  await check(next).click();
+  await expect(check(next)).toHaveCount(0);
+  await expect(reverse).toHaveCount(0);
+  expect(await read()).toMatchObject({ remaining: 100000, totalCredited: 0 });
+  expect(writes).toEqual([prefix, note + "/apply/" + id, note]);
+  expect(await next.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(360);
+});
+
+test("a fully credited invoice recovers the original application without a second submission", async ({ page, baseURL }) => {
+  const { read } = await startCredit(page, baseURL!, "100000");
+  await page.getByRole("button", { name: "Simpan draf" }).click();
+  let writes = 0;
+  await page.route("**/api/v1/credit-notes/*/apply/*", async route => {
+    writes++;
+    const res = await route.fetch();
+    expect(res.ok()).toBeTruthy();
+    await res.dispose();
+    await route.abort("connectionreset");
+  });
+  await page.getByRole("button", { name: "Terapkan kredit" }).click();
+  const check = page.getByRole("button", { name: "Periksa penyimpanan", exact: true });
+  await expect(check).toBeEnabled();
+  await page.reload();
+  await check.click();
+  await expect(page.getByRole("button", { name: "Batalkan kredit" })).toBeEnabled();
+  await expect(page.getByRole("link", { name: "Catat Pembayaran" })).toHaveCount(0);
+  expect(writes).toBe(1);
+  expect(await read()).toMatchObject({ status: "paid", totalCredited: 100000, remaining: 0 });
+});
+
+test("another invoice tab retires its duplicate credit form when the first tab saves", async ({ page, context, baseURL }) => {
+  const { read, path } = await startCredit(page, baseURL!);
+  const other = await context.newPage();
+  await other.goto(path);
+  await other.getByRole("button", { name: "Buat nota kredit" }).click();
+  await other.getByLabel("Jumlah kredit").fill("20000");
+  await other.getByLabel("Alasan kredit").fill("Koreksi ongkir");
+  await page.getByRole("button", { name: "Simpan draf" }).click();
+  await expect(page.getByRole("button", { name: "Terapkan kredit" })).toBeEnabled();
+  await expect(other.getByRole("button", { name: "Simpan draf" })).toHaveCount(0);
+  await expect(other.getByRole("button", { name: "Terapkan kredit" })).toBeEnabled();
+  expect((await read()).creditNotes).toHaveLength(1);
+});
+
+test("credit draft explicit retry keeps the reference and cannot recreate a deleted note", async ({ page, baseURL }) => {
+  const { read, headers } = await startCredit(page, baseURL!);
+  const url = "/api/v1/credit-notes";
+  const attempts: { requestId: string }[] = [];
+  await page.route("**" + url, async route => {
+    attempts.push(route.request().postDataJSON());
+    if (attempts.length === 2) {
+      const res = await route.fetch();
+      expect(res.ok()).toBeTruthy();
+      await res.dispose();
+    }
+    await route.abort("connectionreset");
+  });
+  await page.getByRole("button", { name: "Simpan draf" }).click();
+  const check = page.getByRole("button", { name: "Periksa penyimpanan", exact: true });
+  await check.click();
+  await expect(page.getByRole("button", { name: "Kirim ulang", exact: true })).toBeEnabled();
+  expect(attempts).toHaveLength(1);
+  await page.getByRole("button", { name: "Kirim ulang", exact: true }).click();
+  await expect(check).toBeEnabled();
+  expect(attempts[0].requestId).toBeTruthy();
+  expect(attempts[1]).toEqual(attempts[0]);
+  const note = (await read()).creditNotes[0];
+  expect((await page.request.delete(url + "/" + note.id, { headers })).ok()).toBeTruthy();
+  await page.reload();
+  await check.click();
+  await expect(check).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Buat nota kredit" })).toBeEnabled();
+  expect(attempts).toHaveLength(2);
+  expect((await read()).creditNotes).toHaveLength(0);
+});
+
 test("a seller finds the 21st invoice and a guest can check credit, installments and settlement on its shared link", async ({ page, browser, baseURL }) => {
   const { id, publicId, invoiceNumber, customerId, headers } = await createInvoice(page, partialInvoice);
   for (let index = 0; index < 20; index++) {

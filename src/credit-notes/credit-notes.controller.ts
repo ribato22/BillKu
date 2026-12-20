@@ -1,4 +1,4 @@
-import { Controller, Get, Post, Patch, Delete, Param, Body, Query, UseGuards } from '@nestjs/common';
+import { Controller, Get, Post, Patch, Delete, Param, Body, Header, ParseUUIDPipe, Query, UseGuards } from '@nestjs/common';
 import { CreditNotesService } from './credit-notes.service';
 import { CreateCreditNoteDto, UpdateCreditNoteDto } from './dto';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
@@ -23,6 +23,16 @@ export class CreditNotesController {
     });
   }
 
+  @Get('requests/:key')
+  @Header('Cache-Control', 'private, no-store')
+  async findRequest(
+    @CurrentUser() user: CurrentUserData,
+    @Param('key', new ParseUUIDPipe({ version: '4' })) key: string,
+    @Query('invoiceId') invoiceId?: string,
+  ) {
+    return { data: await this.service.findRequest(user.businessId, key, invoiceId) };
+  }
+
   @Get(':id')
   async findOne(@CurrentUser() user: CurrentUserData, @Param('id') id: string) {
     const data = await this.service.findOne(user.businessId, id);
@@ -31,7 +41,7 @@ export class CreditNotesController {
 
   @Post()
   async create(@CurrentUser() user: CurrentUserData, @Body() dto: CreateCreditNoteDto) {
-    const data = await this.service.create(user.businessId, dto);
+    const data = await this.service.create(user.businessId, dto, user.userId);
     return { data };
   }
 

@@ -4,6 +4,8 @@ import {
   Post,
   Delete,
   Body,
+  Header,
+  ParseUUIDPipe,
   Param,
   Query,
   UseGuards,
@@ -26,6 +28,16 @@ export class DeliveryNotesController {
   async findAll(@CurrentUser() user: CurrentUserData, @Query('invoiceId') invoiceId?: string) {
     const data = await this.deliveryNotesService.findAll(user.businessId, invoiceId);
     return { data };
+  }
+
+  @Get('requests/:key')
+  @Header('Cache-Control', 'private, no-store')
+  async findRequest(
+    @CurrentUser() user: CurrentUserData,
+    @Param('key', new ParseUUIDPipe({ version: '4' })) key: string,
+    @Query('invoiceId') invoiceId?: string,
+  ) {
+    return { data: await this.deliveryNotesService.findRequest(user.businessId, key, invoiceId) };
   }
 
   @Get(':id')
@@ -52,15 +64,7 @@ export class DeliveryNotesController {
     @CurrentUser() user: CurrentUserData,
     @Body() dto: CreateDeliveryNoteDto,
   ) {
-    const data = await this.deliveryNotesService.create(user.businessId, dto);
-    await this.auditService.log({
-      businessId: user.businessId,
-      userId: user.userId,
-      action: 'create',
-      resource: 'delivery-note',
-      resourceId: data.id,
-      changes: { recipient: dto.recipient, items: dto.items.length },
-    });
+    const data = await this.deliveryNotesService.create(user.businessId, dto, user.userId);
     return { data };
   }
 
