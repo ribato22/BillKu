@@ -85,11 +85,37 @@ describe('customer overpayment settlement over HTTP', () => {
   const summary = (id: string) => call('/invoices/' + id + '/payments/summary');
   const apply = (amount: number) => ({ requestId: randomUUID(), kind: 'apply', targetInvoiceId: target, amount, date: day, reason: 'Invoice' });
   const refund = (amount: number) => ({ requestId: randomUUID(), kind: 'refund', method: 'transfer', amount, date: day, reason: 'Returned' });
+  const lookup = (key: string) => base + '/requests/' + key + '?sourceInvoiceId=' + source;
   const reviewed = async (data: object) => {
     const review = await preview(data);
     expect(review.status).toBe(201);
     return { ...data, reviewVersion: review.data.reviewVersion };
   };
+
+  it('checks a refund by owner and reference without posting, including after a period lock', async () => {
+    const input = refund(150000);
+    const path = lookup(input.requestId.toUpperCase());
+    expect((await call(path, undefined, '')).status).toBe(401);
+    expect((await call(lookup('invalid'))).status).toBe(400);
+    const request = { ...await reviewed(input), confirmed: true };
+    expect(await call(path)).toEqual({ status: 200, data: { status: 'missing' } });
+    expect((await summary(source)).data.overpaid).toBe(400000);
+    const posted = await post(request);
+    expect(posted.status).toBe(201);
+    await db.business.update({ where: { id: businessId }, data: { closedThrough: '2025-02' } });
+    const response = await fetch(url + path, { headers: { Authorization: 'Bearer ' + owner } });
+    expect(response.headers.get('cache-control')).toContain('no-store');
+    const saved = { status: 'saved', useId: posted.data.id, sourceInvoiceId: source, result: posted.data };
+    expect(await response.json()).toEqual({ data: saved });
+    expect((await call(path)).data).toEqual(saved);
+    expect((await call(path.replace(source, target))).status).toBe(409);
+    expect((await call(path + '&useId=' + posted.data.id)).status).toBe(409);
+    expect((await call(path + '&targetInvoiceId=' + target)).status).toBe(409);
+    expect((await call(path, undefined, (await business()).owner)).data).toEqual({ status: 'missing' });
+    expect((await summary(source)).data.overpaid).toBe(250000);
+    expect(await db.customerBalanceUse.count({ where: { businessId } })).toBe(1);
+    expect(await db.auditLog.count({ where: { businessId, resource: 'customer-balance' } })).toBe(1);
+  });
 
   it('applies part, refunds the rest once, retains proof, honors access revocation and blocks individual reversals', async () => {
     expect((await call(base)).data).toMatchObject([{ invoiceId: source, earliestDate: day, available: 400000,
@@ -139,6 +165,7 @@ describe('customer overpayment settlement over HTTP', () => {
         user: { create: { email: randomUUID() + '@example.test', passwordHash: 'test' } } } });
       const token = jwt.sign({ sub: member.userId, membershipId: member.id, businessId, sessionVersion: 0, type: 'access' });
       expect((await call(base, undefined, token)).status).toBe(403);
+      expect((await call(lookup(input.requestId), undefined, token)).status).toBe(403);
       expect((await preview(input, token)).status).toBe(403);
       expect((await post({ ...verified, confirmed: true }, token)).status).toBe(403);
     }
@@ -245,6 +272,35 @@ describe('customer overpayment settlement over HTTP', () => {
           outflows: { total: refunded, transactionCount: refunded ? 1 : 0 } },
       });
     }
+
+    it('recovers an allocation, correction and cancellation without returning withdrawn receipts', async () => {
+      const input = apply(120000);
+      const original = await saved(input);
+      const path = lookup(input.requestId) + '&targetInvoiceId=' + target;
+      expect((await call(path)).data).toEqual({ status: 'saved', sourceInvoiceId: source, useId: original.id, result: original });
+      const next = await invoice('INV-3');
+      const move = correct(90000, next);
+      const movedPath = lookup(move.requestId) + '&useId=' + original.id + '&targetInvoiceId=' + next;
+      const edit = await checked(original.id, move);
+      expect((await call(movedPath)).data).toEqual({ status: 'missing' });
+      const moved = await call(change(original.id), edit.body);
+      expect((await call(path)).data).toEqual({ status: 'deleted', sourceInvoiceId: source, useId: original.id });
+      expect((await call(movedPath)).data).toEqual({ status: 'saved', sourceInvoiceId: source, useId: original.id, result: moved.data });
+      expect((await call(movedPath.replace(next, target))).status).toBe(409);
+      expect((await call(movedPath.replace(original.id, target))).status).toBe(409);
+      const replacement = moved.data.replacement;
+      await db.payment.updateMany({ where: { invoiceId: next }, data: { accessRevokedAt: new Date() } });
+      expect((await call(movedPath)).data.result.replacement.receiptPublicId).toBeNull();
+      const undo = cancel();
+      const cancelled = await call(change(replacement.id), (await checked(replacement.id, undo)).body);
+      expect((await call(lookup(undo.requestId) + '&useId=' + replacement.id)).data).toEqual({
+        status: 'saved', sourceInvoiceId: source, useId: replacement.id, result: cancelled.data,
+      });
+      expect((await call(movedPath)).data).toEqual({ status: 'deleted', sourceInvoiceId: source, useId: original.id });
+      expect((await summary(source)).data.overpaid).toBe(400000);
+      expect(await db.customerBalanceUse.count({ where: { businessId } })).toBe(0);
+      expect(await db.auditLog.count({ where: { businessId, resource: 'customer-balance' } })).toBe(3);
+    });
 
     it('validates refund accounts, binds them to review and keeps them through correction', async () => {
       const account = (accountKey: string, overrides: { date?: Date; currencyCode?: string; businessId?: string } = {}) =>

@@ -262,11 +262,11 @@ function InvoiceDetail({ id, owner }: { id: string; owner: boolean }) {
     }
   }
 
-  function refreshAfterReturn() {
+  function refreshAfterBalanceChange() {
     // A failed read must not leave a payment action for the old balance.
     setInvoice(null);
     setLoading(true);
-    void loadData();
+    return loadData();
   }
 
   function getStatusBadge(status: string) {
@@ -645,11 +645,11 @@ function InvoiceDetail({ id, owner }: { id: string; owner: boolean }) {
       {owner && ["sent", "partial", "paid"].includes(invoice.status) && <>
         <InvoiceMarginCard key={"margin:" + detailRevision} invoiceId={id} />
         <InvoiceDeliveryProgress key={"delivery:" + detailRevision} invoiceId={id} />
-        <InvoiceReturns key={"returns:" + detailRevision} invoiceId={id} refresh={refreshAfterReturn} />
+        <InvoiceReturns key={"returns:" + detailRevision} invoiceId={id} refresh={refreshAfterBalanceChange} />
       </>}
 
       <InvoiceCreditNotes readOnly={!owner} invoiceId={id} customerId={invoice.customerId} currencyCode={invoice.currencyCode}
-        digits={digits} available={isOpen ? remainingBalance : 0} notes={invoice.creditNotes ?? []} refresh={loadData} />
+        digits={digits} available={isOpen ? remainingBalance : 0} notes={invoice.creditNotes ?? []} refresh={refreshAfterBalanceChange} />
 
       {owner && <div className="space-y-2 print:hidden"><Button variant="outline" aria-expanded={historyOpen} onClick={() => setHistoryOpen(open => !open)}>{td("history")}</Button>
         {historyOpen && <ReminderHistory id={id} revision={historyRevision} />}</div>}

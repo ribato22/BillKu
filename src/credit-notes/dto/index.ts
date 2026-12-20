@@ -1,4 +1,4 @@
-import { IsString, IsOptional, IsDateString, IsArray, ValidateNested, IsInt, Min, Max, ArrayMinSize, IsEnum, Matches } from 'class-validator';
+import { IsString, IsOptional, IsDateString, IsArray, ValidateNested, IsInt, IsUUID, Min, Max, ArrayMinSize, IsEnum, Matches } from 'class-validator';
 import { Type } from 'class-transformer';
 import { CreditNoteStatus } from '@prisma/client';
 
@@ -22,6 +22,10 @@ class CreditNoteItemDto {
 }
 
 export class CreateCreditNoteDto {
+  @IsOptional()
+  @IsUUID('4')
+  requestId?: string;
+
   @IsString()
   customerId: string;
 

@@ -6,6 +6,7 @@ import { AuditService } from '../audit/audit.service';
 import { ConfirmDeliveryNoteDto, CorrectDeliveryItemDto, CreateDeliveryNoteDto } from './dto';
 import { jakartaDateKey } from '../common/jakarta-calendar';
 import { assertPeriodOpen } from '../common/period-lock';
+import { auditedDocumentRequest, createAuditedDocumentOnce } from '../common/audited-document';
 
 function owned(businessId: string) {
   return { businessId, invoice: { businessId, customer: { businessId } } };
@@ -57,8 +58,27 @@ export class DeliveryNotesService {
     }) };
   }
 
-  async create(businessId: string, dto: CreateDeliveryNoteDto) {
+  async findRequest(businessId: string, key: string, invoiceId?: string) {
     return this.prisma.$transaction(async tx => {
+      const id = await auditedDocumentRequest(tx, businessId, 'delivery-note', key, invoiceId);
+      if (!id) return { status: 'missing', deliveryNoteId: null };
+      const note = await tx.deliveryNote.findFirst({
+        where: { id, ...owned(businessId) },
+        select: { id: true, invoiceId: true, noteNumber: true, confirmedAt: true },
+      });
+      if (!note) return { status: 'deleted', deliveryNoteId: null };
+      return { status: 'saved', deliveryNoteId: id, invoiceId: note.invoiceId,
+        noteNumber: note.noteNumber, confirmedAt: note.confirmedAt };
+    });
+  }
+
+  async create(businessId: string, dto: CreateDeliveryNoteDto, userId?: string) {
+    return createAuditedDocumentOnce(this.prisma, {
+      businessId, userId, resource: 'delivery-note', invoiceId: dto.invoiceId, requestId: dto.requestId,
+      payload: [dto.deliveryDate, dto.recipient, dto.address, dto.notes,
+        dto.items.map(i => [i.invoiceItemId, i.productId, i.description, i.qty, i.unit])],
+      changes: { recipient: dto.recipient, items: dto.items.length },
+    }, (tx, id) => tx.deliveryNote.findFirst({ where: { id, ...owned(businessId) }, include: contents }), async tx => {
       const invoice = await this.invoiceLines(businessId, dto.invoiceId, tx);
       const itemIds = new Set(invoice.items.map(i => i.id));
       if (!dto.items.length || dto.items.some(i => !Number.isFinite(i.qty) || i.qty <= 0 || !i.description.trim() ||

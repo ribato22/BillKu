@@ -61,7 +61,7 @@ async function shop(page: Page, baseURL: string, currencyCode = "IDR") {
   return { issue, use, current, summary, visit, article, history, record, dialog, path, post, get };
 }
 
-test("mobile customer refund and retry use the reviewed cash account once", async ({ page, baseURL }) => {
+test("mobile customer refund after tab closure reads the original proof and uses the reviewed account once", async ({ page, context, baseURL }) => {
   const { post, get, visit, dialog, current, article, path } = await shop(page, baseURL!);
   const account = await post("/reports/opening-balances", { requestId: randomUUID(), kind: "bank", account: "Bank usaha",
     date, currencyCode: "IDR", amount: 500000 });
@@ -89,14 +89,57 @@ test("mobile customer refund and retry use the reviewed cash account once", asyn
   await dialog.getByRole("button", { name: "Simpan pengembalian" }).click();
   await expect(dialog.getByRole("alert")).toContainText("Hasil belum diketahui");
   expect(original).toMatchObject({ cashAccountId: account.id });
-  const retry = page.waitForRequest(endpoint);
-  await dialog.getByRole("button", { name: "Periksa hasil" }).click();
-  expect((await retry).postDataJSON()).toEqual(original);
-  await expect(dialog.getByRole("status")).toContainText("Transaksi tersimpan");
-  expect((await current()).available).toBe(250000);
+  await page.close();
+  const next = await context.newPage();
+  const checks: string[] = [];
+  next.on("request", r => { if (r.url().includes("/api/v1/customer-balances/")) checks.push(r.method()); });
+  await next.goto("/dashboard/payments/customer-balances");
+  const recovered = next.getByRole("dialog");
+  await expect(recovered).toContainText(/150\.000/);
+  await recovered.getByRole("button", { name: "Periksa hasil" }).click();
+  await expect(recovered.getByRole("status")).toContainText("Transaksi tersimpan");
+  expect(checks).toContain("GET");
+  expect(checks.every(m => m === "GET")).toBeTruthy();
+  const result = await current();
+  expect(result.available).toBe(250000);
+  expect(result.history).toHaveLength(1);
+  await expect(recovered).toContainText(result.history[0].proofNumber);
   expect(await get("/reports/opening-balances?currencyCode=IDR")).toMatchObject({
     accounts: [{ id: account.id, book: { balance: 350000 } }],
   });
+});
+
+test("a missing balance use waits for explicit retry and a failed check cannot discard it", async ({ page, baseURL }) => {
+  const { issue, visit, article, dialog, current, summary, path } = await shop(page, baseURL!);
+  const invoice = await issue(400000);
+  await visit();
+  await article.getByRole("button", { name: "Pakai untuk faktur" }).click();
+  await dialog.getByLabel("Faktur tujuan").selectOption(invoice.id);
+  await dialog.getByLabel("Nominal (IDR)").fill("400000");
+  await dialog.getByLabel("Alasan").fill("Saldo bulan lalu");
+  await dialog.getByRole("button", { name: "Tinjau transaksi" }).click();
+  const attempts: unknown[] = [];
+  page.on("request", req => { if (req.url().endsWith("/api/v1" + path)) attempts.push(req.postDataJSON()); });
+  await page.route("**/api/v1" + path, r => r.abort("connectionreset"), { times: 1 });
+  await dialog.getByRole("button", { name: "Gunakan saldo" }).click();
+  const check = dialog.getByRole("button", { name: "Periksa hasil" });
+  const resend = dialog.getByRole("button", { name: "Kirim ulang" });
+  await check.click();
+  await expect(resend).toBeEnabled();
+  await page.route("**/api/v1/customer-balances/requests/**", r => r.abort("connectionreset"), { times: 1 });
+  page.once("dialog", d => d.accept());
+  await dialog.getByRole("button", { name: "Buang draf" }).click();
+  await expect(check).toBeEnabled();
+  await page.reload();
+  await check.click();
+  expect((await current()).available).toBe(400000);
+  expect(attempts).toHaveLength(1);
+  await resend.click();
+  await expect(dialog.getByRole("link", { name: "Buka kuitansi" })).toBeVisible();
+  expect(attempts).toHaveLength(2);
+  expect(attempts[1]).toEqual(attempts[0]);
+  expect((await current()).available).toBe(0);
+  expect(await summary(invoice)).toMatchObject({ remaining: 0, paymentCount: 1 });
 });
 
 test("mobile balance corrections move a fully spent credit once after a dropped response and cancel the replacement", async ({ page, context, baseURL }) => {
@@ -137,8 +180,7 @@ test("mobile balance corrections move a fully spent credit once after a dropped 
   await expect(dialog.getByRole("alert")).toContainText("Hasil belum diketahui");
   await dialog.getByRole("button", { name: "Periksa hasil" }).click();
   await expect(dialog.getByRole("status")).toContainText(original.proofNumber);
-  expect(attempts).toHaveLength(2);
-  expect(attempts[1]).toEqual(attempts[0]);
+  expect(attempts).toHaveLength(1);
   const after = await current();
   const active = after.history.filter(item => !item.reversal);
   expect(active).toHaveLength(1);
@@ -163,7 +205,16 @@ test("mobile balance corrections move a fully spent credit once after a dropped 
   await preview.click();
   await expect(dialog.locator("dl")).toContainText(/100\.000.*500\.000/);
   await dialog.getByRole("checkbox").check();
+  await page.route("**/api/v1" + path + "/uses/" + active[0].id + "/change", async route => {
+    const saved = await route.fetch();
+    expect(saved.ok()).toBeTruthy();
+    await saved.dispose();
+    await route.abort("connectionreset");
+  }, { times: 1 });
   await dialog.getByRole("button", { name: "Konfirmasi pembatalan" }).click();
+  await expect(dialog.getByRole("alert")).toContainText("Hasil belum diketahui");
+  await page.reload();
+  await dialog.getByRole("button", { name: "Periksa hasil" }).click();
   await expect(page.getByText(/sudah dibatalkan/)).toContainText(active[0].proofNumber);
   expect((await current()).available).toBe(400000);
   expect(await summary(next)).toMatchObject({ remaining: 500000, paymentCount: 0 });

@@ -1,4 +1,4 @@
-import { Body, Controller, Get, Header, Param, Post, UseGuards } from '@nestjs/common';
+import { Body, Controller, Get, Header, Param, ParseUUIDPipe, Post, Query, UseGuards } from '@nestjs/common';
 import { Transform } from 'class-transformer';
 import { IsBoolean, IsIn, IsInt, IsNotEmpty, IsOptional, IsString, IsUUID, Matches, Max, MaxLength, Min, ValidateIf } from 'class-validator';
 import { CurrentUser, CurrentUserData } from '../auth/decorators';
@@ -49,6 +49,14 @@ export class CustomerBalanceController {
   @Header('Cache-Control', 'private, no-store')
   async list(@CurrentUser() user: CurrentUserData) {
     return { data: await this.balances.list(user) };
+  }
+
+  @Get('requests/:key')
+  @Header('Cache-Control', 'private, no-store')
+  async findRequest(@CurrentUser() user: CurrentUserData, @Param('key', ParseUUIDPipe) key: string,
+    @Query('sourceInvoiceId') sourceInvoiceId?: string, @Query('useId') useId?: string,
+    @Query('targetInvoiceId') targetInvoiceId?: string) {
+    return { data: await this.balances.findRequest(user, key, { sourceInvoiceId, useId, targetInvoiceId }) };
   }
 
   @Post(':invoiceId/uses/:useId/change/preview')

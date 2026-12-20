@@ -2,27 +2,32 @@
 
 import { useEffect, useRef, useState } from "react";
 import { useLocale, useTranslations } from "next-intl";
+import { toast } from "sonner";
 import { useSync } from "@/components/sync-provider";
+import { SubmissionActions } from "@/components/submission-actions";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { CashAccountPicker } from "@/components/cash-account-picker";
 import { Textarea } from "@/components/ui/textarea";
 import { authService } from "@/lib/auth";
+import { clearSubmission, readSubmission, retainSubmission } from "@/lib/submission-recovery";
 import { jakartaDay } from "@/lib/jakarta-date";
+import { generateId } from "@/lib/id";
 import { formatMoney, reportUnits, toMinorUnits } from "@/lib/money";
-import { endpoint, validReview, type Change, type Source, type Review, type Use } from "./balance";
+import { endpoint, validReview, type Review, type Use } from "./balance";
+import { checkBalance, snapshot, type BalanceAttempt, type Selection } from "./balance-attempt";
 
-type Problem = { text: string; reload?: boolean; uncertain?: boolean };
+type Problem = { text: string; reload?: boolean };
 
-function amountInput(original: Use | undefined, digits: number) {
-  if (!original) return "";
-  const text = String(original.amount).padStart(digits + 1, "0");
+function amountInput(amount: Use["amount"] | undefined, digits: number) {
+  if (!amount) return "";
+  const text = String(amount).padStart(digits + 1, "0");
   return digits ? text.slice(0, -digits) + "." + text.slice(-digits) : text;
 }
 
-export function UseBalanceDialog({ source, kind, change, onClose, onSaved }: {
-  source: Source; kind: Use["kind"]; change?: Change; onClose: (reload: boolean) => void; onSaved: (item: Use | null) => void;
+export function UseBalanceDialog({ source, kind, change, storageKey, initial, onClose, onSaved }: Selection & {
+  storageKey: string; initial: BalanceAttempt | null; onClose: (reload: boolean) => void; onSaved: (item: Use | null) => void;
 }) {
   const t = useTranslations("customerBalances");
   const common = useTranslations("common");
@@ -32,17 +37,19 @@ export function UseBalanceDialog({ source, kind, change, onClose, onSaved }: {
   const cancel = change?.action === "cancel";
   const refund = kind === "refund";
   const { currencyCode, currencyMinorUnit: digits } = source;
-  const [requestId] = useState(() => crypto.randomUUID());
-  const [input, setInput] = useState(() => amountInput(original, digits));
-  const [targetId, setTargetId] = useState(cancel ? "" : original?.targetInvoiceId ?? "");
-  const [method, setMethod] = useState<string>(original?.method ?? "transfer");
-  const [cashAccountId, setCashAccountId] = useState("");
+  const [pending, setPending] = useState(initial);
+  const [missing, setMissing] = useState(false);
+  const [requestId] = useState(() => initial?.body.requestId ?? generateId());
+  const [input, setInput] = useState(() => amountInput(initial?.body.amount ?? original?.amount, digits));
+  const [targetId, setTargetId] = useState(cancel ? "" : initial?.body.targetInvoiceId ?? original?.targetInvoiceId ?? "");
+  const [method, setMethod] = useState(initial?.body.method ?? original?.method ?? "transfer");
+  const [cashAccountId, setCashAccountId] = useState(initial?.body.cashAccountId ?? "");
   const today = jakartaDay.format(new Date());
-  const [date, setDate] = useState(original?.date ?? today);
-  const [reason, setReason] = useState("");
-  const [review, setReview] = useState<Review | null>(null);
-  const [confirmed, setConfirmed] = useState(false);
-  const [problem, setProblem] = useState<Problem | null>(null);
+  const [date, setDate] = useState(initial?.body.date ?? original?.date ?? today);
+  const [reason, setReason] = useState(initial?.body.reason ?? "");
+  const [review, setReview] = useState<Review | null>(initial?.review ?? null);
+  const [confirmed, setConfirmed] = useState(initial?.body.confirmed ?? false);
+  const [problem, setProblem] = useState<Problem | null>(initial ? { text: t("uncertain") } : null);
   const [busy, setBusy] = useState(false);
   const sending = useRef(false);
   const heading = useRef<HTMLHeadingElement>(null);
@@ -75,7 +82,7 @@ export function UseBalanceDialog({ source, kind, change, onClose, onSaved }: {
   const ready = !issue && !unchanged && !original?.reversal && (cancel || refund || target || sameTarget) &&
     validDate && reason.trim() && (!needsConfirmation || !review || confirmed);
   const fields = "min-h-11 w-full min-w-0 rounded-md border bg-background px-3 text-sm";
-  const close = () => { if (!sending.current) onClose(!!problem?.reload || !!problem?.uncertain); };
+  const close = () => { if (!sending.current) onClose(!!problem?.reload || !!pending); };
 
   useEffect(() => {
     if (content.current) content.current.scrollTop = 0;
@@ -83,41 +90,85 @@ export function UseBalanceDialog({ source, kind, change, onClose, onSaved }: {
   }, [review]);
   useEffect(() => { if (problem) alert.current?.focus(); }, [problem]);
 
+  function saved(attempt: BalanceAttempt, data: Use | {
+    action: string; originalProofNumber: string; replacement: Use | null;
+  }) {
+    if (!data || (change ? !("action" in data) || data.action !== change.action ||
+      data.originalProofNumber !== change.original.proofNumber : "action" in data)) throw new Error();
+    const item = "replacement" in data ? data.replacement : data;
+    if (cancel ? item !== null : !item?.id || !item.proofNumber || item.kind !== kind || Number(item.amount) !== amount ||
+        (refund ? item.method !== method : item.targetInvoiceId !== targetId)) throw new Error();
+    clearSubmission(storageKey, attempt);
+    onSaved(item);
+  }
+
+  async function check(discard: boolean) {
+    if (!pending || !navigator.onLine || sending.current) return;
+    sending.current = true;
+    setBusy(true);
+    setMissing(false);
+    try {
+      const data = await checkBalance(pending);
+      if (data.status === "saved") return saved(pending, data.result);
+      if (data.status === "missing" && !discard) {
+        setMissing(true);
+        setProblem({ text: locale === "id" ? "Transaksi belum ditemukan. Periksa rincian sebelum mengirim ulang."
+          : "Transaction not found. Review the details before resending." });
+        return;
+      }
+      clearSubmission(storageKey, pending);
+      if (data.status === "deleted") toast.info(locale === "id" ? "Transaksi sudah berubah. Periksa riwayat saldo."
+        : "The transaction changed. Check the balance history.");
+      onClose(true);
+    } catch {
+      setProblem({ text: t("uncertain") });
+    } finally { sending.current = false; setBusy(false); }
+  }
+
   async function submit() {
-    if (!ready || !navigator.onLine || sending.current || problem?.reload) return;
-    const body = { requestId, reason: reason.trim(),
+    if (!(pending ? missing : ready) || !navigator.onLine || sending.current || problem?.reload) return;
+    const body = pending?.body ?? { requestId, reason: reason.trim(),
       ...(change ? { action: change.action } : { kind, date }),
       ...(!change && refund && cashAccountId && { cashAccountId }),
       ...(!cancel && { amount, ...(refund ? { method } : { targetInvoiceId: targetId }) }),
-      ...(review && { reviewVersion: review.reviewVersion, ...(needsConfirmation && { confirmed }) }),
+      ...(needsConfirmation && review && { confirmed }),
     };
+    const attempt = pending ?? (review && snapshot({ source, change, kind, review, body: { ...body, reviewVersion: review.reviewVersion } }));
+    if (attempt && !retainSubmission(storageKey, attempt, pending ? "resume" : "new")) {
+      if (pending || readSubmission(storageKey)) {
+        toast.info(t("changed"));
+        onClose(true);
+      } else setProblem({ text: locale === "id" ? "Aktifkan penyimpanan peramban untuk mencatat transaksi."
+        : "Enable browser storage to record the transaction." });
+      return;
+    }
+    setMissing(false);
     sending.current = true;
     setBusy(true);
     setProblem(null);
     try {
       const path = endpoint + "/" + encodeURIComponent(source.invoiceId) +
         (original ? "/uses/" + encodeURIComponent(original.id) + "/change" : "") + (review ? "" : "/preview");
-      const response = await authService.fetchWithAuth(path, { method: "POST", body: JSON.stringify(body) });
+      const response = await authService.fetchWithAuth(path, { method: "POST", body: JSON.stringify(attempt?.body ?? body) });
       const result = await response.json().catch(() => null);
       if ([400, 403, 404, 409, 422].includes(response.status)) {
+        if (attempt) clearSubmission(storageKey, attempt);
+        setPending(null);
         const message = locale === "id" && typeof result?.message === "string" ? result.message : t("changed");
         setProblem({ text: message, reload: !!review || response.status !== 400 });
         return;
       }
       if (!response.ok) throw new Error();
       const data = result?.data;
-      if (review) {
-        if (change && (data?.action !== change.action || data.originalProofNumber !== change.original.proofNumber)) throw new Error();
-        const item = change ? data.replacement : data;
-        if (cancel ? item !== null : !item?.id || !item.proofNumber || item.kind !== kind || Number(item.amount) !== amount ||
-            (refund ? item.method !== method : item.targetInvoiceId !== targetId)) throw new Error();
-        onSaved(item);
+      if (attempt) {
+        saved(attempt, data);
       } else {
         if (!validReview(data, source, amount, targetId, original)) throw new Error();
         setReview(data);
       }
     } catch {
-      setProblem(review ? { uncertain: true, text: t("uncertain") } : { text: t("previewFailed") });
+      setPending(attempt);
+      setProblem({ text: t(attempt ? "uncertain" : "previewFailed") });
     } finally { sending.current = false; setBusy(false); }
   }
 
@@ -214,7 +265,7 @@ export function UseBalanceDialog({ source, kind, change, onClose, onSaved }: {
           <p className="break-words">{t(change ? "changeReason" : "reason")} · {reason.trim()}</p>
           {change && <p>{t(refund ? "checkRefund" : "checkReceipt")}</p>}
           {needsConfirmation ? <label className="flex items-start gap-2 rounded-md border p-3">
-            <input type="checkbox" checked={confirmed} disabled={busy || !!problem?.uncertain || !!problem?.reload} className="mt-0.5 size-5 shrink-0"
+            <input type="checkbox" checked={confirmed} disabled={busy || !!pending || !!problem?.reload} className="mt-0.5 size-5 shrink-0"
               onChange={event => setConfirmed(event.target.checked)} />{t(change ? "confirmChange" : "confirmRefund")}
           </label> : <p>{t("noncash")}</p>}
         </>}
@@ -224,12 +275,13 @@ export function UseBalanceDialog({ source, kind, change, onClose, onSaved }: {
         {problem && <p role="alert" tabIndex={-1} ref={alert} className="max-h-[16dvh] overflow-y-auto text-destructive">{problem.text}</p>}
         <DialogFooter className="flex-row flex-wrap justify-end">
           <Button variant="outline" disabled={busy} className="min-h-11" onClick={() => {
-            if (review && !problem?.reload && !problem?.uncertain) { setReview(null); setConfirmed(false); setProblem(null); }
+            if (review && !problem?.reload && !pending) { setReview(null); setConfirmed(false); setProblem(null); }
             else close();
-          }}>{review && !problem?.reload && !problem?.uncertain ? t("edit") : common("close")}</Button>
-          {problem?.reload ? <Button className="min-h-11" onClick={() => onClose(true)}>{t("refresh")}</Button> :
+          }}>{review && !problem?.reload && !pending ? t("edit") : common("close")}</Button>
+          {pending ? <SubmissionActions disabled={busy || !isOnline} label={t("retry")} missing={missing} check={check} resend={submit} /> :
+            problem?.reload ? <Button className="min-h-11" onClick={() => onClose(true)}>{t("refresh")}</Button> :
             <Button disabled={busy || !isOnline || !ready} className="min-h-11" onClick={submit}>
-              {busy ? common("loading") : t(problem?.uncertain ? "retry" : !review ? "review" : cancel ? "saveCancellation" :
+              {busy ? common("loading") : t(!review ? "review" : cancel ? "saveCancellation" :
                 change ? "saveCorrection" : refund ? "saveRefund" : "saveApply")}
             </Button>}
         </DialogFooter>

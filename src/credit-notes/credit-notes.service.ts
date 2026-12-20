@@ -4,6 +4,7 @@ import { PrismaService } from '../prisma/prisma.service';
 import { getInvoiceBalance, invoiceBalanceSelect, statusAfterSettlementChange } from '../invoices/invoice-balance';
 import { captureIssuedCosts } from '../invoices/invoice-margin';
 import { assertPeriodOpen } from '../common/period-lock';
+import { auditedDocumentRequest, createAuditedDocumentOnce } from '../common/audited-document';
 import { pendingCount, requireNoPendingPayment } from '../payment-gateway/pending-payment';
 import { CreateCreditNoteDto, UpdateCreditNoteDto } from './dto';
 
@@ -52,7 +53,21 @@ export class CreditNotesService {
     return serialize(note);
   }
 
-  async create(businessId: string, dto: CreateCreditNoteDto) {
+  async findRequest(businessId: string, key: string, invoiceId?: string) {
+    return this.prisma.$transaction(async tx => {
+      const id = await auditedDocumentRequest(tx, businessId, 'credit-note', key, invoiceId);
+      if (!id) return { status: 'missing', creditNoteId: null };
+      const note = await tx.creditNote.findFirst({
+        where: { ...ownedNote(businessId), id },
+        select: { id: true, invoiceId: true, creditNoteNumber: true, status: true },
+      });
+      if (!note) return { status: 'deleted', creditNoteId: null };
+      return { status: 'saved', creditNoteId: note.id, invoiceId: note.invoiceId,
+        creditNoteNumber: note.creditNoteNumber, noteStatus: note.status };
+    });
+  }
+
+  async create(businessId: string, dto: CreateCreditNoteDto, userId?: string) {
     const items = dto.items.map(({ productId, description, unitPrice, qty }) => {
       if (!Number.isSafeInteger(unitPrice) || unitPrice < 0 || !Number.isInteger(qty) || qty < 1 || qty > 2147483647) {
         throw new BadRequestException('Credit items require a positive quantity and an integer price in minor units');
@@ -62,7 +77,12 @@ export class CreditNotesService {
     const total = items.reduce((sum, item) => sum + item.amount, 0n);
     if (total <= 0n || total > BigInt(Number.MAX_SAFE_INTEGER)) throw new BadRequestException('Invalid credit amount');
 
-    return this.prisma.$transaction(async tx => {
+    const include = { customer: true, items: true } as const;
+    const saved = await createAuditedDocumentOnce(this.prisma, {
+      businessId, userId, resource: 'credit-note', invoiceId: dto.invoiceId, requestId: dto.requestId,
+      payload: [dto.customerId, dto.currencyCode, dto.issueDate, dto.reason, dto.notes,
+        dto.items.map(item => [item.productId, item.description, item.qty, item.unitPrice])],
+    }, (tx, id) => tx.creditNote.findFirst({ where: { ...ownedNote(businessId), id }, include }), async tx => {
       const customer = await tx.customer.findFirst({
         where: { id: dto.customerId, businessId, deletedAt: null }, select: { business: { select: { defaultCurrencyCode: true } } },
       });
@@ -85,16 +105,16 @@ export class CreditNotesService {
         where: { businessId, creditNoteNumber: { startsWith: prefix } }, select: { creditNoteNumber: true },
       });
       const last = previous.reduce((max, note) => Math.max(max, Number(note.creditNoteNumber.slice(prefix.length)) || 0), 0);
-      const note = await tx.creditNote.create({
+      return tx.creditNote.create({
         data: {
           businessId, customerId: dto.customerId, invoiceId: dto.invoiceId, currencyCode, issueDate,
           creditNoteNumber: prefix + String(last + 1).padStart(4, '0'), reason: dto.reason, notes: dto.notes,
           subtotal: total, total, items: { create: items },
         },
-        include: { customer: true, items: true },
+        include,
       });
-      return serialize(note);
     });
+    return serialize(saved);
   }
 
   async update(businessId: string, id: string, dto: UpdateCreditNoteDto) {

@@ -6,6 +6,7 @@ import { authService } from "@/lib/auth";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { CorrectDeliveryLine, type CorrectableLine } from "./correct-delivery-line";
+import type { SaveDelivery } from "./delivery-attempt";
 
 export interface InvoiceLines {
   status: string;
@@ -26,13 +27,14 @@ export async function getDeliveryLines(id: string, signal?: AbortSignal): Promis
   return (await response.json()).data;
 }
 
-export function ConfirmDelivery({ note, close, completed, updateNote }: { note: DeliveryNote; close: () => void; completed: () => void; updateNote: (note: DeliveryNote) => void }) {
+export function ConfirmDelivery({ note, close, save, saving }: {
+  note: DeliveryNote; close: () => void; save: SaveDelivery; saving: boolean;
+}) {
   const t = useTranslations("deliveryNotes"), common = useTranslations("common");
   const [invoice, setInvoice] = useState<InvoiceLines>();
   const [choices, setChoices] = useState<Record<string, string>>({});
   const [error, setError] = useState("");
   const [retry, setRetry] = useState(0);
-  const [saving, setSaving] = useState(false);
   useEffect(() => {
     if (note.confirmedAt) return;
     const controller = new AbortController();
@@ -44,21 +46,18 @@ export function ConfirmDelivery({ note, close, completed, updateNote }: { note: 
   const manual = note.items.filter(item => !item.invoiceItemId);
   const ready = invoice && invoice.status !== "draft" && manual.every(item => choices[item.id]) && !saving;
   async function confirm() {
-    if (!ready) return;
-    setSaving(true);
+    if (!ready || !invoice) return;
     setError("");
-    try {
-      const response = await authService.fetchWithAuth("/delivery-notes/" + encodeURIComponent(note.id) + "/confirm", {
-        method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ matches: manual.map(item => ({ deliveryItemId: item.id, invoiceItemId: choices[item.id] === "none" ? null : choices[item.id] })) }),
-      });
-      if (!response.ok) {
-        const failure = await response.json().catch(() => null);
-        throw Error(typeof failure?.message === "string" ? failure.message : t("confirmError"));
-      }
-      completed();
-    } catch (failure) { setError(failure instanceof Error ? failure.message : t("confirmError")); }
-    finally { setSaving(false); }
+    await save({
+      action: "confirm", noteId: note.id, noteNumber: note.noteNumber,
+      invoiceId: note.invoice.id, invoiceNumber: note.invoice.invoiceNumber,
+      lines: note.items.map(item => {
+        const line = invoice.items.find(row => row.id === choices[item.id]);
+        const match = item.invoiceItemId ? "" : " → " + (line?.description ?? t("textOnly"));
+        return item.description + " · " + item.qty + " " + item.unit + match;
+      }),
+      body: { matches: manual.map(item => ({ deliveryItemId: item.id, invoiceItemId: choices[item.id] === "none" ? null : choices[item.id] })) },
+    });
   }
   return <Dialog open onOpenChange={open => { if (!open && !saving) close(); }}>
     <DialogContent className="max-h-[90dvh] overflow-y-auto">
@@ -71,13 +70,13 @@ export function ConfirmDelivery({ note, close, completed, updateNote }: { note: 
         return <li key={item.id} className="space-y-2 py-3">
           <p className="break-words font-medium">{item.description} · {item.qty} {item.unit}</p>
           {!note.confirmedAt && !item.invoiceItemId && invoice && <label className="block text-sm">
-            {t("matchLine")}<select className="mt-1 block h-11 w-full rounded-md border bg-background px-2" value={choices[item.id] ?? ""}
+            {t("matchLine")}<select disabled={saving} className="mt-1 block h-11 w-full rounded-md border bg-background px-2" value={choices[item.id] ?? ""}
               onChange={e => setChoices({ ...choices, [item.id]: e.target.value })}>
               <option value="">{t("chooseLine")}</option>
               {invoice.items.map((row, i) => <option key={row.id} value={row.id}>{i + 1}. {row.description} · {t("remainingQty", { qty: row.remaining })}</option>)}
               <option value="none">{t("textOnly")}</option>
             </select></label>}
-          {note.confirmedAt ? <CorrectDeliveryLine item={item} noteId={note.id} updateNote={updateNote} saving={saving} setSaving={setSaving} />
+          {note.confirmedAt ? <CorrectDeliveryLine key={item.corrections?.[0]?.id ?? item.id} item={item} note={note} save={save} saving={saving} />
             : line && <p className="text-sm text-muted-foreground">{t("remainingQty", { qty: line.remaining })} · {line.product?.trackStock
               ? t("stockImpact", { stock: line.product.currentStock, qty: item.qty, unit: line.product.unit }) : t("noStock")}</p>}
         </li>;

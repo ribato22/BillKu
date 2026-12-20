@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.20.0] - 2026-12-20
+
+- Recover customer balance applications, refunds, corrections and cancellations after closing a tab. Check the saved result without posting again and review the original proof.
+- Prevent duplicate credit notes when a response is lost. Recover the draft, application or reversal on the original invoice. A deleted draft stays deleted.
+- Recover delivery notes, confirmations and quantity corrections. Retries keep the original reference. Separate partial shipments remain possible and stock moves once per confirmed action.
+- Verify a SQLite backup and update the API before the web service. No schema change from v2.17.0. Reload existing tabs for duplicate protection and retain browser storage until outstanding requests are resolved.
+
 ## [2.17.0] - 2026-12-20
 
 - Recover internal transfers, corrections and cancellations after closing the tab. Check the original request without posting another transfer or fee.
