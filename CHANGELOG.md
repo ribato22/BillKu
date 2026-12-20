@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.23.0] - 2026-12-20
+
+- Use Collectible in invoice CSV exports for collection lists. Book Remaining preserves the ledger balance. Pending Posting flags verified payments awaiting posting, with zero collectible and a blank legacy Remaining field.
+- Recover sales returns, corrections and cancellations after a lost response or closed tab. Check the original result before retrying, without repeating a cash refund, credit or stock movement.
+- Review eight types of interrupted transaction in Overview. Check statuses without resending and follow each item to its original form. Month close warns about outstanding local reviews through the selected month.
+- Verify a SQLite backup and update the API before the web service. No schema change from v2.20.0. Reload the app in the original browser, business and owner account. Keep browser data until checks are complete.
+
 ## [2.20.0] - 2026-12-20
 
 - Recover customer balance applications, refunds, corrections and cancellations after closing a tab. Check the saved result without posting again and review the original proof.

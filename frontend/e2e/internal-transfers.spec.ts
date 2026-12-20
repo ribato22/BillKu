@@ -90,11 +90,27 @@ test("mobile transfer to cash debits one fee after a lost response and a new tab
       actions.push(req.method() + " " + path);
     }
   });
-  const { dialog: recovered } = await reopenTransfer(page);
+  const context = page.context();
+  await page.close();
+  const reopened = await context.newPage();
+  await reopened.goto("/dashboard/reports/balance-sheet?currencyCode=USD&review=transfer");
+  await expect(reopened.getByRole("combobox")).toHaveValue("USD");
+  await expect(reopened.getByRole("dialog")).toHaveCount(0);
+  await reopened.goto("/dashboard");
+  const review = reopened.getByRole("region", { name: "Perlu diperiksa", exact: true });
+  await review.getByRole("link", { name: /Transfer internal/i }).click();
+  const recovered = reopened.getByRole("dialog");
+  await expect(recovered).toContainText("IDR");
+  await expect(recovered.getByRole("button", { name: "Periksa transfer" })).toBeEnabled();
+  expect(actions).toEqual([]);
   await recovered.getByRole("button", { name: "Periksa transfer" }).click();
   await expect(recovered.getByRole("region", { name: "Rekening Toko" })).toContainText(/897\.500/);
   await expect(recovered.getByRole("region", { name: "Laci" })).toContainText(/100\.000/);
   expect(actions).toEqual(["GET /api/v1/" + endpoint + "/requests/" + key]);
+  await reopened.keyboard.press("Escape");
+  await expect(reopened).not.toHaveURL(/review=transfer/);
+  await expect(reopened.getByRole("button", { name: /Buku kas/ })).toBeVisible();
+  await expect(recovered).toHaveCount(0);
   expect(await api(balances + "?currencyCode=IDR")).toMatchObject({ cash: 997500, difference: 0 });
   expect((await api(endpoint + "?currencyCode=IDR")).history).toMatchObject([{ sourceId, targetId, amount: 100000, fee: 2500 }]);
 });

@@ -175,7 +175,7 @@ export async function refreshCustomerCatalog() {
   });
 }
 
-export function refreshReminderLedger() {
+export function refreshReminderLedger(requireFresh = false) {
   return refreshCache(async db => {
     const [customers, invoices, payments] = await Promise.all([
       getServerCustomers(), fetchRows<ServerInvoice>("/invoices"), fetchRows<ServerPayment>("/payments", false),
@@ -198,5 +198,5 @@ export function refreshReminderLedger() {
         createdAt: new Date(row.createdAt), syncStatus: "synced",
       }));
     });
-  });
+  }, requireFresh);
 }

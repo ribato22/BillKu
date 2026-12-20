@@ -2,38 +2,22 @@ import { useEffect, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { authService } from "@/lib/auth";
 import { generateId } from "@/lib/id";
-import { readSubmission } from "@/lib/submission-recovery";
+import { transferEndpoint, type TransferAttempt, type NewTransfer, type Pair, type References } from "./transfer-attempt";
+export { transferEndpoint, readTransfer, type TransferAttempt } from "./transfer-attempt";
 import { formatMoney, reportUnits } from "@/lib/money";
 import type { Book } from "./opening-cash";
 import { parseTransfer, transferDraft, TransferFields, useTransferCopy, type Transfer } from "./transfer-fields";
-import { TransferChange, TransferHistory, type ChangeAttempt, type ChangeSelection, type RecordedTransfer } from "./transfer-change";
+import { TransferChange, TransferHistory, type ChangeSelection, type RecordedTransfer } from "./transfer-change";
 
-export const transferEndpoint = "/reports/internal-transfers";
-type Pair = { outgoingId: string; incomingId: string; existingId?: string };
-type References = { outgoingReference: string; incomingReference: string };
 type Data = {
   suggestions: (Transfer & Pair & References)[];
   history: RecordedTransfer[];
 };
-type NewTransfer = {
-  body: Transfer & Partial<Pair> & { requestId: string };
-  references?: References;
-};
-export type TransferAttempt = NewTransfer | ChangeAttempt;
 type Props = {
   book: Book; saving: boolean; online: boolean; pending: TransferAttempt | null;
   recovery: React.ReactNode; missing: boolean;
   back: () => void; save: (attempt: TransferAttempt) => void;
 };
-
-export function readTransfer(key: string): TransferAttempt | null {
-  try {
-    const item = JSON.parse(readSubmission(key) ?? "null");
-    if (!item?.body?.requestId) return null;
-    if (item.transferId && (!item.review?.accounts?.length || item.body.reviewVersion !== item.review.reviewVersion)) return null;
-    return item;
-  } catch { return null; }
-}
 
 export function InternalTransfers({ book, saving, online, pending, back, save, recovery, missing }: Props) {
   const { t, name, money } = useTransferCopy(book);

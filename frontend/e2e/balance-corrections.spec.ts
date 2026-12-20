@@ -93,7 +93,11 @@ test("mobile customer refund after tab closure reads the original proof and uses
   const next = await context.newPage();
   const checks: string[] = [];
   next.on("request", r => { if (r.url().includes("/api/v1/customer-balances/")) checks.push(r.method()); });
-  await next.goto("/dashboard/payments/customer-balances");
+  await next.goto("/dashboard");
+  const review = next.getByRole("region", { name: "Perlu diperiksa", exact: true });
+  await review.getByRole("button", { name: "Periksa semua" }).click();
+  await expect(review).toContainText("Sudah tersimpan");
+  await review.getByRole("link", { name: /Saldo pelanggan/ }).click();
   const recovered = next.getByRole("dialog");
   await expect(recovered).toContainText(/150\.000/);
   await recovered.getByRole("button", { name: "Periksa hasil" }).click();

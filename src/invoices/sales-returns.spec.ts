@@ -70,6 +70,55 @@ describe('sales return settlement', () => {
     return deliveries.confirm(b, note.id, actor, {});
   };
 
+  it('recovery checks resolve lost return, correction and cancellation replies without reposting anything', async () => {
+    await pay(200);
+    await deliver(3);
+    const lookup = (key: string, revisionId?: string) => returns.findRequest(b, invoiceId, actor, key, revisionId);
+    const snapshot = async () => [await list(), await stock(), await db.stockMovement.count({ where: { businessId: b } }),
+      await db.creditNote.findMany({ where: { invoiceId }, orderBy: { id: 'asc' } })];
+    const dto = await request(2, true, 93);
+    expect(await lookup(dto.requestId)).toEqual({ status: 'missing', invoiceId });
+    const first = await commit(dto);
+    await db.salesReturn.update({ where: { id: first.id }, data: { accessRevokedAt: new Date() } });
+    const before = await snapshot();
+    expect(await lookup(dto.requestId.toUpperCase())).toEqual({ status: 'saved', invoiceId, returnNumber: first.returnNumber });
+    await expect(returns.publicProof(first.publicId!)).rejects.toThrow('tidak tersedia');
+    expect(await snapshot()).toEqual(before);
+
+    const change = await revision(1, -93);
+    expect(await lookup(change.requestId, first.id)).toEqual({ status: 'missing', invoiceId });
+    await revise(first.id, change);
+    const second = (await list()).history.find(row => row.status === 'active')!;
+    const afterCorrection = await snapshot();
+    expect(await lookup(change.requestId, first.id)).toEqual({ status: 'saved', invoiceId, returnNumber: second.returnNumber });
+    expect(await lookup(change.requestId)).toEqual({ status: 'missing', invoiceId });
+    expect(await lookup(dto.requestId)).toEqual({ status: 'changed', invoiceId });
+    await expect(lookup(change.requestId, second.id)).rejects.toThrow('Referensi');
+    expect(await snapshot()).toEqual(afterCorrection);
+
+    const cancel = await revision(0, 0);
+    await revise(second.id, cancel);
+    const afterCancellation = await snapshot();
+    expect(await lookup(change.requestId, first.id)).toEqual({ status: 'changed', invoiceId });
+    expect(await lookup(randomUUID(), second.id)).toEqual({ status: 'changed', invoiceId });
+    for (let i = 0; i < 2; i++) {
+      expect(await lookup(cancel.requestId, second.id)).toEqual({ status: 'saved', invoiceId, returnNumber: second.returnNumber });
+    }
+    expect(await snapshot()).toEqual(afterCancellation);
+  });
+
+  it('recovery checks require the correct business, owner, invoice and revision target', async () => {
+    const dto = await request(1, false);
+    const saved = await commit(dto);
+    await expect(returns.findRequest('other', invoiceId, actor, dto.requestId)).rejects.toThrow('Faktur');
+    await expect(returns.findRequest(b, invoiceId, 'other', dto.requestId)).rejects.toThrow('Faktur');
+    await expect(returns.findRequest(b, 'other', actor, dto.requestId)).rejects.toThrow('Faktur');
+    await expect(returns.findRequest(b, invoiceId, actor, randomUUID(), '')).rejects.toThrow('retur');
+    await expect(returns.findRequest(b, invoiceId, actor, randomUUID(), 'other')).rejects.toThrow('Retur');
+    await db.salesReturn.update({ where: { id: saved.id }, data: { actorId: 'other' } });
+    await expect(returns.findRequest(b, invoiceId, actor, dto.requestId)).rejects.toThrow('Referensi');
+  });
+
   const ownerViews = async () => {
     const invoices = new InvoicesService(db, new InvoiceNumberingService(db));
     const [detail, page] = await Promise.all([invoices.findOne(b, invoiceId), invoices.findAll(b)]);

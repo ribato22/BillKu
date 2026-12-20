@@ -1,7 +1,8 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { Suspense, useEffect, useState } from "react";
 import Link from "next/link";
+import { useSearchParams } from "next/navigation";
 import { useLocale, useTranslations } from "next-intl";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -17,10 +18,23 @@ import { OpeningCash } from "../opening-cash";
 import { IncompleteStock, PriorMonth, readPosition, type BalanceSheetData } from "../balance-position";
 
 export default function BalanceSheetPage() {
+  return <Suspense><BalanceSheet /></Suspense>;
+}
+
+function BalanceSheet() {
   const t = useTranslations("reports.balanceSheet");
   const id = useLocale() === "id";
   const today = jakartaDay.format(new Date());
-  const [currency, setCurrency] = useState("");
+  const params = useSearchParams();
+  const requested = params.get("currencyCode") ?? "";
+  const currency = /^[A-Z]{3}$/.test(requested) ? requested : "";
+  const reviewTransfer = !!currency && params.get("review") === "transfer";
+  function selectCurrency(code: string) {
+    const url = new URL(window.location.href);
+    url.searchParams.set("currencyCode", code);
+    url.searchParams.delete("review");
+    window.history.replaceState(null, "", url);
+  }
   const [asOf, setAsOf] = useState<string | null>(null);
   const [compare, setCompare] = useState(false);
   const valid = asOf === null || (asOf >= "1000-01-01" && asOf <= today && asOf.length === 10);
@@ -47,12 +61,13 @@ export default function BalanceSheetPage() {
     </div>
     {!valid ? <p role="alert" className="text-sm text-destructive">
       {id ? "Pilih tanggal hari ini atau sebelumnya dalam WIB." : "Select today or an earlier date in WIB."}
-    </p> : <Report key={currency + ":" + asOf} currency={currency} setCurrency={setCurrency} asOf={asOf ?? ""} compare={compare} />}
+    </p> : <Report key={currency + ":" + asOf} currency={currency} setCurrency={selectCurrency}
+      reviewTransfer={reviewTransfer} asOf={asOf ?? ""} compare={compare} />}
   </div>;
 }
 
-function Report({ currency, setCurrency, asOf, compare }: {
-  currency: string; setCurrency: (code: string) => void; asOf: string; compare: boolean;
+function Report({ currency, setCurrency, reviewTransfer, asOf, compare }: {
+  currency: string; setCurrency: (code: string) => void; reviewTransfer: boolean; asOf: string; compare: boolean;
 }) {
   const t = useTranslations("reports.balanceSheet");
   const id = useLocale() === "id";
@@ -107,7 +122,8 @@ function Report({ currency, setCurrency, asOf, compare }: {
           <p role="alert" className="text-sm text-destructive">{t("loadError")}</p>}
         <div className="flex flex-wrap items-center gap-2">
           <Button variant="outline" className="min-h-11" onClick={() => setRevision(value => value + 1)}>{t("generateReport")}</Button>
-          {data && <OpeningCash currencyCode={data.currencyCode} onChange={() => setRevision(value => value + 1)} />}
+          {data && <OpeningCash currencyCode={data.currencyCode} onChange={() => setRevision(value => value + 1)}
+            onReviewClose={reviewTransfer && data.availableCurrencies.includes(currency) ? () => setCurrency(currency) : undefined} />}
           <MonthlyClose initialMonth={asOf.slice(0, 7)} />
         </div>
       </div>

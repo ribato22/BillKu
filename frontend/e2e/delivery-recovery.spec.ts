@@ -62,7 +62,11 @@ test("a lost partial delivery, confirmation and correction survive closed tabs w
     await expect(check(current)).toBeEnabled();
     await current.close();
     const next = await context.newPage();
-    await next.goto(path);
+    await next.goto("/dashboard");
+    const review = next.getByRole("region", { name: "Perlu diperiksa", exact: true });
+    await review.getByRole("button", { name: "Periksa semua" }).click();
+    await expect(review).toContainText("Sudah tersimpan");
+    await review.getByRole("link", { name: /Surat jalan/ }).click();
     await check(next).click();
     await expect(check(next)).toHaveCount(0);
     return next;

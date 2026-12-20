@@ -197,6 +197,8 @@ function InvoiceList({ currency, initialSearch, statusFilter, select }: {
     filteredInvoices.sort((a, b) => a.dueDate.localeCompare(b.dueDate) || a.invoiceNumber.localeCompare(b.invoiceNumber));
   }
 
+  const pendingInExport = filteredInvoices.filter(invoice => invoice.pendingPosting).length;
+
   async function exportCsv() {
     if (!owner || !report || !filteredInvoices.length || download.current) return;
     const controller = new AbortController();
@@ -212,8 +214,9 @@ function InvoiceList({ currency, initialSearch, statusFilter, select }: {
       if (controller.signal.aborted) return;
       if (!response.ok || !response.headers.get("Content-Type")?.startsWith("text/csv")) throw new Error("CSV unavailable");
       const count = response.headers.get("X-Invoice-Count");
-      if (count === null) throw new Error("Missing export count");
-      if (Number(count) !== filteredInvoices.length) {
+      const held = response.headers.get("X-Invoice-Pending-Count");
+      if (count === null || held === null) throw new Error("Missing export counts");
+      if (count !== String(filteredInvoices.length) || held !== String(pendingInExport)) {
         toast.error(t("csvChanged"));
         loadData();
         return;
@@ -295,6 +298,12 @@ function InvoiceList({ currency, initialSearch, statusFilter, select }: {
       </header>
 
       {statusWarning && <p role="alert" className="wrap-anywhere border-l-2 border-destructive pl-3 text-sm font-medium">{statusWarning}</p>}
+      {owner && !loading && !failed && pendingInExport > 0 && (
+        <p role="status" className="border-l-2 border-amber-500 pl-3 text-sm">
+          {t("csvPending", { count: pendingInExport })}{" "}
+          <Link href="/dashboard/payments" className="font-medium underline underline-offset-4">{gateway("review")}</Link>
+        </p>
+      )}
 
       <div className="flex flex-wrap items-center gap-2">
         <div className="relative min-w-0 flex-[1_1_13rem] @xl:max-w-sm">

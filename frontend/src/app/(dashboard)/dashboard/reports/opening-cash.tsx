@@ -20,7 +20,7 @@ import { AccountCorrection, CorrectionHistory, correctionEndpoint, readCorrectio
 import { InternalTransfers, readTransfer, type TransferAttempt, transferEndpoint } from "./internal-transfers";
 
 const endpoint = "/reports/opening-balances";
-type Props = { currencyCode: string; onChange: () => void };
+type Props = { currencyCode: string; onChange: () => void; onReviewClose?: () => void };
 type Entry = { kind: "cash" | "bank"; account: string; date: string; amount: number };
 export type CashRow = {
   id: string; kind: string; date: string; label: string; amount: MinorAmount; balance: MinorAmount; assignable: boolean;
@@ -52,23 +52,28 @@ function readAttempt(key: string, currency: string): Attempt | null {
   } catch { return null; }
 }
 
-export function OpeningCash({ currencyCode, onChange }: Props) {
+export function OpeningCash(props: Props) {
   const { role, user, business } = useAuth();
   if (role !== "owner" || !user || !business) return null;
-  const key = ["opening-cash", business.id, user.id, currencyCode].join(":");
-  return <Control key={key} storageKey={key} currencyCode={currencyCode} onChange={onChange} />;
+  const key = ["opening-cash", business.id, user.id, props.currencyCode].join(":");
+  return <Control key={key} storageKey={key} {...props} />;
 }
 
-function Control({ currencyCode, storageKey, onChange }: Props & { storageKey: string }) {
+function Control({ currencyCode, storageKey, onChange, onReviewClose }: Props & { storageKey: string }) {
   const t = useCopy();
   const { isOnline } = useSync();
-  const [open, setOpen] = useState(false);
-  const [pending, setPending] = useState(() => readAttempt(storageKey, currencyCode));
+  const [openingAttempt, setPending] = useState(() => readAttempt(storageKey, currencyCode));
   const correctionKey = "account-correction:" + storageKey;
-  const [pendingCorrection, setPendingCorrection] = useState(() => readCorrection(correctionKey, currencyCode));
+  const [correctionAttempt, setPendingCorrection] = useState(() => readCorrection(correctionKey, currencyCode));
   const [correction, setCorrection] = useState<Selection | null>(null);
   const transferKey = "transfer:" + storageKey;
   const [unconfirmed, setUnconfirmed] = useState(() => readTransfer(transferKey));
+  // A dashboard link only opens the local transfer for this owner and currency.
+  // Other tab-only attempts stay intact while that transfer is under review.
+  const reviewingTransfer = !!onReviewClose && !!unconfirmed;
+  const [open, setOpen] = useState(reviewingTransfer);
+  const pending = reviewingTransfer ? null : openingAttempt;
+  const pendingCorrection = reviewingTransfer ? null : correctionAttempt;
   const [missingTransfer, setMissingTransfer] = useState(false);
   useEffect(() => {
     if (unconfirmed) retainSubmission(transferKey, unconfirmed, "resume");
@@ -250,6 +255,7 @@ function Control({ currencyCode, storageKey, onChange }: Props & { storageKey: s
       reload();
     }
     setOpen(value);
+    if (!value) onReviewClose?.();
     if (!value && changed.current) {
       changed.current = false;
       onChange();

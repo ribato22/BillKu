@@ -92,6 +92,18 @@ test("owner sees pending Midtrans payments, avoids repeated collection and expli
   await page.goto("/dashboard/invoices");
   await expect(page.getByText("Menunggu pembukuan")).toBeVisible();
   await expect(page.getByRole("link", { name: "Catat Pembayaran" })).toHaveCount(0);
+  const warning = page.getByText(/1 faktur ditahan dari penagihan/);
+  await expect(warning).toContainText("Collectible");
+  await page.getByRole("searchbox").fill("TidakCocok");
+  await expect(warning).toHaveCount(0);
+  await page.getByRole("searchbox").fill("");
+  await expect(warning).toBeVisible();
+  // The live API has the same row count but a different pending count than the simulated list.
+  let downloaded = false;
+  page.on("download", () => { downloaded = true; });
+  await page.getByRole("button", { name: "Unduh CSV" }).click();
+  await expect(page.getByText(/Daftar faktur berubah/)).toBeVisible();
+  expect(downloaded).toBe(false);
   await page.goto("/dashboard/invoices?status=overdue&currencyCode=IDR");
   await expect(page.getByRole("heading", { level: 1 })).toBeVisible();
   await expect(page.getByText(issued.invoiceNumber, { exact: true })).toHaveCount(0);
