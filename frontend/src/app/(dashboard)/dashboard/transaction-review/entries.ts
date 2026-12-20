@@ -1,0 +1,202 @@
+import { creditStatus, readCreditAttempt } from "@/components/credit-note-attempt";
+import { checkReturn, readReturnAttempt, returnAttemptKey } from "@/components/return-attempt";
+import { authService } from "@/lib/auth";
+import { jakartaDay } from "@/lib/jakarta-date";
+import { formatMoney } from "@/lib/money";
+import { checkSubmission } from "@/lib/submission-recovery";
+import { checkDelivery, readDelivery } from "../delivery-notes/delivery-attempt";
+import { readAttempt as readExpense } from "../expenses/expense-attempt";
+import { checkBalance, readBalanceAttempt } from "../payments/customer-balances/balance-attempt";
+import { attemptKey, readAttempt as readPayment } from "../payments/payment-attempt";
+import { orderPath, orderRequestPath, type OrderAction } from "../purchase-orders/order";
+import { readAttempt as readPurchase } from "../purchase-orders/order-attempt";
+import { readTransfer, transferEndpoint } from "../reports/transfer-attempt";
+
+type ReviewStatus = "saved" | "changed" | "missing" | "deleted";
+
+export type ReviewEntry = {
+  id: string;
+  kind: "payment" | "transfer" | "balance" | "expense" | "purchase" | "credit" | "delivery" | "return";
+  href: string;
+  date?: string;
+  label?: string;
+  check: () => Promise<ReviewStatus>;
+};
+
+function validId(value: unknown): value is string {
+  return typeof value === "string" && /^[a-z0-9_-]+$/i.test(value);
+}
+
+// A missing date must stay visible even when reviewing an earlier period.
+function day(value: unknown) {
+  if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}(?:T.*)?$/.test(value)) return;
+  const date = new Date(value);
+  if (Number.isFinite(date.getTime())) return jakartaDay.format(date);
+}
+
+// Only expose document numbers, never the free-text labels used in forms.
+function numberLabel(value: unknown) {
+  if (typeof value === "string" && /^[a-z]{1,10}[-/]\d[\d/-]{0,39}$/i.test(value)) return value;
+}
+
+async function get(path: string) {
+  const response = await authService.fetchWithAuth(path, { method: "GET", cache: "no-store" });
+  if (!response.ok) throw new Error("Status unavailable");
+  return (await response.json()).data;
+}
+
+async function checkPurchase(action: OrderAction): Promise<ReviewStatus> {
+  if (!action.status) {
+    const result = await checkSubmission(orderRequestPath(action));
+    if (result.status === "saved" && (!result.orderId || (action.orderId && action.orderId !== result.orderId))) {
+      throw new Error("Unexpected purchase");
+    }
+    return result.status;
+  }
+
+  // Older status changes have no request key. Inspect the order just like the purchase form.
+  const response = await authService.fetchWithAuth(orderPath(action), { method: "GET", cache: "no-store" });
+  if (response.status === 404) return "deleted";
+  if (!response.ok) throw new Error("Status unavailable");
+  const { data } = await response.json();
+  if (data?.id !== action.orderId || !Array.isArray(data.history) ||
+    !["draft", "sent", "received", "cancelled"].includes(data.status)) throw new Error("Unexpected purchase");
+  if (data.status === action.status || (action.status === "sent" && data.status === "received")) return "saved";
+  if (!data.history.length && (data.status === "draft" || data.status === "sent")) return "missing";
+  return "changed";
+}
+
+function entryFor(key: string, scope: string, paymentScope: string): ReviewEntry | undefined {
+  if (key === "billku:expense-attempt:" + scope) {
+    const expense = readExpense(key);
+    if (!expense) return;
+    return {
+      id: key + ":" + expense.idempotencyKey, kind: "expense", href: "/dashboard/expenses",
+      date: day(expense.form.date), label: formatMoney(expense.amount, expense.currencyCode),
+      check: async () => {
+        const data = await get("/expenses/requests/" + expense.idempotencyKey);
+        if (data?.status === "saved" && data.expenseId) return "saved";
+        if (data?.status === "missing" || data?.status === "deleted") return data.status;
+        throw new Error("Unexpected expense");
+      },
+    };
+  }
+  if (key === "customer-balance:" + scope) {
+    const balance = readBalanceAttempt(key);
+    if (!balance) return;
+    return {
+      id: key + ":" + balance.body.requestId, kind: "balance", href: "/dashboard/payments/customer-balances",
+      label: numberLabel(balance.source.invoiceNumber), date: day(balance.change?.original.date ?? balance.body.date),
+      check: async () => (await checkBalance(balance)).status,
+    };
+  }
+  if (key === "purchase:" + scope) {
+    const action = readPurchase(key);
+    if (!action || (action.orderId !== undefined && !validId(action.orderId)) ||
+      (!action.status && !validId(action.body?.requestId))) return;
+    return {
+      id: key + ":" + (action.body?.requestId ?? action.orderId + ":" + action.status),
+      kind: "purchase", href: "/dashboard/purchase-orders", date: day(action.body?.date ?? action.body?.orderDate),
+      label: action.orderId ? numberLabel(action.label.split(" · ")[0]) : undefined,
+      check: () => checkPurchase(action),
+    };
+  }
+  if (key === "delivery:" + scope) {
+    const attempt = readDelivery(key);
+    if (!attempt) return;
+    return {
+      id: key + ":" + attempt.action + ":" + (attempt.action === "confirm" ? attempt.noteId : attempt.body.requestId),
+      kind: "delivery", href: "/dashboard/delivery-notes", label: numberLabel(attempt.invoiceNumber),
+      date: attempt.action === "create" ? day(attempt.body.deliveryDate) : undefined,
+      check: () => checkDelivery(attempt),
+    };
+  }
+
+  const suffix = key.slice(key.lastIndexOf(":") + 1);
+  if (!validId(suffix)) return;
+  if (key === "transfer:opening-cash:" + scope + ":" + suffix && /^[A-Z]{3}$/.test(suffix)) {
+    const attempt = readTransfer(key);
+    if (!attempt || !validId(attempt.body.requestId)) return;
+    const change = "transferId" in attempt ? attempt : null;
+    if (change && (!validId(change.transferId) || change.review.currencyCode !== suffix ||
+      !Array.isArray(change.review.accounts) || !["cancel", "correct"].includes(change.body.action))) return;
+    if (!("transferId" in attempt) && (!validId(attempt.body.sourceId) || !validId(attempt.body.targetId) ||
+      !Number.isSafeInteger(attempt.body.amount) || attempt.body.amount <= 0 || !day(attempt.body.date))) return;
+    const path = transferEndpoint + (change ? "/" + change.transferId + "/correction" : "");
+    return {
+      id: key + ":" + attempt.body.requestId, kind: "transfer", label: suffix,
+      href: "/dashboard/reports/balance-sheet?currencyCode=" + suffix + "&review=transfer",
+      date: day("transferId" in attempt ? attempt.review.date : attempt.body.date),
+      check: async () => (await checkSubmission(path + "/requests/" + attempt.body.requestId)).status,
+    };
+  }
+  if (key === attemptKey(paymentScope, suffix)) {
+    const attempt = readPayment(paymentScope, suffix);
+    if (!attempt) return;
+    return {
+      id: key + ":" + attempt.key, kind: "payment", href: "/dashboard/payments/new?invoiceId=" + suffix,
+      date: day(attempt.fields?.date), label: numberLabel(attempt.fields?.invoiceNumber),
+      check: async () => {
+        const data = await get("/invoices/" + suffix + "/payments/attempts/" + attempt.key);
+        if (data?.state === "cancelled") return "deleted";
+        if (data?.state === "missing") return "missing";
+        const payment = data?.payment;
+        if (data?.state === "recorded" && payment?.id && payment.invoiceId === suffix && Number.isSafeInteger(payment.amount)) {
+          return "saved";
+        }
+        throw new Error("Unexpected payment");
+      },
+    };
+  }
+  const href = "/dashboard/invoices/" + suffix;
+  if (key === "credit-note:" + scope + ":" + suffix) {
+    const attempt = readCreditAttempt(key, suffix);
+    if (!attempt) return;
+    const ref = attempt.action === "create" ? attempt.body.requestId : attempt.noteId;
+    if (!validId(ref)) return;
+    return {
+      id: key + ":" + attempt.action + ":" + ref, kind: "credit", href,
+      date: attempt.action === "create" ? day(attempt.body.issueDate) : undefined,
+      label: attempt.action !== "create" ? numberLabel(attempt.number) : undefined,
+      check: () => creditStatus(attempt, suffix),
+    };
+  }
+  if (key === "invoice-return:" + scope + ":" + suffix) {
+    const attempt = readReturnAttempt(key, suffix);
+    if (!attempt) return;
+    return {
+      id: key + ":" + attempt.requestId, kind: "return", href,
+      check: async () => (await checkReturn(attempt, suffix)).status,
+    };
+  }
+}
+
+export function reviewEntries(businessId: string, userId: string): ReviewEntry[] {
+  if (!validId(businessId) || !validId(userId) || typeof window === "undefined") return [];
+  const scope = businessId + ":" + userId;
+  const paymentScope = userId + ":" + businessId;
+  const keys = new Set<string>();
+  try {
+    if (authService.getCacheScope() !== businessId) return [];
+    for (const key of Object.keys(localStorage)) keys.add(key);
+  } catch { return []; }
+  try {
+    for (const key of Object.keys(sessionStorage)) {
+      // Normalize old owner-only tab keys. The original readers give a newer
+      // local submission precedence without migrating or deleting anything.
+      const id = key.slice(key.lastIndexOf(":") + 1);
+      if (key === "billku:payment-attempt:" + businessId + ":" + id) keys.add(attemptKey(paymentScope, id));
+      else if (key === "invoice-return:" + businessId + ":" + id) keys.add(returnAttemptKey(businessId, userId, id));
+      else keys.add(key);
+    }
+  } catch { /* Shared submissions are still available. */ }
+
+  const rows: ReviewEntry[] = [];
+  for (const key of keys) {
+    try {
+      const entry = entryFor(key, scope, paymentScope);
+      if (entry) rows.push(entry);
+    } catch { /* Skip a damaged reference without hiding the others. */ }
+  }
+  return rows.sort((a, b) => (a.date ?? "").localeCompare(b.date ?? "") || a.id.localeCompare(b.id));
+}

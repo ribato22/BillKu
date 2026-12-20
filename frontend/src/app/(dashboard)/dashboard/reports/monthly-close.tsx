@@ -13,6 +13,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { authService } from "@/lib/auth";
 import { generateId } from "@/lib/id";
 import { jakartaDay } from "@/lib/jakarta-date";
+import { throughMonth, useReview } from "../transaction-review/use-review";
 import { MonthFigures, type CurrencyReport } from "./monthly-figures";
 import { ClosingChecks, reviewCash, type CashCount, type ClosingCheck } from "./closing-checks";
 
@@ -148,7 +149,10 @@ function Review({ data, current, saving, select, archive, save, close }: {
   const t = useTranslations("monthlyClose"), common = useTranslations("common");
   const { isOnline, pendingCount } = useSync();
   const gateway = useTranslations("pendingGateway");
-  const [acknowledgedPending, setAcknowledgedPending] = useState<number | null>(null);
+  const review = useReview();
+  const local = throughMonth(review.entries, data.month);
+  const fingerprint = JSON.stringify([pendingCount, local]);
+  const [acknowledgedPending, setAcknowledgedPending] = useState<string | null>(null);
   const [cashInputs, setCashInputs] = useState<Record<string, string>>({});
   const [reason, setReason] = useState("");
   const locale = useLocale();
@@ -157,12 +161,26 @@ function Review({ data, current, saving, select, archive, save, close }: {
   const next = closedThrough && monthOffset(closedThrough, 1);
   const cash = reviewCash(data.checks, cashInputs);
   const warnings = warningKeys.filter(key => data[key] > 0);
-  const needsReview = warnings.length > 0 || pendingCount > 0 || !!data.reviewRequired || cash.different || cash.bankDifferent || cash.bankMissing;
-  const ack = needsReview && acknowledgedPending === pendingCount;
+  const needsReview = local.length > 0 || warnings.length > 0 || pendingCount > 0 || !!data.reviewRequired || cash.different || cash.bankDifferent || cash.bankMissing;
+  const ack = needsReview && acknowledgedPending === fingerprint;
   const action = canReopen ? "reopen" : "close";
   const pendingPayment = (data.pendingGatewayCount ?? 0) > 0;
   const blocked = pendingPayment || cash.mismatch;
   const valid = canReopen ? !!reason.trim() : canClose && !blocked && !cash.invalid && month < current && (!needsReview || ack);
+
+  function submit() {
+    if (!valid) return;
+    if (canClose && JSON.stringify([pendingCount, throughMonth(review.refresh(), month)]) !== fingerprint) {
+      setAcknowledgedPending(null);
+      return;
+    }
+    save({
+      action, month, requestId: generateId(), expectedVersion: data.version, acknowledgeWarnings: ack,
+      ...(!canReopen && cash.counts.length > 0 && { cashCounts: cash.counts }),
+      ...(!canReopen && cash.bankBalances.length > 0 && { bankBalances: cash.bankBalances }),
+      ...(canReopen && { reason: reason.trim() }),
+    });
+  }
   return <>
     <div className="min-h-0 space-y-4 overflow-y-auto px-5 py-4 text-sm">
       <div className="space-y-2">
@@ -195,10 +213,15 @@ function Review({ data, current, saving, select, archive, save, close }: {
           {cash.bankDifferent && <li>{locale === "id" ? "Saldo akhir bank berbeda dari buku atau mutasi impor."
             : "A bank ending balance differs from the book or imported balance."}</li>}
           {pendingCount > 0 && <li>{t("pending", { count: pendingCount })}</li>}
+          {local.length > 0 && <li>{t("localReview", { count: local.length })}{" "}
+            <Link className="font-medium underline underline-offset-2" href="/dashboard#transaction-review" onClick={close}>
+              {t("openReview")}
+            </Link>
+          </li>}
         </ul>
         <label className="flex min-h-11 cursor-pointer items-start gap-2 pt-1 font-medium">
           <input type="checkbox" className="size-5 shrink-0 accent-primary" checked={ack} disabled={saving || cash.invalid}
-            onChange={event => setAcknowledgedPending(event.target.checked ? pendingCount : null)} />{t("ack")}
+            onChange={event => setAcknowledgedPending(event.target.checked ? fingerprint : null)} />{t("ack")}
         </label>
       </section>}
       {canReopen && <>
@@ -223,12 +246,8 @@ function Review({ data, current, saving, select, archive, save, close }: {
     <DialogFooter className="flex-row flex-wrap items-center justify-end gap-2 border-t p-4">
       <Button variant="outline" className="h-11" disabled={saving} onClick={close}>{common("close")}</Button>
       {(canReopen || canClose) && <Button className="min-h-11 whitespace-normal" variant={canReopen ? "destructive" : "default"}
-        disabled={!isOnline || saving || !valid} onClick={() => save({
-          action, month, requestId: generateId(), expectedVersion: data.version, acknowledgeWarnings: ack,
-          ...(!canReopen && cash.counts.length > 0 && { cashCounts: cash.counts }),
-          ...(!canReopen && cash.bankBalances.length > 0 && { bankBalances: cash.bankBalances }),
-          ...(canReopen && { reason: reason.trim() }),
-        })}>{saving ? common("loading") : t(canReopen ? "confirmReopen" : "confirmClose", { month })}</Button>}
+        disabled={!isOnline || saving || !valid} onClick={submit}>
+        {saving ? common("loading") : t(canReopen ? "confirmReopen" : "confirmClose", { month })}</Button>}
     </DialogFooter>
   </>;
 }

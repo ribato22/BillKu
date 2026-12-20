@@ -1,4 +1,4 @@
-import { Body, Controller, Get, Header, Param, Post, UseGuards } from '@nestjs/common';
+import { Body, Controller, Get, Header, Param, ParseUUIDPipe, Post, Query, UseGuards } from '@nestjs/common';
 import { CurrentUser, CurrentUserData, Public } from '../auth/decorators';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { CreateSalesReturnDto, PreviewSalesReturnDto, PreviewReturnRevisionDto, SaveReturnRevisionDto } from './dto/sales-return.dto';
@@ -13,6 +13,13 @@ export class SalesReturnsController {
   @Header('Cache-Control', 'private, no-store')
   async list(@CurrentUser() user: CurrentUserData, @Param('id') id: string) {
     return { data: await this.returns.list(user.businessId, id, user.userId) };
+  }
+
+  @Get('invoices/:id/returns/requests/:key')
+  @Header('Cache-Control', 'private, no-store')
+  async findRequest(@CurrentUser() user: CurrentUserData, @Param('id') id: string,
+    @Param('key', new ParseUUIDPipe({ version: '4' })) key: string, @Query('revisionId') revisionId?: string) {
+    return { data: await this.returns.findRequest(user.businessId, id, user.userId, key, revisionId) };
   }
 
   @Post('invoices/:id/returns/preview')

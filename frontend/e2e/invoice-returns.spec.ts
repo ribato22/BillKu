@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { test, expect, type Page } from "@playwright/test";
+import { test, expect, type Page, type Request } from "@playwright/test";
 
 test.use({ viewport: { width: 390, height: 844 }, timezoneId: "America/Los_Angeles" });
 test.beforeEach(async ({ context, baseURL }) => {
@@ -44,11 +44,96 @@ async function store(page: Page) {
     expect(csv).toContain(",,,Nota kredit," + credit + "\n");
     expect(csv).toContain(",,,Sisa tagihan," + balance + "\n");
     const [columns, row] = (await list.text()).trim().split("\n");
-    expect(columns.endsWith("Applied Credit,Remaining,Refunded,Net Paid")).toBe(true);
-    expect(row.split(",").slice(-4)).toEqual([credit, balance, refund, net].map(v => '"' + v + '"'));
+    expect(columns.endsWith("Applied Credit,Remaining,Refunded,Net Paid,Book Remaining,Collectible,Pending Posting")).toBe(true);
+    expect(row.split(",").slice(-7)).toEqual([credit, balance, refund, net, balance, balance, "no"].map(v => '"' + v + '"'));
   }
   return { api, issue, dialog, action, returns, opening, book, checkExports };
 }
+
+async function checkSaved(page: Page, endpoint: string, revisionId?: string) {
+  const methods: string[] = [];
+  const prefix = "/api/v1/" + endpoint;
+  const record = (req: Request) => {
+    if (req.url().includes(prefix) && (req.method() !== "GET" || req.url().includes("/requests/"))) {
+      methods.push(req.method());
+      if (revisionId) expect(new URL(req.url()).searchParams.get("revisionId")).toBe(revisionId);
+    }
+  };
+  page.on("request", record);
+  const dialog = page.getByRole("dialog");
+  await dialog.getByRole("button", { name: "Periksa penyimpanan", exact: true }).click();
+  await expect(dialog).toBeHidden();
+  expect(methods).toEqual(["GET"]);
+  page.off("request", record);
+}
+
+test("return after tab closure shows the saved cash refund once and checks without another write", async ({ page, context }) => {
+  const { api, issue, returns, dialog, action } = await store(page);
+  const { path } = await issue([{ description: "Buku", qty: 2, unitPrice: 20000 }]);
+  await api(path + "/payments", { amount: 40000, date: "2026-01-12", method: "cash" });
+  await page.goto("/dashboard/" + path);
+  await returns.getByRole("button", { name: "Catat retur" }).click();
+  await dialog.getByLabel("Jumlah retur").fill("1");
+  await dialog.getByLabel("Alasan retur").fill("Barang dikembalikan");
+  await action("Pratinjau retur").click();
+  await dialog.getByRole("combobox", { name: "Metode pengembalian" }).selectOption("cash");
+  await dialog.getByRole("checkbox", { name: /sudah mengembalikan/ }).check();
+  await page.route("**/api/v1/" + path + "/returns", async route => {
+    const res = await route.fetch();
+    expect(res.ok()).toBeTruthy();
+    await res.dispose();
+    await route.abort("connectionreset");
+  }, { times: 1 });
+  await action("Simpan retur").click();
+  await expect(dialog).toContainText("Jangan kirim uang lagi");
+  await page.close();
+  const next = await context.newPage();
+  await next.goto("/dashboard");
+  const review = next.getByRole("region", { name: "Perlu diperiksa", exact: true });
+  await review.getByRole("button", { name: "Periksa semua" }).click();
+  await expect(review).toContainText("Sudah tersimpan");
+  await review.getByRole("link", { name: /Retur penjualan/ }).click();
+  await expect(next.getByRole("dialog")).toContainText(/20\.000/);
+  await checkSaved(next, path + "/returns");
+  const state = await api(path + "/returns");
+  expect(state.history).toMatchObject([{ status: "active", refundAmount: 20000 }]);
+  await expect(next.getByRole("region", { name: "Retur penjualan" })).toContainText(state.history[0].returnNumber);
+  expect(await api(path)).toMatchObject({ remaining: 0, totalPaid: 40000, netPaid: 20000 });
+  await next.goto("/dashboard");
+  await expect(next.getByRole("heading", { name: "Ringkasan usaha", exact: true })).toBeVisible();
+  await expect(review).toHaveCount(0);
+});
+
+test("a lost sales return waits for review and explicit retry after an unsuccessful discard check", async ({ page }) => {
+  const { api, issue, returns, dialog, action } = await store(page);
+  const { path } = await issue([{ description: "Kain", qty: 5, unitPrice: 10000 }]);
+  await page.goto("/dashboard/" + path);
+  await returns.getByRole("button", { name: "Catat retur" }).click();
+  await dialog.getByLabel("Jumlah retur").fill("2");
+  await dialog.getByLabel("Alasan retur").fill("Kain rusak");
+  await action("Pratinjau retur").click();
+  const endpoint = "/api/v1/" + path + "/returns";
+  const attempts: unknown[] = [];
+  page.on("request", req => { if (req.method() === "POST" && req.url().endsWith(endpoint)) attempts.push(req.postDataJSON()); });
+  await page.route("**" + endpoint, route => route.abort("connectionreset"), { times: 1 });
+  await action("Simpan retur").click();
+  await action("Periksa penyimpanan").click();
+  await expect(action("Kirim ulang")).toBeEnabled();
+  expect(attempts).toHaveLength(1);
+  await page.route("**" + endpoint + "/requests/**", route => route.abort("connectionreset"), { times: 1 });
+  page.once("dialog", d => d.accept());
+  await action("Buang draf").click();
+  await expect(action("Periksa penyimpanan")).toBeEnabled();
+  await page.reload();
+  await action("Periksa penyimpanan").click();
+  await expect(action("Kirim ulang")).toBeEnabled();
+  expect((await api(path + "/returns")).history).toHaveLength(0);
+  await action("Kirim ulang").click();
+  await expect(returns.getByRole("article")).toHaveCount(1);
+  expect(attempts).toHaveLength(2);
+  expect(attempts[1]).toEqual(attempts[0]);
+  expect(await api(path)).toMatchObject({ remaining: 30000, totalCredited: 20000 });
+});
 
 test("mixed invoice credit, refund and restock survive a lost response once and produce a private customer receipt", async ({ page, browser, baseURL }) => {
   const { api, issue, dialog, action, returns, opening, book, checkExports } = await store(page);
@@ -108,9 +193,7 @@ test("mixed invoice credit, refund and restock survive a lost response once and 
   expect(first).toMatchObject({ requestId: expect.any(String), confirmedRefundAmount: 11000, refundMethod: "transfer", cashAccountId: bank.id,
     items: [{ invoiceItemId: item, qty: 2, restock: true }] });
   await page.reload();
-  const replay = page.waitForRequest(request => request.method() === "POST" && request.url().endsWith(path + "/returns"));
-  await action("Periksa penyimpanan").click();
-  expect((await replay).postDataJSON()).toEqual(first);
+  await checkSaved(page, path + "/returns");
   await expect(dialog).toBeHidden();
   await expect(returns.getByRole("article")).toHaveCount(1);
   await expect(returns).toContainText("Transfer bank");
@@ -253,9 +336,7 @@ test("a corrected return only moves the refund and stock difference, and cancell
   expect(first).toMatchObject({ confirmedRefundDelta: 10000, refundMethod: "transfer", requestId: expect.any(String), cashAccountId: bank.id,
     items: [{ invoiceItemId, qty: 3, restock: true }] });
   await page.reload();
-  const replay = page.waitForRequest(target);
-  await action("Periksa penyimpanan").click();
-  expect((await replay).postDataJSON()).toEqual(first);
+  await checkSaved(page, endpoint, original.id);
   await expect(returns.getByRole("article")).toHaveCount(2);
   await expect(returns).toContainText("Retur dikoreksi");
   expect(await book()).toMatchObject({ accounts: [{ id: bank.id, book: { balance: -10000 } }] });
@@ -297,7 +378,16 @@ test("a corrected return only moves the refund and stock difference, and cancell
   await expect(cancel).toBeDisabled();
   await confirm.check();
   expect(await dialog.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+  await page.route("**/api/v1/" + endpoint + "/" + replacement.id + "/revisions", async route => {
+    const saved = await route.fetch();
+    expect(saved.ok()).toBeTruthy();
+    await saved.dispose();
+    await route.abort("connectionreset");
+  }, { times: 1 });
   await cancel.click();
+  await expect(action("Periksa penyimpanan")).toBeEnabled();
+  await page.reload();
+  await checkSaved(page, endpoint, replacement.id);
   await expect(returns).toContainText("Retur dibatalkan");
   expect(await book()).toMatchObject({ accounts: [{ id: bank.id, book: { balance: 0 } }] });
   await expect(returns.getByRole("button", { name: "Batalkan retur" })).toHaveCount(0);

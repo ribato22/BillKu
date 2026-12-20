@@ -463,6 +463,27 @@
     "missing": "Return receipt unavailable",
     "missingHint": "Check the link or request a new one from the invoice issuer."
   },
+  "transactionReview": {
+    "title": "Needs review",
+    "hint": "Check without resending. Open a transaction to finish reviewing it in this browser.",
+    "offline": "Connect to the internet to check the status.",
+    "check": "Check all",
+    "checking": "Checking…",
+    "payment": "Invoice payment",
+    "transfer": "Internal transfer",
+    "balance": "Customer balance and refund",
+    "expense": "Expense",
+    "purchase": "Purchase and supplier payment",
+    "credit": "Credit note",
+    "delivery": "Delivery note",
+    "return": "Sales return",
+    "unknown": "Not checked",
+    "saved": "Saved",
+    "missing": "Not found",
+    "changed": "Changed",
+    "deleted": "No longer active",
+    "failed": "Check failed"
+  },
   "pendingGateway": {
     "excluded": "Midtrans received payment for {count, plural, one {# invoice} other {# invoices}}. Collection is paused until posting. Any remaining balance will then return to receivables.",
     "title": "Midtrans payments",
@@ -1074,6 +1095,7 @@
     "dueDate": "Due Date",
     "searchPlaceholder": "Search invoice number or customer",
     "exportCsv": "Download CSV",
+    "csvPending": "{count, plural, one {# invoice is} other {# invoices are}} on hold while Midtrans payments await posting. Use the Collectible column in the CSV to see how much you can collect.",
     "csvFailed": "Could not download the CSV. Check your connection and try again.",
     "csvChanged": "The invoices changed. Review the refreshed list before downloading again.",
     "clearFilter": "Clear filter",
@@ -2615,6 +2637,8 @@
     "shareFailed": "Unable to open the share menu. Copy the return link to share it."
   },
   "monthlyClose": {
+    "localReview": "{count, plural, one {# transaction in this browser still needs review.} other {# transactions in this browser still need review.}} Undated transactions are included.",
+    "openReview": "Open overview",
     "title": "Close books",
     "scope": "Lock transactions across all currencies for the entire business through the end of the chosen month (WIB). Earlier months are also locked. Only the selected month is archived.",
     "archive": "Monthly archive",

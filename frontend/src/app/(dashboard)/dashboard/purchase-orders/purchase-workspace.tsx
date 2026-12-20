@@ -11,34 +11,14 @@ import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { authService } from "@/lib/auth";
 import { SubmissionActions } from "@/components/submission-actions";
-import { checkSubmission, clearSubmission, readSubmission, retainSubmission } from "@/lib/submission-recovery";
+import { checkSubmission, clearSubmission, retainSubmission } from "@/lib/submission-recovery";
+import { readAttempt } from "./order-attempt";
 import { refreshProducts } from "@/lib/db/remote-cache";
 import { orderMoney, orderPath, orderRequestPath, type OrderAction, type Purchase, type PurchaseDetail } from "./order";
 import { CreatePurchase } from "./create-purchase";
 import { ReviewPurchase } from "./review-purchase";
 import { SupplierBalances } from "./supplier-balances";
 import { PendingReturns } from "./supplier-returns";
-
-function readAttempt(storageKey: string): OrderAction | null {
-  try {
-    const saved = readSubmission(storageKey);
-    if (!saved) return null;
-    const action = JSON.parse(saved);
-    if (typeof action?.label !== "string" || (!action.body?.requestId && !action.status)) return null;
-    if (action.status && (!action.orderId || !["sent", "cancelled"].includes(action.status) || action.body)) return null;
-    if (!action.status && typeof action.body?.requestId !== "string") return null;
-    if (action.orderId && !/^[a-z0-9_-]+$/i.test(action.orderId)) return null;
-    if (action.receiptItemId && !/^\d+$/.test(action.receiptItemId)) return null;
-    if (action.payment && (!action.orderId || !action.body?.requestId || action.status || action.receiptItemId)) return null;
-    if (action.paymentId !== undefined && (!action.payment || !/^[a-z0-9_-]+$/i.test(action.paymentId))) return null;
-    if (action.settlementId !== undefined && (!action.settleReturnId || !/^[a-z0-9_-]+$/i.test(action.settlementId))) return null;
-    if (action.returnReceiptId !== undefined || action.settleReturnId !== undefined) {
-      if (!action.orderId || !action.body?.requestId || action.payment || action.status || action.receiptItemId ||
-        (action.returnReceiptId && action.settleReturnId) || !/^[a-z0-9_-]+$/i.test(action.returnReceiptId || action.settleReturnId || "")) return null;
-    }
-    return action;
-  } catch { return null; }
-}
 
 function pendingAction(action: OrderAction) {
   if (!action.orderId) return "new";

@@ -45,6 +45,7 @@ test("invoice CSV follows mobile overdue, search and currency filters and retain
   expect(lines[0]).toContain("Subtotal,Discount,Subtotal After Discount,Tax,Total");
   expect(lines[1]).toContain(invoice.invoiceNumber);
   expect(lines[1]).toContain('"100000","10000","90000","9900","99900","IDR","0","30000","0","69900"');
+  expect(lines[1]).toMatch(/"69900","69900","no"$/);
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(360);
   await page.getByRole("searchbox").fill("no match");
   await expect(downloadCsv).toBeDisabled();

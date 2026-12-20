@@ -13,6 +13,7 @@ import { captureIssuedCosts, readInvoiceMargin } from '../invoices/invoice-margi
 import { SalesReturnsService } from '../invoices/sales-returns.service';
 import { DeliveryNotesService } from '../delivery-notes/delivery-notes.service';
 import { jakartaDateKey } from '../common/jakarta-calendar';
+import { finishPendingPayment } from '../payment-gateway/pending-payment';
 
 describe('receivables across reports', () => {
   const day = 86_400_000;
@@ -504,18 +505,45 @@ describe('receivables across reports', () => {
     }));
   });
 
-  it('flags a pending gateway payment without subtracting it from the posted balance', async () => {
+  it('separates the posted balance from collectible CSV amounts until a held payment posts once', async () => {
     const invoice = await createInvoice('PENDING', 'partial', 1_250_000, 4, 500_000);
     const paidAt = new Date();
-    await db.paymentLink.create({ data: {
+    const link = await db.paymentLink.create({ data: {
       invoice: { connect: { id: invoice.id } },
       config: { create: { businessId, provider: 'MIDTRANS', serverKey: 'test' } },
       externalId: 'pending', amount: 750_000, expiresAt: paidAt, paidAt, status: 'PAID', paymentUrl: 'https://example.test/pay',
       pendingPayment: { create: { externalId: 'pending', paidAt, amount: 750_000, isSandbox: true } },
-    } });
+    }, include: { config: true } });
     expect(await reports.getRecentInvoices(businessId)).toMatchObject([{
       id: invoice.id, status: 'partial', total: 1_250_000, remaining: 750_000, pendingPosting: true,
     }]);
+    const sent = await createInvoice('HELD-SENT', 'sent', 700, 1);
+    await db.paymentLink.create({ data: {
+      invoiceId: sent.id, configId: link.configId, amount: 700, paidAt, expiresAt: paidAt, status: 'PAID',
+      externalId: 'pending-2', paymentUrl: 'https://example.test/pay-2',
+      pendingPayment: { create: { externalId: 'pending-2', paidAt, amount: 700, isSandbox: true } },
+    } });
+    await createInvoice('DRAFT', 'draft', 123, 1);
+    const all = await reports.exportInvoicesCSV(businessId);
+    expect(all).toMatchObject({ count: 3, pendingCount: 2 });
+    expect(all.csv).toContain('"500000","0","","0","500000","750000","0","yes"');
+    expect(all.csv).toContain('"0","0","","0","0","700","0","yes"');
+    expect(all.csv).toContain('"0","0","123","0","0","123","0","no"');
+    for (const status of ['sent', 'partial']) {
+      expect(await reports.exportInvoicesCSV(businessId, { status })).toMatchObject({ count: 1, pendingCount: 1 });
+    }
+    for (const status of ['overdue', 'open']) {
+      expect(await reports.exportInvoicesCSV(businessId, { status })).toMatchObject({ count: 0, pendingCount: 0 });
+    }
+    expect(await reports.exportInvoicesCSV(businessId, { search: 'draft' })).toMatchObject({ count: 1, pendingCount: 0 });
+    expect(await reports.exportInvoicesCSV(businessId, { search: 'PeNdInG' })).toMatchObject({ count: 1, pendingCount: 1 });
+    const { userId } = await db.business.findUniqueOrThrow({ where: { id: businessId } });
+    const verified = { status: 'paid' as const, currency: 'IDR', externalId: 'pending', paidAt, paidAmount: 750_000 };
+    for (let i = 0; i < 2; i++) await db.$transaction(tx => finishPendingPayment(tx, businessId, userId, link, verified));
+    const settled = await reports.exportInvoicesCSV(businessId, { status: 'paid' });
+    expect(settled).toMatchObject({ count: 1, pendingCount: 0 });
+    expect(settled.csv).toContain('"1250000","0","0","0","1250000","0","0","no"');
+    expect(await reports.exportInvoicesCSV(businessId)).toMatchObject({ count: 3, pendingCount: 1 });
   });
 
   it('keeps invoices due today current and excludes legacy fully covered balances even with an open status', async () => {
@@ -755,8 +783,8 @@ describe('receivables across reports', () => {
     const feb = { from: '2025-02-01', to: '2025-02-28' };
     // The invoice export is a current snapshot, even when filtered by its original issue date.
     const { csv } = await reports.exportInvoicesCSV(businessId, { endDate: '2025-01-31' });
-    expect(csv.split('\n')[0]).toMatch(/Paid,Applied Credit,Remaining,Refunded,Net Paid$/);
-    expect(csv).toMatch(/"880","220","0","330","550"$/);
+    expect(csv.split('\n')[0]).toMatch(/Paid,Applied Credit,Remaining,Refunded,Net Paid,Book Remaining,Collectible,Pending Posting$/);
+    expect(csv).toMatch(/"880","220","0","330","550","0","0","no"$/);
     expect(await reports.getProfitLoss(businessId, { to: '2025-01-31' })).toMatchObject({
       returns: 0, customerRefunds: 0, revenue: 800, taxCollected: 80, costOfGoodsSold: 480, grossProfit: 320,
     });
@@ -821,7 +849,7 @@ describe('receivables across reports', () => {
     await db.salesReturn.update({ where: { id: original.id }, data: { reversedAt: cancelledAt } });
     await db.creditNote.update({ where: { id: original.creditNoteId! }, data: { cancelledAt } });
     const march = { from: '2025-03-01', to: '2025-03-31' };
-    expect((await reports.exportInvoicesCSV(businessId)).csv).toMatch(/"880","0","220","0","880"$/);
+    expect((await reports.exportInvoicesCSV(businessId)).csv).toMatch(/"880","0","220","0","880","220","220","no"$/);
     expect(await reports.getProfitLoss(businessId, march)).toMatchObject({
       revenue: 300, costOfGoodsSold: 180, taxCollected: 30, returns: -550, customerRefunds: -330,
     });
@@ -848,7 +876,7 @@ describe('receivables across reports', () => {
       expectedVersion: version, items: [{ invoiceItemId: original.items[0].invoiceItemId, qty: 2, restock: true }],
       requestId: crypto.randomUUID(), reason: 'Perbaiki jumlah', confirmedRefundDelta: -330,
     });
-    expect((await reports.exportInvoicesCSV(businessId)).csv).toMatch(/"1100","0","0","220","880"$/);
+    expect((await reports.exportInvoicesCSV(businessId)).csv).toMatch(/"1100","0","0","220","880","0","0","no"$/);
   });
 
   it('sums matching cash returns in the original minor units without rounding large net amounts', async () => {
@@ -866,7 +894,7 @@ describe('receivables across reports', () => {
     ].map((row, index) => ({ ...row, total: row.refundAmount, returnNumber: 'RET-' + index,
       publicId: crypto.randomUUID(), requestId: crypto.randomUUID() })) });
     expect((await reports.exportInvoicesCSV(businessId)).csv)
-      .toMatch(/"USD","2","9007199254741999","0","0","302","9007199254741697"$/);
+      .toMatch(/"USD","2","9007199254741999","0","0","302","9007199254741697","0","0","no"$/);
   });
 
   it('counts unknown lines and legacy invoices separately without losing known or zero costs', async () => {
@@ -952,16 +980,16 @@ describe('receivables across reports', () => {
     await db.invoice.update({ where: { id: gift.id }, data: { subtotal: 100000, discountAmount: 100000 } });
     await createInvoice('TODAY', 'sent', 200, 0);
     const fx = await createInvoice('FOREIGN', 'sent', 123, 1);
-    const huge = 9007199254740993n;
+    const huge = 9007199254741002n;
     await db.invoice.update({ where: { id: fx.id }, data: {
       subtotal: huge, discountAmount: 10, taxAmount: 1, total: huge - 9n, currencyCode: 'USD', currencyMinorUnit: 2,
     } });
     const result = await reports.exportInvoicesCSV(businessId);
     expect(result.csv).toContain('Subtotal,Discount,Subtotal After Discount,Tax,Total,Currency,Minor Unit');
     expect(result.csv).toContain(`"'+INV-DISC","'  =Toko, ""Uji"""`);
-    expect(result.csv).toContain('"100000","10000","90000","9900","99900","IDR","0","40000","5000","54900"');
+    expect(result.csv).toContain('"100000","10000","90000","9900","99900","IDR","0","40000","5000","54900","0","40000","54900","54900","no"');
     expect(result.csv).toContain('"100000","100000","0","0","0","IDR","0","0","0","0"');
-    expect(result.csv).toContain(`"${huge}","10","${huge - 10n}","1","${huge - 9n}","USD","2"`);
+    expect(result.csv).toContain(`"${huge}","10","${huge - 10n}","1","${huge - 9n}","USD","2","0","0","${huge - 9n}","0","0","${huge - 9n}","${huge - 9n}","no"`);
     expect((await reports.exportInvoicesCSV(businessId, { currencyCode: 'IDR', status: 'overdue' })).count).toBe(1);
     expect((await reports.exportInvoicesCSV(businessId, { currencyCode: 'IDR', status: 'open' })).count).toBe(2);
     expect((await reports.exportInvoicesCSV(businessId, { status: 'open', search: '  tOkO ' })).count).toBe(1);

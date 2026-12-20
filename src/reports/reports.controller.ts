@@ -180,7 +180,7 @@ export class ReportsController {
     @Query('q') search?: string,
     @Res() res?: Response,
   ) {
-    const { csv, count } = await this.reportsService.exportInvoicesCSV(
+    const { csv, count, pendingCount } = await this.reportsService.exportInvoicesCSV(
       user.businessId,
       { startDate, endDate, status, currencyCode, search },
     );
@@ -188,6 +188,7 @@ export class ReportsController {
     if (res) {
       res.setHeader('Content-Type', 'text/csv; charset=utf-8');
       res.setHeader('X-Invoice-Count', String(count));
+      res.setHeader('X-Invoice-Pending-Count', String(pendingCount));
       res.setHeader(
         'Content-Disposition',
         `attachment; filename="invoices-${jakartaDateKey(new Date())}.csv"`,
@@ -195,7 +196,7 @@ export class ReportsController {
       return res.send(csv);
     }
 
-    return { data: { csv, count } };
+    return { data: { csv, count, pendingCount } };
   }
 
   /**

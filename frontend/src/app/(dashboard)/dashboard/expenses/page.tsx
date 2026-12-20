@@ -2,7 +2,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import { useTranslations } from "next-intl";
-import { z } from "zod";
+import { expenseAttempt, readAttempt, type ExpenseAttempt } from "./expense-attempt";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import {
@@ -50,22 +50,6 @@ interface ExpenseSummary extends ReportCurrency {
 function newExpenseForm() {
   return { categoryType: "operational", description: "", amount: "", date: jakartaDay.format(new Date()),
     cashAccountId: "", vendorName: "", notes: "" };
-}
-
-const expenseAttempt = z.object({
-  idempotencyKey: z.uuidv4(), currencyCode: z.string().regex(/^[A-Z]{3}$/), amount: z.int().positive(),
-  form: z.object({
-    categoryType: z.string(), description: z.string(), amount: z.string(), date: z.string(),
-    cashAccountId: z.string().default(""), vendorName: z.string(), notes: z.string(),
-  }),
-});
-type ExpenseAttempt = z.infer<typeof expenseAttempt>;
-
-function readAttempt(key: string): ExpenseAttempt | null {
-  try {
-    const saved = localStorage.getItem(key) ?? sessionStorage.getItem(key);
-    return saved ? expenseAttempt.parse(JSON.parse(saved)) : null;
-  } catch { return null; }
 }
 
 export default function ExpensesPage() {

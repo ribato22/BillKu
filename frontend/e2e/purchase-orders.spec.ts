@@ -174,7 +174,11 @@ for (const saved of [true, false]) {
     await expect(form.getByRole("button", { name: "Periksa penyimpanan" })).toBeEnabled();
     await page.close();
     const next = await context.newPage();
-    await next.goto("/dashboard/purchase-orders");
+    await next.goto("/dashboard");
+    const review = next.getByRole("region", { name: "Perlu diperiksa", exact: true });
+    await review.getByRole("button", { name: "Periksa semua" }).click();
+    await expect(review).toContainText(saved ? "Sudah tersimpan" : "Belum ditemukan");
+    await review.getByRole("link", { name: /Pembelian/ }).click();
     const dialog = next.getByRole("dialog");
     await dialog.getByRole("button", { name: "Periksa penyimpanan" }).click();
     if (saved) {

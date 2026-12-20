@@ -12,6 +12,7 @@ import { calendarDaysPastDue, invoiceListHref, reportJakartaDay } from "@/lib/in
 import { authService } from "@/lib/auth";
 import { useAuth } from "@/components/auth-provider";
 import { PendingGateway } from "./payments/pending-gateway";
+import { TransactionReview } from "./transaction-review/transaction-review";
 import { ReminderRecovery } from "./reminder-recovery";
 import {
   AreaChart,
@@ -116,7 +117,7 @@ function Report({ currency, setCurrency }: { currency: string; setCurrency: (cod
   const detail = useTranslations("invoiceDetail");
   const gateway = useTranslations("pendingGateway");
   const tc = useTranslations("common");
-  const { business, role, isAuthenticated, isLoading: authLoading } = useAuth();
+  const { business, user, role, isAuthenticated, isLoading: authLoading } = useAuth();
   const [dashboard, setDashboard] = useState<DashboardData | null>(null);
   const [chartData, setChartData] = useState<ChartData | null>(null);
   const [recentInvoices, setRecentInvoices] = useState<RecentInvoice[]>([]);
@@ -170,16 +171,17 @@ function Report({ currency, setCurrency }: { currency: string; setCurrency: (cod
     setRevision(value => value + 1);
   }
 
+  const review = role === "owner" && business && user && <TransactionReview key={business.id + ":" + user.id} />;
   if (loading) {
     return <div role="status" className="flex h-64 items-center justify-center gap-2 text-sm text-muted-foreground">
       <RefreshCw aria-hidden className="size-4 motion-safe:animate-spin" />{tc("loading")}
     </div>;
   }
   if (error || !dashboard || !chartData) {
-    return <div className="flex h-64 flex-col items-center justify-center gap-4">
+    return <>{review}<div className="flex h-64 flex-col items-center justify-center gap-4">
       <p role="alert" className="text-destructive">{error || t("loadError")}</p>
       <Button variant="outline" onClick={refresh}>{tc("tryAgain")}</Button>
-    </div>;
+    </div></>;
   }
 
   const formatFullCurrency = (value: MinorAmount) => formatMoney(value, dashboard.currencyCode, dashboard.currencyMinorUnit);
@@ -209,6 +211,7 @@ function Report({ currency, setCurrency }: { currency: string; setCurrency: (cod
         </div>
       </header>
       {role === "owner" && <PendingGateway />}
+      {review}
       {role === "owner" && <ReminderRecovery />}
 
       {!hasInvoices && <section className="bx-enter-late flex flex-wrap items-center justify-between gap-4 border-y border-primary/25 bg-secondary/50 p-4 sm:p-6" aria-labelledby="empty-ledger">

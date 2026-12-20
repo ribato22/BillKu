@@ -463,6 +463,27 @@
     "missing": "Bukti retur tidak tersedia",
     "missingHint": "Periksa tautan atau minta tautan baru kepada penerbit faktur."
   },
+  "transactionReview": {
+    "title": "Perlu diperiksa",
+    "hint": "Periksa status tanpa mengirim ulang. Buka transaksi untuk menyelesaikan pemeriksaan di peramban ini.",
+    "offline": "Sambungkan ke internet untuk memeriksa status.",
+    "check": "Periksa semua",
+    "checking": "Memeriksa…",
+    "payment": "Pembayaran faktur",
+    "transfer": "Transfer internal",
+    "balance": "Saldo pelanggan dan refund",
+    "expense": "Pengeluaran",
+    "purchase": "Pembelian dan pembayaran pemasok",
+    "credit": "Nota kredit",
+    "delivery": "Surat jalan",
+    "return": "Retur penjualan",
+    "unknown": "Belum diperiksa",
+    "saved": "Sudah tersimpan",
+    "missing": "Belum ditemukan",
+    "changed": "Sudah berubah",
+    "deleted": "Sudah tidak aktif",
+    "failed": "Gagal diperiksa"
+  },
   "pendingGateway": {
     "excluded": "Midtrans sudah menerima pembayaran untuk {count} faktur. Penagihan dijeda sampai pembayaran dibukukan. Jika masih ada sisa, nilainya akan masuk kembali ke Piutang.",
     "title": "Pembayaran Midtrans",
@@ -1074,6 +1095,7 @@
     "dueDate": "Jatuh Tempo",
     "searchPlaceholder": "Cari nomor faktur atau pelanggan",
     "exportCsv": "Unduh CSV",
+    "csvPending": "{count} faktur ditahan dari penagihan karena pembayaran Midtrans belum dibukukan. Gunakan kolom Collectible di CSV untuk melihat nominal yang boleh ditagih.",
     "csvFailed": "CSV belum dapat diunduh. Periksa koneksi lalu coba lagi.",
     "csvChanged": "Daftar faktur berubah. Periksa daftar terbaru sebelum mengunduh lagi.",
     "clearFilter": "Hapus filter",
@@ -2616,6 +2638,8 @@
     "shareFailed": "Menu berbagi belum bisa dibuka. Salin tautan retur untuk membagikannya."
   },
   "monthlyClose": {
+    "localReview": "{count} transaksi di peramban ini masih perlu diperiksa. Transaksi tanpa tanggal ikut dihitung.",
+    "openReview": "Buka Ringkasan",
     "title": "Tutup buku",
     "scope": "Kunci transaksi seluruh usaha dalam semua mata uang hingga akhir bulan pilihan (WIB). Bulan sebelumnya ikut terkunci. Arsip hanya mencakup bulan yang dipilih.",
     "archive": "Arsip tutup buku",

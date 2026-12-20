@@ -238,6 +238,7 @@ export class ReportsService {
       where,
       include: {
         customer: { select: { name: true } }, ...invoiceBalanceRelations,
+        _count: { select: { paymentLinks: pendingCount } },
         salesReturns: {
           where: { businessId, reversedAt: null },
           select: { currencyCode: true, refundAmount: true },
@@ -258,13 +259,20 @@ export class ReportsService {
       'Subtotal After Discount',
       'Tax',
       'Total', 'Currency', 'Minor Unit', 'Paid', 'Applied Credit', 'Remaining', 'Refunded', 'Net Paid',
+      'Book Remaining', 'Collectible', 'Pending Posting',
     ];
 
     const rows = [];
+    let pendingRows = 0;
     for (const inv of invoices) {
       if (search && !inv.invoiceNumber.toLowerCase().includes(search) && !inv.customer.name.toLowerCase().includes(search)) continue;
       const balance = getInvoiceBalance(inv);
       if (open && balance.remaining <= 0n) continue;
+      // A verified payment can be held outside the ledger. Block collection
+      // until posting and leave the legacy Remaining cell blank on held rows.
+      const pending = inv._count.paymentLinks > 0;
+      if (pending) pendingRows++;
+      const collectible = !pending && (inv.status === 'sent' || inv.status === 'partial') ? balance.remaining : 0n;
       // Credits already affect the balance. Only active cash refunds reduce net paid.
       const refunded = inv.salesReturns.reduce((sum, row) =>
         row.currencyCode === inv.currencyCode ? sum + row.refundAmount : sum, 0n);
@@ -273,7 +281,8 @@ export class ReportsService {
       rows.push([
         csvText(inv.invoiceNumber), csvText(inv.customer.name), jakartaDateKey(inv.issueDate), jakartaDateKey(inv.dueDate), inv.status,
         inv.subtotal, inv.discountAmount, inv.subtotal - inv.discountAmount, inv.taxAmount, inv.total, csvText(inv.currencyCode), inv.currencyMinorUnit,
-        balance.totalPaid, balance.totalCredited, balance.remaining, refunded, balance.totalPaid - refunded,
+        balance.totalPaid, balance.totalCredited, pending ? '' : balance.remaining, refunded, balance.totalPaid - refunded,
+        balance.remaining, collectible, pending ? 'yes' : 'no',
       ]);
     }
 
@@ -282,7 +291,7 @@ export class ReportsService {
       ...rows.map(row => row.map(value => '"' + String(value).replaceAll('"', '""') + '"').join(',')),
     ].join('\n');
 
-    return { csv, count: rows.length };
+    return { csv, count: rows.length, pendingCount: pendingRows };
   }
 
   /**

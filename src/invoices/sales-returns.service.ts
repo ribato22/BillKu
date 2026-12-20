@@ -18,6 +18,10 @@ type Totals = Pick<SalesReturn, 'total' | 'creditAmount' | 'refundAmount' | 'rem
 type Document = SalesReturn & { items: SalesReturnItem[] };
 type RefundInput = CreateSalesReturnDto | SaveReturnRevisionDto;
 
+function requestReference(businessId: string, key: string, revision = false) {
+  return (revision ? 'return-revision:' : 'return:') + businessId + ':' + key.toLowerCase();
+}
+
 function validRefundDetails(delta: bigint, { refundMethod, cashAccountId }: RefundInput) {
   if (delta <= 0n) return refundMethod === undefined && cashAccountId === undefined;
   return refundMethods.includes(refundMethod ?? '');
@@ -54,6 +58,48 @@ function history(row: Document, state: ReturnState, replacementNumber?: string) 
 export class SalesReturnsService {
   constructor(private readonly prisma: PrismaService, private readonly audit: AuditService) {}
 
+  async findRequest(businessId: string, invoiceId: string, actorId: string, key: string, revisionId?: string) {
+    if (revisionId !== undefined && (typeof revisionId !== 'string' || !revisionId.trim() || revisionId.length > 128)) {
+      throw new BadRequestException('Referensi retur tidak valid.');
+    }
+    const reference = requestReference(businessId, key, revisionId !== undefined);
+    const changed = { status: 'changed', invoiceId };
+    const missing = { status: 'missing', invoiceId };
+    const saved = (returnNumber: string) => ({ status: 'saved', invoiceId, returnNumber });
+    return this.prisma.$transaction(async tx => {
+      const invoice = await tx.invoice.findFirst({
+        where: { id: invoiceId, businessId, business: { userId: actorId }, customer: { businessId } },
+        select: { currencyCode: true },
+      });
+      if (!invoice) throw new NotFoundException('Faktur tidak ditemukan.');
+      const scope = { businessId, invoiceId, currencyCode: invoice.currencyCode };
+      // A correction uses the same key on the archived original and the new return.
+      // Resolve the original first, and never return a public proof URL on recovery.
+      const row = await tx.salesReturn.findUnique({
+        where: revisionId ? { businessId, reversalId: reference } : { businessId, requestId: reference },
+        select: { id: true, invoiceId: true, currencyCode: true, actorId: true, returnNumber: true,
+          reversedAt: true, reversedBy: true, replacementId: true },
+      });
+      if (!row) {
+        if (!revisionId) return missing;
+        const target = await tx.salesReturn.findUnique({ where: { ...scope, id: revisionId }, select: { reversedAt: true } });
+        if (!target) throw new NotFoundException('Retur tidak ditemukan.');
+        return target.reversedAt ? changed : missing;
+      }
+      if (row.invoiceId !== invoiceId || row.currencyCode !== invoice.currencyCode ||
+          (revisionId ? row.id !== revisionId || row.reversedBy !== actorId : row.actorId !== actorId)) {
+        throw new ConflictException('Referensi retur sudah digunakan untuk transaksi berbeda.');
+      }
+      if (!revisionId) return row.reversedAt ? changed : saved(row.returnNumber);
+      if (!row.replacementId) return saved(row.returnNumber);
+      const replacement = await tx.salesReturn.findUnique({
+        where: { ...scope, id: row.replacementId, requestId: reference, actorId, reversedAt: null },
+        select: { returnNumber: true },
+      });
+      return replacement ? saved(replacement.returnNumber) : changed;
+    });
+  }
+
   async list(businessId: string, invoiceId: string, actorId: string) {
     const state = await returnState(this.prisma, businessId, invoiceId, actorId);
     const { invoice, version, lines, balance } = state;
@@ -72,7 +118,7 @@ export class SalesReturnsService {
   async create(businessId: string, invoiceId: string, actorId: string, dto: CreateSalesReturnDto) {
     const reason = dto.reason.trim();
     if (!reason || reason.length > 300) throw new BadRequestException('Isi alasan retur, maksimal 300 karakter.');
-    const requestId = 'return:' + businessId + ':' + dto.requestId.toLowerCase();
+    const requestId = requestReference(businessId, dto.requestId);
     const payloadHash = digest([actorId, invoiceId, dto.expectedVersion, reason, dto.confirmedRefundAmount, ...refundPayload(dto)]);
     return this.prisma.$transaction(async tx => {
       const state = await returnState(tx, businessId, invoiceId, actorId);
@@ -143,7 +189,7 @@ export class SalesReturnsService {
   async revise(businessId: string, invoiceId: string, returnId: string, actorId: string, dto: SaveReturnRevisionDto) {
     const reason = dto.reason?.trim();
     if (!reason || reason.length > 300) throw new BadRequestException('Isi alasan koreksi retur, maksimal 300 karakter.');
-    const reversalId = 'return-revision:' + businessId + ':' + dto.requestId.toLowerCase();
+    const reversalId = requestReference(businessId, dto.requestId, true);
     const reversalHash = digest([actorId, invoiceId, returnId, dto.expectedVersion, reason, dto.confirmedRefundDelta,
       ...refundPayload(dto)]);
     return this.prisma.$transaction(async tx => {

@@ -1,0 +1,100 @@
+import { randomUUID } from "node:crypto";
+import { expect, test, type Page } from "@playwright/test";
+
+test.use({ viewport: { width: 360, height: 780 }, timezoneId: "America/Los_Angeles" });
+
+const wib = new Date(Date.now() + 7 * 3_600_000);
+const month = new Date(Date.UTC(wib.getUTCFullYear(), wib.getUTCMonth() - 1, 1)).toISOString().slice(0, 7);
+const date = month + "-18";
+const expense = (day = date) => ({
+  idempotencyKey: randomUUID(), amount: 15000, currencyCode: "IDR",
+  form: { amount: "15000", date: day, categoryType: "operational", description: "Kurir", vendorName: "", notes: "" },
+});
+
+async function owner(page: Page) {
+  const response = await page.request.post("/api/v1/auth/register", { data: {
+    email: randomUUID() + "@example.test", password: "BillKu-review-owner", businessName: "Warung Tunai",
+  } });
+  expect(response.ok()).toBeTruthy();
+  const { business, user, accessToken } = (await response.json()).data;
+  await page.goto("/dashboard");
+  await expect(page.getByRole("heading", { name: "Ringkasan usaha" })).toBeVisible();
+  return { key: "billku:expense-attempt:" + business.id + ":" + user.id, business: business.id, user: user.id,
+    headers: { Authorization: "Bearer " + accessToken } };
+}
+
+test("review center checks only this owner and shop, performs reads and opens the retained expense", async ({ page, context, baseURL }) => {
+  await context.addCookies([{ name: "NEXT_LOCALE", value: "id", url: baseURL! }]);
+  const { key, headers, business, user } = await owner(page);
+  const saved = expense();
+  const response = await page.request.post("/api/v1/expenses", { headers, data: {
+    ...saved.form, amount: saved.amount, currencyCode: saved.currencyCode, idempotencyKey: saved.idempotencyKey,
+  } });
+  expect(response.ok()).toBeTruthy();
+  const invoice = randomUUID();
+  await page.evaluate(({ key, saved, user, business, invoice }) => {
+    const scope = "credit-note:" + business + ":" + user + ":";
+    localStorage.setItem(key, JSON.stringify(saved));
+    localStorage.setItem("billku:expense-attempt:another:" + user, JSON.stringify(saved));
+    localStorage.setItem("billku:expense-attempt:" + business + ":another", JSON.stringify(saved));
+    localStorage.setItem(scope + "corrupt", "{");
+    sessionStorage.setItem(scope + invoice, JSON.stringify({
+      action: "apply", noteId: invoice, number: "CN-001", amount: 3000,
+    }));
+    localStorage.setItem("billku:payment:v2:" + user + ":" + business + ":" + invoice, JSON.stringify({
+      invoiceNumber: "INV-01", currency: "IDR", digits: 0, amount: 5000, date: saved.form.date, method: "cash",
+      note: "", cashAccountId: "", idempotencyKey: saved.idempotencyKey,
+    }));
+  }, { key, saved, user, business, invoice });
+  const writes: string[] = [];
+  page.on("request", request => {
+    if (request.method() !== "GET" && /\/api\/v1\/(expenses|invoices|credit-notes)/.test(request.url())) writes.push(request.method());
+  });
+  await page.route("**/payments/attempts/*", route => route.fulfill({ json: { data: { state: "missing" } } }));
+  await page.route("**/credit-notes/" + invoice, route => route.abort());
+  await page.reload();
+  const center = page.getByRole("region", { name: "Perlu diperiksa", exact: true });
+  await expect(center.getByRole("link")).toHaveCount(3);
+  await center.getByRole("button", { name: "Periksa semua" }).click();
+  await expect(center).toContainText("Sudah tersimpan");
+  await expect(center).toContainText("Belum ditemukan");
+  await expect(center).toContainText("Gagal diperiksa");
+  expect(await center.evaluate(node => node.scrollWidth <= node.clientWidth)).toBe(true);
+  await center.getByRole("link", { name: /Pengeluaran/ }).click();
+  const dialog = page.getByRole("dialog");
+  await expect(dialog).toContainText("Penyimpanan belum terkonfirmasi");
+  await dialog.getByRole("button", { name: /Periksa/ }).click();
+  await expect(dialog).toBeHidden();
+  await page.goto("/dashboard");
+  await expect(center.getByRole("link")).toHaveCount(2);
+  await expect(center.getByRole("link", { name: /Pengeluaran/ })).toHaveCount(0);
+  expect(writes).toEqual([]);
+});
+
+test("month close reviews pending local attempts through WIB month and resets consent on cross-tab replacement", async ({ page, context, baseURL }) => {
+  await context.addCookies([{ name: "NEXT_LOCALE", value: "id", url: baseURL! }]);
+  const { key } = await owner(page);
+  const other = await context.newPage();
+  await other.goto("/dashboard");
+  const set = (value: ReturnType<typeof expense>) => other.evaluate(({ key, value }) =>
+    localStorage.setItem(key, JSON.stringify(value)), { key, value });
+  await set(expense(wib.toISOString().slice(0, 7) + "-01"));
+  await page.goto("/dashboard/reports/profit-loss");
+  await page.getByRole("button", { name: "Tutup buku", exact: true }).click();
+  const dialog = page.getByRole("dialog");
+  const lock = dialog.getByRole("button", { name: "Kunci " + month, exact: true });
+  await expect(lock).toBeEnabled();
+  await set(expense());
+  await expect(dialog).toContainText("1 transaksi di peramban ini");
+  await expect(lock).toBeDisabled();
+  await dialog.getByRole("checkbox").check();
+  await expect(lock).toBeEnabled();
+  await set(expense());
+  await expect(lock).toBeDisabled();
+  await expect(dialog.getByRole("checkbox")).not.toBeChecked();
+  await dialog.getByRole("link", { name: "Buka Ringkasan" }).click();
+  const center = page.getByRole("region", { name: "Perlu diperiksa", exact: true });
+  await expect(center.getByRole("link", { name: /Pengeluaran/ })).toBeVisible();
+  await other.evaluate(key => localStorage.removeItem(key), key);
+  await expect(center).toHaveCount(0);
+});
