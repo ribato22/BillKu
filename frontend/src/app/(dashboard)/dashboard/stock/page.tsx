@@ -150,7 +150,7 @@ function StockInventory({ businessId, owner, storageKey }: { businessId: string;
 
   useEffect(() => {
     const controller = new AbortController();
-    Promise.all([getServerProducts(controller.signal), getBusinessCurrency(businessId, controller.signal)])
+    Promise.all([getServerProducts(controller.signal, true), getBusinessCurrency(businessId, controller.signal)])
       .then(([catalog, baseCurrency]) => {
         if (controller.signal.aborted) return;
         if (catalog.some(product => product.businessId !== businessId)) throw new Error("Business changed");
@@ -381,6 +381,7 @@ function StockInventory({ businessId, owner, storageKey }: { businessId: string;
                       <TableCell className="max-lg:col-span-2">
                         <div>
                           <span className="font-medium">{product.name}</span>
+                          {product.archivedAt && <Badge className="ml-2" variant="outline">{t("archived")}</Badge>}
                           {product.sku && (
                             <span className="bk-code block text-xs text-muted-foreground">{product.sku}</span>
                           )}

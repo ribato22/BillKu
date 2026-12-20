@@ -242,6 +242,17 @@ export class CorrectSupplierPaymentDto {
   reason: string;
 }
 
+export class PreviewReturnCorrectionDto {
+  @Transform(originalValue) @Matches(/^[a-f0-9]{64}$/) expectedVersion: string;
+  @Transform(originalValue) @IsInt() @Min(0) @Max(2147483647) actualQty: number;
+}
+
+export class CorrectPurchaseReturnDto extends PreviewReturnCorrectionDto {
+  @Transform(originalValue) @IsUUID() requestId: string;
+  @Transform(originalValue) @Matches(/^[a-f0-9]{64}$/) reviewVersion: string;
+  @Transform(originalValue) @IsString() @Matches(/\S/) @MaxLength(300) reason: string;
+}
+
 export class PurchaseReturnDto {
   @Transform(originalValue) @IsUUID() requestId: string;
   @Transform(originalValue) @Matches(/^[a-f0-9]{64}$/) expectedVersion: string;

@@ -4,7 +4,7 @@ import { Transform } from 'class-transformer';
 import { IntersectionType } from '@nestjs/swagger';
 import { IsIn, IsInt, IsOptional, IsString, IsUUID, Matches, MaxLength, Min } from 'class-validator';
 import type { CurrentUserData } from '../auth/decorators';
-import { jakartaDateKey, jakartaDay } from '../common/jakarta-calendar';
+import { bankWindowDays, jakartaDateKey, jakartaDay } from '../common/jakarta-calendar';
 import { assertPeriodOpen } from '../common/period-lock';
 import { digest, inInvoiceUnits } from '../payments/bank-match';
 import { matchAuditId } from '../payments/bank-correction';
@@ -29,6 +29,7 @@ export class TransferInput {
   @IsOptional() @IsString() @MaxLength(128) outgoingId?: string;
   @IsOptional() @IsString() @MaxLength(128) incomingId?: string;
   @IsOptional() @IsString() @MaxLength(128) existingId?: string;
+  @IsOptional() @Matches(/^[a-f0-9]{64}$/) pairVersion?: string;
 }
 
 export class TransferChange {
@@ -62,7 +63,10 @@ function replacement(dto: TransferChange): Terms | null {
 const pairKinds = ['internalOut', 'internalIn'];
 type Suggestion = Required<Omit<TransferInput, 'requestId' | 'existingId'>> & {
   outgoingReference: string; incomingReference: string; existingId?: string;
+  outgoingDate: string; incomingDate: string;
 };
+type Leg = { id: string; reference: string; account: string; amount: number; version: number;
+  day: number; date: string; opened: number };
 
 async function options(tx: Tx, businessId: string, code: string) {
   const scope = await catalogCurrency(tx, businessId, code);
@@ -73,9 +77,16 @@ async function options(tx: Tx, businessId: string, code: string) {
       { recordKind: { in: pairKinds } }, { recordId: null, invoiceId: null, paymentId: null, allocations: { none: {} } },
     ] }, orderBy: [{ date: 'desc' }, { id: 'asc' }] }),
     tx.internalTransfer.findMany({ where, orderBy: [{ date: 'desc' }, { createdAt: 'desc' }] }),
-    tx.business.findUniqueOrThrow({ where: { id: businessId }, select: { closedThrough: true } }),
+    tx.business.findUniqueOrThrow({ where: { id: businessId }, select: { closedThrough: true, closingRevision: true } }),
   ]);
-  const paired = new Set(bank.map(row => row.recordId).filter(Boolean));
+  const paired = new Map<string, { outgoingDate?: string; incomingDate?: string }>();
+  for (const row of bank) {
+    if (!row.recordId) continue;
+    const dates = paired.get(row.recordId) ?? {};
+    if (row.recordKind === 'internalOut') dates.outgoingDate = jakartaDateKey(row.date);
+    else dates.incomingDate = jakartaDateKey(row.date);
+    paired.set(row.recordId, dates);
+  }
   const linkedFees = new Set((await tx.bankStatementEntry.findMany({ where: {
     ...where, recordKind: 'expense', recordId: { in: transfers.flatMap(t => t.feeExpenseId ? [t.feeExpenseId] : []) },
   }, select: { recordId: true } })).map(row => row.recordId));
@@ -84,7 +95,7 @@ async function options(tx: Tx, businessId: string, code: string) {
     action: { in: ['correct', 'cancel'] }, resourceId: { in: transfers.map(t => t.id) } },
     select: { resourceId: true, createdAt: true, action: true, changes: true }, orderBy: { createdAt: 'desc' } });
   const history = transfers.map(t => ({ sourceId: t.sourceId, targetId: t.targetId, id: t.id,
-    amount: Number(t.amount), fee: Number(t.fee), date: jakartaDateKey(t.date), paired: paired.has(t.id),
+    amount: Number(t.amount), fee: Number(t.fee), date: jakartaDateKey(t.date), paired: paired.has(t.id), ...paired.get(t.id),
     revision: t.revision, cancelled: !!t.cancelledAt, cancelledAt: t.cancelledAt, feeLinked: separateFees.has(t.id),
     changes: events.filter(e => e.resourceId === t.id).map(event => {
       const { actorName, reason, before, after, revision } = JSON.parse(event.changes!);
@@ -93,41 +104,68 @@ async function options(tx: Tx, businessId: string, code: string) {
   }));
   const byKey = new Map(accounts.map(a => [a.accountKey, a]));
   const today = jakartaDateKey(new Date());
-  const days = new Map<string, { id: string; reference: string; account: string; amount: number; debit: boolean }[]>();
+  const open = (date: string) => date <= today && date.slice(0, 7) > (business.closedThrough ?? '');
+  const debits: Leg[] = [];
+  const credits = new Map<number, Leg[]>();
   for (const row of bank) {
     if (row.recordId) continue;
     const date = jakartaDateKey(row.date);
     const account = byKey.get(row.accountKey);
-    if (date > today || date.slice(0, 7) <= (business.closedThrough ?? '') || !account || jakartaDay(row.date) < jakartaDay(account.date)) continue;
+    if (!open(date) || !account || jakartaDay(row.date) < jakartaDay(account.date)) continue;
     const amount = inInvoiceUnits(row, scope);
     if (!amount || amount > BigInt(Number.MAX_SAFE_INTEGER)) continue;
-    const rows = days.get(date) ?? [];
-    rows.push({ account: account.id, amount: Number(amount), id: row.id, reference: row.reference, debit: row.direction === 'outgoing' });
-    days.set(date, rows);
+    const leg = { account: account.id, amount: Number(amount), id: row.id, reference: row.reference,
+      day: jakartaDay(row.date), date, opened: jakartaDay(account.date), version: row.matchVersion };
+    if (row.direction === 'outgoing') debits.push(leg);
+    else {
+      const rows = credits.get(leg.day) ?? [];
+      rows.push(leg);
+      credits.set(leg.day, rows);
+    }
+  }
+  const pending = new Map<string, typeof transfers>();
+  const principal = (from: string, to: string, amount: number) => JSON.stringify([from, to, amount]);
+  for (const transfer of transfers) {
+    if (transfer.cancelledAt || paired.has(transfer.id)) continue;
+    const key = principal(transfer.sourceId, transfer.targetId, Number(transfer.amount));
+    const rows = pending.get(key) ?? [];
+    rows.push(transfer);
+    pending.set(key, rows);
   }
   const suggestions: Suggestion[] = [];
-  for (const [date, rows] of days) {
-    const credits = rows.filter(r => !r.debit);
-    for (const out of rows.filter(r => r.debit)) {
-      for (const incoming of credits) {
+  for (const out of debits) {
+    for (let offset = -bankWindowDays; offset <= bankWindowDays; offset++) {
+      for (const incoming of credits.get(out.day + offset) ?? []) {
         if (out.account === incoming.account || out.amount < incoming.amount) continue;
         const fee = out.amount - incoming.amount;
-        const recorded = history.filter(t => !t.cancelled && !t.paired && t.sourceId === out.account && t.targetId === incoming.account &&
-          t.date === date && t.amount === incoming.amount);
-        // A separate bank fee can leave equal principal entries on both sides.
-        // A different combined charge requires review, never a second transfer.
-        const matches = recorded.filter(t => !fee || (t.fee === fee && !separateFees.has(t.id)));
-        if (recorded.length && !matches.length) continue;
-        // A small difference may be a fee. Never book it without an explicit review.
-        if (!matches.length && fee > incoming.amount / 10) continue;
-        const pair = { sourceId: out.account, targetId: incoming.account, date, amount: incoming.amount, fee,
+        const pair = { sourceId: out.account, targetId: incoming.account, amount: incoming.amount,
+          outgoingDate: out.date, incomingDate: incoming.date,
           outgoingId: out.id, incomingId: incoming.id, outgoingReference: out.reference, incomingReference: incoming.reference };
-        if (matches.length) for (const t of matches) suggestions.push({ ...pair, fee: t.fee, existingId: t.id });
-        else suggestions.push(pair);
+        const version = [businessId, business.closingRevision, out, incoming];
+        const opened = Math.max(out.opened, incoming.opened);
+        let recorded = false;
+        for (const t of pending.get(principal(out.account, incoming.account, incoming.amount)) ?? []) {
+          const booked = jakartaDay(t.date);
+          const debitGap = Math.abs(booked - out.day), creditGap = Math.abs(booked - incoming.day);
+          if (Math.min(debitGap, creditGap) > bankWindowDays) continue;
+          // One plausible leg blocks a duplicate. Linking needs both bank dates,
+          // the original booking and any combined fee to agree.
+          recorded = true;
+          const date = jakartaDateKey(t.date);
+          if (Math.max(debitGap, creditGap) > bankWindowDays || !open(date) || booked < opened) continue;
+          if (fee && (Number(t.fee) !== fee || separateFees.has(t.id))) continue;
+          suggestions.push({ ...pair, date, fee: Number(t.fee), existingId: t.id,
+            pairVersion: digest([...version, t.id, t.revision, date, Number(t.fee), separateFees.has(t.id)]) });
+        }
+        // Book a new transfer on the debit date. A small difference can be a fee.
+        if (!recorded && out.day >= opened && fee <= incoming.amount / 10) {
+          suggestions.push({ ...pair, date: out.date, fee, pairVersion: digest(version) });
+        }
       }
     }
   }
-  suggestions.sort((a, b) => Number(!!b.existingId) - Number(!!a.existingId) || a.fee - b.fee);
+  suggestions.sort((a, b) => Number(!!b.existingId) - Number(!!a.existingId) ||
+    Number(a.incomingDate !== a.outgoingDate) - Number(b.incomingDate !== b.outgoingDate) || a.fee - b.fee);
   return { suggestions, history };
 }
 
@@ -252,16 +290,17 @@ export class InternalTransfersService {
 
   save(user: CurrentUserData, dto: TransferInput) {
     const { businessId, userId } = user;
-    const { sourceId, targetId, amount, fee, outgoingId, incomingId, existingId } = dto;
+    const { sourceId, targetId, amount, fee, outgoingId, incomingId, existingId, pairVersion } = dto;
     const requestId = dto.requestId.toLowerCase();
     const date = new Date(dto.date);
-    const pair = outgoingId !== undefined || incomingId !== undefined || existingId !== undefined;
+    const pair = outgoingId !== undefined || incomingId !== undefined || existingId !== undefined || pairVersion !== undefined;
     if (!sourceId || !targetId || sourceId === targetId || !Number.isSafeInteger(amount + fee) || amount < 1 || fee < 0 ||
         !Number.isFinite(date.getTime()) || date.toISOString().slice(0, 10) !== dto.date || dto.date > jakartaDateKey(new Date()) ||
         (pair && (!outgoingId || !incomingId || outgoingId === incomingId))) {
       throw new BadRequestException('Periksa kedua rekening, tanggal transfer, nominal dan biaya.');
     }
-    const payloadHash = digest([sourceId, targetId, amount, fee, dto.date, outgoingId, incomingId, existingId]);
+    const payloadHash = digest([sourceId, targetId, amount, fee, dto.date, outgoingId, incomingId, existingId,
+      ...(pairVersion !== undefined ? [pairVersion] : [])]);
     return this.db.$transaction(async tx => {
       await assertOwner(tx, user);
       const auditId = requestAuditId(businessId, requestId);
@@ -280,10 +319,14 @@ export class InternalTransfersService {
         throw new BadRequestException('Mata uang harus sama dan tanggal tidak boleh sebelum saldo awal.');
       }
       const currencyCode = from.currencyCode;
+      let selected: Suggestion | undefined;
       if (pair) {
         const { suggestions } = await options(tx, businessId, currencyCode);
-        if (!suggestions.some(s => s.outgoingId === outgoingId && s.incomingId === incomingId && s.existingId === existingId &&
-          s.sourceId === sourceId && s.targetId === targetId && s.date === dto.date && s.amount === amount && s.fee === fee)) {
+        selected = suggestions.find(s => s.outgoingId === outgoingId && s.incomingId === incomingId && s.existingId === existingId &&
+          s.sourceId === sourceId && s.targetId === targetId && s.date === dto.date && s.amount === amount && s.fee === fee);
+        // Legacy requests were only reviewed for a single WIB day.
+        if (!selected || (pairVersion !== undefined ? selected.pairVersion !== pairVersion :
+          selected.outgoingDate !== dto.date || selected.incomingDate !== dto.date)) {
           throw new ConflictException('Pasangan mutasi berubah. Periksa kembali nominal, biaya, dan rekening.');
         }
       }
@@ -306,7 +349,8 @@ export class InternalTransfersService {
         }
       }
       await tx.auditLog.create({ data: { id: auditId, businessId, userId, resource: 'internal-transfer', resourceId: id,
-        action: existingId ? 'match' : 'create', changes: JSON.stringify({ payloadHash, sourceId, targetId, amount, fee, outgoingId, incomingId }) } });
+        action: existingId ? 'match' : 'create', changes: JSON.stringify({ payloadHash, sourceId, targetId, amount, fee,
+          outgoingId, incomingId, date: dto.date, outgoingDate: selected?.outgoingDate, incomingDate: selected?.incomingDate }) } });
       return { id };
     }, { timeout: 30000 });
   }

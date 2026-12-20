@@ -1,4 +1,4 @@
-import { useLocale } from "next-intl";
+import { useLocale, useTranslations } from "next-intl";
 import { Input } from "@/components/ui/input";
 import { jakartaDay } from "@/lib/jakarta-date";
 import { formatMoney, toMinorUnits } from "@/lib/money";
@@ -6,7 +6,24 @@ import type { Book } from "./opening-cash";
 
 export type TransferValues = { sourceId: string; targetId: string; amount: number; fee: number };
 export type Transfer = TransferValues & { date: string };
+export type StatementDates = { outgoingDate?: string; incomingDate?: string };
 type Draft = Pick<Transfer, "sourceId" | "targetId" | "date"> & { nominal: string; charge: string };
+
+export function TransferDates({ date, outgoingDate, incomingDate }: StatementDates & { date: string }) {
+  const t = useTranslations("bankReconciliation");
+  const locale = useLocale();
+  // These are already WIB calendar days. Preserve the day on devices in other time zones.
+  const format = new Intl.DateTimeFormat(locale, { dateStyle: "medium", timeZone: "UTC" });
+  const day = (value: string) => <time dateTime={value}>{format.format(new Date(value))} WIB</time>;
+  if (!outgoingDate || !incomingDate || (outgoingDate === date && incomingDate === date)) {
+    return <p className="text-xs text-muted-foreground">{day(date)}</p>;
+  }
+  return <dl className="space-y-1 border-l-2 border-amber-400/70 pl-3 text-sm tabular-nums">
+    <div className="flex flex-wrap justify-between gap-x-2"><dt>{t("outgoingDate")}</dt><dd>{day(outgoingDate)}</dd></div>
+    <div className="flex flex-wrap justify-between gap-x-2"><dt>{t("incomingDate")}</dt><dd>{day(incomingDate)}</dd></div>
+    <div className="flex flex-wrap justify-between gap-x-2 font-medium"><dt>{t("bookDate")}</dt><dd>{day(date)}</dd></div>
+  </dl>;
+}
 
 export function useTransferCopy(book: Book) {
   const id = useLocale() === "id";

@@ -20,14 +20,14 @@ async function setup(page: Page, baseURL: string) {
     expect(res.ok(), path + " " + res.status()).toBe(true);
     return (await res.json()).data;
   };
-  const account = async (name: string, amount: number, kind = "bank") => (await api(balances, {
-    requestId: randomUUID(), date: day(-1), kind, account: name, amount, currencyCode: "IDR",
+  const account = async (name: string, amount: number, kind = "bank", date = day(-1)) => (await api(balances, {
+    requestId: randomUUID(), date, kind, account: name, amount, currencyCode: "IDR",
   })).id;
-  const statement = async (name: string, entries: [string, number][]) => api("bank-reconciliation/import", {
+  const statement = async (name: string, entries: [string, number][], date = day()) => api("bank-reconciliation/import", {
     account: name, mapping: { mode: "signed", dateFormat: "iso", numberFormat: "plain", defaultCurrency: "IDR", includeOutgoing: true,
       columns: { date: "date", reference: "reference", description: "description", amount: "amount", currency: "currency" } },
     csv: ["date,reference,description,amount,currency", ...entries.map(([ref, amount]) =>
-      [day(), ref, "Transfer", amount, "IDR"].join(","))].join("\n"),
+      [date, ref, "Transfer", amount, "IDR"].join(","))].join("\n"),
   });
   const open = async () => {
     await page.goto("/dashboard/reports/balance-sheet");
@@ -213,3 +213,65 @@ test("pairing new statement entries previews the fee and posts it only on confir
   expect(await api(balances + "?currencyCode=IDR")).toMatchObject({ cash: 497500, difference: 0 });
   expect((await api(endpoint + "?currencyCode=IDR")).history).toMatchObject([{ amount: 100000, fee: 2500, paired: true }]);
 });
+
+for (const existing of [false, true]) {
+  test("cross-date internal transfer " + (existing ? "keeps the original book date" : "recovers the selected pair across months"),
+    async ({ page, baseURL }) => {
+      const { api, account, statement, open } = await setup(page, baseURL!);
+      const sourceId = await account("Utama", 500000, "bank", "2026-06-01");
+      const targetId = await account("Cabang", 0, "bank", "2026-06-01");
+      const outgoingDate = "2026-06-30";
+      const incomingDate = "2026-07-03";
+      const date = existing ? "2026-07-01" : outgoingDate;
+      const transfer = { sourceId, targetId, amount: 100000, fee: 2500, date };
+      const original = existing ? await api(endpoint, { ...transfer, requestId: randomUUID() }) : null;
+      await statement("Utama", [["KELUAR", -102500]], outgoingDate);
+      await statement("Cabang", [["MASUK", 100000]], incomingDate);
+
+      let dialog = await open();
+      const pair = dialog.getByRole("region", { name: "KELUAR → MASUK" });
+      const dates = async (area: typeof dialog) => {
+        await expect(area).toContainText(/Mutasi keluar.*30 Jun 2026/);
+        await expect(area).toContainText(/Mutasi masuk.*3 Jul 2026/);
+        await expect(area).toContainText(existing ? /Tanggal buku.*1 Jul 2026/ : /Tanggal buku.*30 Jun 2026/);
+      };
+      await dates(pair);
+      await pair.getByRole("button", { name: "Pilih pasangan" }).click();
+      await dates(dialog);
+      await expect(dialog).toContainText(/Nominal transfer.*100\.000/);
+      await expect(dialog).toContainText(/Biaya administrasi.*2\.500/);
+      if (existing) await expect(dialog).toContainText("Saldo dan biaya tetap sama");
+      expect((await api(endpoint + "?currencyCode=IDR")).history).toHaveLength(existing ? 1 : 0);
+      expect(await dialog.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+      const confirm = dialog.getByRole("button", { name: "Konfirmasi transfer" });
+      await expect(confirm).toBeInViewport({ ratio: 1 });
+      const posts: Record<string, unknown>[] = [];
+      page.context().on("request", req => {
+        if (req.method() === "POST" && req.url().endsWith(endpoint)) posts.push(req.postDataJSON());
+      });
+      if (!existing) await page.route("**/api/v1/" + endpoint, route => route.abort("connectionreset"), { times: 1 });
+      await confirm.click();
+      if (!existing) {
+        await expect(dialog.getByRole("alert")).toContainText("belum diketahui");
+        dialog = (await reopenTransfer(page)).dialog;
+        await dialog.getByRole("button", { name: "Periksa transfer" }).click();
+        await dates(dialog);
+        await dialog.getByRole("button", { name: "Kirim ulang", exact: true }).click();
+      }
+      await expect(dialog.getByRole("region", { name: "Utama" })).toContainText("0 belum dicocokkan");
+      await expect(dialog.getByRole("region", { name: "Cabang" })).toContainText("0 belum dicocokkan");
+      expect(posts).toHaveLength(existing ? 1 : 2);
+      expect(posts[0]).toMatchObject({ ...transfer, pairVersion: expect.stringMatching(/^[a-f0-9]{64}$/) });
+      expect(posts[0]).not.toHaveProperty("outgoingDate");
+      expect(posts[0]).not.toHaveProperty("incomingDate");
+      if (existing) expect(posts[0].existingId).toBe(original.id);
+      else expect(posts[1]).toEqual(posts[0]);
+      expect(await api(balances + "?currencyCode=IDR")).toMatchObject({ cash: 497500, difference: 0 });
+      expect((await api(endpoint + "?currencyCode=IDR")).history).toMatchObject([{
+        ...transfer, ...(existing && { id: original.id }), paired: true, outgoingDate, incomingDate,
+      }]);
+      await dialog.getByRole("button", { name: "Transfer antar rekening" }).click();
+      await dialog.getByRole("button", { name: "Riwayat" }).click();
+      await dates(dialog);
+    });
+}

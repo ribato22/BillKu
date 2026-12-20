@@ -22,7 +22,8 @@ type StockCard = {
   product: Target & Valuation & { unitCostCurrencyCode: string | null };
   entries: (Valuation & {
     id: number; createdAt: string; actorName: string | null; reference: string | null; reason: string | null;
-    kind: "opening" | "purchase" | "purchase_correction" | "purchase_return" | "purchase_replacement" | "purchase_replacement_correction"
+    kind: "opening" | "purchase" | "purchase_correction" | "purchase_return" | "purchase_return_correction"
+      | "purchase_replacement" | "purchase_replacement_correction"
       | "delivery" | "delivery_correction" | "return" | "return_correction" | "adjustment" | "count" | "sale" | "edit" | "cost";
     previousStock: number; currentStock: number; delta: number; currencyCode: string | null;
   })[];

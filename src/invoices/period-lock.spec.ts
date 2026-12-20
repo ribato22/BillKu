@@ -20,6 +20,8 @@ import { PaymentsService } from '../payments/payments.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { QuotationsService } from '../quotations/quotations.service';
 import { RecurringService } from '../recurring/recurring.service';
+import { SalesOrdersService } from '../sales-orders/sales-orders.service';
+import { PosService } from '../pos/pos.service';
 import { HistoricalCostService } from './historical-cost.service';
 import { InvoicesService } from './invoices.service';
 import { SalesReturnsService } from './sales-returns.service';
@@ -86,6 +88,34 @@ describe('closed sales periods', () => {
     expect(await payments.getSummary(businessId, id)).toMatchObject({ totalCredited: 100 });
     await expect(invoices.update(businessId, id, { items: [{ ...item, unitPrice: 1 }] })).rejects.toMatchObject({ status: 400 });
     await expect(invoices.remove(businessId, id)).rejects.toMatchObject({ status: 400 });
+  });
+
+  it('protects against archived items from a stale catalog without breaking old promises or retries', async () => {
+    const audit = new AuditService(db);
+    const recurring = new RecurringService(db, invoices, audit);
+    const quotes = new QuotationsService(db, null!, null!, null!, invoices, audit);
+    const sales = new SalesOrdersService(db, new InvoiceNumberingService(db));
+    const product = await db.product.create({ data: { businessId, name: 'Buku', price: 100 } });
+    const items = [{ ...item, productId: product.id }];
+    const body = { customerId, issueDate: january, dueDate: february, items, clientRequestId: randomUUID() };
+    const original = await invoices.create(businessId, body);
+    const quote = () => quotes.create(businessId, { customerId, issueDate: january, validUntil: '2099-01-01', items });
+    const schedule = () => recurring.create(businessId, { nextDueDate: '2020-01-20', customerId, frequency: 'monthly', items });
+    const promised = await quote();
+    const template = await schedule();
+    const order = await sales.create(businessId, { customerId, orderDate: january, items: [item] });
+    await db.$executeRaw`UPDATE products SET archived_at=CURRENT_TIMESTAMP WHERE id=${product.id}`;
+    expect((await invoices.create(businessId, body)).id).toBe(original.id);
+    await expect(invoices.create(businessId, { ...body, clientRequestId: randomUUID() })).rejects.toMatchObject({ status: 400 });
+    await expect(invoices.update(businessId, (await draft()).id, { items })).rejects.toMatchObject({ status: 400 });
+    await expect(quote()).rejects.toMatchObject({ status: 400 });
+    await expect(schedule()).rejects.toMatchObject({ status: 400 });
+    await expect(sales.create(businessId, { customerId, orderDate: january, items })).rejects.toMatchObject({ status: 400 });
+    await expect(sales.update(businessId, order.id, { items })).rejects.toMatchObject({ status: 400 });
+    expect(await db.salesOrderItem.count({ where: { salesOrderId: order.id, productId: null } })).toBe(1);
+    expect(await new PosService(db).searchProducts(businessId, 'Buku')).toEqual([]);
+    expect((await quotes.convertToInvoice(businessId, promised.id)).id).toBeTruthy();
+    expect((await recurring.generateInvoice(template.id, businessId, '2020-01-20', userId, new Date(february))).id).toBeTruthy();
   });
 
   it('checks the final date of recurring and quotation drafts, preserving generation retries', async () => {

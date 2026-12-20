@@ -21,6 +21,8 @@ export async function supplierPosition(
       returns: {
         select: {
           createdAt: true, mode: true, qty: true, total: true, creditAmount: true, refundAmount: true,
+          correction: { select: { createdAt: true, previousQty: true, previousTotal: true,
+            previousCreditAmount: true, previousRefundAmount: true } },
           settlements: { where: { date: { lt: end } }, select: {
             amount: true, qty: true,
             // Settlement corrections replace the live value. Revisions cannot be backdated
@@ -60,8 +62,15 @@ export async function supplierPosition(
       if (isSupplierRefund(payment.kind)) supplierRefunds -= payment.amount * factor;
       else due -= payment.amount;
     }
-    for (const claim of order.returns) {
-      if (claim.createdAt >= end) continue;
+    for (const row of order.returns) {
+      const { correction } = row;
+      if (row.createdAt >= end || (correction && correction.createdAt < end)) continue;
+      // A correction retires the original on its own date. Its replacement is
+      // a separate row. Rebuild only the claim, not the live legacy residuals.
+      const claim = correction ? {
+        ...row, qty: correction.previousQty, total: correction.previousTotal,
+        creditAmount: correction.previousCreditAmount, refundAmount: correction.previousRefundAmount,
+      } : row;
       // A return offsets debt immediately. Cash changes only on a signed refund payment.
       due -= claim.creditAmount;
       const settlements = claim.settlements.map(part => {

@@ -1,3 +1,4 @@
+import { checkDocumentProducts } from '../products/document-products';
 import {
   Injectable,
   NotFoundException,
@@ -305,10 +306,10 @@ export class InvoicesService {
   }
 
   async createWithinTransaction(tx: Prisma.TransactionClient, businessId: string, data: CreateInvoiceDto,
-    quotedAmountFor?: (item: InvoiceItemDto, index: number) => bigint) {
+    quotedAmountFor?: (item: InvoiceItemDto, index: number) => bigint, origin: 'catalog' | 'stored' = 'catalog') {
     // Number reservation and invoice creation must commit together.
     const invoiceNumber = await this.invoiceNumbering.allocate(tx, businessId, new Date(data.issueDate));
-    await this.checkProducts(tx, businessId, data.items);
+    await checkDocumentProducts(tx, businessId, data.items, origin === 'stored' ? data.items : []);
     // Verify customer exists
     const customer = await tx.customer.findFirst({
       where: { id: data.customerId, businessId, deletedAt: null },
@@ -378,7 +379,7 @@ export class InvoicesService {
     const invoice = await this.prisma.$transaction(async tx => {
       const existing = await tx.invoice.findFirst({
         where: { id, businessId }, include: {
-          items: { select: { total: true } },
+          items: { select: { total: true, productId: true } },
           _count: { select: { paymentLinks: pendingCount } },
           payments: { orderBy: { date: 'asc' }, take: 1, select: { date: true } },
         },
@@ -407,7 +408,7 @@ export class InvoicesService {
         }
       }
 
-      await this.checkProducts(tx, businessId, data.items ?? []);
+      await checkDocumentProducts(tx, businessId, data.items ?? [], existing.items);
       const replacement = data.items && invoiceItems(data.items);
       // Monetary changes use the same version of the stored items as the draft update.
       let totals = {};
@@ -525,12 +526,6 @@ export class InvoicesService {
 
   // === Private Helpers ===
 
-  private async checkProducts(tx: Prisma.TransactionClient, businessId: string, items: { productId?: string }[]) {
-    const productIds = [...new Set(items.flatMap(item => item.productId ? [item.productId] : []))];
-    if (productIds.length && await tx.product.count({ where: { businessId, id: { in: productIds } } }) !== productIds.length) {
-      throw new BadRequestException('Product not found');
-    }
-  }
 
   private calculateTotals(
     items: { total: bigint }[],

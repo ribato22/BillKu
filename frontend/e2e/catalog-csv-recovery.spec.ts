@@ -111,7 +111,7 @@ test("admin templates omit acquisition cost, malformed CSV is actionable, and st
   page.on("request", request => {
     if (request.url().endsWith("/products/import/confirm")) confirms++;
   });
-  await page.route("**/products?page=1&pageSize=100", route => {
+  await page.route("**/products?includeArchived=true&page=1&pageSize=100", route => {
     if (confirms && ++refreshes === 1) return route.fulfill({ status: 500 });
     return route.continue();
   });

@@ -25,6 +25,8 @@ export interface Product {
   unitCostCurrencyCode?: string | null;
   trackStock?: boolean;
   currentStock?: number;
+  archivedAt?: string | null;
+  deletionBlocked?: boolean;
   lowStockAlert?: number | null;
   unit: string;
   sku?: string;

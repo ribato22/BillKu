@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.29.0] - 2026-12-20
+
+- Reconcile internal transfers across up to three Jakarta calendar days. Check both bank dates, reuse the original booking and fee, and review transfers crossing month-end in the closing archive.
+- Archive and restore products while retaining their value, stock card, existing orders and returns. Protect products in use from deletion and stale offline updates.
+- Preview, correct or cancel supplier returns. Restore stock and supplier balances together, retain the original history and recover interrupted confirmations without posting twice. Reverse active settlements first.
+- Verify and restore-test a SQLite backup before upgrading the API. The two additive migrations introduce product archive dates and purchase return corrections. Update the web service next and reload tabs without clearing storage.
+
 ## [2.26.0] - 2026-12-20
 
 - Match bank entries to existing transfers, expenses, supplier payments and refunds up to three Jakarta calendar days apart. Review the original dates and receipts. Confirm a distinct payment or expense separately when a nearby record may match.

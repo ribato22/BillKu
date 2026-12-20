@@ -212,19 +212,26 @@ test("a product needed for a purchase returns to the catalog after rejected onli
     expect(response.ok()).toBe(true);
     return (await response.json()).data;
   }
-  const product = await post("products", { name: "Kopi Arabika", price: 30000, trackStock: true, currentStock: 1 });
-  const order = await post("purchase-orders", {
-    requestId: randomUUID(), vendorName: "Pemasok", orderDate: "2026-12-14",
-    items: [{ productId: product.id, description: product.name, qty: 3, unitPrice: 12750 }],
-  });
-  const row = page.getByRole("row").filter({ hasText: product.name });
   let attempts = 0;
   page.on("request", request => {
-    if (request.method() === "DELETE" && request.url().endsWith("/products/" + product.id)) attempts++;
+    if (request.method() === "DELETE" && request.url().includes("/products/")) attempts++;
   });
-  await page.goto("/dashboard/products");
   for (const offline of [false, true]) {
-    await expect(row).toContainText("Synced");
+    const product = await post("products", { name: "Kopi Arabika " + (offline ? "A" : "B"),
+      price: 30000, trackStock: true, currentStock: 0 });
+    await page.goto("/dashboard/products");
+    const row = page.getByRole("row").filter({ hasText: product.name });
+    await expect(row).toContainText("Tersinkron");
+    await expect(row.getByRole("button", { name: "Hapus" })).toBeEnabled();
+    // The catalog was loaded before another device used this product.
+    const order = await post("purchase-orders", {
+      requestId: randomUUID(), vendorName: "Pemasok", orderDate: "2026-12-14",
+      items: [{ productId: product.id, description: product.name, qty: 3, unitPrice: 12750 }],
+    });
+    if (offline) await post("purchase-orders/" + order.id + "/receive", {
+      requestId: randomUUID(),
+      items: [{ itemId: order.items[0].id, qty: 3, expectedReceivedQty: 0, expectedStockProductId: product.id }],
+    });
     if (offline) await context.setOffline(true);
     page.once("dialog", dialog => dialog.accept());
     const deletion = page.waitForResponse(response => response.request().method() === "DELETE" &&
@@ -236,19 +243,15 @@ test("a product needed for a purchase returns to the catalog after rejected onli
       await context.setOffline(false);
     }
     expect((await deletion).status()).toBe(409);
-    await expect(page.getByText(/Kopi Arabika tetap di katalog karena masih diperlukan/)).toBeVisible();
+    await expect(page.getByText(/Kopi Arabika . tetap di katalog/)).toBeVisible();
     await expect(page.getByText("Produk berhasil dihapus")).toHaveCount(0);
-    await expect(row).toContainText("Synced");
+    await expect(row).toContainText("Tersinkron");
+    await expect(row.getByRole("button", { name: "Hapus" })).toBeDisabled();
     await page.reload();
-    await expect(row).toContainText("Synced");
-    if (!offline) {
-      await post("purchase-orders/" + order.id + "/receive", {
-        requestId: randomUUID(),
-        items: [{ itemId: order.items[0].id, qty: 3, expectedReceivedQty: 0, expectedStockProductId: product.id }],
-      });
-    }
+    await expect(row).toContainText("Tersinkron");
+    await row.getByRole("button", { name: "Edit" }).click();
+    await expect(page.getByRole("dialog").locator("#currentStock")).toHaveValue(offline ? "3" : "0");
+    await expect(page.getByRole("dialog").locator("#trackStock")).toBeDisabled();
   }
-  await row.getByRole("button", { name: "Edit" }).click();
-  await expect(page.getByRole("dialog").locator("#currentStock")).toHaveValue("4");
   expect(attempts).toBe(2);
 });

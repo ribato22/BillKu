@@ -27,7 +27,7 @@ test("all catalog pages contribute to inventory cost and potential sales in the 
     expect(response.ok()).toBe(true);
   }
   const stock = "/dashboard/stock";
-  const lastPage = "**/api/v1/products?page=2&pageSize=100";
+  const lastPage = "**/api/v1/products?includeArchived=true&page=2&pageSize=100";
   await page.route(lastPage, route => route.fulfill({ status: 503, json: {} }));
   await page.goto(stock);
   await expect(page.getByRole("alert").filter({ hasText: /gagal memuat data stok|failed to load stock data/i })).toBeVisible();
@@ -105,6 +105,7 @@ for (const role of ["admin", "staff"] as const) {
     await page.goto(catalog + "?filter=missing-cost");
     await expect(row).toContainText(/20[.,]000/);
     await expect(row).not.toContainText(/12[.,]345|harga perolehan|acquisition cost/i);
+    await expect(row.getByRole("button", { name: /arsipkan|archive/i })).toHaveCount(0);
     await expect(page.getByRole("link", { name: /kembali ke neraca|back to balance sheet/i })).toHaveCount(0);
     if (role === "admin") {
       await row.getByRole("button", { name: /^edit$/i }).click();

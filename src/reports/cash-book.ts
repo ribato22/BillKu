@@ -38,8 +38,9 @@ export async function cashBook(tx: Prisma.TransactionClient, businessId: string,
         invoice: { select: { currencyMinorUnit: true } } } }),
     tx.customerBalanceUse.findMany({ where: { ...where, date, kind: 'refund', sourceInvoice: invoice },
       select: { id: true, cashAccountId: true, date: true, amount: true, sourceInvoice: { select: { invoiceNumber: true, currencyMinorUnit: true } } } }),
-    tx.internalTransfer.findMany({ where: { ...where, date, cancelledAt: null }, select: { id: true, sourceId: true, targetId: true,
-      date: true, amount: true } }),
+    tx.internalTransfer.findMany({ where: { ...where, date: { lt: linkWindowEnd }, cancelledAt: null }, orderBy: [{ date: 'asc' }, { id: 'asc' }],
+      select: { id: true, sourceId: true, targetId: true, date: true, amount: true, fee: true, feeExpenseId: true,
+        source: { select: { account: true } }, target: { select: { account: true } } } }),
   ]);
   const currencyMinorUnit = bank.reduce((digits, x) => x.date < end ? Math.max(digits, x.currencyMinorUnit) : digits,
     sheet.currencyMinorUnit);
@@ -49,6 +50,7 @@ export async function cashBook(tx: Prisma.TransactionClient, businessId: string,
   const byKey = new Map(accounts.filter(a => a.kind === 'bank').map(a => [a.accountKey, a]));
   const statements = new Map(accounts.map(a => [a.id, { balance: scaled(a.amount, a.currencyMinorUnit), unmatched: 0, count: 0 }]));
   const links = new Map<string, string | null>();
+  const transferDates = new Map<string, Date>();
   for (const entry of bank) {
     const account = byKey.get(entry.accountKey);
     const valid = account && jakartaDay(account.date) <= jakartaDay(entry.date);
@@ -56,6 +58,9 @@ export async function cashBook(tx: Prisma.TransactionClient, businessId: string,
     if (entry.paymentId) links.set('payment:' + entry.paymentId, id);
     for (const part of entry.allocations) links.set('payment:' + part.paymentId, id);
     if (entry.recordId) links.set(entry.recordKind + ':' + entry.recordId, id);
+    if (entry.recordId && (entry.recordKind === 'internalIn' || entry.recordKind === 'internalOut' || entry.recordKind === 'expense')) {
+      transferDates.set(entry.recordKind + ':' + entry.recordId, entry.date);
+    }
     if (!id || entry.date >= end) continue;
     const statement = statements.get(id)!;
     statement.balance += scaled(entry.direction === 'outgoing' ? -entry.amount : entry.amount, entry.currencyMinorUnit);
@@ -83,7 +88,19 @@ export async function cashBook(tx: Prisma.TransactionClient, businessId: string,
   for (const p of payments) add('payment', p.id, p.date, scaled(p.amount, p.invoice.currencyMinorUnit),
     p.invoice.invoiceNumber, p.cashAccountId);
   for (const e of expenses) add('expense', e.id, e.date, -scaled(e.amount, catalogMinorUnit), e.description, e.cashAccountId, e.id, !e.transferFee);
+  // Explain both sides of the cutoff without backdating either bank entry.
+  const transit = transfers.flatMap(t => {
+    const debit = transferDates.get('internalOut:' + t.id);
+    const credit = transferDates.get('internalIn:' + t.id);
+    const separateFee = t.feeExpenseId && transferDates.get('expense:' + t.feeExpenseId);
+    if (!debit || !credit || [debit, credit, separateFee].every(day => !day || (day < end) === (t.date < end))) return [];
+    return [{ id: t.id, source: t.source.account, target: t.target.account, date: jakartaDateKey(t.date),
+      outgoingDate: jakartaDateKey(debit), incomingDate: jakartaDateKey(credit),
+      ...(separateFee && { feeDate: jakartaDateKey(separateFee) }),
+      amount: documentAmount(scaled(t.amount, catalogMinorUnit)), fee: documentAmount(scaled(t.fee, catalogMinorUnit)) }];
+  });
   for (const t of transfers) {
+    if (t.date >= end) continue;
     const amount = scaled(t.amount, catalogMinorUnit);
     const label = (byId.get(t.sourceId)?.account ?? '—') + ' → ' + (byId.get(t.targetId)?.account ?? '—');
     add('internalOut', t.id, t.date, -amount, label, t.sourceId);
@@ -154,5 +171,5 @@ export async function cashBook(tx: Prisma.TransactionClient, businessId: string,
       ...(a.kind === 'bank' && { statement: { ...statement, balance: documentAmount(statement.balance) } }) };
   });
   return { currencyCode, currencyMinorUnit, catalogMinorUnit, cash: documentAmount(cash),
-    accounts: rows, unassigned: book('', 0n), difference: documentAmount(cash - posted) };
+    accounts: rows, transit, unassigned: book('', 0n), difference: documentAmount(cash - posted) };
 }

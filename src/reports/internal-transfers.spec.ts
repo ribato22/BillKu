@@ -82,10 +82,10 @@ describe('internal cash transfers over HTTP', () => {
     expect(response.data.id).toEqual(expect.any(String));
     return response.data.id as string;
   }
-  async function statements(fee = 2500, incomingDate = end) {
+  async function statements(fee = 2500, incomingDate = end, outgoingDate = start) {
     const data = { businessId, currencyCode: 'IDR', currencyMinorUnit: 0, description: 'Transfer' };
     const outgoing = await db.bankStatementEntry.create({ data: { ...data, account: 'BCA', accountKey: 'bca',
-      direction: 'outgoing', reference: 'DB-1', amount: 200000 + fee, date: start } });
+      direction: 'outgoing', reference: 'DB-1', amount: 200000 + fee, date: outgoingDate } });
     const incoming = await db.bankStatementEntry.create({ data: { ...data, account: 'BRI', accountKey: 'bri',
       direction: 'incoming', reference: 'CR-1', amount: 200000, date: incomingDate } });
     return { outgoingId: outgoing.id, incomingId: incoming.id };
@@ -467,16 +467,142 @@ describe('internal cash transfers over HTTP', () => {
     expect(await db.internalTransfer.count({ where: { businessId } })).toBe(0);
   });
 
-  it('does not suggest a pair across WIB days or infer an excessive fee', async () => {
+  it('never infers an excessive fee and limits both sides of a transfer to three WIB days', async () => {
     const pair = await statements(21000, new Date(end.getTime() + 1));
     expect((await preview()).suggestions).toEqual([]);
     await db.bankStatementEntry.update({ where: { id: pair.incomingId }, data: { date: end } });
     expect((await preview()).suggestions).toEqual([]);
     await db.bankStatementEntry.update({ where: { id: pair.outgoingId }, data: { amount: 200000 } });
     expect((await preview()).suggestions).toHaveLength(1);
-    await db.bankStatementEntry.update({ where: { id: pair.incomingId }, data: { date: new Date(end.getTime() + 1) } });
+    await db.bankStatementEntry.update({ where: { id: pair.incomingId }, data: { date: new Date('2025-02-04T16:59:59.999Z') } });
+    expect((await preview()).suggestions).toMatchObject([{ ...pair, date, outgoingDate: date, incomingDate: '2025-02-04' }]);
+    await db.bankStatementEntry.update({ where: { id: pair.incomingId }, data: { date: new Date('2025-02-04T17:00:00Z') } });
     expect((await preview()).suggestions).toEqual([]);
     expect([400, 409]).toContain((await call(url, { ...transfer(), ...pair, fee: 0 })).status);
+  });
+
+  const feb28 = new Date('2025-02-28T16:59:59.999Z');
+  const mar01 = new Date('2025-02-28T17:00:00Z');
+  const mar02 = new Date('2025-03-01T17:00:00Z');
+  const closeFebruary = () => db.business.update({ where: { id: businessId }, data: { closedThrough: '2025-02' } });
+
+  it.each([
+    [feb28, mar01, '2025-02-28', '2025-03-01'],
+    [mar01, feb28, '2025-03-01', '2025-02-28'],
+  ] as const)('books a new transfer once on the debit date (%s to %s) and preserves both bank dates', async (out, incoming, outgoingDate, incomingDate) => {
+    const pair = await statements(2500, incoming, out);
+    const dates = { date: outgoingDate, outgoingDate, incomingDate };
+    const { suggestions } = await preview();
+    expect(suggestions).toMatchObject([{ ...pair, ...dates, pairVersion: expect.stringMatching(/^[a-f0-9]{64}$/) }]);
+    const body = { ...transfer(), ...pair, date: outgoingDate };
+    expect((await call(url, body)).status).toBe(409);
+    const confirmed = { ...body, pairVersion: suggestions[0].pairVersion };
+    const id = await post(confirmed);
+    expect(await post(confirmed)).toBe(id);
+    expect((await call(url, { ...confirmed, pairVersion: '0'.repeat(64) })).status).toBe(409);
+    expect(await preview()).toMatchObject({ suggestions: [], history: [{ id, paired: true, ...dates }] });
+    expect(await db.expense.findMany({ where: { businessId } })).toMatchObject([{ date: new Date(outgoingDate), amount: 2500n }]);
+    await verifyPaired(2500);
+    await closeFebruary();
+    expect(await post(confirmed)).toBe(id);
+    await reject(id, cancel());
+  });
+
+  it.each([0, 2500])('preserves the earlier book date and only one fee when the debit includes %i', async fee => {
+    const original = { ...transfer(), date: '2025-02-28' };
+    const existingId = await post(original);
+    const before = await db.expense.findMany({ where: { businessId } });
+    const pair = await statements(fee, mar02, mar01);
+    const dates = { date: original.date, outgoingDate: '2025-03-01', incomingDate: '2025-03-02' };
+    const { suggestions } = await preview();
+    expect(suggestions).toMatchObject([{ ...pair, ...dates, existingId, fee: 2500 }]);
+    const body = { ...transfer(), ...pair, date: original.date, existingId, pairVersion: suggestions[0].pairVersion };
+    expect((await call(url, { ...body, existingId: undefined, date: dates.outgoingDate, fee })).status).toBe(409);
+    expect(await post(body)).toBe(existingId);
+    expect(await post(body)).toBe(existingId);
+    expect(await db.expense.findMany({ where: { businessId } })).toEqual(before);
+    expect(await preview()).toMatchObject({ history: [{ ...dates, paired: true, id: existingId }] });
+    if (!fee) {
+      const { userId } = await db.business.findUniqueOrThrow({ where: { id: businessId } });
+      const charge = await db.bankStatementEntry.create({ data: {
+        businessId, currencyCode: 'IDR', currencyMinorUnit: 0, description: 'Biaya',
+        account: 'BCA', accountKey: 'bca', direction: 'outgoing', reference: 'FEE', amount: 2500, date: mar01,
+      }, include: withReceipt });
+      await db.$transaction(tx => linkRecord(tx, charge, userId, {
+        kind: 'expense', id: before[0].id, expectedVersion: entryVersion(charge),
+      }));
+      expect((await preview()).history).toMatchObject([{ id: existingId, feeLinked: true }]);
+    }
+    expect(await db.internalTransfer.count({ where: { businessId } })).toBe(1);
+    expect(await books()).toMatchObject({ cash: 1047500, difference: 0, accounts: [
+      { book: { balance: 797500 }, statement: { balance: 797500, unmatched: 0 } },
+      { book: { balance: 250000 }, statement: { balance: 250000, unmatched: 0 } },
+    ] });
+  });
+
+  it('requires a fresh review if either statement changes and does not duplicate a later manual transfer', async () => {
+    const pair = await statements(2500, mar01, feb28);
+    const [first] = (await preview()).suggestions;
+    expect(first).toBeDefined();
+    const stale = { ...transfer(), ...pair, date: '2025-02-28', pairVersion: first.pairVersion };
+    await db.bankStatementEntry.update({ where: { id: pair.incomingId }, data: { date: mar02 } });
+    expect((await call(url, stale)).status).toBe(409);
+    const [second] = (await preview()).suggestions;
+    expect(second.pairVersion).not.toBe(first.pairVersion);
+    const existingId = await post({ ...transfer(), date: '2025-03-01' });
+    expect((await call(url, { ...stale, pairVersion: second.pairVersion })).status).toBe(409);
+    const [third] = (await preview()).suggestions;
+    expect(third).toMatchObject({ existingId, date: '2025-03-01' });
+    const body = { ...stale, existingId, date: third.date, pairVersion: third.pairVersion };
+    await db.bankStatementEntry.update({ where: { id: pair.outgoingId }, data: { matchVersion: { increment: 1 } } });
+    expect((await call(url, body)).status).toBe(409);
+    expect(await post({ ...body, pairVersion: (await preview()).suggestions[0].pairVersion })).toBe(existingId);
+    await verifyPaired(2500);
+  });
+
+  it.each(['book', 'debit', 'credit'])('blocks both matching and a duplicate posting when the %s month closes', async locked => {
+    const existingId = locked === 'book' ? await post({ ...transfer(), date: '2025-02-28' }) : undefined;
+    const pair = await statements(2500, locked === 'credit' ? feb28 : mar02, locked === 'debit' ? feb28 : mar01);
+    const [choice] = (await preview()).suggestions;
+    expect(choice).toBeDefined();
+    await closeFebruary();
+    expect((await preview()).suggestions).toEqual([]);
+    expect((await call(url, { ...transfer(), ...pair, existingId, date: choice.date, pairVersion: choice.pairVersion })).status).toBe(409);
+    expect((await call(url, { ...transfer(), ...pair, date: choice.outgoingDate })).status).toBe(409);
+    expect(await db.internalTransfer.count({ where: { businessId } })).toBe(existingId ? 1 : 0);
+    expect(await db.bankStatementEntry.count({ where: { businessId, recordId: null } })).toBe(2);
+  });
+
+  it('does not book before either account opens or reuse a nearby transfer with a conflicting charge', async () => {
+    await db.openingBalance.update({ where: { id: targetId }, data: { date: mar01 } });
+    const pair = await statements(5000, mar01, feb28);
+    expect((await preview()).suggestions).toEqual([]);
+    await db.bankStatementEntry.update({ where: { id: pair.outgoingId }, data: { date: mar01 } });
+    expect((await preview()).suggestions).toHaveLength(1);
+    await post({ ...transfer(), date: '2025-03-02' });
+    expect((await preview()).suggestions).toEqual([]);
+    expect((await call(url, { ...transfer(), ...pair, date: '2025-03-01', fee: 5000 })).status).toBe(409);
+    expect(await db.expense.count({ where: { businessId } })).toBe(1);
+  });
+
+  it('matches two later same-day statements to the earlier manual posting and locks the link with that posting', async () => {
+    const existingId = await post({ ...transfer(), date: '2025-02-28' });
+    const pair = await statements(2500, mar01, mar01);
+    const { suggestions } = await preview();
+    expect(suggestions).toMatchObject([{ ...pair, existingId, date: '2025-02-28',
+      outgoingDate: '2025-03-01', incomingDate: '2025-03-01' }]);
+    expect((await call(url, { ...transfer(), ...pair, date: '2025-03-01' })).status).toBe(409);
+    const body = { ...transfer(), ...pair, date: '2025-02-28', existingId };
+    expect((await call(url, body)).status).toBe(409);
+    expect(await post({ ...body, pairVersion: suggestions[0].pairVersion })).toBe(existingId);
+    await closeFebruary();
+    const { userId } = await db.business.findUniqueOrThrow({ where: { id: businessId } });
+    const debit = await db.bankStatementEntry.findUniqueOrThrow({ where: { id: pair.outgoingId }, include: withReceipt });
+    await expect(db.$transaction(tx => linkRecord(tx, debit, userId, {
+      reason: 'Cek mutasi', expectedVersion: entryVersion(debit),
+    }))).rejects.toMatchObject({ status: 409 });
+    expect(await db.bankStatementEntry.count({ where: { businessId, recordId: existingId } })).toBe(2);
+    await verifyPaired(2500);
   });
 
   it('enforces owner, business, currency and effective date before creating any posting', async () => {

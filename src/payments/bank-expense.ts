@@ -3,7 +3,7 @@ import { ExpenseCategory, Prisma } from '@prisma/client';
 import { Transform } from 'class-transformer';
 import { IsBoolean, IsEnum, IsOptional, IsString, IsUUID, Matches, MaxLength, isUUID } from 'class-validator';
 import { assertPeriodOpen } from '../common/period-lock';
-import { jakartaDateRange, jakartaDay } from '../common/jakarta-calendar';
+import { bankDateRange } from '../common/jakarta-calendar';
 import { importWarnings } from './bank-imports';
 import { digest, entryVersion, inInvoiceUnits, rowView, type EntryWithReceipt } from './bank-match';
 import { findRecords, linkRecord } from './bank-records';
@@ -68,7 +68,7 @@ export async function expenseFromStatement(tx: Prisma.TransactionClient, userId:
   // pairing, neither the principal nor the fee is offered by the record picker.
   if (account && !sameDay.length) {
     const transfers = await tx.internalTransfer.findMany({ where: {
-      businessId, sourceId: account.id, currencyCode, cancelledAt: null, date: jakartaDateRange(jakartaDay(date)),
+      businessId, sourceId: account.id, currencyCode, cancelledAt: null, date: bankDateRange(date),
     }, select: { id: true, amount: true, fee: true } });
     const ids = transfers.filter(t => amount === t.amount || amount === t.fee || amount === t.amount + t.fee).map(t => t.id);
     if (ids.length && await tx.bankStatementEntry.count({ where: {

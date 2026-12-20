@@ -130,8 +130,10 @@ export async function linkRecord(tx: Tx, row: EntryWithReceipt, userId: string, 
   if (!linking && row.recordId && (row.recordKind === 'internalIn' || row.recordKind === 'internalOut')) {
     const other = await tx.bankStatementEntry.findFirst({ where: { businessId, recordId: row.recordId,
       recordKind: row.recordKind === 'internalOut' ? 'internalIn' : 'internalOut' } });
-    if (!other) throw new ConflictException('Pasangan mutasi tidak lengkap.');
-    await assertPeriodOpen(tx, businessId, row.date, other.date);
+    const original = await tx.internalTransfer.findFirst({ where: { businessId, id: row.recordId, cancelledAt: null },
+      select: { date: true } });
+    if (!other || !original) throw new ConflictException('Pasangan mutasi tidak lengkap.');
+    await assertPeriodOpen(tx, businessId, row.date, other.date, original.date);
     const detached = await tx.bankStatementEntry.update({ where: { id: other.id, businessId, matchVersion: other.matchVersion },
       data: { recordId: null, recordKind: null, recordLabel: null, matchVersion: { increment: 1 } } });
     await tx.auditLog.create({ data: { id: matchAuditId(other.id, detached.matchVersion), businessId, userId,

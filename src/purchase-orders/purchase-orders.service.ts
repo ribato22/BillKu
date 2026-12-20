@@ -6,12 +6,14 @@ import { jakartaDateKey } from '../common/jakarta-calendar';
 import { documentAmount } from '../payments/payment-receipt';
 import { currencyScale } from '../reports/report-currency';
 import {
+  CorrectPurchaseReturnDto, PreviewReturnCorrectionDto,
   CorrectPurchaseReceiptDto, CorrectReturnSettlementDto, CorrectSupplierPaymentDto, CreatePurchaseOrderDto, PurchaseOrderItemDto,
   PurchaseReturnDto, ReceivePurchaseDto, SettlePurchaseReturnDto, SupplierPaymentDto, UpdatePurchaseOrderDto,
 } from './dto';
 import { assertStockExpectation, correctPurchase, receivePurchase } from './purchase-receipts';
 import { pendingReturn, recordPurchaseReturn, returnVersion, settlePurchaseReturn, settlementState } from './purchase-returns';
 import { correctSettlement } from './settlement-correction';
+import { correctReturn, correctionState, previewReturnCorrection } from './return-correction';
 import { findPurchaseRequest, PurchaseRequestScope } from './purchase-request';
 import { legacyPayment } from './supplier-history';
 import { applyReceiptAmount, correctInstallment, paymentHistory, purchaseDay, recordInstallment, supplierPayments } from './supplier-payments';
@@ -31,6 +33,8 @@ const detailFields = {
     orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
     select: { ...listFields.returns.select, id: true, receiptItemId: true, total: true, creditAmount: true,
       reason: true, createdAt: true, actorName: true, settlementActorName: true, refundMethod: true, sourceSettlementId: true,
+      correction: { select: { previousQty: true, actualQty: true, previousCreditAmount: true, previousRefundAmount: true,
+        previousTotal: true, replacementId: true, reason: true, actorName: true, createdAt: true } },
       settlements: { orderBy: [{ date: 'desc' }, { createdAt: 'desc' }, { id: 'desc' }],
         select: { id: true, qty: true, amount: true, date: true, refundMethod: true, actorName: true,
           corrections: { orderBy: { revision: 'desc' }, select: { id: true, previousQty: true, actualQty: true,
@@ -90,7 +94,11 @@ async function orderDetail(tx: Prisma.TransactionClient, businessId: string, id:
   const lines = new Map(receipts.flatMap(receipt => receipt.items).map(line => [line.id, line]));
   const quantities = new Map<number, number>();
   const replacementReturns = new Map<string, number>();
+  const replacements = new Map(order.returns.flatMap(r => r.settlements).map(part => [part.id, part.qty]));
+  const voided = new Map<number | string, number>();
   for (const row of order.returns) {
+    const origin = row.sourceSettlementId ?? row.receiptItemId;
+    if (!row.qty) voided.set(origin, (voided.get(origin) ?? 0) + 1);
     if (row.sourceSettlementId) {
       replacementReturns.set(row.sourceSettlementId, (replacementReturns.get(row.sourceSettlementId) ?? 0) + row.qty);
     } else {
@@ -103,12 +111,19 @@ async function orderDetail(tx: Prisma.TransactionClient, businessId: string, id:
     const settlements = row.settlements.map(part => {
       const returnedQty = replacementReturns.get(part.id) ?? 0;
       return { ...part, amount: documentAmount(part.amount), returnedQty, returnableQty: part.qty - returnedQty,
-        cancelled: !part.qty && !part.amount, returnVersion: returnVersion(order, line, returnedQty, part.id, part.corrections.length),
+        cancelled: !part.qty && !part.amount, returnVersion: returnVersion(order, line, returnedQty, part.id, part.corrections.length, voided.get(part.id)),
         corrections: part.corrections.map(change => ({
           ...change, previousAmount: documentAmount(change.previousAmount), actualAmount: documentAmount(change.actualAmount),
         })) };
     });
+    const max = row.sourceSettlementId
+      ? (replacements.get(row.sourceSettlementId) ?? 0) - (replacementReturns.get(row.sourceSettlementId) ?? 0)
+      : line.actualQty - (quantities.get(line.id) ?? 0);
+    const change = row.correction;
     return { ...row, receiptItemId: String(row.receiptItemId), itemId: line.itemId, description: descriptions.get(line.itemId),
+      ...correctionState(order, row, max + row.qty, !!line.stockProductId),
+      correction: change && { ...change, previousTotal: documentAmount(change.previousTotal),
+        previousCreditAmount: documentAmount(change.previousCreditAmount), previousRefundAmount: documentAmount(change.previousRefundAmount) },
       ...settlementState(row, pending), settlements,
       remainingRefundAmount: documentAmount(pending.remainingRefundAmount), remainingReplacementQty: pending.remainingReplacementQty,
       total: documentAmount(row.total), refundAmount: documentAmount(row.refundAmount), creditAmount: documentAmount(row.creditAmount),
@@ -122,7 +137,7 @@ async function orderDetail(tx: Prisma.TransactionClient, businessId: string, id:
         id: String(line.id), itemId: line.itemId, description: descriptions.get(line.itemId), qty: line.qty,
         actualQty: line.actualQty, stockDelta: line.stockProductId ? line.qty : 0,
         returnedQty, returnableQty: receipt.billable ? line.actualQty - returnedQty : 0,
-        returnVersion: returnVersion(order, line, returnedQty),
+        returnVersion: returnVersion(order, line, returnedQty, undefined, 0, voided.get(line.id)),
         corrections: line.corrections.map(correction => ({
           ...correction, stockDelta: line.stockProductId ? correction.actualQty - correction.previousQty : 0,
         })),
@@ -150,7 +165,7 @@ function orderItems(lines: PurchaseOrderItemDto[]) {
 async function validateCatalog(tx: Prisma.TransactionClient, businessId: string, lines: PurchaseOrderItemDto[]) {
   const ids = lines.flatMap(item => item.productId == null ? [] : [item.productId]);
   const products = await tx.product.findMany({
-    where: { businessId, id: { in: ids } }, select: { id: true, trackStock: true },
+    where: { businessId, archivedAt: null, id: { in: ids } }, select: { id: true, trackStock: true },
   });
   const catalog = new Map(products.map(product => [product.id, product]));
   for (const line of lines) {
@@ -357,6 +372,17 @@ export class PurchaseOrdersService {
   async returnPurchase(businessId: string, id: string, receiptItemId: number, dto: PurchaseReturnDto) {
     return this.prisma.$transaction(async tx => {
       await recordPurchaseReturn(tx, businessId, id, receiptItemId, dto);
+      return orderDetail(tx, businessId, id);
+    });
+  }
+
+  async previewReturnCorrection(businessId: string, id: string, returnId: string, dto: PreviewReturnCorrectionDto) {
+    return this.prisma.$transaction(tx => previewReturnCorrection(tx, businessId, id, returnId, dto));
+  }
+
+  async correctReturn(businessId: string, id: string, returnId: string, dto: CorrectPurchaseReturnDto) {
+    return this.prisma.$transaction(async tx => {
+      await correctReturn(tx, businessId, id, returnId, dto);
       return orderDetail(tx, businessId, id);
     });
   }

@@ -14,6 +14,7 @@ import { ReturnHistory, SupplierReturnForm, SettleReturnForm } from "./supplier-
 import { SupplierLedger, SupplierPayment } from "./supplier-payment";
 import { CorrectInstallment } from "./correct-installment";
 import { CorrectSettlement } from "./correct-settlement";
+import { CorrectSupplierReturn } from "./correct-supplier-return";
 
 export function ReviewPurchase({ order, submit, close, saving, error }: {
   order: PurchaseDetail; submit: SubmitOrder; close: () => void; saving: boolean; error: string;
@@ -28,6 +29,7 @@ export function ReviewPurchase({ order, submit, close, saving, error }: {
   const [correction, setCorrection] = useState<ReceiptItem & { billable: boolean }>();
   const [installment, setInstallment] = useState<Installment>();
   const [returning, setReturning] = useState<{ line: ReceiptItem; source?: SupplierSettlement }>();
+  const [changingReturn, setChangingReturn] = useState<SupplierReturn>();
   const [settling, setSettling] = useState<{ entry: SupplierReturn; part?: SupplierSettlement }>();
   const [actual, setActual] = useState("");
   const [reason, setReason] = useState("");
@@ -67,6 +69,8 @@ export function ReviewPurchase({ order, submit, close, saving, error }: {
     error={error} back={() => setInstallment(undefined)} />;
   if (returning) return <SupplierReturnForm order={order} {...returning} submit={submit} saving={saving}
     error={error} back={() => setReturning(undefined)} />;
+  if (changingReturn) return <CorrectSupplierReturn order={order} entry={changingReturn} submit={submit} saving={saving}
+    error={error} back={() => setChangingReturn(undefined)} />;
   if (settling?.part) return <CorrectSettlement order={order} entry={settling.entry} part={settling.part}
     submit={submit} saving={saving} error={error} back={() => setSettling(undefined)} />;
   if (settling) return <SettleReturnForm order={order} entry={settling.entry} submit={submit} saving={saving}
@@ -87,7 +91,7 @@ export function ReviewPurchase({ order, submit, close, saving, error }: {
           <p className="break-all text-lg font-semibold tabular-nums">{orderMoney(order, order.total)}</p>
         </div>
         {order.notes && <p className="break-words">{order.notes}</p>}
-        <ReturnHistory order={order} settle={(entry, part) => setSettling({ entry, part })} saving={saving}
+        <ReturnHistory order={order} settle={(entry, part) => setSettling({ entry, part })} saving={saving} correct={setChangingReturn}
           returnReplacement={(line, source) => setReturning({ line, source })} />
         <SupplierLedger order={order} correct={setInstallment} saving={saving} />
         <ul className="divide-y rounded-lg border">

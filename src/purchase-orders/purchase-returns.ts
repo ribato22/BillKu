@@ -46,15 +46,16 @@ export function settlementState(row: ClaimHistory, pending: ReturnType<typeof pe
   return { settlementVersion, minimumSettlementDate: jakartaDateKey(latest) };
 }
 
-export function returnVersion(order: PurchaseOrder, line: PurchaseReceiptItem, returnedQty: number, sourceSettlementId?: string, revision = 0) {
+export function returnVersion(order: PurchaseOrder, line: PurchaseReceiptItem, returnedQty: number, sourceSettlementId?: string, revision = 0, voided = 0) {
   // Keep the original hash for requests queued before replacements had their own IDs.
   return digest([order.id, order.currencyCode, String(order.receivedAmount), String(order.paidAmount),
     line.id, line.itemId, line.stockProductId, line.actualQty, returnedQty,
-    ...(sourceSettlementId ? [sourceSettlementId] : []), ...(revision ? [revision] : [])]);
+    ...(sourceSettlementId ? [sourceSettlementId] : []), ...(revision ? [revision] : []), ...(voided ? ['voided', voided] : [])]);
 }
 
 export async function recordPurchaseReturn(
   tx: Tx, businessId: string, id: string, receiptItemId: number, dto: PurchaseReturnDto,
+  correctedAt?: Date,
 ) {
   const reason = dto.reason?.trim();
   const sourceSettlementId = dto.sourceSettlementId;
@@ -72,13 +73,13 @@ export async function recordPurchaseReturn(
   if (!line) throw new NotFoundException('Penerimaan tidak ditemukan.');
   const order = line.receipt.purchaseOrder;
   const actor = order.business.user;
-  const requestId = 'purchase-return:' + businessId + ':' + dto.requestId.toLowerCase();
+  const requestId = (correctedAt ? 'reissue-purchase-return:' : 'purchase-return:') + businessId + ':' + dto.requestId.toLowerCase();
   const payloadHash = digest([id, receiptItemId, actor.id, dto.expectedVersion, dto.qty, dto.mode, reason,
     ...(sourceSettlementId ? [sourceSettlementId] : [])]);
   const prior = await tx.purchaseReturn.findUnique({ where: { requestId } });
   if (prior) {
     if (prior.payloadHash !== payloadHash) throw new ConflictException('Referensi retur ini sudah digunakan.');
-    return;
+    return prior.id;
   }
   const returned = line.returns.reduce((sum, row) => sum + row.qty, 0);
   if (!line.receipt.billable) throw new ConflictException('Nilai penerimaan lama belum tercatat untuk retur.');
@@ -93,11 +94,14 @@ export async function recordPurchaseReturn(
     if (!source) throw new NotFoundException('Penerimaan barang pengganti tidak ditemukan.');
     received = source.qty;
     reverseReplacement = {
-      correctionIds: source.corrections.map(entry => entry.id), returnIds: line.returns.map(entry => entry.id),
+      correctionIds: source.corrections.map(entry => entry.id),
+      returnIds: line.returns.filter(entry => entry.qty > 0).map(entry => entry.id),
     };
   }
   const revision = reverseReplacement?.correctionIds.length ?? 0;
-  if (dto.expectedVersion !== returnVersion(order, line, returned, sourceSettlementId, revision) || dto.qty > received - returned) {
+  const voided = line.returns.filter(r => !r.qty).length;
+  if ((!correctedAt && dto.expectedVersion !== returnVersion(order, line, returned, sourceSettlementId, revision, voided)) ||
+      dto.qty > received - returned) {
     throw new ConflictException('Saldo atau jumlah yang dapat diretur berubah. Muat ulang pesanan.');
   }
   const total = line.item.unitPrice * BigInt(dto.qty);
@@ -106,7 +110,7 @@ export async function recordPurchaseReturn(
   const creditAmount = refund ? (total < remaining ? total : remaining) : 0n;
   const refundAmount = refund ? total - creditAmount : 0n;
   const automatic = refund && refundAmount === 0n;
-  const createdAt = new Date(Date.now());
+  const createdAt = correctedAt ?? new Date(Date.now());
   await assertPeriodOpen(tx, businessId, createdAt);
   // Release the paid portion into a supplier claim. Cash is unchanged until
   // the actual refund is recorded. Replacements leave the whole invoice intact.
@@ -120,6 +124,7 @@ export async function recordPurchaseReturn(
     businessId, productId: line.stockProductId, delta: -row.qty, kind: 'purchase_return', actorId: actor.id,
     reference: order.orderNumber, currencyCode: order.currencyCode, reason, sourceId: row.id,
     reverseSource: sourceSettlementId ?? String(line.id), reverseReplacement,
+    reversedReturnIds: line.returns.filter(entry => entry.qty === 0).map(entry => entry.id),
     previouslyReversed: sourceSettlementId ? returned : line.qty - line.actualQty + returned,
   });
   await tx.auditLog.create({ data: {
@@ -128,6 +133,7 @@ export async function recordPurchaseReturn(
       currencyCode: order.currencyCode, total: documentAmount(total), creditAmount: documentAmount(creditAmount),
       refundAmount: documentAmount(refundAmount), settledAt: row.settledAt }),
   } });
+  return row.id;
 }
 
 export function refundValue(input: number | string | undefined) {

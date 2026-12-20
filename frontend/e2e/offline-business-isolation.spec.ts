@@ -137,7 +137,7 @@ test("a committed offline product stays a single catalog entry after a lost ackn
   await page.reload();
   const rows = page.getByRole("row").filter({ hasText: name });
   await expect(rows).toHaveCount(1);
-  await expect(rows).toContainText("Pending");
+  await expect(rows).toContainText(/Pending|Menunggu/);
   await page.unroute(api);
   await context.setOffline(true);
   const replay = page.waitForResponse(response => response.request().method() === "POST" && response.url().endsWith("/products") && response.ok());

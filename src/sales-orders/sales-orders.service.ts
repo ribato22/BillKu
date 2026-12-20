@@ -1,3 +1,4 @@
+import { checkDocumentProducts } from '../products/document-products';
 import { Injectable, NotFoundException, BadRequestException } from '@nestjs/common';
 import { InvoiceNumberingService } from '../invoice-numbering/invoice-numbering.service';
 import { nanoid } from 'nanoid';
@@ -82,20 +83,23 @@ export class SalesOrdersService {
       where: { id: businessId }, select: { defaultCurrencyCode: true },
     })).defaultCurrencyCode;
     if (!await this.prisma.currency.findUnique({ where: { code: currencyCode } })) throw new BadRequestException('Unknown order currency');
-    const so = await this.prisma.salesOrder.create({
-      data: {
-        businessId,
-        customerId: dto.customerId,
-        orderNumber,
-        orderDate: new Date(dto.orderDate),
-        expectedDate: dto.expectedDate ? new Date(dto.expectedDate) : null,
-        notes: dto.notes,
-        currencyCode,
-        subtotal,
-        total,
-        items: { create: items },
-      },
-      include: { customer: true, items: true },
+    const so = await this.prisma.$transaction(async tx => {
+      await checkDocumentProducts(tx, businessId, items);
+      return tx.salesOrder.create({
+        data: {
+          businessId,
+          customerId: dto.customerId,
+          orderNumber,
+          orderDate: new Date(dto.orderDate),
+          expectedDate: dto.expectedDate ? new Date(dto.expectedDate) : null,
+          notes: dto.notes,
+          currencyCode,
+          subtotal,
+          total,
+          items: { create: items },
+        },
+        include: { customer: true, items: true },
+      });
     });
 
     return {
@@ -118,24 +122,29 @@ export class SalesOrdersService {
     if (dto.notes !== undefined) updateData.notes = dto.notes;
     if (dto.status) updateData.status = dto.status;
 
-    if (dto.items) {
-      await this.prisma.salesOrderItem.deleteMany({ where: { salesOrderId: id } });
-      const items = dto.items.map((item) => ({
-        salesOrderId: id,
-        ...item,
-        unitPrice: BigInt(item.unitPrice),
-        amount: BigInt(item.unitPrice * item.qty),
-      }));
-      await this.prisma.salesOrderItem.createMany({ data: items });
-      const subtotal = items.reduce((sum, it) => sum + it.amount, BigInt(0));
-      updateData.subtotal = subtotal;
-      updateData.total = subtotal;
-    }
+    const so = await this.prisma.$transaction(async tx => {
+      if (dto.items) {
+        const previous = await tx.salesOrderItem.findMany({ where: { salesOrderId: id, salesOrder: { businessId } },
+          select: { productId: true } });
+        await checkDocumentProducts(tx, businessId, dto.items, previous);
+        await tx.salesOrderItem.deleteMany({ where: { salesOrderId: id } });
+        const items = dto.items.map((item) => ({
+          salesOrderId: id,
+          ...item,
+          unitPrice: BigInt(item.unitPrice),
+          amount: BigInt(item.unitPrice * item.qty),
+        }));
+        await tx.salesOrderItem.createMany({ data: items });
+        const subtotal = items.reduce((sum, it) => sum + it.amount, BigInt(0));
+        updateData.subtotal = subtotal;
+        updateData.total = subtotal;
+      }
 
-    const so = await this.prisma.salesOrder.update({
-      where: { id },
-      data: updateData,
-      include: { customer: true, items: true },
+      return tx.salesOrder.update({
+        where: { id, businessId },
+        data: updateData,
+        include: { customer: true, items: true },
+      });
     });
 
     return {

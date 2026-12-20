@@ -33,6 +33,12 @@ test("upgrading a stocked catalog preserves the selling price and leaves the acq
     assert.equal(db.prepare("SELECT COUNT(*) n FROM invoice_item_costs").get().n, 0);
     assert.equal(db.prepare("SELECT total FROM invoices WHERE id='legacy-invoice'").get().total, 200000);
     assert.equal(db.prepare("SELECT amount FROM payments WHERE id='legacy-payment'").get().amount, 75000);
+    readdirSync(migrations, { withFileTypes: true })
+      .filter(entry => entry.isDirectory() && entry.name > snapshot)
+      .map(entry => entry.name).sort().forEach(apply);
+    assert.deepEqual({ ...db.prepare("SELECT id, archived_at, current_stock, unit_cost FROM products").get() },
+      { id: "old-product", archived_at: null, current_stock: 3, unit_cost: 75000 });
+    assert.equal(db.prepare("SELECT product_id FROM invoice_items WHERE id='legacy-item'").get().product_id, "old-product");
     assert.deepEqual(db.prepare("PRAGMA foreign_key_check").all(), []);
   } finally {
     db.close();

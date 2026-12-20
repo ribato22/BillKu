@@ -18,7 +18,8 @@ function rounded(numerator: bigint, denominator: number) {
 type Change = {
   businessId: string;
   productId: string;
-  kind: 'purchase' | 'purchase_correction' | 'purchase_return' | 'purchase_replacement' | 'purchase_replacement_correction' |
+  kind: 'purchase' | 'purchase_correction' | 'purchase_return' | 'purchase_return_correction' |
+    'purchase_replacement' | 'purchase_replacement_correction' |
     'delivery' | 'delivery_correction' | 'return' | 'return_correction' | 'adjustment' | 'count' | 'sale' | 'edit' | 'cost';
   delta: number;
   actorId?: string;
@@ -30,9 +31,36 @@ type Change = {
   reverseSource?: string;
   // A defective replacement must reverse the value of its own receipt.
   reverseReplacement?: { correctionIds: string[]; returnIds: string[] };
+  reversedReturnIds?: string[];
   previouslyReversed?: number;
   override?: { unitCost: bigint | null; unitCostCurrencyCode: string | null };
 };
+
+// A supplier return can empty the shelf or remove a rounded portion of a shipment.
+// Restore exactly that outflow unless the owner explicitly revalued the product.
+async function restoreReturnValue(tx: Tx, change: Change, value: bigint | null, repriced: bigint | null) {
+  const { businessId, productId, sourceId, delta, currencyCode } = change;
+  const invalid = () => new ConflictException('Riwayat stok retur pemasok tidak sesuai. Periksa kartu stok.');
+  if (!sourceId || change.reverseSource !== sourceId || delta <= 0 || !currencyCode) throw invalid();
+  const origin = await tx.stockMovement.findFirst({
+    where: { businessId, productId, sourceId, kind: 'purchase_return' },
+    select: { id: true, delta: true, previousValue: true, stockValue: true, currencyCode: true },
+  });
+  if (!origin || origin.delta !== -delta || (origin.currencyCode && origin.currencyCode !== currencyCode)) throw invalid();
+  let restored: bigint | null = null;
+  if (origin.previousValue !== null || origin.stockValue !== null) {
+    if (!origin.currencyCode || !origin.previousValue || !origin.stockValue ||
+        !/^\d+$/.test(origin.previousValue) || !/^\d+$/.test(origin.stockValue)) throw invalid();
+    restored = BigInt(origin.previousValue) - BigInt(origin.stockValue);
+    if (restored < 0n) throw invalid();
+  }
+  if (await tx.stockMovement.findFirst({
+    where: { businessId, productId, kind: 'cost', id: { gt: origin.id } }, select: { id: true },
+  })) return repriced;
+  if (restored === null && value === null) return null;
+  if (restored === null || value === null) throw invalid();
+  return value + restored;
+}
 
 export async function recordOpening(tx: Tx, product: Product, actorId?: string) {
   if (!product.trackStock) return;
@@ -78,7 +106,8 @@ export async function moveStock(tx: Tx, change: Change) {
   let currencyCode = product.unitCostCurrencyCode;
   let value = previousValue;
   const replacement = kind === 'purchase_replacement' || kind === 'purchase_replacement_correction';
-  if ((kind === 'purchase_return' || replacement) && currencyCode && change.currencyCode !== currencyCode) {
+  if ((kind === 'purchase_return' || kind === 'purchase_return_correction' || replacement) &&
+      currencyCode && change.currencyCode !== currencyCode) {
     throw new ConflictException('Mata uang retur pemasok berbeda dari persediaan.');
   }
   if (change.override) {
@@ -97,11 +126,13 @@ export async function moveStock(tx: Tx, change: Change) {
     } else {
       unitCost = currencyCode = value = null;
     }
-  } else if (previousValue !== null) {
+  } else {
     // Apply the current average to manual changes, sales and legacy reversals.
-    value = previousStock ? previousValue + (delta < 0 ? -1n : 1n) *
+    value = previousValue === null ? null : previousStock ? previousValue + (delta < 0 ? -1n : 1n) *
       rounded(previousValue * BigInt(Math.abs(delta)), previousStock) : unitCost! * BigInt(currentStock);
-    if (change.reverseSource && currentStock > 0) {
+    if (kind === 'purchase_return_correction') {
+      value = await restoreReturnValue(tx, change, previousValue, value);
+    } else if (previousValue !== null && change.reverseSource && currentStock > 0) {
       const undoPurchase = kind === 'purchase_correction' || kind === 'purchase_return';
       const originKind = kind === 'purchase_return' && change.reverseReplacement
         ? 'purchase_replacement'
@@ -112,7 +143,11 @@ export async function moveStock(tx: Tx, change: Change) {
       // Returns and delivery corrections restore the original outflow even if
       // another shipment depleted the shelf. An explicit revaluation wins.
       const superseded: Prisma.StockMovementWhereInput[] = [{ kind: 'cost' }];
-      if (undoPurchase) superseded.push({ currentStock: 0 });
+      // A cancelled return from this same receipt restored its original value.
+      // Other depletions still prevent consuming an unrelated restock at the old price.
+      if (undoPurchase) superseded.push({ currentStock: 0, ...(change.reversedReturnIds?.length && {
+        OR: [{ kind: { not: 'purchase_return' } }, { sourceId: null }, { sourceId: { notIn: change.reversedReturnIds } }],
+      }) });
       if (origin && origin.currencyCode === currencyCode && (origin.previousValue !== null || !origin.previousStock) && origin.stockValue !== null &&
           !await tx.stockMovement.findFirst({ where: { businessId, productId, id: { gt: origin.id },
             OR: superseded }, select: { id: true } })) {
@@ -120,10 +155,10 @@ export async function moveStock(tx: Tx, change: Change) {
         let original = difference < 0n ? -difference : difference;
         let originalQty = Math.abs(origin.delta);
         let undone = change.previouslyReversed ?? 0;
-        // A corrected shipment can contain several differently rounded cost
-        // portions. Only reverse the value still assigned to this shipment.
-        if (change.reverseReplacement?.correctionIds.length) {
-          const { correctionIds, returnIds } = change.reverseReplacement;
+        // Corrected shipments and cancelled partial returns can leave unevenly
+        // rounded portions. Only reverse the value still assigned to this shipment.
+        const { correctionIds = [], returnIds = [] } = change.reverseReplacement ?? {};
+        if (correctionIds.length || (returnIds.length && change.reversedReturnIds?.length)) {
           const changes = await tx.stockMovement.findMany({
             where: { businessId, productId, OR: [
               { kind: 'purchase_replacement_correction', sourceId: { in: correctionIds } },

@@ -159,7 +159,7 @@ export class RecurringService {
           discountValue: data.discountValue ?? 0,
           items: {
             create: data.items.map((item) => ({
-              product: item.productId ? { connect: { id: item.productId, businessId } } : undefined,
+              product: item.productId ? { connect: { id: item.productId, businessId, archivedAt: null } } : undefined,
               description: item.description,
               qty: item.qty ?? 1,
               unitPrice: BigInt(item.unitPrice),
@@ -291,7 +291,7 @@ export class RecurringService {
           productId: item.productId ?? undefined, description: item.description,
           qty: Number(item.qty), unitPrice: Number(item.unitPrice),
         })),
-      });
+      }, undefined, 'stored');
       await tx.recurringInvoiceOccurrence.create({ data: { ...period, invoiceId: invoice.id, createdAt: now } });
       if (userId) {
         await this.auditService.log({

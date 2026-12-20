@@ -12,6 +12,8 @@ export type ClosingCheck = {
   currencyCode: string; currencyMinorUnit: number;
   bankVerification?: boolean;
   cashReconciliation?: CashReconciliation;
+  transit?: { id: string; source: string; target: string; date: string; outgoingDate: string; incomingDate: string;
+    amount: MinorAmount; fee: MinorAmount; feeDate?: string }[];
   stock: { id: string; name: string; reason: "history" | "cost" }[];
   accounts: {
     id: string; account: string; kind: "bank" | "cash"; balance: MinorAmount;
@@ -126,7 +128,7 @@ export function ClosingChecks({ checks, archived, acknowledged, unmatched, month
     {change && hasBank && <p className="text-muted-foreground">{t(
       "Masukkan saldo akhir dari rekening koran. Angka ini disimpan di arsip tanpa mengubah saldo buku.",
       "Enter the ending balance from each bank statement. It is archived without changing the book balance.")}</p>}
-    {rows.map(({ currencyCode, currencyMinorUnit, cashReconciliation, bankVerification, accounts, stock, difference, unassignedBalance, unassignedCount }) => {
+    {rows.map(({ currencyCode, currencyMinorUnit, cashReconciliation, transit, bankVerification, accounts, stock, difference, unassignedBalance, unassignedCount }) => {
       const money = (amount: MinorAmount) => formatMoney(amount, currencyCode, currencyMinorUnit);
       const delta = (label: string, amount: bigint) => <p className={amount !== BigInt(0) ? warning : "text-muted-foreground"}>
         {label} · {amount > BigInt(0) ? "+" : ""}{money(amount.toString())}
@@ -134,6 +136,17 @@ export function ClosingChecks({ checks, archived, acknowledged, unmatched, month
       return <div key={currencyCode} className="space-y-2 border-t pt-3">
         <h4 className="font-semibold">{currencyCode}</h4>
         {cashReconciliation && <CashComparison amounts={cashReconciliation} currencyCode={currencyCode} money={money} archived={archived} />}
+        {!!transit?.length && <div className="space-y-1">
+          <p className={warning}>{t("Transfer lintas bulan", "Transfers across month-end")}</p>
+          <p>{t("Tanggal bank dan buku berbeda. Periksa selisih tanpa mencatat transfer lagi.",
+            "The bank and book dates differ. Review the difference without posting another transfer.")}</p>
+          {transit.map(row => <div key={row.id} className="border-l-2 pl-3 tabular-nums">
+            <p className="font-medium">{row.source} → {row.target} · {money(row.amount)}</p>
+            <p>{t("Keluar", "Debited")} {row.outgoingDate} · {t("Masuk", "Credited")} {row.incomingDate}</p>
+            <p>{t("Buku", "Booked")} {row.date} WIB{BigInt(row.fee) > BigInt(0) && <> · {t("Biaya", "Fee")} {money(row.fee)}
+              {row.feeDate && " (" + row.feeDate + ")"}</>}</p>
+          </div>)}
+        </div>}
         {stock.length > 0 && <div className="space-y-1">
           <p className={warning}>{t("Nilai persediaan belum lengkap", "Inventory valuation is incomplete")}</p>
           <ul className="list-disc space-y-1 pl-4">

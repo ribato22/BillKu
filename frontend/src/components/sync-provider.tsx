@@ -51,8 +51,11 @@ export function SyncProvider({ children }: { children: React.ReactNode }) {
             for (const name of result.blockedProducts) {
               toast.error(t("deleteBlocked", { name: name || t("title") }));
             }
+            for (const name of result.blockedTracking) {
+              toast.warning(t("trackingBlocked", { name: name || t("title") }));
+            }
             // Refresh stock and recover products queued by older versions without a snapshot.
-            if (result.blockedProducts.length) await refreshProducts();
+            if (result.blockedProducts.length || result.blockedTracking.length) await refreshProducts();
           }
         } while (requested && canSync());
       } catch (error) {

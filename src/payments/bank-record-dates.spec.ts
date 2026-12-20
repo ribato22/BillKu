@@ -103,6 +103,22 @@ describe('matching existing bank records across posting dates', () => {
     await expect(repeat.save(blocked.reviewVersion, true, true)).rejects.toMatchObject({ status: 409 });
   });
 
+  it('protects principal, fee and inclusive debit across dates, and keeps a locked original pair intact', async () => {
+    const t = await db.internalTransfer.create({ data: { businessId, date: first, sourceId: bank, targetId: other,
+      currencyCode, amount: 100000, fee: 6500, actorId: userId, requestId: randomUUID(), payloadHash: 'fixture' } });
+    for (const amount of [100000, 6500, 106500]) {
+      await expect(preview(await statement(amount)).check()).rejects.toThrow(/transfer internal/);
+    }
+    const pair = await Promise.all(['internalOut', 'internalIn'].map((recordKind, i) =>
+      db.bankStatementEntry.create({ data: { businessId, date, reference: randomUUID(), description,
+        account: i ? 'bri' : 'bca', accountKey: i ? 'bri' : 'bca', currencyCode, currencyMinorUnit,
+        direction: i ? 'incoming' : 'outgoing', amount: i ? 100000 : 106500, recordKind, recordId: t.id }, include: withReceipt })));
+    await db.business.update({ where: { id: businessId }, data: { closedThrough: '2026-01' } });
+    await expect(db.$transaction(tx => linkRecord(tx, pair[1], userId,
+      { expectedVersion: entryVersion(pair[1]), reason: 'Keliru' }))).rejects.toMatchObject({ status: 409 });
+    expect(await db.bankStatementEntry.count({ where: { businessId, recordId: t.id } })).toBe(2);
+  });
+
   it('keeps the transfer fee guard active even when a nearby expense exists', async () => {
     await expense(first);
     const transfer = await db.internalTransfer.create({ data: { businessId, date, sourceId: bank, targetId: other,
