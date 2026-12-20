@@ -158,6 +158,26 @@ describe('invoice PDF', () => {
     expect((await pdf.render(sample(), 'selected')).toString()).toBe('<p>Karsa &amp; Co 750.000</p>');
   });
 
+  it('keeps refund and net paid distinct from invoice credit in owner PDF, saved templates and CSV', async () => {
+    const invoice = sample();
+    Object.assign(invoice, {
+      total: 110000n, totalPaid: 100000n, totalCredited: 10000n, remaining: 0n, status: 'paid',
+      salesReturns: [{ returnNumber: 'RT-1', createdAt: new Date(), total: 30000n, refundAmount: 20000n, creditAmount: 10000n }],
+    });
+    const csv = standard.generateCsv(invoice);
+    expect(csv).toContain(',,,Dana dikembalikan,20000\n,,,Pembayaran setelah pengembalian dana,80000');
+    expect(csv).toContain(',,,Nota kredit,10000');
+    expect(csv).toContain(',,,Sisa tagihan,0');
+    const pdf = renderer('<body>Custom</body>');
+    for (const html of [standard.generateHtml(invoice), (await pdf.render(invoice)).toString(),
+      (await pdf.render(invoice, 'selected')).toString()]) {
+      expect(html).toMatch(/Dana dikembalikan[\s\S]*Rp20\.000/);
+      expect(html).toMatch(/Pembayaran setelah pengembalian dana[\s\S]*Rp80\.000/);
+    }
+    Object.assign(invoice, { currencyMinorUnit: 2, totalPaid: 9007199254740995n });
+    expect(standard.generateCsv(invoice)).toContain(',,,Pembayaran setelah pengembalian dana,90071992547209.95');
+  });
+
   it('embeds only an available raster logo belonging to the business', async () => {
     const folder = await mkdtemp(join(tmpdir(), 'billku-logo-'));
     const invoice = sample();

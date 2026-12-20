@@ -38,9 +38,15 @@ Setelah layanan siap, buka [pendaftaran di komputer ini](http://localhost:4001/r
 
 Anda bisa menjalankan pemasang lagi dari folder yang sama. Simpan `.env` beserta kunci sesi di tempat privat. Jika membawa volume dari BillKu v1.1.1, ikuti [prosedur peningkatan versi](https://github.com/ribato22/BillKu#upgrading-a-v111-sqlite-volume) lebih dahulu.
 
-## Image Docker v2.11.0
+## Image Docker v2.14.0
 
-Pasang pembaruan `api` sebelum `frontend`. Pembaruan dari v2.8.0 memakai skema basis data yang sama. Muat ulang tab setelah memperbarui aplikasi.
+Pasang pembaruan `api` sebelum `frontend`. Pembaruan dari v2.11.0 memakai skema basis data yang sama. Muat ulang tab setelah memperbarui aplikasi.
+
+**Pengeluaran belum terkonfirmasi.** Buka kembali **Pengeluaran** di peramban, akun, dan usaha semula. Pilih **Periksa penyimpanan** untuk membaca status. Jika pengeluaran belum ditemukan, periksa rinciannya lalu pilih **Kirim ulang** untuk memakai referensi yang sama. Jika rincian salah, pilih **Buang draf**. BillKu memeriksa ulang status sebelum membuang salinan lokal. Pengeluaran yang sudah dihapus tidak dibuat kembali. Jangan hapus data situs sampai transaksi terkonfirmasi.
+
+**Pengembalian dana.** Dua kolom terakhir CSV daftar faktur adalah `Refunded` dan `Net Paid`. Pembayaran Rp100.000 dengan pengembalian dana Rp20.000 menghasilkan pembayaran bersih Rp80.000. Hanya retur aktif yang dihitung. Nota kredit mengurangi sisa tagihan dan tidak dipotong lagi dari pembayaran bersih.
+
+**Dokumen pelanggan.** Rekap, penawaran, dan bukti retur diperbarui saat pelanggan kembali ke tab. Jika dokumen berubah saat dikonfirmasi atau dicetak, periksa rincian terbaru. Bukti retur yang sudah dikoreksi atau dibatalkan hanya dapat dicetak sebagai arsip melalui tombol di BillKu.
 
 **Barang gratis.** Untuk faktur dengan total nol, BillKu mengakui HPP saat penyerahan dikonfirmasi. Penyerahan sebagian hanya membebankan unit yang diserahkan. Catat retur sesuai jumlah yang benar-benar diterima kembali. Barang yang masuk stok mengurangi HPP pada tanggal retur. Barang rusak yang tidak masuk stok tetap dihitung sebagai biaya sekali. Koreksi dan pembatalan mengikuti tanggal tindakan dalam WIB. Retur faktur nol tidak membuat pengembalian uang atau nota kredit. Arsip bulan yang telah ditutup tetap menyimpan angka semula.
 
@@ -52,9 +58,9 @@ Jika koneksi putus saat menyimpan penawaran atau jadwal baru, buka kembali halam
 
 Jika koneksi putus saat mencatat pembayaran, buka kembali **Pembayaran** di peramban dan akun usaha yang sama. Pilih pembayaran yang belum terkonfirmasi. BillKu memeriksa referensi transaksi dan membuka kuitansi jika sudah tercatat. Jika belum ditemukan, periksa nominal dan rekening sebelum menyimpan ulang. Jangan menghapus data situs selagi ada perubahan atau pembayaran yang masih perlu diperiksa.
 
-Untuk memakai image siap pakai di server Linux AMD64, gunakan berkas Compose dari tag `v2.11.0`. Untuk **instalasi baru**, ambil tag dengan `git clone --branch v2.11.0 https://github.com/ribato22/BillKu.git`, masuk ke folder `BillKu`, lalu salin `.env.example` menjadi `.env`. Ganti `JWT_SECRET` di dalamnya dengan nilai acak privat, misalnya 32 byte yang dibuat oleh pengelola kata sandi. Untuk server dengan HTTPS, atur juga `FRONTEND_URL` dan `COOKIE_SECURE=true`.
+Untuk memakai image siap pakai di server Linux AMD64, gunakan berkas Compose dari tag `v2.14.0`. Untuk **instalasi baru**, ambil tag dengan `git clone --branch v2.14.0 https://github.com/ribato22/BillKu.git`, masuk ke folder `BillKu`, lalu salin `.env.example` menjadi `.env`. Ganti `JWT_SECRET` di dalamnya dengan nilai acak privat, misalnya 32 byte yang dibuat oleh pengelola kata sandi. Untuk server dengan HTTPS, atur juga `FRONTEND_URL` dan `COOKIE_SECURE=true`.
 
-Jika sudah menggunakan **v1.2.0 hingga v2.8.0**, [buat cadangan SQLite dan uji pemulihannya](pemulihan-cadangan.md) terlebih dahulu. Simpan salinan di luar volume aplikasi. Di folder instalasi yang sama, jalankan `git fetch origin tag v2.11.0` lalu `git switch --detach v2.11.0`. Pertahankan berkas `.env` dan volume. Jalankan kedua perintah Compose di bawah untuk memperbarui API dan web.
+Jika sudah menggunakan **v1.2.0 hingga v2.11.0**, [buat cadangan SQLite dan uji pemulihannya](pemulihan-cadangan.md) terlebih dahulu. Simpan salinan di luar volume aplikasi. Di folder instalasi yang sama, jalankan `git fetch origin tag v2.14.0` lalu `git switch --detach v2.14.0`. Pertahankan berkas `.env` dan volume. Jalankan kedua perintah Compose di bawah untuk memperbarui API dan web.
 
 Formulir faktur baru menyimpan satu isian per pengguna dan usaha di peramban ini. Tekan **Buang isian** untuk membersihkannya. Isian lokal belum masuk cadangan server. Di Ringkasan, pemilik dapat mencatat cicilan dari Faktur terbaru dan kembali ke mata uang yang sama.
 
@@ -153,7 +159,7 @@ docker compose -f docker-compose.yaml -f compose.release.yaml pull api frontend
 docker compose -f docker-compose.yaml -f compose.release.yaml up -d --no-build --wait
 ```
 
-Buka `/register` di alamat web instalasi. Kedua image menggunakan tag `v2.11.0`. Web menghubungi layanan `api` di jaringan Compose pada port 4000.
+Buka `/register` di alamat web instalasi. Kedua image menggunakan tag `v2.14.0`. Web menghubungi layanan `api` di jaringan Compose pada port 4000.
 
 ## Upgrade dari v1.1.1 ke v1.2.0
 

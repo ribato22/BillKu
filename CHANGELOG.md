@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.14.0] - 2026-12-20
+
+- Recover an unconfirmed expense after closing a tab. Check the original request without writing and resend a missing expense only on explicit confirmation. A deleted expense stays deleted.
+- Reconcile cash refunds and net payments across invoice PDFs and both CSV exports. The invoice list appends Refunded and Net Paid in minor units. Corrections replace the original refund, cancellations remove it and credit notes only reduce the balance.
+- Refresh customer statements, quotations and return proofs when customers return to a tab. Recheck before submitting a decision or printing a return. Changed documents require review.
+- Verify a SQLite backup and update the API before the web service. No schema change from v2.11.0. Reload existing tabs and keep browser storage until pending saves are resolved.
+
 ## [2.11.0] - 2026-12-20
 
 - Refresh checkout when a customer returns from a bank app or browser history. Hide the previous balance and payment action until a fresh read succeeds. Automatic refresh never repeats a Midtrans check.

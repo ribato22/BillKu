@@ -1,11 +1,13 @@
 import {
   Controller,
   Get,
+  Header,
   Post,
   Patch,
   Delete,
   Body,
   Param,
+  ParseUUIDPipe,
   Query,
   UseGuards,
 } from '@nestjs/common';
@@ -54,6 +56,15 @@ export class ExpensesController {
   ) {
     const data = await this.expensesService.getSummary(user.businessId, from, to, currencyCode, categoryType);
     return { data };
+  }
+
+  @Get('requests/:key')
+  @Header('Cache-Control', 'private, no-store')
+  async findRequest(
+    @CurrentUser() user: CurrentUserData,
+    @Param('key', new ParseUUIDPipe({ version: '4' })) key: string,
+  ) {
+    return { data: await this.expensesService.findRequest(user.businessId, key) };
   }
 
   @Get(':id')

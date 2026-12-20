@@ -152,6 +152,11 @@ export class InvoicesService {
         currency: true,
         items: true,
         ...invoiceBalanceRelations,
+        salesReturns: {
+          where: { businessId, reversedAt: null },
+          select: { returnNumber: true, createdAt: true, currencyCode: true, total: true, creditAmount: true, refundAmount: true },
+          orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+        },
       },
     });
 
@@ -160,7 +165,10 @@ export class InvoicesService {
     }
 
     requireNoPendingPayment(invoice._count.paymentLinks);
-    return { ...invoice, publicId: hasLinkAccess(invoice) ? invoice.publicId : null, ...getInvoiceBalance(invoice) };
+    return {
+      ...invoice, publicId: hasLinkAccess(invoice) ? invoice.publicId : null, ...getInvoiceBalance(invoice),
+      salesReturns: invoice.salesReturns.filter(row => row.currencyCode === invoice.currencyCode),
+    };
   }
 
   /**

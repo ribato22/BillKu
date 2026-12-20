@@ -2,6 +2,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import { useTranslations } from "next-intl";
+import { z } from "zod";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import {
@@ -51,22 +52,19 @@ function newExpenseForm() {
     cashAccountId: "", vendorName: "", notes: "" };
 }
 
-type ExpenseAttempt = {
-  idempotencyKey: string;
-  currencyCode: string;
-  amount: number;
-  form: ReturnType<typeof newExpenseForm>;
-};
+const expenseAttempt = z.object({
+  idempotencyKey: z.uuidv4(), currencyCode: z.string().regex(/^[A-Z]{3}$/), amount: z.int().positive(),
+  form: z.object({
+    categoryType: z.string(), description: z.string(), amount: z.string(), date: z.string(),
+    cashAccountId: z.string().default(""), vendorName: z.string(), notes: z.string(),
+  }),
+});
+type ExpenseAttempt = z.infer<typeof expenseAttempt>;
 
 function readAttempt(key: string): ExpenseAttempt | null {
   try {
-    const saved = sessionStorage.getItem(key);
-    if (!saved) return null;
-    const attempt: ExpenseAttempt = JSON.parse(saved);
-    if (!attempt.idempotencyKey || !attempt.currencyCode || !Number.isSafeInteger(attempt.amount) ||
-        typeof attempt.form?.description !== "string") return null;
-    // Requests started before account selection should still retry without an account.
-    return { ...attempt, form: { ...attempt.form, cashAccountId: attempt.form.cashAccountId ?? "" } };
+    const saved = localStorage.getItem(key) ?? sessionStorage.getItem(key);
+    return saved ? expenseAttempt.parse(JSON.parse(saved)) : null;
   } catch { return null; }
 }
 
@@ -94,6 +92,7 @@ function ExpenseLedger({ storageKey }: { storageKey: string }) {
   const [result, setResult] = useState<{ key: string; expenses: Expense[]; summary: ExpenseSummary; totalPages: number } | null>(null);
   const [failure, setFailure] = useState("");
   const [pending, setPending] = useState(() => readAttempt(storageKey));
+  const [missing, setMissing] = useState(false);
   const [currency, setCurrency] = useState(pending?.currencyCode ?? "");
   const [from, setFrom] = useState("");
   const [to, setTo] = useState("");
@@ -104,6 +103,17 @@ function ExpenseLedger({ storageKey }: { storageKey: string }) {
   const [categoryFilter, setCategoryFilter] = useState<string>("all");
   const [formData, setFormData] = useState(() => pending?.form ?? newExpenseForm());
   const sending = useRef(false);
+
+  // Recover references left in the current tab by pre-2.14 clients.
+  useEffect(() => {
+    try {
+      const legacy = sessionStorage.getItem(storageKey);
+      if (!legacy || localStorage.getItem(storageKey)) return;
+      const attempt = expenseAttempt.parse(JSON.parse(legacy));
+      localStorage.setItem(storageKey, JSON.stringify(attempt));
+      sessionStorage.removeItem(storageKey);
+    } catch { /* Keep the old tab reference until it can be checked. */ }
+  }, [storageKey]);
 
   const filters = new URLSearchParams();
   if (currency) filters.set("currencyCode", currency);
@@ -146,17 +156,39 @@ function ExpenseLedger({ storageKey }: { storageKey: string }) {
   }, [key, query, page]);
 
   function openCreateDialog() {
-    setFormData(pending?.form ?? newExpenseForm());
+    const current = readAttempt(storageKey) ?? pending;
+    setMissing(false);
+    setPending(current);
+    setFormData(current?.form ?? newExpenseForm());
     setIsDialogOpen(true);
   }
 
-  function clearAttempt() {
+  function clearAttempt(key: string) {
     setPending(null);
-    try { sessionStorage.removeItem(storageKey); } catch { /* The in-memory attempt was cleared. */ }
+    setMissing(false);
+    // A different tab may already have started a new expense.
+    for (const name of ["localStorage", "sessionStorage"] as const) {
+      try {
+        const storage = window[name];
+        const raw = storage.getItem(storageKey);
+        if (raw && JSON.parse(raw).idempotencyKey === key) storage.removeItem(storageKey);
+      } catch { /* A later status check can resolve a retained reference. */ }
+    }
   }
 
-  async function handleSubmit() {
+  function finish(attempt: ExpenseAttempt, deleted = false) {
+    clearAttempt(attempt.idempotencyKey);
+    if (deleted) toast.info(t("alreadyDeleted"));
+    else toast.success(t("createSuccess"));
+    setIsDialogOpen(false);
+    setCurrency(attempt.currencyCode);
+    setPage(1);
+    reload();
+  }
+
+  async function handleSubmit(discard = false) {
     if (sending.current) return;
+    if (discard && (!pending || !missing || !window.confirm(t("confirmDiscard")))) return;
     let attempt = pending;
     if (!attempt) {
       if (!summary) return;
@@ -170,12 +202,42 @@ function ExpenseLedger({ storageKey }: { storageKey: string }) {
         return;
       }
       attempt = { idempotencyKey: generateId(), form: formData, amount, currencyCode: summary.currencyCode };
+      const existing = readAttempt(storageKey);
+      if (existing) {
+        setPending(existing);
+        setFormData(existing.form);
+        toast.info(t("pendingSave"));
+        return;
+      }
+      try {
+        if (localStorage.getItem(storageKey) !== null) throw new Error("Unresolved expense");
+        localStorage.setItem(storageKey, JSON.stringify(attempt));
+      } catch {
+        toast.error(t("storageError"));
+        return;
+      }
       setPending(attempt);
-      try { sessionStorage.setItem(storageKey, JSON.stringify(attempt)); } catch { /* Keep this attempt in memory. */ }
     }
     sending.current = true;
     try {
       setSaving(true);
+      if (pending && (!missing || discard)) {
+        setMissing(false);
+        const response = await authService.fetchWithAuth("/expenses/requests/" + attempt.idempotencyKey, {
+          method: "GET", cache: "no-store",
+        });
+        if (!response.ok) throw new Error("Expense status unavailable");
+        const { data } = await response.json();
+        if (data?.status === "saved" && data.expenseId) finish(attempt);
+        else if (data?.status === "deleted") finish(attempt, true);
+        else if (data?.status === "missing" && discard) {
+          clearAttempt(attempt.idempotencyKey);
+          setIsDialogOpen(false);
+        } else if (data?.status === "missing") setMissing(true);
+        else throw new Error("Unconfirmed expense status");
+        return;
+      }
+      setMissing(false);
       const res = await authService.fetchWithAuth("/expenses", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -183,19 +245,14 @@ function ExpenseLedger({ storageKey }: { storageKey: string }) {
           amount: attempt.amount, currencyCode: attempt.currencyCode, idempotencyKey: attempt.idempotencyKey }),
       });
       if (res.status === 400 || res.status === 409) {
-        clearAttempt();
+        clearAttempt(attempt.idempotencyKey);
         if (res.status === 409) { setIsDialogOpen(false); reload(); }
         const detail = await res.json().catch(() => null);
         toast.error(typeof detail?.message === "string" ? detail.message : t("createError"));
         return;
       }
       if (!res.ok || !(await res.json()).data?.id) throw new Error("Expense not confirmed");
-      clearAttempt();
-      toast.success(t("createSuccess"));
-      setIsDialogOpen(false);
-      setCurrency(attempt.currencyCode);
-      setPage(1);
-      reload();
+      finish(attempt);
     } catch {
       toast.error(t("pendingSave"));
     } finally {
@@ -239,7 +296,7 @@ function ExpenseLedger({ storageKey }: { storageKey: string }) {
               <DialogDescription>{t("newExpenseDesc")}</DialogDescription>
             </DialogHeader>
             <fieldset className="grid min-h-0 min-w-0 grid-cols-1 gap-4 overflow-y-auto p-1" disabled={saving || !!pending}>
-              {pending && !saving && <p role="status" className="text-sm text-muted-foreground">{t("pendingSave")}</p>}
+              {pending && !saving && <p role="status" className="text-sm text-muted-foreground">{t(missing ? "notRecorded" : "pendingSave")}</p>}
               <div className="space-y-2">
                 <Label>{t("categoryLabel")}</Label>
                 <Select value={formData.categoryType} onValueChange={(v) => setFormData({ ...formData, categoryType: v })}>
@@ -283,8 +340,13 @@ function ExpenseLedger({ storageKey }: { storageKey: string }) {
               </div>
             </fieldset>
             <DialogFooter>
+              {missing && <Button variant="ghost" className="text-destructive" disabled={saving}
+                onClick={() => handleSubmit(true)}>{t("discard")}</Button>}
               <Button variant="outline" disabled={saving} onClick={() => setIsDialogOpen(false)}>{tc(pending ? "close" : "cancel")}</Button>
-              <Button onClick={handleSubmit} disabled={(!summary && !pending) || saving}>{pending && !saving ? t("retryExpense") : tc("save")}</Button>
+              <Button onClick={() => handleSubmit()} disabled={(!summary && !pending) || saving}>
+                {saving && <Loader2 className="size-4 animate-spin" aria-hidden />}
+                {pending ? t(missing ? "resend" : "retryExpense") : tc("save")}
+              </Button>
             </DialogFooter>
           </DialogContent>
         </Dialog>

@@ -2,7 +2,13 @@ import { execFileSync } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { JwtService } from '@nestjs/jwt';
+import { Test } from '@nestjs/testing';
+import { JwtStrategy } from '../auth/jwt.strategy';
+import { getJwtSecret } from '../auth/session-token';
+import { ExpensesModule } from './expenses.module';
 import { ExpensesService } from './expenses.service';
+import { PrismaModule } from '../prisma/prisma.module';
 import { PrismaService } from '../prisma/prisma.service';
 import { ReportsService } from '../reports/reports.service';
 import { ReceivablesService } from '../receivables/receivables.service';
@@ -35,6 +41,42 @@ describe('expense currency and reporting periods', () => {
   afterAll(async () => {
     if (db) await db.$disconnect();
     if (directory) rmSync(directory, { recursive: true, force: true });
+  });
+
+  it('checks missing, saved and deleted expense requests without writing or revealing another business', async () => {
+    const module = await Test.createTestingModule({ imports: [PrismaModule, ExpensesModule], providers: [JwtStrategy] })
+      .overrideProvider(PrismaService).useValue(db).compile();
+    const app = module.createNestApplication();
+    try {
+      await app.listen(0, '127.0.0.1');
+      const url = (await app.getUrl()) + '/expenses/requests/';
+      const jwt = new JwtService({ secret: getJwtSecret() });
+      const headers = { Authorization: 'Bearer ' + jwt.sign({ sub: userId, businessId, sessionVersion: 0, type: 'access' }) };
+      const key = randomUUID();
+      const inspect = async () => {
+        const response = await fetch(url + key.toUpperCase(), { headers });
+        expect(response.status).toBe(200);
+        expect(response.headers.get('Cache-Control')).toContain('no-store');
+        return response.json();
+      };
+      const input = { categoryType: 'other', description: 'Kurir', amount: 150000, date: '2026-06-01', idempotencyKey: key };
+      await expenses.create(otherBusinessId, input);
+      expect(await inspect()).toEqual({ data: { status: 'missing', expenseId: null } });
+      expect(await db.expenseCreateRequest.count({ where: { businessId, idempotencyKey: key } })).toBe(0);
+      expect((await fetch(url + key)).status).toBe(401);
+      expect((await fetch(url + 'invalid', { headers })).status).toBe(400);
+
+      const saved = await expenses.create(businessId, input, userId);
+      await expenses.update(businessId, saved.id, { amount: 125000 });
+      expect(await inspect()).toEqual({ data: { status: 'saved', expenseId: saved.id } });
+      expect(await db.expense.count({ where: { businessId } })).toBe(1);
+      await expenses.remove(businessId, saved.id);
+      expect(await inspect()).toEqual({ data: { status: 'deleted', expenseId: null } });
+      expect(await db.expense.count({ where: { businessId } })).toBe(0);
+      expect(await db.auditLog.count({ where: { resourceId: saved.id } })).toBe(1);
+    } finally {
+      await app.close();
+    }
   });
 
   it('assigns, retains or clears the expense account and rejects a mismatch even after a retry', async () => {

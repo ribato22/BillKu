@@ -34,11 +34,24 @@ async function store(page: Page) {
     requestId: randomUUID(), kind: "bank", account: "Bank retur", currencyCode: "IDR", date: "2026-01-01", amount: 0,
   });
   const book = () => api("reports/opening-balances?currencyCode=IDR");
-  return { api, issue, dialog, action, returns, opening, book };
+  async function checkExports(path: string, refund: number, net: number, credit: number, balance: number) {
+    const one = await page.request.get("/api/v1/" + path + "/csv", { headers });
+    const list = await page.request.get("/api/v1/reports/export/invoices", { headers });
+    expect(one.ok() && list.ok()).toBe(true);
+    const csv = await one.text();
+    expect(csv).toContain(",,,Dana dikembalikan," + refund + "\n");
+    expect(csv).toContain(",,,Pembayaran setelah pengembalian dana," + net + "\n");
+    expect(csv).toContain(",,,Nota kredit," + credit + "\n");
+    expect(csv).toContain(",,,Sisa tagihan," + balance + "\n");
+    const [columns, row] = (await list.text()).trim().split("\n");
+    expect(columns.endsWith("Applied Credit,Remaining,Refunded,Net Paid")).toBe(true);
+    expect(row.split(",").slice(-4)).toEqual([credit, balance, refund, net].map(v => '"' + v + '"'));
+  }
+  return { api, issue, dialog, action, returns, opening, book, checkExports };
 }
 
 test("mixed invoice credit, refund and restock survive a lost response once and produce a private customer receipt", async ({ page, browser, baseURL }) => {
-  const { api, issue, dialog, action, returns, opening, book } = await store(page);
+  const { api, issue, dialog, action, returns, opening, book, checkExports } = await store(page);
   const bank = await opening();
   // Simulate only the operating system handoff. The guest opens the real receipt.
   await page.addInitScript(() => {
@@ -105,6 +118,7 @@ test("mixed invoice credit, refund and restock survive a lost response once and 
   const state = await api(path + "/returns");
   expect(state.remaining).toBe(0);
   expect(state.history).toMatchObject([{ creditAmount: 11000, refundAmount: 11000, remainingAfter: 0 }]);
+  await checkExports(path, 11000, 33000, 11000, 0);
   expect(await book()).toMatchObject({ cash: 33000, accounts: [{ id: bank.id, book: { balance: -11000 } }] });
   expect(state.items[0]).toMatchObject({ availableQty: 3, restockableQty: 1 });
   expect((await api(path)).status).toBe("paid");
@@ -191,7 +205,7 @@ test("a changing balance invalidates a preview and a fractional credit updates t
 });
 
 test("a corrected return only moves the refund and stock difference, and cancellation reopens the balance", async ({ page, browser, baseURL }) => {
-  const { api, issue, dialog, action, returns, opening, book } = await store(page);
+  const { api, issue, dialog, action, returns, opening, book, checkExports } = await store(page);
   const bank = await opening();
   const product = await api("products", { name: "Cokelat", price: 10000, unitCost: 6000, unit: "pak", currentStock: 8, trackStock: true });
   const { id, path } = await issue([{ description: product.name, productId: product.id, qty: 5, unitPrice: 10000 }]);
@@ -249,6 +263,7 @@ test("a corrected return only moves the refund and stock difference, and cancell
     { status: "corrected", replacementNumber: updated.history[0].returnNumber },
   ]);
   await expect(returns).toContainText("Diganti dengan " + updated.history[0].returnNumber);
+  await checkExports(path, 20000, 20000, 10000, 0);
   expect((await api("products/" + product.id)).currentStock).toBe(8);
   await expect(edit).toHaveCount(1);
   await edit.click();
@@ -287,6 +302,7 @@ test("a corrected return only moves the refund and stock difference, and cancell
   await expect(returns.getByRole("button", { name: "Salin tautan retur" })).toHaveCount(0);
   await expect(page.getByRole("link", { name: "Catat Pembayaran" }).first()).toBeVisible();
   expect(await api(path)).toMatchObject({ remaining: 10000, totalCredited: 0 });
+  await checkExports(path, 0, 40000, 0, 10000);
   expect((await api("products/" + product.id)).currentStock).toBe(5);
   const guest = await browser.newPage({ baseURL, viewport: { width: 390, height: 844 } });
   try {

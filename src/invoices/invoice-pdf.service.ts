@@ -31,8 +31,8 @@ export class InvoicePdfService {
       return this.pdf.generatePdf(this.standard.generateHtml({ ...invoice, business }));
     }
     let html = await prepareTemplate(template.htmlBody, invoice);
-    if (!html.includes('{{remaining}}')) {
-      const summary = this.standard.settlementHtml(invoice);
+    const summary = this.standard.settlementHtml(invoice, html.includes('{{remaining}}'));
+    if (summary) {
       html = /<\/body\s*>/i.test(html) ? html.replace(/<\/body\s*>/i, () => summary + '</body>') : html + summary;
     }
     return this.pdf.generateInvoicePdf(html, this.buildInvoiceVariables(invoice));

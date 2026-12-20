@@ -8,6 +8,13 @@ import { invoiceAmount, invoiceMoney } from './invoice-money';
 
 type InvoiceWithRelations = Awaited<ReturnType<InvoicesService['findOneForExport']>>;
 type CustomerInvoice = Awaited<ReturnType<InvoicesService['findByPublicId']>>;
+type ReturnRows = CustomerInvoice['salesReturns'] | InvoiceWithRelations['salesReturns'];
+
+function refundRows(paid: bigint, returns: ReturnRows = [], showZero = false): [string, bigint][] {
+  const refunded = returns.reduce((sum, row) => sum + BigInt(row.refundAmount), 0n);
+  if (!showZero && refunded === 0n) return [];
+  return [['Dana dikembalikan', refunded], ['Pembayaran setelah pengembalian dana', paid - refunded]];
+}
 
 // Keep the issued amounts in their original minor units across PDF and CSV.
 function pricingRows(invoice: {
@@ -46,17 +53,20 @@ function customerLayout(invoice: CustomerInvoice) {
 
 @Injectable()
 export class InvoiceTemplateService {
-  settlementHtml(invoice: InvoiceWithRelations): string {
-    const entries: [string, bigint][] = [
-      ['Pembayaran diterima', invoice.totalPaid], ['Nota kredit', invoice.totalCredited], ['Sisa tagihan', invoice.remaining],
-    ];
+  settlementHtml(invoice: InvoiceWithRelations, refundsOnly = false): string {
+    const entries = refundRows(invoice.totalPaid, invoice.salesReturns);
+    if (!refundsOnly) {
+      entries.unshift(['Pembayaran diterima', invoice.totalPaid], ['Nota kredit', invoice.totalCredited]);
+      entries.push(['Sisa tagihan', invoice.remaining]);
+    }
+    if (!entries.length) return '';
     return '<table style="margin-left:auto;width:300px">' + entries.map(([label, amount]) =>
       '<tr><td style="padding:5px 0">' + label + '</td><td style="text-align:right">' +
       escapeHtml(invoiceMoney(invoice, amount)) + '</td></tr>').join('') + '</table>';
   }
 
   generateHtml(invoice: InvoiceWithRelations): string {
-    return this.invoiceHtml(invoice);
+    return this.invoiceHtml(invoice, invoice.salesReturns);
   }
 
   generatePublicHtml(invoice: CustomerInvoice): string {
@@ -65,7 +75,7 @@ export class InvoiceTemplateService {
 
   private invoiceHtml(
     invoice: InvoiceWithRelations | ReturnType<typeof customerLayout>,
-    returns: CustomerInvoice['salesReturns'] = [],
+    returns: ReturnRows = [],
   ): string {
     const { business, customer, status, remaining } = invoice;
     const money = (amount: bigint) => escapeHtml(invoiceMoney(invoice, amount));
@@ -86,14 +96,12 @@ export class InvoiceTemplateService {
       `<tr class="${style}"><td>${label}</td><td>${amount < 0n ? '-' + money(-amount) : money(amount)}</td></tr>`;
     // The invoice balance already includes return credits. Cash refunds only reduce the net payment shown here.
     const creditLabel = returns.some(row => BigInt(row.creditAmount) > 0n) ? 'Nota kredit termasuk retur' : 'Nota kredit';
-    const refunded = returns.reduce((sum, row) => sum + BigInt(row.refundAmount), 0n);
     const totals = [
       ...pricingRows(invoice, 'pdf').map(([label, amount]) => line(label, amount)),
       line('Total', invoice.total, 'total'),
       !draft && line('Pembayaran diterima', invoice.totalPaid),
       invoice.totalCredited > 0n && line(creditLabel, invoice.totalCredited),
-      refunded > 0n && line('Dana dikembalikan', refunded),
-      refunded > 0n && line('Pembayaran setelah pengembalian dana', invoice.totalPaid - refunded),
+      ...refundRows(invoice.totalPaid, returns).map(([label, amount]) => line(label, amount)),
       !draft && !review && line('Sisa tagihan', remaining, 'balance'),
       invoice.overpaid > 0n && line('Kelebihan bayar', invoice.overpaid),
     ].filter(Boolean).join('');
@@ -180,6 +188,9 @@ export class InvoiceTemplateService {
 
     rows.push(['', '', '', 'Pembayaran diterima', decimal(invoice.totalPaid)]);
     rows.push(['', '', '', 'Nota kredit', decimal(invoice.totalCredited)]);
+    for (const [label, amount] of refundRows(invoice.totalPaid, invoice.salesReturns, true)) {
+      rows.push(['', '', '', label, decimal(amount)]);
+    }
     rows.push(['', '', '', 'Sisa tagihan', decimal(invoice.remaining)]);
     rows.push(['', '', '', 'Mata uang', /^[A-Z]{3}$/.test(invoice.currencyCode)
       ? invoice.currencyCode : quotedText(invoice.currencyCode)]);

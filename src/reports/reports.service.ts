@@ -236,7 +236,13 @@ export class ReportsService {
 
     const invoices = await this.prisma.invoice.findMany({
       where,
-      include: { customer: { select: { name: true } }, ...invoiceBalanceRelations },
+      include: {
+        customer: { select: { name: true } }, ...invoiceBalanceRelations,
+        salesReturns: {
+          where: { businessId, reversedAt: null },
+          select: { currencyCode: true, refundAmount: true },
+        },
+      },
       orderBy: options.status === 'overdue' ? [{ dueDate: 'asc' }, { invoiceNumber: 'asc' }] : { issueDate: 'desc' },
     });
 
@@ -251,7 +257,7 @@ export class ReportsService {
       'Discount',
       'Subtotal After Discount',
       'Tax',
-      'Total', 'Currency', 'Minor Unit', 'Paid', 'Applied Credit', 'Remaining',
+      'Total', 'Currency', 'Minor Unit', 'Paid', 'Applied Credit', 'Remaining', 'Refunded', 'Net Paid',
     ];
 
     const rows = [];
@@ -259,12 +265,15 @@ export class ReportsService {
       if (search && !inv.invoiceNumber.toLowerCase().includes(search) && !inv.customer.name.toLowerCase().includes(search)) continue;
       const balance = getInvoiceBalance(inv);
       if (open && balance.remaining <= 0n) continue;
+      // Credits already affect the balance. Only active cash refunds reduce net paid.
+      const refunded = inv.salesReturns.reduce((sum, row) =>
+        row.currencyCode === inv.currencyCode ? sum + row.refundAmount : sum, 0n);
       // Each CSV row carries its original precision. Preserve the exact integer
       // strings even when the document exceeds Number.MAX_SAFE_INTEGER.
       rows.push([
         csvText(inv.invoiceNumber), csvText(inv.customer.name), jakartaDateKey(inv.issueDate), jakartaDateKey(inv.dueDate), inv.status,
         inv.subtotal, inv.discountAmount, inv.subtotal - inv.discountAmount, inv.taxAmount, inv.total, csvText(inv.currencyCode), inv.currencyMinorUnit,
-        balance.totalPaid, balance.totalCredited, balance.remaining,
+        balance.totalPaid, balance.totalCredited, balance.remaining, refunded, balance.totalPaid - refunded,
       ]);
     }
 
