@@ -44,6 +44,21 @@ describe('confirmed delivery stock', () => {
   const first = () => create([{ invoiceItemId: itemId, qty: 2, description: 'Kain' }]);
   const confirm = (id: string) => deliveries.confirm(businessId, id, userId, {});
 
+  it('blocks new handovers and corrections in closed periods but allows a replay', async () => {
+    const current = await first();
+    const original = await confirm(current.id);
+    const pending = await first();
+    const before = await stock();
+    await db.business.update({ where: { id: businessId }, data: { closedThrough: '2099-12' } });
+    await expect(confirm(pending.id)).rejects.toThrow('ditutup');
+    await expect(confirm(current.id)).resolves.toMatchObject({ confirmedAt: original.confirmedAt });
+    await expect(deliveries.correctItem(businessId, current.id, original.items[0].id, userId, {
+      requestId: crypto.randomUUID(), expectedQty: 2, actualQty: 1, reason: 'quantity correction',
+    })).rejects.toThrow('ditutup');
+    expect(await stock()).toBe(before);
+    expect(await db.deliveryNote.findUnique({ where: { id: pending.id } })).toMatchObject({ confirmedAt: null });
+  });
+
   it('deducts on handover once, keeps payments independent and prevents overlapping deliveries', async () => {
     const [a, b] = await Promise.all([first(), first()]);
     expect(a.noteNumber).not.toBe(b.noteNumber);

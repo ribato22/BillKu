@@ -5,6 +5,7 @@ import { PrismaService } from '../prisma/prisma.service';
 import { AuditService } from '../audit/audit.service';
 import { ConfirmDeliveryNoteDto, CorrectDeliveryItemDto, CreateDeliveryNoteDto } from './dto';
 import { jakartaDateKey } from '../common/jakarta-calendar';
+import { assertPeriodOpen } from '../common/period-lock';
 
 function owned(businessId: string) {
   return { businessId, invoice: { businessId, customer: { businessId } } };
@@ -85,6 +86,7 @@ export class DeliveryNotesService {
       const note = await tx.deliveryNote.findFirst({ where, include: contents });
       if (!note) throw new NotFoundException('Surat jalan tidak ditemukan.');
       if (!claim.count) return note;
+      await assertPeriodOpen(tx, businessId, note.confirmedAt);
       const invoice = await this.invoiceLines(businessId, note.invoiceId, tx, id);
       if (!['sent', 'partial', 'paid'].includes(invoice.status)) throw new ConflictException('Terbitkan faktur sebelum mengonfirmasi penyerahan.');
       if (!note.items.length) throw new ConflictException('Surat jalan belum memiliki item.');
@@ -142,6 +144,8 @@ export class DeliveryNotesService {
         }
         return tx.deliveryNote.findUniqueOrThrow({ where: { id }, include: contents });
       }
+      const createdAt = new Date();
+      await assertPeriodOpen(tx, businessId, createdAt);
       const previousQty = item.corrections[0]?.actualQty ?? item.qty;
       if (!previousQty.eq(dto.expectedQty)) throw new ConflictException('Jumlah sudah berubah. Muat ulang surat jalan.');
       const actualQty = new Prisma.Decimal(dto.actualQty);
@@ -160,7 +164,7 @@ export class DeliveryNotesService {
       }
       const actor = await tx.user.findUniqueOrThrow({ where: { id: actorId }, select: { email: true } });
       await tx.deliveryCorrection.create({ data: {
-        id: dto.requestId, deliveryItemId: itemId, previousQty, actualQty, stockRestored, reason, actorId, actorEmail: actor.email,
+        id: dto.requestId, deliveryItemId: itemId, previousQty, actualQty, stockRestored, reason, actorId, actorEmail: actor.email, createdAt,
       } });
       await this.audit.log({ businessId, userId: actorId, action: 'correct', resource: 'delivery-note', resourceId: id,
         changes: { deliveryItemId: itemId, correctionId: dto.requestId, previousQty: previousQty.toString(), actualQty: actualQty.toString(), stockRestored, reason } }, tx);

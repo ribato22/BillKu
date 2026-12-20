@@ -12,6 +12,7 @@ import { formatMoney, type MinorAmount } from "@/lib/money";
 import { receiptDate, type ReceiptListItem } from "@/lib/receipts";
 
 interface ReturnProof {
+  freeInvoice?: boolean;
   status: "active" | "corrected" | "cancelled"; reversedAt: string | null; replacementNumber: string | null;
   businessName: string; customerName: string; invoiceNumber: string; invoicePublicId: string | null;
   currencyCode: string; currencyMinorUnit: number; returnNumber: string; createdAt: string;
@@ -50,11 +51,14 @@ function CustomerReturn({ publicId }: { publicId: string }) {
       {proof.reversedAt && <p className="font-medium">
         {t(proof.status === "corrected" ? "correctedOn" : "cancelledOn", { date: receiptDate(proof.reversedAt, locale) })}
       </p>}
-      <p>{t("historical")}</p>
+      <p>{t(proof.freeInvoice ? "goodsArchive" : "historical")}</p>
       {proof.status === "corrected" && proof.replacementNumber &&
         <p className="[overflow-wrap:anywhere] font-medium">{t("replacement", { number: proof.replacementNumber })}</p>}
     </aside>}
-    <dl className="space-y-3 text-sm print:break-inside-avoid">
+    {proof.freeInvoice ? <div className="space-y-1 rounded-md bg-secondary p-4 text-secondary-foreground print:break-inside-avoid print:border print:bg-white print:text-black">
+      <p className="font-semibold">{t("freeInvoice", { amount: money(0) })}</p>
+      <p className="text-sm">{t("goodsOnly")}</p>
+    </div> : <dl className="space-y-3 text-sm print:break-inside-avoid">
       <div className={historical ? undefined : "bk-weave mb-5 rounded-md bg-secondary p-4 text-secondary-foreground sm:px-6 sm:py-5 print:border print:bg-white print:text-black"}>
         <dt className="font-medium">{t(historical ? "originalTotal" : "total")}</dt>
         <dd className={`bk-amount mt-1 font-bold tracking-tight ${historical ? "text-xl" : "text-3xl sm:text-4xl"}`}>
@@ -73,7 +77,7 @@ function CustomerReturn({ publicId }: { publicId: string }) {
       <div className="bk-total flex flex-wrap justify-between gap-x-3 pt-3">
         <dt>{t(historical ? "originalRemaining" : "remainingAfter")}</dt><dd className="break-words tabular-nums">{money(proof.remainingAfter)}</dd>
       </div>
-    </dl>
+    </dl>}
     <dl className="grid gap-4 border-y border-dashed py-4 text-sm min-[380px]:grid-cols-2 print:break-inside-avoid">
       <div><dt className="text-muted-foreground">{receipt("invoice")}</dt>
         <dd className="bk-code mt-0.5">{proof.invoiceNumber}</dd></div>
@@ -90,7 +94,7 @@ function CustomerReturn({ publicId }: { publicId: string }) {
             <p>{item.description}</p>
             <p className="text-muted-foreground">{t("quantity", { value: quantity.format(item.qty) })}</p>
           </div>
-          <span className="break-words font-medium tabular-nums">{money(item.amount)}</span>
+          {!proof.freeInvoice && <span className="break-words font-medium tabular-nums">{money(item.amount)}</span>}
         </li>)}
       </ul>
     </section>

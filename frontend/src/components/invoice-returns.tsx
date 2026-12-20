@@ -25,6 +25,7 @@ function readPending(key: string): ReturnSubmission | null {
 
 export function InvoiceReturns({ invoiceId, refresh }: { invoiceId: string; refresh: () => void }) {
   const t = useTranslations("invoiceReturns"), common = useTranslations("common");
+  const proof = useTranslations("publicReturn");
   const methods = useTranslations("paymentReceipt.methods");
   const locale = useLocale();
   const { isOnline } = useSync();
@@ -100,7 +101,8 @@ export function InvoiceReturns({ invoiceId, refresh }: { invoiceId: string; refr
     </div>
     {failed ? <div role="alert">{t("loadFailed")} <Button variant="outline" onClick={reload}>{common("tryAgain")}</Button></div>
       : !plan ? <p role="status">{common("loading")}</p>
-      : <>{!available && <p className="text-muted-foreground">{t("nothingLeft")}</p>}
+      : <>{!available && <p className="text-muted-foreground">{t(plan.freeInvoice ? "noDeliveredGoods" : "nothingLeft")}</p>}
+        {available && plan.freeInvoice && !plan.history.length && <p className="text-muted-foreground">{proof("goodsOnly")}</p>}
         {plan.history.map(entry => <article key={entry.returnNumber} className="space-y-2 border-t pt-3">
           <h3 className="font-semibold">{entry.returnNumber}</h3>
           <p className="text-muted-foreground">{dates.format(new Date(entry.createdAt))} WIB</p>
@@ -108,7 +110,7 @@ export function InvoiceReturns({ invoiceId, refresh }: { invoiceId: string; refr
             <p className="font-semibold">{t(entry.status === "cancelled" ? "cancelled" : "corrected")} · {dates.format(new Date(entry.reversedAt))} WIB</p>
             {entry.replacementNumber && <p>{t("replacement", { number: entry.replacementNumber })}</p>}
             <p>{entry.reversalReason}</p>
-            <p className="text-muted-foreground">{t("archived")}</p>
+            <p className="text-muted-foreground">{t(plan.freeInvoice ? "goodsArchive" : "archived")}</p>
           </div>}
           <ReturnSummary plan={plan} result={entry} />
           <p className="break-words">{entry.reason}</p>
@@ -133,7 +135,7 @@ export function InvoiceReturns({ invoiceId, refresh }: { invoiceId: string; refr
             <DialogTitle>{t("uncertain")}</DialogTitle>
             <DialogDescription>{t("checkHint")}</DialogDescription>
             {!!pendingAmount && <p className="text-sm font-medium">{t("verifyRefund")}</p>}
-            {plan && <p className="break-words text-sm">{plan.invoiceNumber} · {pending.revisionId
+            {plan && <p className="break-words text-sm">{plan.invoiceNumber} · {plan.freeInvoice ? proof("goodsOnly") : pending.revisionId
               ? pendingAmount ? t(pendingAmount > 0 ? "additionalRefund" : "refundReceived", {
                   amount: formatMoney(Math.abs(pendingAmount), plan.currencyCode, plan.currencyMinorUnit),
                 }) : t("noTransfer")

@@ -17,6 +17,7 @@ import { defaultReportPeriod } from "@/lib/jakarta-date";
 interface ProfitLossData extends ReportCurrency {
   revenue: MinorAmount;
   costOfGoodsSold: MinorAmount;
+  freeGoodsCost?: MinorAmount;
   grossProfit: MinorAmount;
   grossMarginPercent: number | null;
   totalExpenses: MinorAmount;
@@ -166,6 +167,10 @@ function Report({ data, applied, refresh }: {
         <dl className="text-sm">
           <ReportLine name={t("revenue")} value={money(data.revenue)} />
           <ReportLine name={t(provisional ? "knownCosts" : "costOfGoodsSold")} value={money(data.costOfGoodsSold)} />
+          {data.freeGoodsCost != null && BigInt(data.freeGoodsCost) !== BigInt(0) &&
+            <div className="ps-4 text-muted-foreground">
+              <ReportLine name={t("freeGoods")} value={money(data.freeGoodsCost)} />
+            </div>}
           <ReportLine name={gross} value={money(data.grossProfit)} total />
           {data.expenseBreakdown.map(item => <ReportLine key={item.category}
             name={categoryNames[item.category] ?? item.category} value={money(item.amount)} />)}
@@ -178,6 +183,7 @@ function Report({ data, applied, refresh }: {
             total: money(data.returns), refunds: money(data.customerRefunds),
           })}</p>}
           <p>{hasReturns ? t("returnBasis") : ledger("cashBasis")} {t("costBasis")}</p>
+          {data.freeGoodsCost != null && BigInt(data.freeGoodsCost) !== BigInt(0) && <p>{t("freeGoodsBasis")}</p>}
           {!provisional && review}
         </div>
       </CardContent>

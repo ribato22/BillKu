@@ -904,6 +904,35 @@ describe('receivables across reports', () => {
     expect((await reports.exportInvoicesCSV(businessId)).csv).toContain(`"${huge}","IDR","0","${huge}"`);
   });
 
+  it('exports saved discounts, taxable base, tax and actual balances without spreadsheet formulas', async () => {
+    const customer = await db.customer.create({ data: { businessId, name: '  =Toko, "Uji"' } });
+    const invoice = await createInvoice('+INV-DISC', 'partial', 99900, 2, 40000, { businessId, customerId: customer.id });
+    await db.invoice.update({ where: { id: invoice.id }, data: { subtotal: 100000, discountAmount: 10000, taxAmount: 9900 } });
+    await db.creditNote.create({ data: {
+      businessId, customerId: customer.id, invoiceId: invoice.id, creditNoteNumber: 'DISC-CREDIT', currencyCode: 'IDR',
+      issueDate: invoice.issueDate, status: 'applied', total: 5000, appliedAt: invoice.issueDate, appliedAmount: 5000,
+    } });
+    const gift = await createInvoice('GIFT', 'paid', 0, 3);
+    await db.invoice.update({ where: { id: gift.id }, data: { subtotal: 100000, discountAmount: 100000 } });
+    await createInvoice('TODAY', 'sent', 200, 0);
+    const fx = await createInvoice('FOREIGN', 'sent', 123, 1);
+    const huge = 9007199254740993n;
+    await db.invoice.update({ where: { id: fx.id }, data: {
+      subtotal: huge, discountAmount: 10, taxAmount: 1, total: huge - 9n, currencyCode: 'USD', currencyMinorUnit: 2,
+    } });
+    const result = await reports.exportInvoicesCSV(businessId);
+    expect(result.csv).toContain('Subtotal,Discount,Subtotal After Discount,Tax,Total,Currency,Minor Unit');
+    expect(result.csv).toContain(`"'+INV-DISC","'  =Toko, ""Uji"""`);
+    expect(result.csv).toContain('"100000","10000","90000","9900","99900","IDR","0","40000","5000","54900"');
+    expect(result.csv).toContain('"100000","100000","0","0","0","IDR","0","0","0","0"');
+    expect(result.csv).toContain(`"${huge}","10","${huge - 10n}","1","${huge - 9n}","USD","2"`);
+    expect((await reports.exportInvoicesCSV(businessId, { currencyCode: 'IDR', status: 'overdue' })).count).toBe(1);
+    expect((await reports.exportInvoicesCSV(businessId, { currencyCode: 'IDR', status: 'open' })).count).toBe(2);
+    expect((await reports.exportInvoicesCSV(businessId, { status: 'open', search: '  tOkO ' })).count).toBe(1);
+    expect((await reports.exportInvoicesCSV(businessId, { status: 'paid', search: 'disc' })).count).toBe(0);
+    await expect(reports.exportInvoicesCSV(businessId, { status: 'unknown' })).rejects.toThrow('Status');
+  });
+
   it('normalizes open USD balances once and keeps the original precision for invoice previews', async () => {
     const old = await createInvoice('OPEN-OLD', 'partial', 10, 4);
     const cents = await createInvoice('OPEN-CENTS', 'sent', 51, 4);

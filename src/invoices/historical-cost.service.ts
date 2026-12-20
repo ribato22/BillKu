@@ -56,9 +56,20 @@ async function load(tx: Prisma.TransactionClient, businessId: string, id: string
     }
     return { createdAt: log.createdAt, actorName: log.user.email, reason, items, correction: correction === true };
   });
+  // A free invoice recognizes cost at handover. A delivery or correction
+  // after the owner opened the preview can change the affected months.
+  const deliveries = invoice.total === 0n ? await tx.deliveryNoteItem.findMany({
+    where: { deliveryNote: { businessId, invoiceId: id, confirmedAt: { not: null } }, invoiceItem: { invoiceId: id } },
+    orderBy: { id: 'asc' },
+    select: {
+      id: true, invoiceItemId: true, qty: true, deliveryNote: { select: { confirmedAt: true } },
+      corrections: { orderBy: { id: 'asc' }, select: { createdAt: true, actualQty: true } },
+    },
+  }) : [];
   // Include the audit trail so an A → B → A correction invalidates an old preview.
-  const version = digest(logs.length ? [invoice, logs.map(row => row.id)] : invoice);
-  return { ...invoice, history, version, manual };
+  const source = deliveries.length ? { ...invoice, deliveries } : invoice;
+  const version = digest(logs.length ? [source, logs.map(row => row.id)] : source);
+  return { ...invoice, history, version, manual, deliveries };
 }
 
 type Invoice = Awaited<ReturnType<typeof load>>;
@@ -227,12 +238,18 @@ export class HistoricalCostService {
         }
         return data.result as ReturnType<typeof plan>['result'];
       }
-      // Costs are recognized on cash activity, including losses on returns.
-      // A historical invoice alone need not have affected a closed period.
-      await assertPeriodOpen(tx, businessId, ...invoice.payments.map(p => p.date),
-        ...invoice.salesReturns.flatMap(r => [r.createdAt, r.reversedAt]));
       const needsSnapshot = !invoice.costSnapshot;
       const { result, changes, returns } = plan(invoice, dto);
+      // Only confirmed quantities affect free goods. Other lines on the
+      // same invoice can still be completed if their periods are open.
+      const changed = new Set(changes.map(row => row.invoiceItemId));
+      const affectedReturns = invoice.total === 0n
+        ? invoice.salesReturns.filter(row => row.items.some(item => changed.has(item.invoiceItemId)))
+        : invoice.salesReturns;
+      await assertPeriodOpen(tx, businessId, ...invoice.payments.map(p => p.date),
+        ...invoice.deliveries.flatMap(item => item.invoiceItemId && changed.has(item.invoiceItemId)
+          ? [item.deliveryNote.confirmedAt, ...item.corrections.map(c => c.createdAt)] : []),
+        ...affectedReturns.flatMap(r => [r.createdAt, r.reversedAt]));
       if (needsSnapshot) await tx.invoiceCostSnapshot.create({ data: { invoiceId: id } });
       for (const change of changes) {
         const values = { currencyCode: invoice.currencyCode, unitCost: BigInt(change.unitCost), lineCost: String(change.lineCost) };

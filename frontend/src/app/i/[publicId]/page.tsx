@@ -116,8 +116,10 @@ function PublicInvoice({ publicId }: { publicId: string }) {
   const settled = !pending && !review && invoice.status === "paid";
   const collectible = !pending && invoice.status !== "paid" && BigInt(invoice.remaining) > BigInt(0);
   const amounts: [string, MinorAmount, boolean?][] = [[p("subtotal"), invoice.subtotal]];
-  if (BigInt(invoice.discountAmount) > BigInt(0)) amounts.push([t("discount"), "-" + invoice.discountAmount]);
-  if (BigInt(invoice.taxAmount) > BigInt(0)) amounts.push([t("tax"), invoice.taxAmount]);
+  const discounted = BigInt(invoice.discountAmount) > BigInt(0);
+  if (discounted) amounts.push([t("discount"), "-" + invoice.discountAmount],
+    [t("afterDiscount"), (BigInt(invoice.subtotal) - BigInt(invoice.discountAmount)).toString()]);
+  if (discounted || BigInt(invoice.taxAmount) > BigInt(0)) amounts.push([t("tax"), invoice.taxAmount]);
   amounts.push([p("total"), invoice.total, true]);
   if (!pending) amounts.push([t("cash"), invoice.totalPaid]);
   const proofs = invoice.salesReturns ?? [];
@@ -205,14 +207,14 @@ function PublicInvoice({ publicId }: { publicId: string }) {
               <span className="break-words font-semibold tabular-nums">{money(row.total)}</span>
             </div>
             <p className="text-muted-foreground">{receiptDate(row.createdAt, locale)}</p>
-            <dl className="space-y-1 pt-1">
+            {BigInt(invoice.total) === BigInt(0) ? <p>{returns("goodsOnly")}</p> : <dl className="space-y-1 pt-1">
               <div className="flex flex-wrap justify-between gap-x-3">
                 <dt>{returns("credit")}</dt><dd className="break-words tabular-nums">{money(row.creditAmount)}</dd>
               </div>
               <div className="flex flex-wrap justify-between gap-x-3">
                 <dt>{returns("refund")}</dt><dd className="break-words tabular-nums">{money(row.refundAmount)}</dd>
               </div>
-            </dl>
+            </dl>}
           </li>)}
         </ul>
       </section>}

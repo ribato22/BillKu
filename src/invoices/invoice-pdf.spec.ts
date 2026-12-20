@@ -54,9 +54,64 @@ describe('invoice PDF', () => {
     expect(html).toContain('01234');
     expect(html).toMatch(/2,5[\s\S]*Rp500\.000[\s\S]*Rp1\.250\.000/);
     for (const [label, amount] of [
-      ['Diskon', '-Rp50.000'], ['Pajak (11,25%)', 'Rp135.000'], ['Total', 'Rp1.335.000'],
+      ['Diskon', '-Rp50.000'], ['Subtotal setelah diskon', 'Rp1.200.000'],
+      ['Pajak (11,25%)', 'Rp135.000'], ['Total', 'Rp1.335.000'],
       ['Pembayaran diterima', 'Rp500.000'], ['Nota kredit', 'Rp85.000'], ['Sisa tagihan', 'Rp750.000'],
     ]) expect(html).toContain(`${label}</td><td>${amount}</td>`);
+  });
+
+  it('shows a fully discounted invoice with zero net, tax, total and balance in PDF and CSV', () => {
+    const invoice = sample();
+    Object.assign(invoice, {
+      discountAmount: invoice.subtotal, taxEnabled: true, taxRateBps: 1100, taxAmount: 0n,
+      status: 'paid', total: 0n, totalPaid: 0n, totalCredited: 0n, remaining: 0n,
+    });
+    const html = standard.generateHtml(invoice);
+    const csv = standard.generateCsv(invoice);
+    expect(html).toContain('Lunas');
+    expect(html).not.toContain('Transfer bank');
+    expect(html).toContain('Diskon</td><td>-Rp1.250.000</td>');
+    for (const label of ['Subtotal setelah diskon', 'Pajak (11%)', 'Total', 'Sisa tagihan']) {
+      expect(html).toContain(`${label}</td><td>Rp0</td>`);
+    }
+    expect(csv).toContain(',,,Diskon,-1250000\n,,,Subtotal setelah diskon,0\n,,,Pajak (11%),0\n,,,TOTAL,0');
+    expect(csv).toContain(',,,Sisa tagihan,0');
+  });
+
+  it('uses stored minor units for the net subtotal and preserves the recorded tax', () => {
+    const invoice = sample();
+    Object.assign(invoice, {
+      currencyMinorUnit: 3, currencyCode: 'KWD', currency: { symbol: 'KD', symbolPosition: 'suffix', minorUnit: 2 },
+      subtotal: 9007199254740998n, discountAmount: 5n, taxRateBps: 1100,
+      taxAmount: 990791918021509n, total: 9997991172762502n,
+    });
+    const html = standard.generateHtml(invoice);
+    expect(html).toContain('Subtotal setelah diskon</td><td>9.007.199.254.740,993 KD</td>');
+    const csv = standard.generateCsv(invoice);
+    expect(csv).toContain(',,,Diskon,-0.005\n,,,Subtotal setelah diskon,9007199254740.993');
+    expect(csv).toContain(',,,Pajak (11%),990791918021.509\n,,,TOTAL,9997991172762.502');
+  });
+
+  it('keeps spreadsheet formulas literal while preserving quoted multiline descriptions and numeric discounts', () => {
+    const invoice = sample();
+    invoice.items[0].description = '  =1+2, "Katalog"\nBaru';
+    const csv = standard.generateCsv(invoice);
+    expect(csv).toContain(`1,"'  =1+2, ""Katalog""\nBaru",2.5,500000,1250000`);
+    expect(csv).toContain(',,,Diskon,-50000\n,,,Subtotal setelah diskon,1200000');
+    expect(csv).toContain(',,,Pajak (11.25%),135000\n,,,TOTAL,1335000');
+    expect(csv).toContain(',,,Mata uang,IDR');
+    invoice.currencyCode = '+old,"code"';
+    expect(standard.generateCsv(invoice)).toContain(`,,,Mata uang,"'+old,""code"""`);
+  });
+
+  it('omits redundant discount and tax lines when neither applied', () => {
+    const invoice = sample();
+    Object.assign(invoice, {
+      taxEnabled: false, taxAmount: 0n, discountAmount: 0n, total: invoice.subtotal, remaining: 665000n,
+    });
+    const csv = standard.generateCsv(invoice);
+    expect(csv).toContain(',,,Subtotal,1250000\n,,,TOTAL,1250000');
+    expect(standard.generateHtml(invoice)).not.toMatch(/Diskon|Subtotal setelah diskon|Pajak/);
   });
 
   it('uses the issuance precision and suffix currency even if the currency definition changes', () => {

@@ -190,6 +190,7 @@ function InvoiceDetail({ id, owner }: { id: string; owner: boolean }) {
   const tEdit = useTranslations("invoiceEdit");
   const tReceipt = useTranslations("paymentReceipt");
   const tInvoice = useTranslations("invoices");
+  const bill = useTranslations("customerInvoice");
   const gateway = useTranslations("pendingGateway");
   const balance = useTranslations("customerBalances");
   const printRef = useRef<HTMLDivElement>(null);
@@ -596,8 +597,14 @@ function InvoiceDetail({ id, owner }: { id: string; owner: boolean }) {
 
             <div className="bk-amount ms-auto max-w-sm space-y-2 text-sm print:break-inside-avoid [&>div]:flex [&>div]:justify-between [&>div]:gap-3 [&_span:last-child]:text-right">
               <div><span>{t("subtotal")}</span><span>{money(invoice.subtotal)}</span></div>
-              {invoice.taxEnabled && <div><span>PPN ({invoice.taxRateBps / 100}%)</span><span>{money(invoice.taxAmount)}</span></div>}
-              {invoice.discountAmount > 0 && <div><span>{t("discount")}</span><span>- {money(invoice.discountAmount)}</span></div>}
+              {invoice.discountAmount > 0 && <>
+                <div><span>{t("discount")}</span><span>- {money(invoice.discountAmount)}</span></div>
+                <div><span>{bill("afterDiscount")}</span><span>{money(invoice.subtotal - invoice.discountAmount)}</span></div>
+              </>}
+              {(invoice.taxEnabled || invoice.taxAmount > 0 || invoice.discountAmount > 0) && <div>
+                <span>{invoice.taxEnabled ? `PPN (${invoice.taxRateBps / 100}%)` : bill("tax")}</span>
+                <span>{money(invoice.taxAmount)}</span>
+              </div>}
               <div className="bk-total pt-3 text-lg"><span>{t("total")}</span><span>{money(invoice.total)}</span></div>
               {!pending && (totalPaid > 0 || totalCredited > 0) && <>
                 <div><span>{t("alreadyPaid")}</span><span>- {money(totalPaid)}</span></div>

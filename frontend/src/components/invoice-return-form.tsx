@@ -42,6 +42,7 @@ export type ReturnRevision = { original: ReturnEntry; cancel: boolean };
 export interface ReturnPlan {
   version: string;
   invoiceNumber: string;
+  freeInvoice?: boolean;
   currencyCode: string;
   currencyMinorUnit: number;
   remaining: number;
@@ -86,21 +87,23 @@ function editableLines(plan: ReturnPlan, original?: ReturnEntry) {
 
 export function ReturnSummary({ plan, result }: { plan: ReturnPlan; result: Preview }) {
   const t = useTranslations("invoiceReturns");
+  const proof = useTranslations("publicReturn");
   const money = (amount: number) => formatMoney(amount, plan.currencyCode, plan.currencyMinorUnit);
   const qty = new Intl.NumberFormat(useLocale(), { maximumFractionDigits: 6 });
   return <div className="space-y-3 rounded-lg bg-muted/60 p-3">
-    <ul className="space-y-2">
+    {!!result.items.length && <ul className="space-y-2">
       {result.items.map((item, index) => <li key={index} className="break-words">
-        {qty.format(item.qty)} × {item.description} · {money(item.amount)}
+        {qty.format(item.qty)} × {item.description}{!plan.freeInvoice && " · " + money(item.amount)}
         <p className="text-xs text-muted-foreground">{t(item.restock ? "restocked" : "noStock")}</p>
       </li>)}
-    </ul>
-    <dl className="space-y-1 border-t pt-2 tabular-nums">
+    </ul>}
+    {plan.freeInvoice ? <p className="font-medium">{proof("goodsOnly")}</p>
+    : <dl className="space-y-1 border-t pt-2 tabular-nums">
       {(["total", "creditAmount", "refundAmount", "remainingAfter"] as const).map(key => <div key={key}
         className={"flex flex-wrap justify-between gap-x-2 " + (key === "refundAmount" ? "font-semibold" : "")}>
         <dt>{t(key)}</dt><dd className="break-all">{money(result[key])}</dd>
       </div>)}
-    </dl>
+    </dl>}
   </div>;
 }
 
@@ -109,6 +112,7 @@ export function InvoiceReturnForm({ plan, path, save, saving, close, reload, rev
   saving: boolean; close: () => void; reload: () => void; revision?: ReturnRevision;
 }) {
   const t = useTranslations("invoiceReturns"), common = useTranslations("common");
+  const proof = useTranslations("publicReturn");
   const methods = useTranslations("paymentReceipt.methods");
   const locale = useLocale();
   const { isOnline } = useSync();
@@ -167,6 +171,7 @@ export function InvoiceReturnForm({ plan, path, save, saving, close, reload, rev
       } else {
         const data = result?.data;
         if (!Number.isSafeInteger(data?.refundAmount) || data.refundAmount < 0 || !Array.isArray(data.items)) throw new Error();
+        if (plan.freeInvoice && (data.total !== 0 || data.creditAmount !== 0 || data.refundAmount !== 0 || data.remainingAfter !== 0)) throw new Error();
         if (original && (!Number.isSafeInteger(data.refundDelta) || data.previousRefundAmount !== original.refundAmount ||
           data.refundAmount - data.previousRefundAmount !== data.refundDelta || !Array.isArray(data.stockChanges))) throw new Error();
         setPreview(data);
@@ -182,7 +187,8 @@ export function InvoiceReturnForm({ plan, path, save, saving, close, reload, rev
     <DialogHeader className="border-b px-5 py-4 pr-10 text-left">
       <DialogTitle>{t(preview ? "review" : title)}</DialogTitle>
       <DialogDescription className="break-words">
-        {plan.invoiceNumber} · {original && original.returnNumber + " · "}{t("remaining", { amount: money(plan.remaining) })}
+        {plan.invoiceNumber} · {original && original.returnNumber + " · "}
+        {plan.freeInvoice ? proof("freeInvoice", { amount: money(0) }) : t("remaining", { amount: money(plan.remaining) })}
       </DialogDescription>
     </DialogHeader>
     <div key={preview ? "review" : "select"} className="min-h-0 space-y-4 overflow-y-auto px-5 py-4 text-sm">
@@ -190,10 +196,12 @@ export function InvoiceReturnForm({ plan, path, save, saving, close, reload, rev
         {original && <p className="font-semibold">{t(cancelling ? "afterCancellation" : "afterRevision")}</p>}
         <ReturnSummary plan={plan} result={preview} />
         {original && <div className="space-y-1 break-words">
-          <p>{t("previousRefund", { amount: money(original.refundAmount) })}</p>
-          <p className="font-semibold">{delta ? t(delta > 0 ? "additionalRefund" : "refundReceived", {
-            amount: money(Math.abs(delta)),
-          }) : t("noTransfer")}</p>
+          {!plan.freeInvoice && <>
+            <p>{t("previousRefund", { amount: money(original.refundAmount) })}</p>
+            <p className="font-semibold">{delta ? t(delta > 0 ? "additionalRefund" : "refundReceived", {
+              amount: money(Math.abs(delta)),
+            }) : t("noTransfer")}</p>
+          </>}
           {preview.stockChanges?.length ? preview.stockChanges.map((change, index) =>
             <p key={index}>{t("stockEffect", { name: change.description,
               delta: (change.delta > 0 ? "+" : "") + quantities.format(change.delta) })}</p>
@@ -218,11 +226,11 @@ export function InvoiceReturnForm({ plan, path, save, saving, close, reload, rev
               disabled={busy || (delta > 0 && !method)} onChange={event => setConfirmed(event.target.checked)} />
             {t(delta < 0 ? "confirmReceived" : original ? "confirmAdditional" : "confirmed", { amount: money(Math.abs(delta)) })}
           </label>
-        </> : !original && <p>{t("creditOnly")}</p>}
+        </> : !original && !plan.freeInvoice && <p>{t("creditOnly")}</p>}
       </> : <>
         {original && <p>{t(cancelling ? "cancelHint" : "correctHint")}</p>}
         {original && cancelling && <ReturnSummary plan={plan} result={original} />}
-        {!cancelling && <p>{t("hint")}</p>}
+        {!cancelling && <p>{t(plan.freeInvoice ? "goodsHint" : "hint")}</p>}
         {!cancelling && rows.map(row => <div key={row.invoiceItemId} className="space-y-2 rounded-lg border p-3">
           <p className="break-words font-semibold">{row.description}</p>
           <p className="text-muted-foreground">{t("available", { qty: quantities.format(row.availableQty) })}</p>

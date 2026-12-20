@@ -33,6 +33,9 @@ interface PaymentLinkData {
     issueDate: string;
     dueDate: string;
     subtotal: string;
+    discountAmount: string;
+    subtotalAfterDiscount: string;
+    taxAmount: string;
     total: string;
     status: string;
     totalPaid: string;
@@ -125,15 +128,53 @@ function PublicPayment({ linkId }: { linkId: string }) {
   const [state, setState] = useState<PublicReadState>('loading');
 
   const [checking, setChecking] = useState(false);
-  const [refreshCount, setRefreshCount] = useState(0);
+  const [request, setRequest] = useState({ checkGateway: true });
+  const reading = useRef<AbortController | null>(null);
   const [confirmation, setConfirmation] = useState<Confirmation | null>(null);
   const nextCheck = useRef(0);
   const [invoiceOrigin, setInvoiceOrigin] = useState<string | null>(null);
   const checkout = useRef<AbortController | null>(null);
   const endpoint = `${API_BASE_URL}/pay/${encodeURIComponent(linkId)}`;
 
+  function reload(checkGateway: boolean) {
+    reading.current?.abort();
+    checkout.current?.abort();
+    setData(null);
+    setState('loading');
+    setRequest({ checkGateway });
+  }
+
+  useEffect(() => {
+    // A history restore and a visible tab can be reported in the same frame.
+    // Returning to a link only reads the ledger, never repeats a Midtrans POST.
+    let frame: number | undefined;
+    function resume() {
+      if (document.visibilityState !== 'visible') {
+        reading.current?.abort();
+        checkout.current?.abort();
+        if (frame !== undefined) cancelAnimationFrame(frame);
+        frame = undefined;
+        return;
+      }
+      if (frame !== undefined) return;
+      reload(false);
+      frame = requestAnimationFrame(() => { frame = undefined; });
+    }
+    function restore(event: PageTransitionEvent) {
+      if (event.persisted) resume();
+    }
+    document.addEventListener('visibilitychange', resume);
+    window.addEventListener('pageshow', restore);
+    return () => {
+      if (frame !== undefined) cancelAnimationFrame(frame);
+      document.removeEventListener('visibilitychange', resume);
+      window.removeEventListener('pageshow', restore);
+    };
+  }, []);
+
   useEffect(() => {
     const controller = new AbortController();
+    reading.current = controller;
     const returned = new URLSearchParams(window.location.search).get('return') === '1';
     let timer: ReturnType<typeof setTimeout> | undefined;
     let attempts = 0;
@@ -157,7 +198,9 @@ function PublicPayment({ linkId }: { linkId: string }) {
       // A recently expired link can still settle. Only a fresh read can
       // reveal the receipt and the exact balance (or a closed-period hold).
       if (attempts++ === 0) {
-        if (Date.now() < nextCheck.current) {
+        if (!request.checkGateway) {
+          setConfirmation(previous => previous && previous !== 'CHECKING' ? previous : 'PENDING');
+        } else if (Date.now() < nextCheck.current) {
           setConfirmation('WAIT');
         } else {
           nextCheck.current = Date.now() + 15000;
@@ -176,7 +219,7 @@ function PublicPayment({ linkId }: { linkId: string }) {
     }
     void refresh();
     return () => { controller.abort(); clearTimeout(timer); checkout.current?.abort(); };
-  }, [linkId, endpoint, refreshCount]);
+  }, [linkId, endpoint, request]);
 
   const activeExpiry = data?.status === 'ACTIVE' ? data.expiresAt : null;
   useEffect(() => {
@@ -256,7 +299,7 @@ function PublicPayment({ linkId }: { linkId: string }) {
 
   if (!data) {
     return <PublicDocumentStatus state={state} missing={t('invalidLink')} missingHint={t('linkNotFound')}
-      retry={() => { setState('loading'); setRefreshCount(n => n + 1); }} />;
+      retry={() => reload(true)} />;
   }
 
   const isPaid = data.status === 'PAID';
@@ -362,7 +405,7 @@ function PublicPayment({ linkId }: { linkId: string }) {
             {isActive && <p className="mt-2 flex items-center gap-2 text-muted-foreground print:hidden">
               <Clock aria-hidden="true" className="size-4 shrink-0" />{getTimeRemaining(data.expiresAt)}
             </p>}
-            <button type="button" disabled={confirmation === 'CHECKING'} className="mt-1 inline-flex min-h-11 items-center rounded-sm font-medium text-primary underline underline-offset-4 focus-visible:outline-2 focus-visible:outline-primary disabled:opacity-60 print:hidden" onClick={() => setRefreshCount(n => n + 1)}>
+            <button type="button" disabled={confirmation === 'CHECKING'} className="mt-1 inline-flex min-h-11 items-center rounded-sm font-medium text-primary underline underline-offset-4 focus-visible:outline-2 focus-visible:outline-primary disabled:opacity-60 print:hidden" onClick={() => reload(true)}>
               {bill('refresh')}
             </button>
           </div>
@@ -380,6 +423,12 @@ function PublicPayment({ linkId }: { linkId: string }) {
           <InvoiceItems invoice={data.invoice} />
           <dl className="ms-auto mt-4 max-w-xs space-y-2 text-sm print:break-inside-avoid">
             <div className="flex justify-between gap-2"><dt>{t('subtotal')}</dt><dd className="tabular-nums">{money(data.invoice.subtotal)}</dd></div>
+            {BigInt(data.invoice.discountAmount ?? 0) > BigInt(0) && <>
+              <div className="flex justify-between gap-2"><dt>{bill('discount')}</dt><dd className="tabular-nums">{money('-' + data.invoice.discountAmount)}</dd></div>
+              <div className="flex justify-between gap-2"><dt>{bill('afterDiscount')}</dt><dd className="tabular-nums">{money(data.invoice.subtotalAfterDiscount)}</dd></div>
+            </>}
+            {(BigInt(data.invoice.discountAmount ?? 0) > BigInt(0) || BigInt(data.invoice.taxAmount ?? 0) > BigInt(0)) &&
+              <div className="flex justify-between gap-2"><dt>{bill('tax')}</dt><dd className="tabular-nums">{money(data.invoice.taxAmount)}</dd></div>}
             <div className="flex justify-between gap-2 border-t pt-2 text-base font-bold text-primary"><dt>{t('total')}</dt><dd className="bk-amount">{money(data.invoice.total)}</dd></div>
           </dl>
           {data.business.address && <p className="mt-5 border-t border-dashed pt-4 text-sm text-muted-foreground">{data.business.address}</p>}
