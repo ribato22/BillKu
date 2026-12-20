@@ -4,6 +4,7 @@ import {
   Get,
   Header,
   Param,
+  ParseUUIDPipe,
   Post,
   Query,
   Res,
@@ -56,6 +57,16 @@ export class ReportsController {
   @Post('internal-transfers')
   async saveTransfer(@CurrentUser() user: CurrentUserData, @Body() dto: TransferInput) {
     return { data: await this.transfers.save(user, dto) };
+  }
+
+  @Get(['internal-transfers/requests/:key', 'internal-transfers/:id/correction/requests/:key'])
+  @Header('Cache-Control', 'private, no-store')
+  async transferRequest(
+    @CurrentUser() user: CurrentUserData,
+    @Param('key', ParseUUIDPipe) key: string,
+    @Param('id') id?: string,
+  ) {
+    return { data: await this.transfers.findRequest(user, key, id) };
   }
 
   @Post('internal-transfers/:id/correction/preview')

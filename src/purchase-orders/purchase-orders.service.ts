@@ -12,6 +12,7 @@ import {
 import { assertStockExpectation, correctPurchase, receivePurchase } from './purchase-receipts';
 import { pendingReturn, recordPurchaseReturn, returnVersion, settlePurchaseReturn, settlementState } from './purchase-returns';
 import { correctSettlement } from './settlement-correction';
+import { findPurchaseRequest, PurchaseRequestScope } from './purchase-request';
 import { legacyPayment } from './supplier-history';
 import { applyReceiptAmount, correctInstallment, paymentHistory, purchaseDay, recordInstallment, supplierPayments } from './supplier-payments';
 
@@ -161,6 +162,10 @@ async function validateCatalog(tx: Prisma.TransactionClient, businessId: string,
 @Injectable()
 export class PurchaseOrdersService {
   constructor(private prisma: PrismaService) {}
+
+  findRequest(businessId: string, kind: string, key: string, scope: PurchaseRequestScope) {
+    return findPurchaseRequest(this.prisma, businessId, kind, key.toLowerCase(), scope);
+  }
 
   async findAll(businessId: string, query: { status?: string; page?: number; limit?: number } = {}) {
     const { status, page = 1, limit = 20 } = query;

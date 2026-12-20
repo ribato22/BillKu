@@ -14,8 +14,9 @@ async function setup(page: Page, baseURL: string) {
   } });
   expect(registered.ok()).toBe(true);
   const headers = { Authorization: "Bearer " + (await registered.json()).data.accessToken };
+  const request = page.context().request;
   const api = async (path: string, data?: object) => {
-    const res = await page.request.fetch("/api/v1/" + path, { method: data ? "POST" : "GET", headers, data });
+    const res = await request.fetch("/api/v1/" + path, { method: data ? "POST" : "GET", headers, data });
     expect(res.ok(), path + " " + res.status()).toBe(true);
     return (await res.json()).data;
   };
@@ -37,7 +38,18 @@ async function setup(page: Page, baseURL: string) {
   return { api, account, statement, open };
 }
 
-test("mobile transfer to cash debits one fee even after a lost response and reload", async ({ page, baseURL }) => {
+async function reopenTransfer(page: Page, closeOriginal = true) {
+  const context = page.context();
+  if (closeOriginal) await page.close();
+  const reopened = await context.newPage();
+  await reopened.goto("/dashboard/reports/balance-sheet");
+  await reopened.getByRole("button", { name: "Periksa transfer" }).click();
+  const dialog = reopened.getByRole("dialog");
+  await expect(dialog.getByRole("button", { name: "Periksa transfer" })).toBeVisible();
+  return { reopened, dialog };
+}
+
+test("mobile transfer to cash debits one fee after a lost response and a new tab", async ({ page, baseURL }) => {
   const { api, account, open } = await setup(page, baseURL!);
   const sourceId = await account("Rekening Toko", 1000000);
   const targetId = await account("Laci", 0, "cash");
@@ -61,9 +73,9 @@ test("mobile transfer to cash debits one fee even after a lost response and relo
   expect(await dialog.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
   expect((await api(endpoint + "?currencyCode=IDR")).history).toHaveLength(0);
 
-  let original: object | undefined;
+  let key = "";
   await page.route("**/api/v1/" + endpoint, async route => {
-    original = route.request().postDataJSON();
+    key = route.request().postDataJSON().requestId;
     const res = await route.fetch();
     expect(res.ok()).toBe(true);
     await res.dispose();
@@ -71,16 +83,76 @@ test("mobile transfer to cash debits one fee even after a lost response and relo
   }, { times: 1 });
   await confirm.click();
   await expect(dialog.getByRole("alert")).toContainText("belum diketahui");
-  await page.reload();
-  await page.getByRole("button", { name: "Periksa transfer" }).click();
-  const retry = page.waitForRequest(req => req.method() === "POST" && req.url().endsWith(endpoint));
-  await dialog.getByRole("button", { name: "Periksa transfer" }).click();
-  expect((await retry).postDataJSON()).toEqual(original);
-  await expect(dialog.getByRole("region", { name: "Rekening Toko" })).toContainText(/897\.500/);
-  await expect(dialog.getByRole("region", { name: "Laci" })).toContainText(/100\.000/);
+  const actions: string[] = [];
+  page.context().on("request", req => {
+    const path = new URL(req.url()).pathname;
+    if (path.includes(endpoint + "/requests/") || (path.endsWith(endpoint) && req.method() === "POST")) {
+      actions.push(req.method() + " " + path);
+    }
+  });
+  const { dialog: recovered } = await reopenTransfer(page);
+  await recovered.getByRole("button", { name: "Periksa transfer" }).click();
+  await expect(recovered.getByRole("region", { name: "Rekening Toko" })).toContainText(/897\.500/);
+  await expect(recovered.getByRole("region", { name: "Laci" })).toContainText(/100\.000/);
+  expect(actions).toEqual(["GET /api/v1/" + endpoint + "/requests/" + key]);
   expect(await api(balances + "?currencyCode=IDR")).toMatchObject({ cash: 997500, difference: 0 });
   expect((await api(endpoint + "?currencyCode=IDR")).history).toMatchObject([{ sourceId, targetId, amount: 100000, fee: 2500 }]);
 });
+
+for (const action of ["Kirim ulang", "Buang draf"]) {
+  test("missing transfer requires an explicit choice in a new tab — " + action, async ({ page, baseURL }) => {
+    const { api, account, open } = await setup(page, baseURL!);
+    const sourceId = await account("Asal", 500000);
+    const targetId = await account("Tujuan", 50000);
+    const dialog = await open();
+    await dialog.getByLabel("Rekening asal").selectOption(sourceId);
+    await dialog.getByLabel("Rekening tujuan").selectOption(targetId);
+    await dialog.getByLabel("Nominal transfer").fill("100000");
+    await dialog.getByLabel("Biaya administrasi").fill("2500");
+    await dialog.getByRole("button", { name: "Tinjau transfer" }).click();
+    const posts: { requestId: string }[] = [];
+    page.context().on("request", req => {
+      if (req.method() === "POST" && req.url().endsWith(endpoint)) posts.push(req.postDataJSON());
+    });
+    await page.route("**/api/v1/" + endpoint, route => route.abort("connectionreset"), { times: 1 });
+    await dialog.getByRole("button", { name: "Konfirmasi transfer" }).click();
+    await expect(dialog.getByRole("alert")).toContainText("belum diketahui");
+    const { reopened, dialog: recovered } = await reopenTransfer(page);
+    const check = recovered.getByRole("button", { name: "Periksa transfer" });
+    const submit = recovered.getByRole("button", { name: action, exact: true });
+    const lookup = "**/api/v1/" + endpoint + "/requests/" + posts[0].requestId;
+    await reopened.route(lookup, route => route.abort("connectionreset"), { times: 1 });
+    await check.click();
+    await expect(check).toBeEnabled();
+    await expect(submit).toHaveCount(0);
+    const read = reopened.waitForRequest(lookup);
+    await check.click();
+    expect((await read).method()).toBe("GET");
+    await expect(submit).toBeEnabled();
+    expect(posts).toHaveLength(1);
+    expect((await api(endpoint + "?currencyCode=IDR")).history).toHaveLength(0);
+    const stale = action === "Buang draf" ? await reopenTransfer(reopened, false) : null;
+    if (stale) {
+      await stale.dialog.getByRole("button", { name: "Periksa transfer" }).click();
+      await expect(stale.dialog.getByRole("button", { name: "Kirim ulang" })).toBeEnabled();
+      reopened.once("dialog", prompt => prompt.accept());
+    }
+    await submit.click();
+    await expect(recovered.getByRole("button", { name: "Transfer antar rekening" })).toBeVisible();
+    if (stale) {
+      await stale.dialog.getByRole("button", { name: "Kirim ulang" }).click();
+      await expect(stale.dialog.getByRole("button", { name: "Transfer antar rekening" })).toBeVisible();
+      await expect(stale.dialog.getByRole("region", { name: "Asal" })).toContainText(/500\.000/);
+    }
+    await reopened.reload();
+    await expect(reopened.getByRole("button", { name: /Buku kas/ })).toBeVisible();
+    const resent = action === "Kirim ulang";
+    expect(posts).toHaveLength(resent ? 2 : 1);
+    if (resent) expect(posts[1]).toEqual(posts[0]);
+    expect((await api(endpoint + "?currencyCode=IDR")).history).toHaveLength(resent ? 1 : 0);
+    expect(await api(balances + "?currencyCode=IDR")).toMatchObject({ cash: resent ? 547500 : 550000, difference: 0 });
+  });
+}
 
 test("owner picks the exact statement pair and links an existing transfer without creating another", async ({ page, baseURL }) => {
   const { api, account, statement, open } = await setup(page, baseURL!);

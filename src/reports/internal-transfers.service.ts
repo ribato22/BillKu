@@ -15,6 +15,10 @@ import { catalogCurrency, currencyScale } from './report-currency';
 
 type Tx = Prisma.TransactionClient;
 
+function requestAuditId(businessId: string, key: string, correction = false) {
+  return (correction ? 'revise-transfer:' : 'internal:') + businessId + ':' + key.toLowerCase();
+}
+
 export class TransferInput {
   @IsUUID() requestId!: string;
   @IsString() @MaxLength(128) sourceId!: string;
@@ -138,6 +142,30 @@ export class InternalTransfersService {
     });
   }
 
+  findRequest(user: CurrentUserData, key: string, correctionId?: string) {
+    const { businessId } = user;
+    return this.db.$transaction(async tx => {
+      await assertOwner(tx, user);
+      // Pairing a bank entry to an existing transfer and revising it both
+      // preserve the creation key. Their own keys live in the atomic audit log.
+      const event = await tx.auditLog.findUnique({
+        where: { id: requestAuditId(businessId, key, !!correctionId), businessId, resource: 'internal-transfer' },
+        select: { resourceId: true },
+      });
+      if (correctionId && event && event.resourceId !== correctionId) {
+        throw new ConflictException('Referensi koreksi tidak cocok dengan transfer ini.');
+      }
+      const select = { id: true };
+      const transfer = event
+        ? await tx.internalTransfer.findUnique({ where: { id: event.resourceId, businessId }, select })
+        : !correctionId && await tx.internalTransfer.findUnique({
+          where: { businessId_requestId: { businessId, requestId: key.toLowerCase() } }, select,
+        });
+      if (transfer) return { status: 'saved', transferId: transfer.id };
+      return { status: event ? 'deleted' : 'missing', transferId: null };
+    });
+  }
+
   revise(user: CurrentUserData, id: string, dto: TransferChange, confirm?: ReviewConfirmation) {
     const { businessId, userId } = user;
     const { action, revision } = dto;
@@ -146,7 +174,7 @@ export class InternalTransfersService {
     if (confirm && !reason) throw new BadRequestException('Isi alasan perubahan transfer.');
     return this.db.$transaction(async tx => {
       const actorName = await assertOwner(tx, user);
-      const auditId = confirm && 'revise-transfer:' + businessId + ':' + confirm.requestId.toLowerCase();
+      const auditId = confirm && requestAuditId(businessId, confirm.requestId, true);
       const payloadHash = digest([id, action, revision, after, reason, confirm?.reviewVersion]);
       if (auditId) {
         const prior = await tx.auditLog.findUnique({ where: { id: auditId } });
@@ -236,7 +264,7 @@ export class InternalTransfersService {
     const payloadHash = digest([sourceId, targetId, amount, fee, dto.date, outgoingId, incomingId, existingId]);
     return this.db.$transaction(async tx => {
       await assertOwner(tx, user);
-      const auditId = 'internal:' + businessId + ':' + requestId;
+      const auditId = requestAuditId(businessId, requestId);
       const prior = await tx.auditLog.findUnique({ where: { id: auditId } });
       if (prior) {
         if (prior.businessId !== businessId || !prior.changes || JSON.parse(prior.changes).payloadHash !== payloadHash) {

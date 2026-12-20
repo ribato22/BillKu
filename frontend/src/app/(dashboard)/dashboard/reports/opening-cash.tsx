@@ -10,6 +10,8 @@ import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, Di
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { authService } from "@/lib/auth";
+import { checkSubmission, clearSubmission, retainSubmission } from "@/lib/submission-recovery";
+import { SubmissionActions } from "@/components/submission-actions";
 import { generateId } from "@/lib/id";
 import { jakartaDay } from "@/lib/jakarta-date";
 import { exactMinorUnits, formatMoney, reportUnits, toMinorUnits, type MinorAmount } from "@/lib/money";
@@ -67,6 +69,10 @@ function Control({ currencyCode, storageKey, onChange }: Props & { storageKey: s
   const [correction, setCorrection] = useState<Selection | null>(null);
   const transferKey = "transfer:" + storageKey;
   const [unconfirmed, setUnconfirmed] = useState(() => readTransfer(transferKey));
+  const [missingTransfer, setMissingTransfer] = useState(false);
+  useEffect(() => {
+    if (unconfirmed) retainSubmission(transferKey, unconfirmed, "resume");
+  }, [transferKey, unconfirmed]);
   const [transfer, setTransfer] = useState(false);
   const changed = useRef(false);
   const [book, setBook] = useState<Book | null>(null);
@@ -95,6 +101,7 @@ function Control({ currencyCode, storageKey, onChange }: Props & { storageKey: s
   }, [open, currencyCode, loadError, revision, pending]);
 
   function reload() {
+    setMissingTransfer(false);
     setError("");
     setBook(null);
     setEdit(null);
@@ -103,13 +110,51 @@ function Control({ currencyCode, storageKey, onChange }: Props & { storageKey: s
     setRevision(n => n + 1);
   }
 
-  async function saveTransfer(attempt: TransferAttempt) {
-    if (sending.current || !navigator.onLine) return;
+  function transferPath(attempt: TransferAttempt) {
+    return "transferId" in attempt ? transferEndpoint + "/" + encodeURIComponent(attempt.transferId) + "/correction" : transferEndpoint;
+  }
+
+  async function checkTransfer(discard: boolean) {
+    if (!unconfirmed || sending.current || !navigator.onLine) return;
     sending.current = true;
     setSaving(true);
-    try { sessionStorage.setItem(transferKey, JSON.stringify(attempt)); } catch { /* Keep the same request in memory. */ }
+    setMissingTransfer(false);
     try {
-      const path = "transferId" in attempt ? transferEndpoint + "/" + encodeURIComponent(attempt.transferId) + "/correction" : transferEndpoint;
+      const { status } = await checkSubmission(transferPath(unconfirmed) + "/requests/" + encodeURIComponent(unconfirmed.body.requestId));
+      if (status === "missing" && !discard) {
+        setMissingTransfer(true);
+        return;
+      }
+      if (status === "saved") toast.success(t("Transaksi sudah tercatat.", "Transaction already recorded."));
+      if (status === "deleted") toast.info(t("Catatan tidak tersedia lagi.", "Record no longer available."));
+      clearSubmission(transferKey, unconfirmed);
+      setUnconfirmed(null);
+      changed.current = true;
+      reload();
+    } catch {
+      toast.error(t("Status belum dapat diperiksa. Coba lagi.", "Unable to check the status. Try again."));
+    } finally { sending.current = false; setSaving(false); }
+  }
+
+  async function saveTransfer(attempt: TransferAttempt) {
+    if (sending.current || !navigator.onLine) return;
+    if (!retainSubmission(transferKey, attempt, unconfirmed ? "resume" : "new")) {
+      const existing = readTransfer(transferKey);
+      setUnconfirmed(existing);
+      if (existing || unconfirmed) reload();
+      if (unconfirmed && !existing) {
+        changed.current = true;
+        toast.info(t("Draf transfer sudah ditangani di tab lain.", "Another tab already handled this transfer draft."));
+        return;
+      }
+      toast.error(t("Transfer belum dikirim. Periksa transaksi tertunda dan penyimpanan peramban.", "Transfer not sent. Check pending transfers and browser storage."));
+      return;
+    }
+    sending.current = true;
+    setSaving(true);
+    setMissingTransfer(false);
+    try {
+      const path = transferPath(attempt);
       const response = await authService.fetchWithAuth(path, { method: "POST", body: JSON.stringify(attempt.body) });
       const result = await response.json().catch(() => null);
       if (response.ok && result?.data?.id) {
@@ -123,7 +168,7 @@ function Control({ currencyCode, storageKey, onChange }: Props & { storageKey: s
         const fallback = t("Muat ulang dan periksa rekening, mutasi serta periode terkunci.", "Reload and check accounts, bank matches and closed months.");
         setError(typeof result?.message === "string" ? t(result.message, fallback) : fallback);
       } else throw Error();
-      try { sessionStorage.removeItem(transferKey); } catch { /* Already handled in memory. */ }
+      clearSubmission(transferKey, attempt);
       setUnconfirmed(null);
     } catch {
       setUnconfirmed(attempt);
@@ -200,7 +245,10 @@ function Control({ currencyCode, storageKey, onChange }: Props & { storageKey: s
 
   return <Dialog open={open} onOpenChange={value => {
     if (sending.current) return;
-    if (value) reload();
+    if (value) {
+      setUnconfirmed(readTransfer(transferKey));
+      reload();
+    }
     setOpen(value);
     if (!value && changed.current) {
       changed.current = false;
@@ -231,6 +279,9 @@ function Control({ currencyCode, storageKey, onChange }: Props & { storageKey: s
         correction || pendingCorrection ? <AccountCorrection book={book} selected={correction} pending={pendingCorrection}
           saving={saving} online={isOnline} back={() => setCorrection(null)} reload={reload} save={saveCorrection} /> :
         transfer || unconfirmed ? <InternalTransfers book={book} pending={unconfirmed} saving={saving} online={isOnline}
+          missing={missingTransfer} recovery={unconfirmed && <SubmissionActions
+            label={t("Periksa transfer", "Check transfer")} missing={missingTransfer} disabled={saving || !isOnline}
+            check={checkTransfer} resend={() => saveTransfer(unconfirmed)} />}
           back={() => setTransfer(false)} save={saveTransfer} /> :
         edit ? <Editor book={book} entry={edit === "new" ? null : edit} back={() => setEdit(null)}
           save={save} saving={saving} online={isOnline} /> :

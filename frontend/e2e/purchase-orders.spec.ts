@@ -3,7 +3,8 @@ import { expect, test } from "@playwright/test";
 
 test.use({ viewport: { width: 390, height: 844 } });
 
-test("a mobile owner receives a purchase in stages, retries after reload and corrects stock once", async ({ page, context, baseURL }) => {
+test("a mobile owner resumes a receipt and a correction across tabs without changing stock twice", async ({ page: initial, context, baseURL }) => {
+  let page = initial;
   await context.addCookies([{ name: "NEXT_LOCALE", value: "id", url: baseURL! }]);
   const registration = await page.request.post("/api/v1/auth/register", { data: {
     email: randomUUID() + "@example.test", password: "Purchase-order-test", businessName: "Kedai Uji",
@@ -36,8 +37,35 @@ test("a mobile owner receives a purchase in stages, retries after reload and cor
     })) : [product], meta: { total: 101 } } });
   });
   await page.getByRole("button", { name: "Buat pesanan" }).click();
-  const dialog = page.getByRole("dialog");
+  let dialog = page.getByRole("dialog");
   const action = (name: string) => dialog.getByRole("button", { name, exact: true });
+  async function recover(endpoint: string, button: string, kind: string, progress: string) {
+    let key = "";
+    await page.route(endpoint, async route => {
+      key = route.request().postDataJSON().requestId;
+      const committed = await route.fetch();
+      expect(committed.ok()).toBe(true);
+      await committed.dispose();
+      await route.abort("connectionreset");
+    }, { times: 1 });
+    await action(button).click();
+    await expect(action("Periksa penyimpanan")).toBeEnabled();
+    expect(key).toBeTruthy();
+    await page.close();
+    page = await context.newPage();
+    dialog = page.getByRole("dialog");
+    const recovery: string[] = [];
+    page.on("request", req => {
+      const path = new URL(req.url()).pathname;
+      if (path.startsWith("/api/v1/purchase-orders") && (req.method() !== "GET" || path.includes("/requests/"))) {
+        recovery.push(req.method() + " " + path);
+      }
+    });
+    await page.goto("/dashboard/purchase-orders");
+    await action("Periksa penyimpanan").click();
+    await expect(dialog).toContainText(progress);
+    expect(recovery).toEqual(["GET /api/v1/purchase-orders/requests/" + kind + "/" + key]);
+  }
   await dialog.getByLabel("Nama pemasok").fill("Pemasok Pusat");
   await dialog.getByRole("searchbox").fill("Kopi");
   await dialog.getByRole("button", { name: /Z Kopi/ }).click();
@@ -78,21 +106,7 @@ test("a mobile owner receives a purchase in stages, retries after reload and cor
   await quantity.fill("6");
   await expect(action("Simpan penerimaan")).toBeDisabled();
   await quantity.fill("3");
-  let submitted: unknown;
-  await page.route(receive, async route => {
-    submitted = route.request().postDataJSON();
-    const committed = await route.fetch();
-    expect(committed.ok()).toBe(true);
-    await committed.dispose();
-    await route.abort("connectionreset");
-  }, { times: 1 });
-  await action("Simpan penerimaan").click();
-  await expect(action("Periksa penyimpanan")).toBeVisible();
-  await page.reload();
-  const replay = page.waitForRequest(receive);
-  await action("Periksa penyimpanan").click();
-  expect((await replay).postDataJSON()).toEqual(submitted);
-  await expect(dialog).toContainText("3 dari 5 diterima");
+  await recover(receive, "Simpan penerimaan", "receive", "3 dari 5 diterima");
   await expect(dialog.getByRole("article")).toHaveCount(1);
   expect(await read("products/" + product.id)).toMatchObject({ currentStock: 5, unitCost: 535, stockValue: "2675", unitCostCurrencyCode: "USD" });
   await action("Koreksi penerimaan").click();
@@ -100,13 +114,12 @@ test("a mobile owner receives a purchase in stages, retries after reload and cor
   await expect(action("Simpan koreksi")).toBeDisabled();
   await dialog.getByLabel("Alasan koreksi").fill("Satu kemasan ditolak");
   await expect(dialog.getByRole("status")).toContainText("berkurang 1");
-  await action("Simpan koreksi").click();
-  await expect(dialog).toContainText("2 dari 5 diterima");
+  await recover("**/api/v1/purchase-orders/*/receipts/*/corrections", "Simpan koreksi", "receipt-correction", "2 dari 5 diterima");
   await expect(dialog).toContainText("Satu kemasan ditolak");
   expect(await read("products/" + product.id)).toMatchObject({ currentStock: 4 });
   await action("Terima barang").click();
   await action("Isi semua sisa").click();
-  await expect(quantity).toHaveValue("3");
+  await expect(dialog.getByLabel("Jumlah diterima kali ini")).toHaveValue("3");
   await action("Simpan penerimaan").click();
   await expect(dialog).toContainText("Diterima lengkap");
   await expect(action("Terima barang")).toHaveCount(0);
@@ -122,6 +135,66 @@ test("a mobile owner receives a purchase in stages, retries after reload and cor
   await page.goto("/dashboard/reports/balance-sheet");
   await expect(page.locator('[data-slot="card"]').filter({ hasText: "Persediaan" }).first()).toContainText(/39[.,]25/);
 });
+
+for (const saved of [true, false]) {
+  test("a new tab checks a purchase without replay and " + (saved ? "opens the only order" : "can discard a missing draft"), async ({ page, context, baseURL }) => {
+    await context.addCookies([{ name: "NEXT_LOCALE", value: "id", url: baseURL! }]);
+    const registration = await page.request.post("/api/v1/auth/register", { data: {
+      email: randomUUID() + "@example.test", password: "Purchase-order-test", businessName: "Toko Uji",
+    } });
+    expect(registration.ok()).toBe(true);
+    const headers = { Authorization: "Bearer " + (await registration.json()).data.accessToken };
+    const product = await page.request.post("/api/v1/products", { headers, data: {
+      name: "Teh Earl Grey", price: 22000, currentStock: 1, trackStock: true,
+    } });
+    expect(product.ok()).toBe(true);
+    await page.goto("/dashboard/purchase-orders");
+    await page.getByRole("button", { name: "Buat pesanan" }).click();
+    const form = page.getByRole("dialog");
+    await form.getByLabel("Nama pemasok").fill("Pemasok Teh");
+    await form.getByRole("searchbox").fill("Teh");
+    await form.getByRole("button", { name: /Teh Earl Grey/ }).click();
+    await form.getByLabel("Harga beli (IDR)").fill("12500");
+    const path = "/api/v1/purchase-orders";
+    const writes: string[] = [];
+    const reads: string[] = [];
+    context.on("request", req => {
+      if (req.method() === "POST" && req.url().endsWith(path)) writes.push(req.postDataJSON().requestId);
+      if (req.method() === "GET" && req.url().includes(path + "/requests/")) reads.push(new URL(req.url()).pathname);
+    });
+    await page.route("**" + path, async route => {
+      if (saved) {
+        const result = await route.fetch();
+        expect(result.ok()).toBe(true);
+        await result.dispose();
+      }
+      await route.abort("connectionreset");
+    }, { times: 1 });
+    await form.getByRole("button", { name: "Simpan pesanan" }).click();
+    await expect(form.getByRole("button", { name: "Periksa penyimpanan" })).toBeEnabled();
+    await page.close();
+    const next = await context.newPage();
+    await next.goto("/dashboard/purchase-orders");
+    const dialog = next.getByRole("dialog");
+    await dialog.getByRole("button", { name: "Periksa penyimpanan" }).click();
+    if (saved) {
+      await expect(dialog).toContainText("0 dari 1 diterima");
+      await expect(dialog).toContainText("Pemasok Teh");
+    } else {
+      next.once("dialog", prompt => prompt.accept());
+      await dialog.getByRole("button", { name: "Buang draf" }).click();
+      await expect(dialog).toBeHidden();
+    }
+    expect(writes).toHaveLength(1);
+    expect(reads).toContain(path + "/requests/create/" + writes[0]);
+    const orders = await next.request.get(path, { headers });
+    expect(orders.ok()).toBe(true);
+    expect((await orders.json()).data).toHaveLength(saved ? 1 : 0);
+    await next.reload();
+    await expect(next.getByRole("button", { name: "Buat pesanan" })).toBeEnabled();
+    await expect(dialog).toBeHidden();
+  });
+}
 
 test("a product needed for a purchase returns to the catalog after rejected online and offline deletions", async ({ page, context, baseURL }) => {
   await context.addCookies([{ name: "NEXT_LOCALE", value: "id", url: baseURL! }]);

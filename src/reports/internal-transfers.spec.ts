@@ -110,6 +110,7 @@ describe('internal cash transfers over HTTP', () => {
   }
 
   const correctionPath = (id: string) => url + '/' + id + '/correction';
+  const lookup = (key: string, id?: string) => (id ? correctionPath(id) : url) + '/requests/' + key;
   const reason = 'Salah mencatat transfer';
   const change = (revision = 0) => ({ action: 'correct', revision, sourceId, targetId, amount: 125000, fee: 3000 });
   const cancel = (revision = 0) => ({ action: 'cancel', revision });
@@ -137,6 +138,55 @@ describe('internal cash transfers over HTTP', () => {
     expect(rows('EXPENSE')).toMatchObject(fee ? [{ debit: fee, credit: 0 }] : []);
     expect(rows('INTERNAL_TRANSFER')).toMatchObject(principal ? [{ debit: principal, credit: principal }] : []);
   }
+
+  it('resolves saved, missing and removed transfers per business without posting a transfer or fee', async () => {
+    const input = transfer();
+    const path = lookup(input.requestId.toUpperCase());
+    const missing = { status: 200, data: { status: 'missing', transferId: null } };
+    expect(await call(path)).toEqual(missing);
+    expect(await db.internalTransfer.count({ where: { businessId } })).toBe(0);
+    expect(await db.expense.count({ where: { businessId } })).toBe(0);
+    const id = await post(input);
+    const saved = { status: 200, data: { status: 'saved', transferId: id } };
+    const response = await fetch(origin + path, { headers: { Authorization: 'Bearer ' + owner } });
+    expect(response.headers.get('cache-control')).toContain('no-store');
+    expect(await call(path)).toEqual(saved);
+    expect(await call(path, undefined, (await shop()).owner)).toEqual(missing);
+    expect((await call(path, undefined, '')).status).toBe(401);
+    expect((await call(lookup('not-a-uuid'))).status).toBe(400);
+    expect(await db.auditLog.count({ where: { businessId, resource: 'internal-transfer' } })).toBe(1);
+    expect(await db.internalTransfer.count({ where: { businessId } })).toBe(1);
+    expect(await db.expense.count({ where: { businessId } })).toBe(1);
+    await db.internalTransfer.delete({ where: { id } });
+    expect(await call(path)).toEqual({ status: 200, data: { status: 'deleted', transferId: null } });
+  });
+
+  it('recovers a legacy transfer by the original key even without its creation audit event', async () => {
+    const input = transfer();
+    const id = await post(input);
+    await db.auditLog.deleteMany({ where: { businessId, resource: 'internal-transfer' } });
+    expect((await call(lookup(input.requestId))).data).toEqual({ status: 'saved', transferId: id });
+  });
+
+  it('distinguishes correction and cancellation requests from the original transfer across revisions', async () => {
+    const input = transfer();
+    const id = await post(input);
+    const correction = (await review(id, change())).body;
+    const missing = { status: 'missing', transferId: null };
+    expect((await call(lookup(correction.requestId, id))).data).toEqual(missing);
+    expect((await call(lookup(input.requestId, id))).data).toEqual(missing);
+    await apply(id, correction);
+    const undo = (await review(id, cancel(1))).body;
+    await apply(id, undo);
+    for (const path of [lookup(input.requestId), lookup(correction.requestId, id), lookup(undo.requestId, id)]) {
+      expect((await call(path)).data).toEqual({ status: 'saved', transferId: id });
+    }
+    expect((await call(lookup(undo.requestId, 'wrong-transfer'))).status).toBe(409);
+    expect((await call(lookup(undo.requestId))).data).toEqual(missing);
+    expect(await db.internalTransfer.findUnique({ where: { id } })).toMatchObject({ revision: 2, cancelledAt: expect.any(Date) });
+    expect(await db.auditLog.count({ where: { businessId, resource: 'internal-transfer' } })).toBe(3);
+    expect(await db.expense.count({ where: { businessId } })).toBe(0);
+  });
 
   it('moves principal and fee to the revised accounts, then cancels both without losing either audit trail', async () => {
     const till = await account('Laci', 400000, 'cash');
@@ -346,6 +396,7 @@ describe('internal cash transfers over HTTP', () => {
     expect((await call('/reports/monthly-close?month=2025-02')).data.unmatchedCount).toBe(2);
     const [id, replay] = await Promise.all([post(body), post(body)]);
     expect(replay).toBe(id);
+    expect((await call(lookup(body.requestId))).data).toEqual({ status: 'saved', transferId: id });
     expect((await call(url, { ...body, requestId: randomUUID() })).status).toBe(409);
     expect(await preview()).toMatchObject({ suggestions: [], history: [{ id, paired: true }] });
     await verifyPaired(fee);
@@ -363,6 +414,7 @@ describe('internal cash transfers over HTTP', () => {
     expect((await call(url, { ...transfer(), ...pair })).status).toBe(409);
     const link = { ...transfer(), ...pair, existingId };
     expect(await post(link)).toBe(existingId);
+    expect((await call(lookup(link.requestId))).data).toEqual({ status: 'saved', transferId: existingId });
     expect(await post(link)).toBe(existingId);
     expect(await post(manual)).toBe(existingId);
     expect(await db.expense.findMany({ where: { businessId } })).toEqual(before);
@@ -440,6 +492,8 @@ describe('internal cash transfers over HTTP', () => {
         user: { create: { email: randomUUID() + '@example.test', passwordHash: 'test' } } } });
       const token = jwt.sign({ sub: member.userId, businessId, membershipId: member.id, sessionVersion: 0, type: 'access' });
       expect((await call(url + '?currencyCode=IDR', undefined, token)).status).toBe(403);
+      expect((await call(lookup(body.requestId), undefined, token)).status).toBe(403);
+      expect((await call(lookup(body.requestId, 'example'), undefined, token)).status).toBe(403);
       expect((await call(url, body, token)).status).toBe(403);
     }
     for (const patch of [{ amount: 0 }, { amount: 1.25 }, { amount: '10' }, { fee: -1 }, { fee: true },

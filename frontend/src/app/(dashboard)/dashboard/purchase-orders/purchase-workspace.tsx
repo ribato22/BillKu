@@ -10,8 +10,10 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { authService } from "@/lib/auth";
+import { SubmissionActions } from "@/components/submission-actions";
+import { checkSubmission, clearSubmission, readSubmission, retainSubmission } from "@/lib/submission-recovery";
 import { refreshProducts } from "@/lib/db/remote-cache";
-import { orderMoney, orderPath, type OrderAction, type Purchase, type PurchaseDetail } from "./order";
+import { orderMoney, orderPath, orderRequestPath, type OrderAction, type Purchase, type PurchaseDetail } from "./order";
 import { CreatePurchase } from "./create-purchase";
 import { ReviewPurchase } from "./review-purchase";
 import { SupplierBalances } from "./supplier-balances";
@@ -19,10 +21,12 @@ import { PendingReturns } from "./supplier-returns";
 
 function readAttempt(storageKey: string): OrderAction | null {
   try {
-    const saved = sessionStorage.getItem(storageKey);
+    const saved = readSubmission(storageKey);
     if (!saved) return null;
     const action = JSON.parse(saved);
     if (typeof action?.label !== "string" || (!action.body?.requestId && !action.status)) return null;
+    if (action.status && (!action.orderId || !["sent", "cancelled"].includes(action.status) || action.body)) return null;
+    if (!action.status && typeof action.body?.requestId !== "string") return null;
     if (action.orderId && !/^[a-z0-9_-]+$/i.test(action.orderId)) return null;
     if (action.receiptItemId && !/^\d+$/.test(action.receiptItemId)) return null;
     if (action.payment && (!action.orderId || !action.body?.requestId || action.status || action.receiptItemId)) return null;
@@ -36,10 +40,22 @@ function readAttempt(storageKey: string): OrderAction | null {
   } catch { return null; }
 }
 
+function pendingAction(action: OrderAction) {
+  if (!action.orderId) return "new";
+  if (action.status) return action.status === "sent" ? "markOrdered" : "cancel";
+  if (action.receiptItemId) return "correct";
+  if (action.payment && !action.paymentId) return "pay";
+  if (action.settlementId && (action.body?.actualAmount === "0" || action.body?.actualQty === 0)) return "cancelSettlement";
+  // Return and installment correction labels already include the action.
+  if (action.paymentId || action.returnReceiptId || action.settleReturnId) return null;
+  return "receive";
+}
+
 export function PurchaseWorkspace({ payables = false }: { payables?: boolean }) {
   const { business, user, role } = useAuth();
   if (!business || !user || role !== "owner") return null;
-  return <Purchases key={business.id} businessId={business.id} storageKey={`purchase:${business.id}:${user.id}`} payables={payables} />;
+  const storageKey = `purchase:${business.id}:${user.id}`;
+  return <Purchases key={storageKey} businessId={business.id} storageKey={storageKey} payables={payables} />;
 }
 
 function Purchases({ businessId, storageKey, payables }: { businessId: string; storageKey: string; payables: boolean }) {
@@ -51,6 +67,11 @@ function Purchases({ businessId, storageKey, payables }: { businessId: string; s
   const [list, setList] = useState<{ data: Purchase[]; pagination: { totalPages: number } } | null>(null);
   const [loadError, setLoadError] = useState(false);
   const [pending, setPending] = useState<OrderAction | null>(() => readAttempt(storageKey));
+  const actionName = pending && pendingAction(pending);
+  const [missing, setMissing] = useState(false);
+  useEffect(() => {
+    if (pending) retainSubmission(storageKey, pending, "resume");
+  }, [storageKey, pending]);
   const [modal, setModal] = useState<"create" | "review" | "pending" | null>(pending ? "pending" : null);
   const [selected, setSelected] = useState<PurchaseDetail | null>(null);
   const [error, setError] = useState("");
@@ -83,6 +104,7 @@ function Purchases({ businessId, storageKey, payables }: { businessId: string; s
     reading.current?.abort();
     setModal(null);
     setError("");
+    setMissing(false);
     setSelected(null);
   }
 
@@ -105,24 +127,96 @@ function Purchases({ businessId, storageKey, payables }: { businessId: string; s
     }
   }
 
-  function clearAttempt() {
+  function clearAttempt(action: OrderAction) {
     setPending(null);
-    try { sessionStorage.removeItem(storageKey); } catch { /* Still cleared in memory. */ }
+    setMissing(false);
+    clearSubmission(storageKey, action);
+  }
+
+  function refreshLedger(action: OrderAction) {
+    if (!action.orderId) setPage(1);
+    setRevision(value => value + 1);
+    if (action.orderId && !action.status && !action.payment) {
+      void refreshProducts(true).catch(() => toast.warning(t("cachePending")));
+    }
+  }
+
+  async function check(discard: boolean) {
+    if (sending.current || !pending) return;
+    sending.current = true;
+    setSaving(true);
+    setMissing(false);
+    setError("");
+    try {
+      // Status changes predate request keys. Inspect the order, without
+      // replaying a PATCH or rolling a later receipt back to "sent".
+      if (pending.status) {
+        const response = await authService.fetchWithAuth(orderPath(pending), { method: "GET", cache: "no-store" });
+        if (response.status === 404) {
+          clearAttempt(pending);
+          setModal(null);
+          setRevision(value => value + 1);
+          toast.info(t("unavailable"));
+          return;
+        }
+        if (!response.ok) throw Error();
+        const { data: current }: { data: PurchaseDetail } = await response.json();
+        if (!current || current.id !== pending.orderId || !current.status) throw Error();
+        const canSend = !current.history.length && (current.status === "draft" ||
+          (current.status === "sent" && pending.status === "cancelled"));
+        if (canSend && !discard) { setMissing(true); return; }
+        clearAttempt(pending);
+        refreshLedger(pending);
+        setSelected(current);
+        setModal("review");
+        return;
+      }
+      const result = await checkSubmission(orderRequestPath(pending));
+      if (result.status === "missing" && !discard) { setMissing(true); return; }
+      if (result.status === "saved" && (!result.orderId || (pending.orderId && result.orderId !== pending.orderId))) throw Error();
+      clearAttempt(pending);
+      refreshLedger(pending);
+      if (result.status === "saved" && result.orderId) {
+        await openOrder(result.orderId);
+      } else {
+        if (result.status === "deleted") toast.info(t("unavailable"));
+        setModal(null);
+      }
+    } catch {
+      setError(t("checkError"));
+    } finally {
+      sending.current = false;
+      setSaving(false);
+    }
   }
 
   async function submit(action: OrderAction) {
     if (sending.current) return;
+    if (!retainSubmission(storageKey, action, pending ? "resume" : "new")) {
+      const existing = readAttempt(storageKey);
+      setMissing(false);
+      if (existing) { setPending(existing); setModal("pending"); }
+      else if (pending) {
+        setPending(null);
+        close();
+        refreshLedger(action);
+        toast.info(t("stale"));
+        return;
+      }
+      setError(t("storageError"));
+      return;
+    }
     sending.current = true;
     setSaving(true);
     setError("");
-    try { sessionStorage.setItem(storageKey, JSON.stringify(action)); } catch { /* Keep in memory on failure. */ }
+    setMissing(false);
     try {
       const response = await authService.fetchWithAuth(orderPath(action), {
         method: action.status ? "PATCH" : "POST",
         body: JSON.stringify(action.status ? { status: action.status } : action.body),
       });
       if ([400, 403, 404, 409, 422].includes(response.status)) {
-        clearAttempt();
+        clearAttempt(action);
         const result = await response.json().catch(() => null);
         const message = locale === "id" && typeof result?.message === "string" ? result.message : null;
         if (response.status === 409 || modal === "pending") {
@@ -138,14 +232,10 @@ function Purchases({ businessId, storageKey, payables }: { businessId: string; s
       if (!response.ok) throw Error();
       const { data } = await response.json();
       if (!data?.id) throw Error();
-      clearAttempt();
+      clearAttempt(action);
       setSelected(data);
       setModal("review");
-      if (!action.orderId) setPage(1);
-      setRevision(value => value + 1);
-      if (action.orderId && !action.status && !action.payment) {
-        void refreshProducts(true).catch(() => toast.warning(t("cachePending")));
-      }
+      refreshLedger(action);
       toast.success(t(action.returnReceiptId ? "returnSaved" : action.settlementId ? "settlementCorrected" : action.settleReturnId ? "settled" :
         action.paymentId ? "paymentCorrectionSaved" : action.payment ? "paymentSaved" : "saved"));
     } catch {
@@ -221,11 +311,13 @@ function Purchases({ businessId, storageKey, payables }: { businessId: string; s
         </DialogHeader>}
         {modal === "pending" && pending && <>
           <DialogHeader className="p-6 pr-10"><DialogTitle>{t("uncertain")}</DialogTitle>
-            <DialogDescription className="break-words">{t("checkHint", { label: pending.label })}</DialogDescription>
+            {actionName && <p className="text-sm font-semibold">{t(actionName)}</p>}
+            <DialogDescription className="break-words">{t(missing ? "missingRequest" : "checkHint", { label: pending.label })}</DialogDescription>
+            {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
           </DialogHeader>
           <DialogFooter className="px-5 pb-5">
             <Button variant="outline" disabled={saving} onClick={close}>{common("close")}</Button>
-            <Button disabled={saving} onClick={() => submit(pending)}>{saving ? common("loading") : t("check")}</Button>
+            <SubmissionActions label={t("check")} disabled={saving} missing={missing} check={check} resend={() => submit(pending)} />
           </DialogFooter>
         </>}
       </DialogContent>

@@ -258,6 +258,10 @@ export class PaymentGatewayService {
             business: { select: { name: true, address: true, closedThrough: true } },
             _count: { select: { paymentLinks: pendingCount } },
             items: { select: { description: true, qty: true, unitPrice: true, total: true } },
+            salesReturns: {
+              where: { reversedAt: null },
+              select: { businessId: true, currencyCode: true, refundAmount: true },
+            },
             ...invoiceBalanceRelations,
           },
         },
@@ -277,6 +281,9 @@ export class PaymentGatewayService {
     }
 
     const balance = getInvoiceBalance(link.invoice);
+    const refundAmount = link.invoice.salesReturns
+      .filter(row => row.businessId === link.invoice.businessId && row.currencyCode === link.invoice.currencyCode)
+      .reduce((sum, row) => sum + row.refundAmount, 0n);
     let status = link.paidAt ? PaymentLinkStatus.PAID : link.status;
     if (status === 'ACTIVE') {
       if (link.expiresAt <= new Date()) status = 'EXPIRED';
@@ -322,6 +329,8 @@ export class PaymentGatewayService {
         total: link.invoice.total.toString(),
         status: link.invoice.status,
         totalPaid: balance.totalPaid.toString(),
+        refundAmount: refundAmount.toString(),
+        netPaid: (balance.totalPaid - refundAmount).toString(),
         totalCredited: balance.totalCredited.toString(),
         remaining: balance.remaining.toString(),
         currencyMinorUnit: link.invoice.currencyMinorUnit,

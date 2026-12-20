@@ -3,6 +3,12 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { ValidationPipe } from '@nestjs/common';
+import { JwtService } from '@nestjs/jwt';
+import { Test } from '@nestjs/testing';
+import { JwtStrategy } from '../auth/jwt.strategy';
+import { getJwtSecret } from '../auth/session-token';
+import { PrismaModule } from '../prisma/prisma.module';
+import { PurchaseOrdersModule } from './purchase-orders.module';
 import { AuditService } from '../audit/audit.service';
 import { jakartaDateKey } from '../common/jakarta-calendar';
 import { PrismaService } from '../prisma/prisma.service';
@@ -76,6 +82,79 @@ describe('purchase receipts', () => {
   afterAll(async () => {
     if (db) await db.$disconnect();
     if (dir) rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('recovers purchase and supplier requests read-only, including corrected receipts, payments and refunds', async () => {
+    const module = await Test.createTestingModule({ imports: [PrismaModule, PurchaseOrdersModule], providers: [JwtStrategy] })
+      .overrideProvider(PrismaService).useValue(db).compile();
+    const app = module.createNestApplication();
+    try {
+      await app.listen(0, '127.0.0.1');
+      const root = (await app.getUrl()) + '/purchase-orders/requests/';
+      const jwt = new JwtService({ secret: getJwtSecret() });
+      const owner = await db.business.findUniqueOrThrow({ where: { id: businessId } });
+      const other = await newBusiness();
+      const staff = await db.businessMember.create({ data: { businessId, userId: other.userId, acceptedAt: new Date() } });
+      const auth = (sub: string, active: string, membershipId?: string) => ({
+        headers: { Authorization: 'Bearer ' + jwt.sign({ sub, businessId: active, membershipId, sessionVersion: 0, type: 'access' }) },
+      });
+      const session = auth(owner.userId, businessId);
+      const inspect = async (path: string, caller = session) => {
+        const res = await fetch(root + path, caller);
+        expect(res.status).toBe(200);
+        expect(res.headers.get('Cache-Control')).toContain('no-store');
+        return (await res.json()).data;
+      };
+      const draft = { ...request(), orderDate: '2020-01-01' };
+      const create = 'create/' + draft.requestId.toUpperCase();
+      expect(await inspect(create)).toEqual({ status: 'missing', orderId: null });
+      expect((await fetch(root + create)).status).toBe(401);
+      expect((await fetch(root + create, auth(other.userId, businessId, staff.id))).status).toBe(403);
+      expect((await fetch(root + 'create/malformed', session)).status).toBe(400);
+      expect((await fetch(root + 'not-an-operation/' + randomUUID(), session)).status).toBe(400);
+      const order = await service.create(businessId, draft);
+      const scope = '?orderId=' + order.id;
+      const intake = receive(order.items[0].id, 5);
+      const line = (await service.receiveStock(businessId, order.id, intake)).history[0].items[0];
+      const adjustment = correct(5, 4);
+      await service.correctReceipt(businessId, order.id, Number(line.id), adjustment);
+      const payment = { ...installment(260, 280), date: '2020-01-30' };
+      const paymentId = (await service.paySupplier(businessId, order.id, payment)).payments[0].id;
+      const amendment = correction(230, 20);
+      const updated = await service.correctSupplierPayment(businessId, order.id, paymentId, amendment);
+      const returned = sendBack(updated.history[0].items[0].returnVersion, 3);
+      const [claim] = (await service.returnPurchase(businessId, order.id, Number(line.id), returned)).returns;
+      const refund = settle('transfer');
+      const [settled] = (await service.settleReturn(businessId, order.id, claim.id, refund)).returns;
+      const part = settled.settlements[0];
+      const revision = { ...revise(settled.settlementVersion), actualAmount: '80' };
+      await service.correctReturnSettlement(businessId, order.id, claim.id, part.id, revision);
+      const snapshot = () => Promise.all([service.findOne(businessId, order.id), product(), db.auditLog.count({ where: { businessId } })]);
+      const before = await snapshot();
+      const paths = [
+        create, 'receive/' + intake.requestId + scope, 'payment/' + payment.requestId + scope,
+        'payment-correction/' + amendment.requestId + scope + '&targetId=' + paymentId,
+        'receipt-correction/' + adjustment.requestId + scope + '&targetId=' + line.id,
+        'return/' + returned.requestId + scope + '&targetId=' + line.id,
+        'settlement/' + refund.requestId + scope + '&targetId=' + claim.id,
+        'settlement-correction/' + revision.requestId + scope + '&targetId=' + part.id + '&returnId=' + claim.id,
+      ];
+      for (const path of paths) {
+        expect(await inspect(path)).toEqual({ status: 'saved', orderId: order.id });
+        expect(await inspect(path, auth(other.userId, other.id))).toEqual({ status: 'missing', orderId: null });
+      }
+      expect((await fetch(root + paths[3] + 'wrong', session)).status).toBe(409);
+      expect((await fetch(root + paths[7] + 'wrong', session)).status).toBe(409);
+      expect((await fetch(root + paths[1] + 'wrong', session)).status).toBe(409);
+      expect((await fetch(root + 'receive/' + intake.requestId, session)).status).toBe(400);
+      expect(await snapshot()).toEqual(before);
+      const abandoned = request();
+      const deleted = await service.create(businessId, abandoned);
+      await service.remove(businessId, deleted.id);
+      expect(await inspect('create/' + abandoned.requestId)).toEqual({ status: 'deleted', orderId: null });
+    } finally {
+      await app.close();
+    }
   });
 
   it('reconciles duplicate creates, partial and full stock intake, corrections and replacement deliveries', async () => {

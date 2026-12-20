@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { authService } from "@/lib/auth";
 import { generateId } from "@/lib/id";
+import { readSubmission } from "@/lib/submission-recovery";
 import { formatMoney, reportUnits } from "@/lib/money";
 import type { Book } from "./opening-cash";
 import { parseTransfer, transferDraft, TransferFields, useTransferCopy, type Transfer } from "./transfer-fields";
@@ -21,19 +22,20 @@ type NewTransfer = {
 export type TransferAttempt = NewTransfer | ChangeAttempt;
 type Props = {
   book: Book; saving: boolean; online: boolean; pending: TransferAttempt | null;
+  recovery: React.ReactNode; missing: boolean;
   back: () => void; save: (attempt: TransferAttempt) => void;
 };
 
 export function readTransfer(key: string): TransferAttempt | null {
   try {
-    const item = JSON.parse(sessionStorage.getItem(key) ?? "null");
+    const item = JSON.parse(readSubmission(key) ?? "null");
     if (!item?.body?.requestId) return null;
     if (item.transferId && (!item.review?.accounts?.length || item.body.reviewVersion !== item.review.reviewVersion)) return null;
     return item;
   } catch { return null; }
 }
 
-export function InternalTransfers({ book, saving, online, pending, back, save }: Props) {
+export function InternalTransfers({ book, saving, online, pending, back, save, recovery, missing }: Props) {
   const { t, name, money } = useTransferCopy(book);
   const [data, setData] = useState<Data | null>(null);
   const [failed, setFailed] = useState(false);
@@ -69,6 +71,7 @@ export function InternalTransfers({ book, saving, online, pending, back, save }:
 
   const pendingChange = pending && "transferId" in pending ? pending : null;
   if (editing || pendingChange) return <TransferChange selected={editing} pending={pendingChange} book={book}
+    recovery={recovery} missing={missing}
     endpoint={transferEndpoint} back={() => setEditing(null)} save={save} saving={saving} online={online}
     reload={() => { setEditing(null); setData(null); setRevision(n => n + 1); }} />;
 
@@ -76,7 +79,8 @@ export function InternalTransfers({ book, saving, online, pending, back, save }:
     <div key={review ? "review" : mode} className="min-h-0 space-y-4 overflow-y-auto px-5 py-4">
       {review ? <>
         {pending && <p role="alert" className="font-medium">
-          {t("Hasil transfer belum diketahui. Periksa kembali permintaan yang sama.", "Save status unknown. Retry the same request.")}
+          {missing ? t("Transfer belum ditemukan. Periksa rincian sebelum mengirim ulang.", "Transfer not found. Review the details before resending.")
+            : t("Hasil transfer belum diketahui. Periksa status tanpa mengirim ulang.", "Transfer status unknown. Check without resending.")}
         </p>}
         <h3 className="font-semibold">{t("Periksa transfer", "Review transfer")}</h3>
         {duplicate && !pending && <p role="alert" className="rounded-lg border border-amber-400/60 p-3">
@@ -157,8 +161,8 @@ export function InternalTransfers({ book, saving, online, pending, back, save }:
       {!pending && <Button className="min-h-11" variant="outline" disabled={saving} onClick={() => preview ? setPreview(null) : back()}>
         {t("Kembali", "Back")}
       </Button>}
-      {review ? <Button className="h-auto min-h-11 min-w-0 flex-1 whitespace-normal" disabled={saving || !online} onClick={() => save(review)}>
-        {pending ? t("Periksa transfer", "Check transfer") : t("Konfirmasi transfer", "Confirm transfer")}
+      {pending ? recovery : review ? <Button className="h-auto min-h-11 min-w-0 flex-1 whitespace-normal" disabled={saving || !online} onClick={() => save(review)}>
+        {t("Konfirmasi transfer", "Confirm transfer")}
       </Button> : data && mode === "manual" && <Button className="h-auto min-h-11 min-w-0 flex-1 whitespace-normal" disabled={!online || !valid}
         onClick={() => setPreview({ body: { ...values, date: draft.date, requestId: generateId() } })}>
         {t("Tinjau transfer", "Review transfer")}

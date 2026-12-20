@@ -7,10 +7,12 @@ import { validate } from 'class-validator';
 import { AuditService } from '../audit/audit.service';
 import { CreditNotesService } from '../credit-notes/credit-notes.service';
 import { DeliveryNotesService } from '../delivery-notes/delivery-notes.service';
+import { InvoiceNumberingService } from '../invoice-numbering/invoice-numbering.service';
 import { PaymentsService } from '../payments/payments.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { CreateSalesReturnDto } from './dto/sales-return.dto';
 import { captureIssuedCosts } from './invoice-margin';
+import { InvoicesService } from './invoices.service';
 import { SalesReturnsService } from './sales-returns.service';
 
 describe('sales return settlement', () => {
@@ -67,6 +69,47 @@ describe('sales return settlement', () => {
       items: [{ invoiceItemId: itemId, description: 'Goods', qty }] });
     return deliveries.confirm(b, note.id, actor, {});
   };
+
+  const ownerViews = async () => {
+    const invoices = new InvoicesService(db, new InvoiceNumberingService(db));
+    const [detail, page] = await Promise.all([invoices.findOne(b, invoiceId), invoices.findAll(b)]);
+    return [detail, page.data[0]];
+  };
+
+  it('keeps owner list and detail in sync after refund correction and cancellation without reopening the invoice', async () => {
+    await pay(322);
+    const saved = await commit(await request(1, false, 107));
+    await db.salesReturn.update({ where: { id: saved.id }, data: { accessRevokedAt: new Date() } });
+    for (const invoice of await ownerViews()) {
+      expect(invoice).toMatchObject({ status: 'paid', remaining: 0, totalPaid: 322, refundAmount: 107, netPaid: 215,
+        payments: [{ amount: 322 }] });
+      expect(invoice).not.toHaveProperty('salesReturns');
+    }
+    await revise(saved.id, await revision(2, 108, false));
+    for (const invoice of await ownerViews()) {
+      expect(invoice).toMatchObject({ status: 'paid', remaining: 0, totalPaid: 322, refundAmount: 215, netPaid: 107 });
+    }
+    const replacement = await db.salesReturn.findFirstOrThrow({ where: { invoiceId, reversedAt: null } });
+    await revise(replacement.id, await revision(0, -215, false));
+    for (const invoice of await ownerViews()) {
+      expect(invoice).toMatchObject({ status: 'paid', remaining: 0, totalPaid: 322 });
+      expect(invoice).not.toHaveProperty('refundAmount');
+      expect(invoice).not.toHaveProperty('netPaid');
+    }
+  });
+
+  it('deducts only matching cash refunds, excluding credits, foreign businesses and other currencies', async () => {
+    await pay(200);
+    const first = await commit(await request(2, false, 93));
+    const second = await commit(await request(1, false, 107));
+    for (const invoice of await ownerViews()) {
+      expect(invoice).toMatchObject({ totalCredited: 122, totalPaid: 200, refundAmount: 200, netPaid: 0, remaining: 0 });
+    }
+    await db.salesReturn.update({ where: { id: second.id }, data: { currencyCode: 'USD' } });
+    for (const invoice of await ownerViews()) expect(invoice).toMatchObject({ refundAmount: 93, netPaid: 107 });
+    await db.salesReturn.update({ where: { id: first.id }, data: { businessId: 'other' } });
+    for (const invoice of await ownerViews()) expect(invoice).not.toHaveProperty('refundAmount');
+  });
 
   it('returns only delivered free goods, with no refund, credit or duplicate stock', async () => {
     await db.invoice.update({ where: { id: invoiceId }, data: {

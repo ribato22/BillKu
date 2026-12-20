@@ -20,6 +20,13 @@ import { matchesCheckoutMode } from '../payment-gateway/checkout-mode';
 import { lineAmount } from './line-amount';
 import { documentTotals } from './document-totals';
 
+function activeRefunds(businessId: string) {
+  return {
+    where: { businessId, reversedAt: null, refundAmount: { gt: 0n } },
+    select: { currencyCode: true, refundAmount: true },
+  } as const;
+}
+
 function invoiceConflict() {
   return new ConflictException({
     statusCode: 409, error: 'Conflict', code: 'INVOICE_VERSION_CONFLICT',
@@ -86,6 +93,7 @@ export class InvoicesService {
           customer: { select: { id: true, name: true, email: true } },
           currency: { select: { code: true, symbol: true } },
           ...invoiceBalanceRelations,
+          salesReturns: activeRefunds(businessId),
           _count: { select: { items: true, payments: true, paymentLinks: pendingCount } },
         },
       }),
@@ -121,6 +129,7 @@ export class InvoicesService {
         items: { include: { product: { omit: { unitCost: true, unitCostCurrencyCode: true, stockValue: true } } } },
         payments: { select: paymentViewSelect },
         balanceUses: invoiceBalanceRelations.balanceUses,
+        salesReturns: activeRefunds(businessId),
         creditNotes: {
           select: {
             ...invoiceBalanceRelations.creditNotes.select, id: true, creditNoteNumber: true,
@@ -536,8 +545,11 @@ export class InvoicesService {
   }
 
   private serializeInvoice(invoice: any, includeCreditNotes = false) {
-    const { creditNotes, _count, balanceUses, ...details } = invoice;
+    const { creditNotes, _count, balanceUses, salesReturns, ...details } = invoice;
     const balance = creditNotes && invoice.payments ? getInvoiceBalance(invoice) : null;
+    // A cash refund reduces proceeds, but does not reopen a settled invoice.
+    const refundAmount = salesReturns?.reduce((sum: bigint, row: { currencyCode: string; refundAmount: bigint }) =>
+      row.currencyCode === invoice.currencyCode ? sum + row.refundAmount : sum, 0n) ?? 0n;
     return {
       ...details,
       ...(_count?.items !== undefined && { _count: { items: _count.items, payments: _count.payments } }),
@@ -546,6 +558,9 @@ export class InvoicesService {
       ...(balance && {
         totalPaid: Number(balance.totalPaid), totalCredited: Number(balance.totalCredited),
         remaining: Number(balance.remaining), overpaid: Number(balance.overpaid),
+      }),
+      ...(balance && refundAmount > 0n && {
+        refundAmount: documentAmount(refundAmount), netPaid: documentAmount(balance.totalPaid - refundAmount),
       }),
       ...(includeCreditNotes && {
         creditNotes: creditNotes.filter((note: { customerId: string; businessId: string; currencyCode: string }) =>

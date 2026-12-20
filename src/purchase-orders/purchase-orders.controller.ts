@@ -1,4 +1,4 @@
-import { Controller, Get, Post, Patch, Delete, Param, Body, Query, UseGuards, ParseIntPipe } from '@nestjs/common';
+import { Controller, Get, Post, Patch, Delete, Param, Body, Query, UseGuards, ParseIntPipe, Header, ParseUUIDPipe } from '@nestjs/common';
 import { PurchaseOrdersService } from './purchase-orders.service';
 import {
   CorrectPurchaseReceiptDto, CorrectReturnSettlementDto, CorrectSupplierPaymentDto, CreatePurchaseOrderDto, PurchaseReturnDto,
@@ -29,6 +29,15 @@ export class PurchaseOrdersController {
   @Get('payables')
   async payables(@CurrentUser() user: CurrentUserData) {
     return { data: await this.service.payables(user.businessId) };
+  }
+
+  @Get('requests/:kind/:key')
+  @Header('Cache-Control', 'private, no-store')
+  async findRequest(
+    @CurrentUser() user: CurrentUserData, @Param('kind') kind: string, @Param('key', new ParseUUIDPipe()) key: string,
+    @Query('orderId') orderId?: string, @Query('targetId') targetId?: string, @Query('returnId') returnId?: string,
+  ) {
+    return { data: await this.service.findRequest(user.businessId, kind, key, { orderId, targetId, returnId }) };
   }
 
   @Get(':id')
