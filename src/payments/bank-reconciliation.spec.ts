@@ -637,13 +637,13 @@ describe('bank reconciliation over HTTP', () => {
       expect((await call('/import', 'POST', { ...signed, csv: invalid })).status).toBe(400);
     });
 
-    it('matches by exact amount, currency, owner and WIB day and rechecks candidates at confirmation', async () => {
+    it('matches by exact amount, currency and owner within three WIB days and rechecks at confirmation', async () => {
       const { path, entry } = await statement('BANK-EXPENSE', '-15000');
       const start = await expense('Kurir Seruni', first, 15000n);
       const end = await expense('Kurir Anggrek', last, 15000n);
       const wrong = [
-        await expense('Sebelum', new Date(first.getTime() - 1), 15000n),
-        await expense('Sesudah', new Date(last.getTime() + 1), 15000n),
+        await expense('Sebelum', new Date('2026-01-28T16:59:59.999Z'), 15000n),
+        await expense('Sesudah', new Date('2026-02-04T17:00:00Z'), 15000n),
         await expense('Beda jumlah', first, 15001n),
         await expense('Beda mata uang', first, 15000n, businessId, 'USD'),
         await expense('Usaha lain', first, 15000n, otherBusinessId),
@@ -671,6 +671,26 @@ describe('bank reconciliation over HTTP', () => {
       expect([404, 409]).toContain((await call(path + '/record', 'POST', request)).status);
       expect(await getRow('BANK-EXPENSE')).toMatchObject({ version: entry.version, status: 'unmatched', direction: 'outgoing' });
       expect((await call(path + '/history')).body.data).toEqual([]);
+    });
+
+    it('warns about an expense before the bank opening and preserves the January book when linked to February', async () => {
+      const account = 'Tanggal Awal';
+      const row = await statement('OPENING-DATE', '-17831', 'IDR', account);
+      const booked = await expense('Kurir Januari', new Date(first.getTime() - 1), 17831n);
+      const bank = await db.openingBalance.create({ data: { businessId, account, accountKey: account.toLowerCase(),
+        kind: 'bank', amount: 50000, currencyCode: 'IDR', currencyMinorUnit: 0, date: first } });
+      const link = () => call(row.path + '/record', 'POST', { kind: 'expense', id: booked.id, expectedVersion: row.entry.version });
+      expect((await call(row.path + '/records')).body.data).toMatchObject([{ id: booked.id, beforeOpening: true }]);
+      expect(await link()).toMatchObject({ status: 409, body: { message: 'Tanggal transaksi mendahului saldo awal rekening.' } });
+      await db.openingBalance.update({ where: { id: bank.id }, data: { date: new Date('2026-01-31') } });
+      expect((await link()).body.data).toMatchObject({ status: 'matched', paymentDate: null });
+      const jan = await cashBook(db, businessId, { currencyCode: 'IDR', currencyMinorUnit: 0,
+        catalogMinorUnit: 0, assets: { cash: 0 } }, first);
+      expect(jan.accounts.find(a => a.id === bank.id)).toMatchObject({
+        statement: { count: 0, balance: 50000 }, book: { balance: 32169, entries: [
+          { id: booked.id, date: '2026-01-31', linked: true, assignable: false, correctable: false },
+        ] },
+      });
     });
 
     it('claims a record once across two rows, audits unlink and prevents stale links and unlinks after a rematch', async () => {
@@ -738,7 +758,7 @@ describe('bank reconciliation over HTTP', () => {
       ]);
     });
 
-    it('matches and unlinks transfers on a closed WIB day without permitting a new cash entry', async () => {
+    it('ranks paid transfers within three WIB days and links them in a closed period without a new cash entry', async () => {
       const paid = await invoice('WIB-PAID-START', 8750n, 'paid');
       const tomorrow = await invoice('WIB-PAID-NEXT', 8750n, 'paid');
       const open = await invoice('WIB-UNPAID', 8750n);
@@ -747,15 +767,26 @@ describe('bank reconciliation over HTTP', () => {
         invoiceId, date, currencyCode: 'IDR', amount: 8750n, method: 'transfer',
       } });
       const previous = await transfer(paid.id, first);
-      const outside = await transfer(tomorrow.id, new Date(last.getTime() + 1));
+      const nearby = await transfer(tomorrow.id, new Date(last.getTime() + 1));
+      const at = async (label: string, iso: string) => {
+        const inv = await invoice('WIB-PAID-' + label, 8750n, 'paid');
+        return transfer(inv.id, new Date(iso));
+      };
+      const earlier = await at('A', '2026-01-28T17:00:00Z');
+      const later = await at('B', '2026-02-04T16:59:59.999Z');
+      const before = await at('C', '2026-01-28T16:59:59.999Z');
+      const after = await at('D', '2026-02-04T17:00:00Z');
       const { path, entry } = await statement('WIB-TRANSFER', '8750');
       await db.business.update({ where: { id: businessId }, data: { closedThrough: '2026-02' } });
       try {
         expect((await call(path + '/candidates?q=WIB-PAID')).body.data).toMatchObject([
-          { id: paid.id, kind: 'payment', paymentId: previous.id },
+          { id: paid.id, kind: 'payment', paymentId: previous.id, paymentDate: '2026-02-01' },
+          { id: tomorrow.id, kind: 'payment', paymentId: nearby.id, paymentDate: '2026-02-02' },
+          { id: earlier.invoiceId, kind: 'payment', paymentId: earlier.id, paymentDate: '2026-01-29' },
+          { id: later.invoiceId, kind: 'payment', paymentId: later.id, paymentDate: '2026-02-04' },
         ]);
         const confirm = (invoiceId: string, paymentId?: string) => call(path + '/confirm', 'POST', { invoiceId, paymentId });
-        expect((await confirm(tomorrow.id, outside.id)).status).toBe(409);
+        for (const outside of [before, after]) expect((await confirm(outside.invoiceId, outside.id)).status).toBe(409);
         expect((await confirm(open.id)).status).toBe(409);
         const matched = (await confirm(paid.id, previous.id)).body.data;
         expect(matched).toMatchObject({ status: 'matched', createdPayment: false, receiptPublicId: previous.receiptPublicId });
@@ -763,17 +794,17 @@ describe('bank reconciliation over HTTP', () => {
         expect((await call(path + '/correction', 'POST', unlink.request)).body.data.status).toBe('unmatched');
         expect(await db.payment.count({ where: { invoiceId: open.id } })).toBe(0);
         expect(await db.payment.findUniqueOrThrow({ where: { id: previous.id } })).toEqual(previous);
-        // Legacy matching compared UTC days. Release that link without moving tomorrow's money.
-        await db.bankStatementEntry.update({ where: { id: entry.id }, data: {
-          invoiceId: tomorrow.id, invoiceNumber: tomorrow.invoiceNumber, paymentId: outside.id,
-        } });
-        const legacy = await getRow('WIB-TRANSFER');
+        // Allow an explicit cross-date match but never move tomorrow's money to the statement day.
+        const unlinked = await getRow('WIB-TRANSFER');
+        const linked = (await call(path + '/confirm', 'POST', { invoiceId: tomorrow.id, paymentId: nearby.id,
+          expectedVersion: unlinked.version })).body.data;
+        expect(linked).toMatchObject({ id: entry.id, createdPayment: false, receiptPublicId: nearby.receiptPublicId });
         expect((await call(path + '/correction/preview', 'POST', {
-          mode: 'move', invoiceId: open.id, expectedVersion: legacy.version,
+          mode: 'move', invoiceId: open.id, expectedVersion: linked.version,
         })).status).toBe(409);
-        const release = await review(path, { mode: 'unlink', expectedVersion: legacy.version });
+        const release = await review(path, { mode: 'unlink', expectedVersion: linked.version });
         expect((await call(path + '/correction', 'POST', release.request)).body.data.status).toBe('unmatched');
-        expect(await db.payment.findUniqueOrThrow({ where: { id: outside.id } })).toEqual(outside);
+        expect(await db.payment.findUniqueOrThrow({ where: { id: nearby.id } })).toEqual(nearby);
       } finally {
         await db.business.update({ where: { id: businessId }, data: { closedThrough: null } });
       }
@@ -786,7 +817,7 @@ describe('bank reconciliation over HTTP', () => {
           businessId, invoiceId: issued.id, publicId: 'proof-' + returnNumber, requestId: returnNumber, payloadHash: 'test',
           returnNumber, reason: 'Retur', actorId: 'owner', currencyCode: 'IDR', total: refundAmount, creditAmount: 0,
           refundAmount, remainingAfter: 0, refundMethod: 'transfer', replacementId,
-          createdAt: replacementId ? new Date(last.getTime() - 86400000) : last, reversedAt: replacementId ? last : null,
+          createdAt: replacementId ? new Date('2026-01-28T16:59:59.999Z') : last, reversedAt: replacementId ? last : null,
         } });
         const replacement = await create(ref, after);
         await create(ref + '-OLD', before, replacement.id);
@@ -833,7 +864,10 @@ describe('bank reconciliation over HTTP', () => {
         statement('PART-DATE', '-100000', 'IDR', a.account, nextDay),
         statement('PART-TWICE', '-100000', 'IDR', a.account),
       ]);
-      for (const row of rows.slice(2, 5)) expect((await call(row.path + '/records')).body.data).toEqual([]);
+      for (const row of rows.slice(2, 4)) expect((await call(row.path + '/records')).body.data).toEqual([]);
+      expect((await call(rows[4].path + '/records')).body.data).toMatchObject([
+        { kind: 'customerRefund', id: initial.id, amount: 100000, date: day },
+      ]);
       for (const [row, id, amount] of [[rows[0], initial.id, 100000], [rows[1], more.id, 30000]] as const) {
         expect((await call(row.path + '/records')).body.data).toMatchObject([{ kind: 'customerRefund', id, amount }]);
         const request = { kind: 'customerRefund', id, expectedVersion: row.entry.version };

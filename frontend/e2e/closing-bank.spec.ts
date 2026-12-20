@@ -65,10 +65,16 @@ test("mobile bank verification compares independent balances and keeps the same 
   expect(attempt).toMatchObject({ bankBalances: [{ accountId: bank.id, amount: "-1" }], acknowledgeWarnings: true });
   await page.reload();
   await page.getByRole("button", { name: "Periksa penyimpanan" }).click();
-  const retry = page.waitForRequest(req => req.url().endsWith(endpoint) && req.method() === "POST");
+  const calls: string[] = [];
+  page.on("request", req => {
+    if (req.url().includes("/monthly-close/requests/") || (req.url().endsWith(endpoint) && req.method() === "POST")) {
+      calls.push(req.method() + " " + new URL(req.url()).pathname);
+    }
+  });
   await dialog.getByRole("button", { name: "Periksa penyimpanan" }).click();
-  expect((await retry).postDataJSON()).toEqual(attempt);
   const archive = dialog.getByRole("button", { name: "Lihat arsip" });
+  await expect(archive).toBeVisible();
+  expect(calls).toEqual(["GET /api/v1/reports/monthly-close/requests/" + (attempt as { requestId: string }).requestId]);
   await archive.click();
   await expect(checks).toContainText(/Saldo buku.*2,00.*Saldo akhir bank.*-US\$\s?0,01/);
   await expect(checks.getByRole("textbox")).toHaveCount(0);

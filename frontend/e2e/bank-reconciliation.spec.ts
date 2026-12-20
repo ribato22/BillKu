@@ -282,13 +282,68 @@ async function business(page: Page) {
     return (await result.json()).data;
   }
   const customer = await api("POST", "/customers", { name: "Pelanggan Mutasi" });
-  async function invoice(amount: number) {
-    const inv = await api("POST", "/invoices", { customerId: customer.id, currencyCode: "IDR", issueDate: date, dueDate: date,
+  async function invoice(amount: number, issueDate = date) {
+    const inv = await api("POST", "/invoices", { customerId: customer.id, currencyCode: "IDR", issueDate, dueDate: issueDate,
       items: [{ description: "Jasa uji", qty: 1, unitPrice: amount }] });
     await api("PATCH", "/invoices/" + inv.id + "/status", { status: "sent" });
     return inv as { id: string; publicId: string; invoiceNumber: string };
   }
   return { api, invoice };
+}
+
+for (const separate of [false, true]) {
+  test("cross-date installment " + (separate ? "allows a distinct transfer only by explicit consent" : "links the original receipt across months"),
+    async ({ page, context, baseURL }) => {
+      await page.setViewportSize({ width: 360, height: 720 });
+      await context.addCookies([{ name: "NEXT_LOCALE", value: "id", url: baseURL! }]);
+      const { api, invoice } = await business(page);
+      const source = await invoice(1000000, "2026-06-29");
+      const payments = "/invoices/" + source.id + "/payments";
+      const original = await api("POST", payments, {
+        date: "2026-06-30", amount: 500000, method: "transfer", idempotencyKey: randomUUID(),
+      });
+      const csv = "date,reference,description,amount,currency\n2026-07-01,LINTAS-BULAN," + source.invoiceNumber + ",500000,IDR";
+      await api("POST", base + "/import", { account: "Bank Usaha", csv });
+      await page.goto("/dashboard/payments/reconciliation");
+      const row = page.getByRole("region", { name: "LINTAS-BULAN", exact: true });
+      await row.getByRole("button", { name: select }).click();
+      const dialog = page.getByRole("dialog");
+      const existing = dialog.getByRole("radio", { name: /Pembayaran sudah tercatat/ });
+      await expect(existing).toBeVisible();
+      await expect(dialog).toContainText("30 Jun 2026");
+      await expect(dialog).toContainText("Selisih 1 hari");
+      await expect(dialog.getByRole("radio", { checked: true })).toHaveCount(0);
+      expect(await dialog.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+      if (separate) {
+        const fresh = dialog.getByRole("radio", { name: /Catat pembayaran baru/ });
+        await fresh.check();
+        const confirm = dialog.getByRole("button", { name: "Konfirmasi pembayaran" });
+        await expect(confirm).toBeDisabled();
+        await dialog.getByRole("checkbox", { name: "Ini pembayaran berbeda" }).check();
+        await existing.check();
+        await fresh.check();
+        await expect(confirm).toBeDisabled();
+        await dialog.getByRole("checkbox", { name: "Ini pembayaran berbeda" }).check();
+        await confirm.click();
+      } else {
+        await existing.check();
+        await dialog.getByRole("button", { name: "Tautkan pembayaran" }).click();
+        await expect(row.getByRole("link", { name: openReceipt })).toHaveAttribute("href", new RegExp("/r/" + original.receiptPublicId + "$"));
+      }
+      await expect(dialog).toBeHidden();
+      const saved = await api("GET", payments);
+      expect(saved).toHaveLength(separate ? 2 : 1);
+      const customer = await api("GET", "/invoices/public/" + source.publicId);
+      expect(customer.remaining).toBe(separate ? 0 : 500000);
+      expect(customer.receipts).toHaveLength(separate ? 2 : 1);
+      expect(customer.receipts).toContainEqual(expect.objectContaining({ publicId: original.receiptPublicId }));
+      if (!separate) {
+        await row.getByRole("button", { name: correction }).click();
+        await expect(dialog).toContainText("30 Jun 2026");
+        await expect(dialog.getByRole("radio")).toHaveCount(2);
+        await expect(dialog.getByRole("radio", { name: "Pindahkan pembayaran" })).toHaveCount(0);
+      }
+    });
 }
 
 async function upload(page: Page, account: string, csv: string, confirmOtherAccount = false) {

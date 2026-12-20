@@ -157,7 +157,14 @@ describe('closed sales periods', () => {
     const [a, b] = await db.bankStatementEntry.findMany({ where: { businessId }, orderBy: { reference: 'asc' } });
     const initial = await bank.confirm(businessId, userId, a.id, source);
     const existing = await payments.create(businessId, target, transfer('2020-01-24'));
-    const move = { mode: 'move' as const, invoiceId: target, expectedVersion: initial.version };
+    const moveRequest = { mode: 'move' as const, invoiceId: target, expectedVersion: initial.version };
+    // The 24 January payment may be the same deposit. The new payment must
+    // first pass confirmation of that warning, then still obey period locking.
+    await expect(bank.correct(actor, a.id, moveRequest, false)).rejects.toMatchObject({ status: 409 });
+    const candidates = await bank.candidates(businessId, a.id, '', 1, 20, 'move');
+    const separate = candidates.data.find(c => c.id === target && c.kind === 'invoice');
+    expect(separate?.nearbyVersion).toEqual(expect.any(String));
+    const move = { ...moveRequest, nearbyVersion: separate!.nearbyVersion };
     const preview = await bank.correct(actor, a.id, move, false);
     if (!('reviewVersion' in preview)) throw new Error('Missing bank preview');
     await close();

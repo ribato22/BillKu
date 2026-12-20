@@ -10,7 +10,7 @@ import { authService } from "@/lib/auth";
 import { generateId } from "@/lib/id";
 import { base, money, type BankEntry } from "./reconciliation";
 
-type Review = { reviewVersion: string; existingCount: number; possibleDuplicate: boolean; accountRegistered: boolean };
+type Review = { reviewVersion: string; existingCount: number; nearbyCount: number; possibleDuplicate: boolean; accountRegistered: boolean };
 
 export default function ExpenseDialog({ entry, onClose, onMatch, onSaved, onReload }: {
   entry: BankEntry; onClose: () => void; onMatch: () => void; onSaved: () => void; onReload: () => void;
@@ -31,6 +31,7 @@ export default function ExpenseDialog({ entry, onClose, onMatch, onSaved, onRelo
   const [description, setDescription] = useState((entry.description.trim() || entry.reference).slice(0, 250));
   const [review, setReview] = useState<Review | null>(null);
   const [accepted, setAccepted] = useState(false);
+  const [separate, setSeparate] = useState(false);
   const [pending, setPending] = useState("");
   const [error, setError] = useState("");
   const [stale, setStale] = useState(false);
@@ -38,7 +39,8 @@ export default function ExpenseDialog({ entry, onClose, onMatch, onSaved, onRelo
   const close = stale || pending ? onReload : onClose;
   const amount = money(entry.amount, entry, locale);
   const date = new Intl.DateTimeFormat(locale, { dateStyle: "medium", timeZone: "UTC" }).format(new Date(entry.date));
-  const enabled = isOnline && !busy && !!description.trim() && (!review?.possibleDuplicate || accepted);
+  const enabled = isOnline && !busy && !!description.trim() && (!review?.possibleDuplicate || accepted) &&
+    (!review?.nearbyCount || separate);
 
   async function submit() {
     if (!enabled || lock.current || !navigator.onLine || matches || stale) return;
@@ -49,7 +51,7 @@ export default function ExpenseDialog({ entry, onClose, onMatch, onSaved, onRelo
       const input = { categoryType, description: description.trim(), expectedVersion: entry.version };
       // Retain the exact body if the original confirmation reached the server but the reply was lost.
       const body = pending || JSON.stringify(review ? { ...input, reviewVersion: review.reviewVersion,
-        requestId: generateId(), acceptWarnings: accepted } : input);
+        requestId: generateId(), acceptWarnings: accepted, ...(separate && { separateExpense: true }) } : input);
       if (review) setPending(body);
       const path = base + "/" + encodeURIComponent(entry.id) + "/expense";
       const response = await authService.fetchWithAuth(review ? path : path + "/preview", { method: "POST", body });
@@ -65,11 +67,13 @@ export default function ExpenseDialog({ entry, onClose, onMatch, onSaved, onRelo
       if (!response.ok) throw new Error();
       const { data } = await response.json();
       if (!review) {
-        if (!data?.reviewVersion || !Number.isInteger(data.existingCount) || typeof data.possibleDuplicate !== "boolean" ||
+        if (!data?.reviewVersion || !Number.isInteger(data.existingCount) || !Number.isInteger(data.nearbyCount) ||
+            typeof data.possibleDuplicate !== "boolean" ||
             typeof data.accountRegistered !== "boolean") throw new Error();
         setReview(data);
         setDescription(input.description);
         setAccepted(false);
+        setSeparate(false);
       } else {
         if (data?.id !== entry.id || data.recordKind !== "expense" || !data.recordId) throw new Error();
         onSaved();
@@ -116,6 +120,17 @@ export default function ExpenseDialog({ entry, onClose, onMatch, onSaved, onRelo
               {!review.accountRegistered && <p className="text-muted-foreground">{txt(
                 "Rekening ini belum terdaftar di Buku Kas. Pengeluaran mengikuti tautan mutasi hingga rekening ditambahkan.",
                 "This bank is not in the cash book yet. The expense follows the statement match until you add the account.")}</p>}
+              {review.nearbyCount > 0 && <div className="space-y-2 rounded-lg border border-amber-400/60 px-3 pt-3">
+                <p id="nearby-expense-hint">{bank("nearbyExpense", { count: review.nearbyCount })}</p>
+                <Button type="button" variant="outline" className="h-11 w-full" disabled={busy || !isOnline || !!pending} onClick={onMatch}>
+                  {txt("Pilih catatan", "Choose a record")}
+                </Button>
+                <label className="flex min-h-11 cursor-pointer items-center gap-3 font-medium">
+                  <input type="checkbox" aria-describedby="nearby-expense-hint" className="size-5 shrink-0 accent-primary"
+                    checked={separate} disabled={busy || !!pending} onChange={event => setSeparate(event.target.checked)} />
+                  {txt("Ini pengeluaran berbeda", "This is a separate expense")}
+                </label>
+              </div>}
               {review.possibleDuplicate && <label className="flex items-start gap-2 rounded-lg border border-amber-400 p-3">
                 <input type="checkbox" className="mt-0.5 size-4 shrink-0 accent-primary" checked={accepted} disabled={busy || !!pending}
                   onChange={event => setAccepted(event.target.checked)} />

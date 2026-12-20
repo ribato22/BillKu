@@ -12,3 +12,14 @@ export function jakartaDateRange(day: number) {
 export function jakartaDateKey(date: Date) {
   return new Date(jakartaDay(date) * dayMs).toISOString().slice(0, 10);
 }
+
+export const bankWindowDays = 3;
+
+export function bankDayDistance(a: Date, b: Date) {
+  return Math.abs(jakartaDay(a) - jakartaDay(b));
+}
+
+export function bankDateRange(date: Date) {
+  const day = jakartaDay(date);
+  return { gte: jakartaDateRange(day - bankWindowDays).gte, lt: jakartaDateRange(day + bankWindowDays).lt };
+}

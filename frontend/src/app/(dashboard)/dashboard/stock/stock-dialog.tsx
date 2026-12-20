@@ -5,18 +5,16 @@ import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
+import { SubmissionActions } from "@/components/submission-actions";
+import { useSync } from "@/components/sync-provider";
 import type { InvoiceCurrency } from "@/components/use-business-currency";
 import { authService } from "@/lib/auth";
+import { refreshProducts } from "@/lib/db/remote-cache";
 import { generateId } from "@/lib/id";
 import { formatMinor, minorUnits, type MinorAmount } from "@/lib/money";
+import { clearSubmission, retainSubmission } from "@/lib/submission-recovery";
+import { checkStock, readPendingChange, resultingStock, type Change, type Target } from "./stock-attempt";
 
-type Target = { id: string; name: string; currentStock: number; unit: string };
-type Change = {
-  target: Target;
-  body: { requestId: string; expectedStock: number } & (
-    { actualStock: number; reason: string } | { adjustment: number; reason?: string }
-  );
-};
 type Mode = "count" | "in" | "out";
 export type StockPanel = { target: Target; mode: Mode | "card" | "retry" };
 type Valuation = { unitCost: MinorAmount | null; stockValue: MinorAmount | null };
@@ -30,15 +28,6 @@ type StockCard = {
   })[];
   page: number; totalPages: number;
 };
-
-export function readPendingChange(storageKey: string): Change | null {
-  try {
-    const saved = JSON.parse(sessionStorage.getItem(storageKey) || "null");
-    if (!saved?.target?.id || !saved.body?.requestId || !Number.isInteger(saved.body.expectedStock)) return null;
-    if (!Number.isInteger(saved.body.actualStock) && !Number.isInteger(saved.body.adjustment)) return null;
-    return saved;
-  } catch { return null; }
-}
 
 function signed(value: number) {
   return value > 0 ? "+" + value : String(value);
@@ -180,40 +169,78 @@ export function StockDialog({ panel, setPanel, pending, setPending, storageKey, 
   const [saving, setSaving] = useState(false);
   const sending = useRef(false);
   const [error, setError] = useState("");
+  const { isOnline } = useSync();
+  const [missingKey, setMissingKey] = useState("");
+  const missing = !!pending && pending.body.requestId === missingKey;
   const { target, mode } = panel;
 
-  function clearAttempt() {
-    try { sessionStorage.removeItem(storageKey); } catch { /* Storage unavailable. */ }
-    setPending(null);
+  function finish(change: Change, result: "saved" | "deleted" | "discarded" | "rejected") {
+    clearSubmission(storageKey, change);
+    const other = readPendingChange(storageKey);
+    setPending(other);
+    const count = "actualStock" in change.body;
+    if (result === "saved") toast.success(t(count ? "countSaved" : "adjustSuccess"));
+    if (result === "deleted") toast.info(t("deleted"));
+    const showCard = result === "rejected" || (result === "saved" && (count || mode === "retry"));
+    setPanel(other ? { target: other.target, mode: "retry" } : showCard ? { target: change.target, mode: "card" } : null);
+    if (result !== "discarded") {
+      refresh();
+      void refreshProducts(true).catch(() => toast.warning(t("cachePending")));
+    }
   }
 
-  async function submit(change: Change) {
-    if (sending.current) return;
+  async function check(discard: boolean) {
+    if (sending.current || !pending || !navigator.onLine || (discard && !missing)) return;
     sending.current = true;
     setSaving(true);
     setError("");
+    setMissingKey("");
+    try {
+      const status = await checkStock(pending);
+      if (status === "missing" && !discard) setMissingKey(pending.body.requestId);
+      else finish(pending, status === "missing" ? "discarded" : status);
+    } catch {
+      setError(t("checkFailed"));
+    } finally {
+      sending.current = false;
+      setSaving(false);
+    }
+  }
+
+  async function submit(change: Change) {
+    if (sending.current || (mode === "retry" && (!missing || pending !== change))) return;
+    if (!navigator.onLine) { setError(t("offline")); return; }
+    setError("");
+    setMissingKey("");
+    if (!retainSubmission(storageKey, change, mode === "retry" ? "resume" : "new")) {
+      const other = readPendingChange(storageKey);
+      setPending(other);
+      if (other) setPanel({ target: other.target, mode: "retry" });
+      else if (mode === "retry") { setPanel(null); refresh(); }
+      else setError(t("storageError"));
+      return;
+    }
+    sending.current = true;
+    setSaving(true);
     const count = "actualStock" in change.body;
-    try { sessionStorage.setItem(storageKey, JSON.stringify(change)); } catch { /* Preserve in memory. */ }
     try {
       const response = await authService.fetchWithAuth(
         `/products/${encodeURIComponent(change.target.id)}/${count ? "stock-count" : "adjust-stock"}`,
         { method: "POST", body: JSON.stringify(change.body) },
       );
       if ([400, 403, 404, 409, 422].includes(response.status)) {
-        clearAttempt();
+        if (response.status === 404) { finish(change, "deleted"); return; }
         setError(t(response.status === 409 ? "stale" : "adjustError"));
-        setPanel({ target, mode: "card" });
-        refresh();
+        finish(change, "rejected");
         return;
       }
       if (!response.ok || (await response.json()).data?.id !== change.target.id) throw Error();
-      clearAttempt();
-      toast.success(t(count ? "countSaved" : "adjustSuccess"));
-      setPanel(count ? { target, mode: "card" } : null);
-      refresh();
+      finish(change, "saved");
     } catch {
-      setPending(change);
-      setPanel({ target, mode: "retry" });
+      const current = readPendingChange(storageKey);
+      setPending(current);
+      setPanel(current ? { target: current.target, mode: "retry" } : null);
+      if (!current) refresh();
     } finally {
       sending.current = false;
       setSaving(false);
@@ -232,14 +259,16 @@ export function StockDialog({ panel, setPanel, pending, setPending, storageKey, 
         setPanel({ target: product, mode: "count" });
       }} /> : mode === "retry" ? pending && <>
         <div className="space-y-2 overflow-y-auto p-5 text-sm">
-          <p role="alert">{t("uncertain")}</p>
-          <p className="font-medium">{pending.body.expectedStock} → {"actualStock" in pending.body
-            ? pending.body.actualStock : pending.body.expectedStock + pending.body.adjustment} {target.unit}</p>
+          {!error && <p role="alert">{t(missing ? "missing" : "uncertain")}</p>}
+          <p>{t("actualStock" in pending.body ? "movement.count" : "movement.adjustment")}</p>
+          <p className="font-medium tabular-nums">{pending.body.expectedStock} → {resultingStock(pending)} {target.unit}</p>
           {pending.body.reason && <p className="break-words">{pending.body.reason}</p>}
+          {!isOnline && <p role="status">{t("offline")}</p>}
         </div>
-        <DialogFooter className="border-t p-4">
-          <Button variant="outline" disabled={saving} onClick={() => setPanel(null)}>{common("close")}</Button>
-          <Button className="min-h-11" disabled={saving} onClick={() => submit(pending)}>{saving ? common("loading") : t("retry")}</Button>
+        <DialogFooter className="flex-wrap border-t p-4">
+          <Button className="min-h-11" variant="outline" disabled={saving} onClick={() => setPanel(null)}>{common("close")}</Button>
+          <SubmissionActions label={t("retry")} disabled={saving || !isOnline}
+            missing={missing} check={check} resend={() => submit(pending)} />
         </DialogFooter>
       </> : <ChangeForm mode={mode} target={target} saving={saving} submit={submit}
         back={() => setPanel(mode === "count" ? { target, mode: "card" } : null)} />}

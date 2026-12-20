@@ -4,10 +4,10 @@ import { isUUID } from 'class-validator';
 import { assertPeriodOpen } from '../common/period-lock';
 import { accountKey as keyFor, bankFor, bankOwner, changeConflict, changeImport, importHistory, importWarnings, requireReview,
   type ConfirmImportChange, type ImportChange, type Item } from './bank-imports';
-import { jakartaDateKey, jakartaDateRange, jakartaDay } from '../common/jakarta-calendar';
+import { bankDateRange, jakartaDateKey } from '../common/jakarta-calendar';
 import { PrismaService } from '../prisma/prisma.service';
 import { type BankMapping, minorAmount, parseBankCsv } from './bank-csv';
-import { choices, digest, entryVersion, invoiceSelect, inInvoiceUnits, rank, rowView, withReceipt } from './bank-match';
+import { bankDates, choices, digest, entryVersion, invoiceSelect, inInvoiceUnits, rank, rowView, withReceipt } from './bank-match';
 import { correctBankEntry, CorrectionInput, matchAuditId } from './bank-correction';
 import type { CurrentUserData } from '../auth/decorators';
 import { PaymentsService } from './payments.service';
@@ -161,9 +161,14 @@ export class BankReconciliationService {
   async records(businessId: string, id: string, query: string, page: number, pageSize: number) {
     const { skip, take } = pageOptions(page, pageSize);
     if (typeof query !== 'string' || query.length > 128) throw new BadRequestException('Kata pencarian terlalu panjang.');
-    const records = await this.prisma.$transaction(async tx => findRecords(tx, await this.entry(tx, businessId, id)));
-    const matches = records.filter(r => r.label.toLowerCase().includes(query.trim().toLowerCase()));
-    return { data: matches.slice(skip, skip + take), meta: { total: matches.length, page, pageSize } };
+    return this.prisma.$transaction(async tx => {
+      const entry = await this.entry(tx, businessId, id);
+      const records = await findRecords(tx, entry);
+      const dates = await bankDates(tx, entry);
+      const matches = records.filter(r => r.label.toLowerCase().includes(query.trim().toLowerCase()));
+      const data = matches.slice(skip, skip + take).map(r => dates.beforeOpening(r.date) ? { ...r, beforeOpening: true } : r);
+      return { data, meta: { total: matches.length, page, pageSize } };
+    });
   }
 
   async expense(user: CurrentUserData, id: string, input: BankExpenseInput, confirm?: ConfirmBankExpense) {
@@ -192,22 +197,31 @@ export class BankReconciliationService {
       where: { businessId, ...(entry.invoiceId && { id: { not: entry.invoiceId } }), customer: { businessId }, currencyCode: entry.currencyCode, AND: [
         { OR: [{ status: { in: ['sent', 'partial'] } }, { status: 'paid', payments: { some: {
           method: 'transfer', gatewayLinkId: null, bankEntry: null, bankAllocation: null, currencyCode: entry.currencyCode,
-          date: jakartaDateRange(jakartaDay(entry.date)),
+          date: bankDateRange(entry.date),
         } } }] },
         ...(term ? [{ OR: [{ invoiceNumber: { contains: term } }, { customer: { name: { contains: term } } }] }] : []),
       ] }, select: invoiceSelect,
     });
     const candidates = invoices.flatMap(invoice => choices(entry, invoice, includeExcess && correction !== 'relink')).filter(c => correction !== 'relink' || c.kind === 'payment')
       .sort((a, b) => Number(!!a.excess) - Number(!!b.excess) || rank[a.reason] - rank[b.reason] ||
+      (a.dayDistance ?? 0) - (b.dayDistance ?? 0) ||
       a.invoiceNumber.localeCompare(b.invoiceNumber) || (a.paymentId ?? '').localeCompare(b.paymentId ?? ''));
-    return { data: candidates.slice(skip, skip + take), meta: { total: candidates.length, page, pageSize } };
+    const dates = await bankDates(this.prisma, entry);
+    const data = candidates.slice(skip, skip + take).map(c => dates.beforeOpening(c.paymentDate) ? { ...c, beforeOpening: true } : c);
+    return { data, meta: { total: candidates.length, page, pageSize } };
   }
 
   async confirm(businessId: string, userId: string, id: string, invoiceId: string, paymentId?: string, expectedVersion?: string,
-    { saveExcess, expectedRemaining, reviewVersion }: { saveExcess?: boolean; expectedRemaining?: number; reviewVersion?: string } = {}) {
+    { saveExcess, expectedRemaining, reviewVersion, nearbyVersion }: {
+      saveExcess?: boolean; expectedRemaining?: number; reviewVersion?: string; nearbyVersion?: string;
+    } = {}) {
     if (!invoiceId || typeof invoiceId !== 'string' || invoiceId.length > 128 ||
         (paymentId !== undefined && (!paymentId || typeof paymentId !== 'string' || paymentId.length > 128))) {
       throw new BadRequestException('Pilih faktur atau pembayaran yang sah.');
+    }
+    if (nearbyVersion !== undefined && (paymentId !== undefined || !expectedVersion ||
+        typeof nearbyVersion !== 'string' || !/^[a-f0-9]{64}$/.test(nearbyVersion))) {
+      throw new BadRequestException('Periksa transfer pada tanggal berdekatan sebelum mencatat pembayaran baru.');
     }
     if (saveExcess === true ? (paymentId !== undefined || !expectedVersion || !Number.isSafeInteger(expectedRemaining) ||
         expectedRemaining! < 1 || typeof reviewVersion !== 'string' || !/^[0-9a-f]{64}$/.test(reviewVersion))
@@ -219,12 +233,14 @@ export class BankReconciliationService {
       if (row.direction !== 'incoming' || row.recordId || row.allocations.length) throw new ConflictException('Mutasi ini tidak bisa membayar faktur.');
       if (row.invoiceId) {
         if (row.paymentId && row.invoiceId === invoiceId && (paymentId ? paymentId === row.paymentId : row.createdPayment)) {
-          if (saveExcess) {
+          if (saveExcess || nearbyVersion) {
             const audit = await tx.auditLog.findFirst({ where: { id: matchAuditId(id, row.matchVersion), businessId, userId, action: 'match' },
               select: { changes: true } });
             const saved = audit?.changes && JSON.parse(audit.changes);
-            if (!saved || saved.reviewVersion !== reviewVersion || saved.expectedVersion !== expectedVersion ||
-                saved.expectedRemaining !== expectedRemaining) throw new ConflictException('Rincian saldo pelanggan berubah.');
+            if (!saved || saved.reviewVersion !== reviewVersion || saved.nearbyVersion !== nearbyVersion ||
+                saved.expectedVersion !== expectedVersion || saved.expectedRemaining !== expectedRemaining) {
+              throw new ConflictException('Rincian pembayaran atau saldo pelanggan berubah.');
+            }
           }
           return rowView(row);
         }
@@ -239,9 +255,11 @@ export class BankReconciliationService {
       });
       if (!invoice) throw new NotFoundException('Faktur tidak ditemukan.');
       const choice = choices(row, invoice, saveExcess).find(c => c.paymentId === (paymentId ?? null));
-      if (!choice || (saveExcess && (!choice.excess || choice.reviewVersion !== reviewVersion || choice.remaining !== expectedRemaining))) {
+      if (!choice || choice.nearbyVersion !== nearbyVersion ||
+          (saveExcess && (!choice.excess || choice.reviewVersion !== reviewVersion || choice.remaining !== expectedRemaining))) {
         throw new ConflictException('Pilihan tidak lagi sesuai. Periksa saldo dan pembayaran transfer yang sudah tercatat.');
       }
+      (await bankDates(tx, row)).requireValid(choice.paymentDate);
       // Only post new funds after rechecking eligible old transfers and the balance in this transaction.
       const matchedId = paymentId ?? (await this.payments.recordInTransaction(tx, businessId, invoiceId, {
         date: row.date.toISOString(), amount: Number(inInvoiceUnits(row, invoice)), method: 'transfer',
@@ -252,7 +270,8 @@ export class BankReconciliationService {
           matchVersion: { increment: 1 } }, include: withReceipt });
       await tx.auditLog.create({ data: { id: matchAuditId(id, updated.matchVersion), businessId, userId, action: 'match', resource: 'bank-reconciliation',
         resourceId: id, changes: JSON.stringify({ invoiceId, invoiceNumber: invoice.invoiceNumber, paymentId: matchedId, createdPayment: !paymentId,
-          ...(saveExcess && { reviewVersion, expectedVersion, expectedRemaining, excess: choice.excess, currencyMinorUnit: invoice.currencyMinorUnit }) }) } });
+          ...((saveExcess || nearbyVersion) && { expectedVersion, nearbyVersion }),
+          ...(saveExcess && { reviewVersion, expectedRemaining, excess: choice.excess, currencyMinorUnit: invoice.currencyMinorUnit }) }) } });
       return rowView(updated);
     });
   }

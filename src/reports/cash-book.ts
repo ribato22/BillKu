@@ -1,5 +1,5 @@
 import type { Prisma } from '@prisma/client';
-import { jakartaDateKey, jakartaDay } from '../common/jakarta-calendar';
+import { bankDateRange, jakartaDateKey, jakartaDay } from '../common/jakarta-calendar';
 import { refundPortions } from '../invoices/refund-portions';
 import { legacyPayment } from '../purchase-orders/supplier-history';
 import { documentAmount } from '../payments/payment-receipt';
@@ -16,10 +16,13 @@ export async function cashBook(tx: Prisma.TransactionClient, businessId: string,
   const { currencyCode, catalogMinorUnit } = sheet;
   const where = { businessId, currencyCode };
   const date = { lt: end };
+  // A later bank statement can identify the account of a posting already in
+  // this period. Only the link crosses the cutoff, never the statement amount.
+  const linkWindowEnd = bankDateRange(new Date(end.getTime() - 1)).lt;
   const invoice = { ...where, customer: { businessId } };
   const [accounts, bank, payments, expenses, suppliers, returns, refunds, transfers] = await Promise.all([
     tx.openingBalance.findMany({ where: { ...where, date }, orderBy: [{ kind: 'asc' }, { accountKey: 'asc' }] }),
-    tx.bankStatementEntry.findMany({ where: { ...where, date },
+    tx.bankStatementEntry.findMany({ where: { ...where, date: { lt: linkWindowEnd } },
       select: { accountKey: true, direction: true, amount: true, currencyMinorUnit: true, date: true,
         paymentId: true, recordId: true, recordKind: true, allocations: { select: { paymentId: true } } } }),
     tx.payment.findMany({ where: { invoice, currencyCode, date, balanceUse: null },
@@ -38,7 +41,8 @@ export async function cashBook(tx: Prisma.TransactionClient, businessId: string,
     tx.internalTransfer.findMany({ where: { ...where, date, cancelledAt: null }, select: { id: true, sourceId: true, targetId: true,
       date: true, amount: true } }),
   ]);
-  const currencyMinorUnit = bank.reduce((digits, x) => Math.max(digits, x.currencyMinorUnit), sheet.currencyMinorUnit);
+  const currencyMinorUnit = bank.reduce((digits, x) => x.date < end ? Math.max(digits, x.currencyMinorUnit) : digits,
+    sheet.currencyMinorUnit);
   const scaled = (amount: bigint, digits: number) => amount * currencyScale(digits, currencyMinorUnit);
   const cash = scaled(BigInt(sheet.assets.cash), sheet.currencyMinorUnit);
   const byId = new Map(accounts.map(a => [a.id, a]));
@@ -52,7 +56,7 @@ export async function cashBook(tx: Prisma.TransactionClient, businessId: string,
     if (entry.paymentId) links.set('payment:' + entry.paymentId, id);
     for (const part of entry.allocations) links.set('payment:' + part.paymentId, id);
     if (entry.recordId) links.set(entry.recordKind + ':' + entry.recordId, id);
-    if (!id) continue;
+    if (!id || entry.date >= end) continue;
     const statement = statements.get(id)!;
     statement.balance += scaled(entry.direction === 'outgoing' ? -entry.amount : entry.amount, entry.currencyMinorUnit);
     statement.count++;

@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { useTranslations } from "next-intl";
+import { useLocale, useTranslations } from "next-intl";
 import { Button } from "@/components/ui/button";
 import { authService } from "@/lib/auth";
 import { formatMinor } from "@/lib/money";
@@ -43,6 +43,7 @@ export interface BankEntry extends Currency {
   status: "unmatched" | "matched" | "reversed";
   version: string;
   createdPayment: boolean;
+  paymentDate?: string | null;
   invoiceId: string | null;
   invoiceNumber: string | null;
   receiptPublicId: string | null;
@@ -53,6 +54,7 @@ export interface BankEntry extends Currency {
 }
 
 export interface BankRecord extends Currency {
+  beforeOpening?: boolean;
   id: string;
   kind: "expense" | "supplierPayment" | "supplierRefund" | "customerRefund" | "internalIn" | "internalOut";
   date: string;
@@ -61,9 +63,12 @@ export interface BankRecord extends Currency {
 }
 
 export interface Candidate extends Currency {
+  beforeOpening?: boolean;
   kind: "invoice" | "payment";
   id: string;
   paymentId: string | null;
+  paymentDate?: string;
+  nearbyVersion?: string;
   receiptNumber?: string | null;
   invoiceNumber: string;
   customerName: string;
@@ -71,6 +76,19 @@ export interface Candidate extends Currency {
   excess?: number;
   reviewVersion?: string;
   reason: "recorded" | "reference" | "amount" | "manual";
+}
+
+// The API sends WIB calendar days as YYYY-MM-DD. Use UTC for both dates
+// so the browser's timezone and daylight saving cannot shift a day.
+export function BankDate({ date, statementDate, payment }: { date: string; statementDate?: string; payment?: boolean }) {
+  const t = useTranslations("bankReconciliation");
+  const locale = useLocale();
+  const days = statementDate ? Math.abs(Date.parse(date) - Date.parse(statementDate)) / 86_400_000 : 0;
+  return <span className="block tabular-nums">
+    {t(statementDate ? payment ? "paymentDate" : "recordDate" : "statementDate")} ·{" "}
+    <time dateTime={date}>{new Intl.DateTimeFormat(locale, { dateStyle: "medium", timeZone: "UTC" }).format(new Date(date))} WIB</time>
+    {days > 0 && <span className="font-medium text-amber-800 dark:text-amber-300"> · {t("daysApart", { days })}</span>}
+  </span>;
 }
 
 export function money(value: number | string, unit: Currency, locale: string) {

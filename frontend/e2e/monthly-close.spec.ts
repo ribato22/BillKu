@@ -16,7 +16,8 @@ async function shop(page: Page) {
     email: randomUUID() + "@example.test", password: "Closing-BillKu-test", businessName: "Kedai Tutup Buku",
   } });
   expect(registered.ok()).toBe(true);
-  const headers = { Authorization: "Bearer " + (await registered.json()).data.accessToken };
+  const { accessToken, business, user } = (await registered.json()).data;
+  const headers = { Authorization: "Bearer " + accessToken };
   async function api(path: string, data?: object, method = data ? "POST" : "GET") {
     const response = await page.request.fetch("/api/v1/" + path, { method, headers, data });
     expect(response.ok(), path + " " + response.status()).toBe(true);
@@ -26,10 +27,31 @@ async function shop(page: Page) {
     idempotencyKey: randomUUID(), categoryType: "operational", description: "Kurir",
     date: postingDate, amount, currencyCode,
   });
-  return { api, headers, expense };
+  return { api, headers, expense, stockKey: "stock:" + business.id + ":" + user.id };
 }
 
-test("mobile owner closes all currencies, retries a lost response once and retains an immutable archive after reopening",
+function watchClosure(page: Page) {
+  const checks: string[] = [];
+  const writes: { action: string; requestId: string; acknowledgeWarnings: boolean }[] = [];
+  const path = "/api/v1/" + endpoint;
+  page.on("request", request => {
+    const url = new URL(request.url());
+    if (url.pathname === path && request.method() === "POST") writes.push(request.postDataJSON());
+    if (url.pathname.startsWith(path + "/requests/")) checks.push(request.method() + " " + url.pathname.slice(path.length));
+  });
+  return { checks, writes };
+}
+
+async function loseReply(page: Page) {
+  await page.route("**/api/v1/" + endpoint, async route => {
+    const committed = await route.fetch();
+    expect(committed.ok()).toBe(true);
+    await committed.dispose();
+    await route.abort("connectionreset");
+  }, { times: 1 });
+}
+
+test("mobile owner closes all currencies, checks a lost response without writing and retains an immutable archive after reopening",
   async ({ page, context, baseURL }) => {
     await context.addCookies([{ name: "NEXT_LOCALE", value: "id", url: baseURL! }]);
     const { api, headers, expense } = await shop(page);
@@ -73,22 +95,17 @@ test("mobile owner closes all currencies, retries a lost response once and retai
     await expect(lock).toBeDisabled();
     await context.setOffline(false);
     await expect(lock).toBeEnabled();
-    let original: object | undefined;
-    await page.route("**/api/v1/" + endpoint, async route => {
-      original = route.request().postDataJSON();
-      const committed = await route.fetch();
-      expect(committed.ok()).toBe(true);
-      await committed.dispose();
-      await route.abort("connectionreset");
-    }, { times: 1 });
+    const { checks, writes } = watchClosure(page);
+    await loseReply(page);
     await lock.click();
     await expect(dialog.getByRole("alert")).toContainText("Hasil penyimpanan belum diketahui");
     await page.reload();
     await page.getByRole("button", { name: "Periksa penyimpanan" }).click();
-    const confirmation = page.waitForRequest(req => req.method() === "POST" && req.url().endsWith(endpoint));
+    expect(checks).toEqual([]);
     await button("Periksa penyimpanan").click();
-    expect((await confirmation).postDataJSON()).toEqual(original);
     await expect(dialog).toContainText("Terkunci sampai akhir " + month);
+    expect(writes).toHaveLength(1);
+    expect(checks).toEqual(["GET /requests/" + writes[0].requestId]);
     const preview = await api(endpoint + "?month=" + month);
     expect(preview.history).toHaveLength(1);
     const earlier = expense(11000, "IDR", monthAt(-2) + "-01");
@@ -120,6 +137,96 @@ test("mobile owner closes all currencies, retries a lost response once and retai
     await button("Lihat arsip").click();
     await expect(dialog.getByRole("region", { name: "IDR" })).toContainText(/Rp\s?15\.000/);
     await expect(dialog).not.toContainText(/Rp\s?35\.000/);
+  });
+
+test("a lost reopen reply survives tab closure and opens the original month from review without a second write",
+  async ({ page, context, baseURL }) => {
+    await context.addCookies([{ name: "NEXT_LOCALE", value: "id", url: baseURL! }]);
+    const { api } = await shop(page);
+    const earlier = monthAt(-2);
+    const preview = await api(endpoint + "?month=" + earlier);
+    await api(endpoint, { action: "close", month: earlier, requestId: randomUUID(), expectedVersion: preview.version });
+    await page.goto("/dashboard/reports/profit-loss");
+    await page.getByRole("button", { name: "Tutup buku", exact: true }).click();
+    const original = page.getByRole("dialog");
+    await original.getByLabel("Bulan laporan (WIB)").fill(earlier);
+    const reason = "Periksa ongkir yang terlambat";
+    await original.getByLabel("Alasan membuka ulang").fill(reason);
+    const attempt = watchClosure(page);
+    await loseReply(page);
+    await original.getByRole("button", { name: "Buka ulang " + earlier }).click();
+    await expect(original.getByRole("alert")).toContainText("Hasil penyimpanan belum diketahui");
+    expect(attempt.writes).toHaveLength(1);
+    await page.close();
+    const next = await context.newPage();
+    const { checks, writes } = watchClosure(next);
+    await next.goto("/dashboard");
+    const center = next.getByRole("region", { name: "Perlu diperiksa", exact: true });
+    const link = center.getByRole("link", { name: /Buka ulang buku/ });
+    await expect(link).not.toContainText(reason);
+    await link.click();
+    const dialog = next.getByRole("dialog");
+    await expect(dialog).toContainText(reason);
+    expect(checks).toEqual([]);
+    await dialog.getByRole("button", { name: "Periksa penyimpanan", exact: true }).click();
+    await expect(dialog).toContainText("Belum ada bulan terkunci");
+    await expect(dialog.getByLabel("Bulan laporan (WIB)")).toHaveValue(earlier);
+    await expect(dialog.getByRole("region", { name: "Riwayat tutup buku" })).toContainText(reason);
+    expect(writes).toEqual([]);
+    expect(checks).toEqual(["GET /requests/" + attempt.writes[0].requestId]);
+    await next.goto("/dashboard");
+    await expect(next.getByRole("heading", { name: "Ringkasan usaha" })).toBeVisible();
+    await expect(center).toHaveCount(0);
+  });
+
+test("missing close survives failed lookup and needs a fresh review of local stock and changed totals before locking",
+  async ({ page, context, baseURL }) => {
+    await context.addCookies([{ name: "NEXT_LOCALE", value: "id", url: baseURL! }]);
+    const { api, expense, stockKey } = await shop(page);
+    await page.goto("/dashboard/reports/profit-loss");
+    await page.getByRole("button", { name: "Tutup buku", exact: true }).click();
+    const dialog = page.getByRole("dialog");
+    const button = (name: string) => dialog.getByRole("button", { name, exact: true });
+    const lock = button("Kunci " + month);
+    const { checks, writes } = watchClosure(page);
+    await page.route("**/api/v1/" + endpoint, route => route.abort("connectionreset"), { times: 1 });
+    await lock.click();
+    await expect(dialog.getByRole("alert")).toContainText("Hasil penyimpanan belum diketahui");
+    const check = button("Periksa penyimpanan");
+    const review = button("Tinjau ulang");
+    const lookup = "GET /requests/" + writes[0].requestId;
+    await page.route("**/api/v1/" + endpoint + "/requests/*", route => route.abort(), { times: 1 });
+    await check.click();
+    await expect(check).toBeEnabled();
+    await expect(review).toHaveCount(0);
+    expect(checks).toEqual([lookup]);
+    await page.reload();
+    await page.getByRole("button", { name: "Periksa penyimpanan", exact: true }).click();
+    await check.click();
+    await expect(review).toBeEnabled();
+    expect(checks).toEqual([lookup, lookup]);
+    expect(writes).toHaveLength(1);
+    await api("expenses", expense(13500));
+    await page.evaluate(({ key, change }) => localStorage.setItem(key, JSON.stringify(change)), {
+      key: stockKey, change: {
+        target: { id: randomUUID(), name: "Teh", currentStock: 12, unit: "pak" },
+        body: { requestId: randomUUID(), expectedStock: 12, adjustment: 3 },
+      },
+    });
+    await review.click();
+    await expect(dialog).toContainText(/Rp\s?13\.500/);
+    await expect(dialog).toContainText("1 transaksi di peramban ini");
+    await expect(lock).toBeDisabled();
+    expect(checks).toEqual([lookup, lookup, lookup]);
+    expect(writes).toHaveLength(1);
+    expect((await api(endpoint + "?month=" + month)).history).toHaveLength(0);
+    await dialog.getByRole("checkbox").check();
+    await lock.click();
+    await expect(dialog).toContainText("Terkunci sampai akhir " + month);
+    expect(writes).toHaveLength(2);
+    expect(writes[1]).toMatchObject({ action: "close", acknowledgeWarnings: true });
+    expect(writes[1].requestId).not.toEqual(writes[0].requestId);
+    expect((await api(endpoint + "?month=" + month)).history).toHaveLength(1);
   });
 
 test("monthly close rejects stale previews, skips no month and only allows the last month to reopen",

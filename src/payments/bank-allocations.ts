@@ -6,7 +6,7 @@ import { assertPeriodOpen } from '../common/period-lock';
 import { getInvoiceBalance } from '../invoices/invoice-balance';
 import { requireNoPendingPayment } from '../payment-gateway/pending-payment';
 import { matchAuditId } from './bank-correction';
-import { allocationExcess, digest, EntryWithReceipt, entryVersion, inInvoiceUnits, Invoice, invoiceSelect, matchesManualTransfer, rowView, withReceipt } from './bank-match';
+import { allocationExcess, bankDates, digest, EntryWithReceipt, entryVersion, inInvoiceUnits, Invoice, invoiceSelect, matchesManualTransfer, rowView, withReceipt } from './bank-match';
 import { documentAmount } from './payment-receipt';
 import type { PaymentsService } from './payments.service';
 
@@ -87,6 +87,7 @@ function validate(row: EntryWithReceipt, input: AllocationInput, commit: boolean
 async function review(tx: Tx, row: EntryWithReceipt, amounts: Map<string, number>, surplus: number, excessInvoiceId?: string) {
   if (!eligible(row) || (!amounts.size && !row.allocations.length)) throw stale();
   await assertPeriodOpen(tx, row.businessId, row.date);
+  if (amounts.size) (await bankDates(tx, row)).requireValid();
   const ids = [...new Set([...amounts.keys(), ...row.allocations.map(a => a.invoiceId)])].sort();
   const { businessId, currencyCode } = row;
   const invoices = await tx.invoice.findMany({ where: { id: { in: ids }, businessId, customer: { businessId } },
@@ -131,8 +132,10 @@ async function review(tx: Tx, row: EntryWithReceipt, amounts: Map<string, number
     if (excess && !unchanged && (posting <= available || inInvoiceUnits({ ...row, amount: BigInt(applied) }, invoice) !== available)) {
       throw new ConflictException('Lunasi faktur yang dipilih sebelum menyimpan kelebihan transfer sebagai saldo pelanggan.');
     }
-    if (posting && receiptEffect !== 'keep' && invoice.payments.some(p => matchesManualTransfer(row, posting, p))) {
-      throw new ConflictException('Ada transfer manual dengan tanggal dan nominal yang sama di ' + invoiceNumber + '. Periksa kuitansi terlebih dahulu.');
+    const fullDeposit = inInvoiceUnits(row, invoice);
+    if (posting && receiptEffect !== 'keep' && invoice.payments.some(p =>
+      matchesManualTransfer(row, posting, p) || (fullDeposit !== null && matchesManualTransfer(row, fullDeposit, p)))) {
+      throw new ConflictException('Ada transfer manual dengan nominal sama pada tanggal berdekatan di ' + invoiceNumber + '. Periksa kuitansi terlebih dahulu.');
     }
     lines.push({ invoiceId, invoiceNumber, customerName: invoice.customer.name, currencyMinorUnit, previousAmount, amount,
       remainingBefore: documentAmount(balance.remaining),

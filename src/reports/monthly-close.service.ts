@@ -1,5 +1,6 @@
 import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
+import { isUUID } from 'class-validator';
 import { createHash } from 'node:crypto';
 import type { CurrentUserData } from '../auth/decorators';
 import { jakartaDateKey } from '../common/jakarta-calendar';
@@ -133,6 +134,22 @@ export class MonthlyCloseService {
       // The preview needs totals only. Entries remain available in the immutable archive.
       return { ...result, history, reports: result.reports.map(r => ({ ...r, ledger: { summary: r.ledger.summary } })) };
     }, transactionOptions);
+  }
+
+  async findRequest(user: CurrentUserData, key: string) {
+    if (!isUUID(key)) throw new BadRequestException('Referensi tutup buku tidak valid.');
+    return this.db.$transaction(async tx => {
+      await owner(tx, user);
+      // A later close or reopen may have changed the lock. Return only the
+      // original action so a status check never replays a period change.
+      const event = await tx.monthlyClosure.findUnique({
+        where: { businessId_requestId: { businessId: user.businessId, requestId: key.toLowerCase() } },
+        select: { id: true, actorId: true, month: true, action: true },
+      });
+      if (!event) return { status: 'missing' };
+      if (event.actorId !== user.userId) throw new ConflictException('Referensi tutup buku sudah dipakai.');
+      return { status: 'saved', id: event.id, month: event.month, action: event.action };
+    });
   }
 
   async archive(user: CurrentUserData, id: string) {

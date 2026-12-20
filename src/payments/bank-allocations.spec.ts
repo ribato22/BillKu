@@ -13,6 +13,7 @@ import { PdfModule } from '../pdf/pdf.module';
 import { PrismaModule } from '../prisma/prisma.module';
 import { PrismaService } from '../prisma/prisma.service';
 import { ReportsModule } from '../reports/reports.module';
+import { cashBook } from '../reports/cash-book';
 import { TaxModule } from '../tax/tax.module';
 import { PaymentsModule } from './payments.module';
 
@@ -317,6 +318,181 @@ describe('one incoming bank transfer split across invoices over HTTP', () => {
     expect([400, 409]).toContain((await post(outgoing, { ...input, expectedVersion: outgoing.version }, true)).status);
     expect([400, 409]).toContain((await post(row, input)).status);
     expect(await payments()).toEqual([]);
+  });
+
+  it('links an earlier installment across a WIB month without changing cash, the receipt or the remaining balance', async () => {
+    const inv = await invoice('NEAR-ROW', 1000000, { status: 'partial' });
+    const original = await db.payment.create({ data: {
+      invoiceId: inv.id, amount: 500000, currencyCode: 'IDR', method: 'transfer', date: new Date(startWib.getTime() - 1),
+    } });
+    const row = await statement('500000');
+    const path = base + '/' + row.id;
+    const candidates = (await call(path + '/candidates')).body.data;
+    expect(candidates).toMatchObject([
+      { kind: 'payment', paymentDate: '2026-01-31', paymentId: original.id, remaining: 500000 },
+      { kind: 'invoice', nearbyVersion: expect.stringMatching(/^[a-f0-9]{64}$/) },
+    ]);
+    const confirm = (data: object) => call(path + '/confirm', 'POST', { invoiceId: inv.id, expectedVersion: row.version, ...data });
+    expect((await confirm({})).status).toBe(409);
+    expect((await confirm({ nearbyVersion: 'a'.repeat(64) })).status).toBe(409);
+    expect((await confirm({ nearbyVersion: candidates[1].nearbyVersion, paymentId: original.id })).status).toBe(400);
+    for (let i = 0; i < 2; i++) {
+      expect((await confirm({ paymentId: original.id })).body.data).toMatchObject({
+        status: 'matched', createdPayment: false, receiptPublicId: original.receiptPublicId, paymentDate: '2026-01-31',
+      });
+    }
+    expect(await payments()).toEqual([original]);
+    expect(await balance(inv)).toMatchObject({ status: 'partial', remaining: 500000 });
+  });
+
+  const openBank = (date: Date, currencyCode = 'IDR', shop = businessId) => db.openingBalance.create({ data: {
+    businessId: shop, account: 'Bank', accountKey: 'bank', kind: 'bank', date, amount: 0, currencyCode,
+    currencyMinorUnit: currencyCode === 'IDR' ? 0 : 2,
+  } });
+
+  it('attributes a January payment linked in February without including February statement amounts or precision', async () => {
+    const inv = await invoice('BOOK-JAN', 500, { status: 'paid' });
+    const date = new Date('2026-01-29T16:59:59.999Z');
+    // The last second of Jan 29 WIB is three calendar days before Feb 1.
+    const payment = await db.payment.create({ data: {
+      invoiceId: inv.id, currencyCode: 'IDR', amount: 500, method: 'transfer', date,
+    } });
+    const row = await statement();
+    await db.bankStatementEntry.update({ where: { id: row.id }, data: { amount: 50000, currencyMinorUnit: 2 } });
+    const bank = await openBank(new Date('2026-01-29'));
+    await openBank(startWib, 'USD');
+    await openBank(startWib, 'IDR', (await shop()).businessId);
+    const matched = await call(base + '/' + row.id + '/confirm', 'POST', { invoiceId: inv.id, paymentId: payment.id });
+    expect(matched.status).toBe(201);
+    const book = (end: Date) => cashBook(db, businessId,
+      { currencyCode: 'IDR', currencyMinorUnit: 0, catalogMinorUnit: 0, assets: { cash: 500 } }, end);
+    expect(await book(startWib)).toMatchObject({ currencyMinorUnit: 0, difference: 0, unassigned: { entries: [] },
+      accounts: [{ id: bank.id, statement: { count: 0, balance: 0 }, book: { balance: 500, entries: [
+        { id: payment.id, date: '2026-01-29', linked: true, assignable: false, correctable: false },
+      ] } }],
+    });
+    expect(await book(new Date('2026-02-01T17:00:00Z'))).toMatchObject({ currencyMinorUnit: 2, difference: 0,
+      accounts: [{ id: bank.id, statement: { count: 1, balance: 50000 }, book: { balance: 50000 } }],
+    });
+  });
+
+  it('keeps pre-opening receipts visible, rejects links and allows a reviewed separate payment on opening day', async () => {
+    const inv = await invoice('TOO-EARLY', 1000, { status: 'partial' });
+    const original = await db.payment.create({ data: {
+      invoiceId: inv.id, currencyCode: 'IDR', amount: 500, method: 'transfer', date: new Date(startWib.getTime() - 1),
+    } });
+    await openBank(startWib);
+    const row = await statement(), path = base + '/' + row.id;
+    const candidates = (await call(path + '/candidates')).body.data;
+    expect(candidates).toMatchObject([
+      { kind: 'payment', paymentId: original.id, beforeOpening: true }, { kind: 'invoice', nearbyVersion: expect.any(String) },
+    ]);
+    expect(candidates[1].beforeOpening).toBeUndefined();
+    const confirm = (data: object) => call(path + '/confirm', 'POST', { expectedVersion: row.version, invoiceId: inv.id, ...data });
+    expect(await confirm({ paymentId: original.id })).toMatchObject({ status: 409,
+      body: { message: 'Tanggal transaksi mendahului saldo awal rekening.' } });
+    expect((await confirm({})).status).toBe(409);
+    expect(await payments()).toEqual([original]);
+    expect((await confirm({ nearbyVersion: candidates[1].nearbyVersion })).body.data).toMatchObject({
+      createdPayment: true, paymentDate: day,
+    });
+    expect(await payments()).toHaveLength(2);
+  });
+
+  it('rechecks the statement date and receipt date when the bank was added after import', async () => {
+    const inv = await invoice('BEFORE-BANK', 500, { status: 'paid' });
+    const payment = await db.payment.create({ data: {
+      invoiceId: inv.id, currencyCode: 'IDR', amount: 500, method: 'transfer', date: new Date('2026-02-02'),
+    } });
+    const target = await invoice('OTHER', 1000);
+    const row = await statement(), path = base + '/' + row.id;
+    await openBank(new Date('2026-02-02'));
+    expect((await call(path + '/candidates')).body.data).toMatchObject([
+      { kind: 'payment', beforeOpening: true }, { kind: 'invoice', beforeOpening: true },
+    ]);
+    for (const choice of [{ invoiceId: inv.id, paymentId: payment.id }, { invoiceId: target.id }]) {
+      expect((await call(path + '/confirm', 'POST', choice)).status).toBe(409);
+    }
+    expect(await payments()).toEqual([payment]);
+  });
+
+  it('requires a fresh review for a different transfer and replays the explicit confirmation once', async () => {
+    const inv = await invoice('NEAR-DIFFERENT', 1000, { status: 'partial' });
+    const existing = await db.payment.create({ data: {
+      invoiceId: inv.id, currencyCode: 'IDR', amount: 500, method: 'transfer', date: new Date('2026-02-02'),
+    } });
+    const row = await statement(), path = base + '/' + row.id;
+    const read = async () => (await call(path + '/candidates')).body.data;
+    const choice = (await read())[1];
+    expect(choice).toMatchObject({ kind: 'invoice', nearbyVersion: expect.any(String) });
+    const confirm = (nearbyVersion: string) => call(path + '/confirm', 'POST', {
+      invoiceId: inv.id, expectedVersion: row.version, nearbyVersion,
+    });
+    await db.payment.update({ where: { id: existing.id }, data: { date: new Date('2026-02-03') } });
+    expect((await confirm(choice.nearbyVersion)).status).toBe(409);
+    const refreshed = (await read())[1];
+    expect(refreshed.nearbyVersion).not.toBe(choice.nearbyVersion);
+    const saved = (await confirm(refreshed.nearbyVersion)).body.data;
+    expect(saved).toMatchObject({ status: 'matched', createdPayment: true });
+    expect((await confirm(refreshed.nearbyVersion)).body.data).toEqual(saved);
+    expect((await confirm(choice.nearbyVersion)).status).toBe(409);
+    expect(await payments()).toHaveLength(2);
+    expect(await balance(inv)).toMatchObject({ status: 'paid', remaining: 0 });
+  });
+
+  it('keeps excess approval separate from a cross-date duplicate warning', async () => {
+    const inv = await invoice('NEAR-CREDIT', 900, { status: 'partial' });
+    await db.payment.create({ data: {
+      invoiceId: inv.id, currencyCode: 'IDR', amount: 500, method: 'transfer', date: new Date('2026-01-31'),
+    } });
+    const row = await statement(), path = base + '/' + row.id;
+    const matches = (await call(path + '/candidates')).body.data;
+    expect(matches).toMatchObject([{ kind: 'payment' }]);
+    const offered = (await call(path + '/candidates?includeExcess=true')).body.data[1];
+    expect(offered).toMatchObject({ kind: 'invoice', excess: 100, nearbyVersion: expect.any(String), reviewVersion: expect.any(String) });
+    const input = { invoiceId: inv.id, expectedVersion: row.version, saveExcess: true, expectedRemaining: 400,
+      reviewVersion: offered.reviewVersion };
+    expect((await call(path + '/confirm', 'POST', input)).status).toBe(409);
+    const checked = { ...input, nearbyVersion: offered.nearbyVersion };
+    expect((await call(path + '/confirm', 'POST', checked)).body.data.createdPayment).toBe(true);
+    expect((await call(path + '/confirm', 'POST', checked)).status).toBe(201);
+    expect(await payments()).toHaveLength(2);
+    expect(await balance(inv)).toMatchObject({ remaining: 0, overpaid: 100 });
+  });
+
+  it('blocks duplicate payments through a split or a correction without an explicit cross-date review', async () => {
+    const from = await invoice('NEAR-FROM', 500);
+    const to = await invoice('NEAR-TO', 1000, { status: 'partial' });
+    const existing = await db.payment.create({ data: {
+      invoiceId: to.id, currencyCode: 'IDR', amount: 500, method: 'transfer', date: new Date('2026-02-04'),
+    } });
+    // Neither allocating the full deposit again nor repeating just one
+    // installment as part of a larger split should bypass the warning.
+    for (const portion of [250, 500]) {
+      const split = await statement(String(250 + portion));
+      const lines = [part(from, 250), part(to, portion)];
+      expect((await post(split, { expectedVersion: split.version, allocations: lines }, true)).status).toBe(409);
+    }
+    const row = await statement(), path = base + '/' + row.id;
+    const matched = (await call(path + '/confirm', 'POST', { invoiceId: from.id })).body.data;
+    const move = { mode: 'move', invoiceId: to.id, expectedVersion: matched.version };
+    const preview = (body: object) => call(path + '/correction/preview', 'POST', body);
+    expect((await preview(move)).status).toBe(409);
+    const choice = (await call(path + '/candidates?correction=move')).body.data[1];
+    const approved = { ...move, nearbyVersion: choice.nearbyVersion };
+    const checked = (await preview(approved)).body.data;
+    expect(checked.target.receiptEffect).toBe('create');
+    const commit = { ...approved, reason: 'Transfer terpisah', reviewVersion: checked.reviewVersion };
+    expect((await call(path + '/correction', 'POST', { ...commit, nearbyVersion: undefined })).status).toBe(409);
+    await db.payment.update({ where: { id: existing.id }, data: { date: new Date('2026-02-03') } });
+    expect((await call(path + '/correction', 'POST', commit)).status).toBe(409);
+    const link = { ...move, paymentId: existing.id };
+    const result = (await preview(link)).body.data;
+    const saved = await call(path + '/correction', 'POST', { ...link, reason: 'Salah faktur', reviewVersion: result.reviewVersion });
+    expect(saved.body.data).toMatchObject({ createdPayment: false, receiptPublicId: existing.receiptPublicId });
+    expect(await payments()).toHaveLength(1);
+    expect(await balance(from)).toMatchObject({ remaining: 500 });
+    expect(await balance(to)).toMatchObject({ remaining: 500 });
   });
 
   it('accepts a split alongside an equal manual payment to a different account, but not the same account', async () => {

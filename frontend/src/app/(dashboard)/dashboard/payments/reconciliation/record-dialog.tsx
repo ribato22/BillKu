@@ -8,14 +8,13 @@ import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { useSync } from "@/components/sync-provider";
 import { authService } from "@/lib/auth";
-import { base, money, pageSize, Pagination, useLedgerPage, type BankEntry, type BankRecord } from "./reconciliation";
+import { BankDate, base, money, pageSize, Pagination, useLedgerPage, type BankEntry, type BankRecord } from "./reconciliation";
 
-function RecordPicker({ path, selected, choose, disabled }: {
-  path: string; selected: BankRecord | null; choose: (value: BankRecord | null) => void; disabled: boolean;
+function RecordPicker({ path, statementDate, selected, choose, disabled }: {
+  path: string; statementDate: string; selected: BankRecord | null; choose: (value: BankRecord | null) => void; disabled: boolean;
 }) {
   const t = useTranslations("bankRecords"), bank = useTranslations("bankReconciliation"), common = useTranslations("common");
   const locale = useLocale();
-  const dates = new Intl.DateTimeFormat(locale, { dateStyle: "medium", timeZone: "UTC" });
   const [query, setQuery] = useState("");
   const [search, setSearch] = useState("");
   const [page, setPage] = useState(1);
@@ -39,11 +38,13 @@ function RecordPicker({ path, selected, choose, disabled }: {
       <fieldset className="min-w-0 space-y-2" disabled={disabled}>
         <legend className="mb-2 text-muted-foreground">{t("available")}</legend>
         {list.data.map(item => <label key={item.kind + ":" + item.id} className="flex cursor-pointer items-start gap-3 rounded-lg border p-3 has-checked:border-primary has-checked:bg-primary/5">
-          <input type="radio" name="bank-record" className="mt-1 size-4 shrink-0 accent-primary"
+          <input type="radio" name="bank-record" disabled={item.beforeOpening} className="mt-1 size-4 shrink-0 accent-primary"
             checked={item.kind === selected?.kind && item.id === selected.id} onChange={() => choose(item)} />
           <span className="min-w-0 space-y-1 break-words">
             <strong className="block font-medium">{t(item.kind)} · {item.label}</strong>
-            <span className="block text-muted-foreground tabular-nums">{dates.format(new Date(item.date))} · {money(item.amount, item, locale)}</span>
+            <span className="block tabular-nums">{money(item.amount, item, locale)}</span>
+            <span className="block text-muted-foreground"><BankDate date={item.date} statementDate={statementDate} /></span>
+            {item.beforeOpening && <span className="block font-medium text-destructive">{bank("beforeOpening")}</span>}
           </span>
         </label>)}
         <Pagination page={page} total={list.total} onPage={value => { setPage(value); choose(null); }} />
@@ -68,7 +69,6 @@ export default function RecordDialog({ entry, onClose, onSaved, onReload }: {
   const outgoing = entry.direction === "outgoing";
   const valid = unlink ? !!reason.trim() : !!selected;
   const moneyLabel = money(entry.amount, entry, locale);
-  const dates = new Intl.DateTimeFormat(locale, { dateStyle: "medium", timeZone: "UTC" });
 
   async function confirm() {
     if (!navigator.onLine || saving || error || !valid) return;
@@ -96,7 +96,7 @@ export default function RecordDialog({ entry, onClose, onSaved, onReload }: {
         </DialogDescription>
       </DialogHeader>
       <div className="min-h-0 space-y-4 overflow-y-auto p-5 text-sm">
-        <p className="break-words">{dates.format(new Date(entry.date))} WIB{entry.description && " · " + entry.description}</p>
+        <p className="break-words"><BankDate date={entry.date} />{entry.description}</p>
         {error ? <p role="alert" className="text-destructive">{error}</p> : entry.recordKind ? <>
           <p className="break-words rounded-lg bg-muted p-3 font-medium">{t(entry.recordKind)} · {entry.recordLabel}</p>
           <p>{t(entry.recordKind === "internalIn" || entry.recordKind === "internalOut" ? "unlinkTransfer" : "unlinkHint")}</p>
@@ -105,7 +105,7 @@ export default function RecordDialog({ entry, onClose, onSaved, onReload }: {
           </label>
         </> : <>
           <p>{t(outgoing ? "outgoingHint" : "incomingHint")}</p>
-          <RecordPicker path={path} selected={selected} choose={choose} disabled={saving} />
+          <RecordPicker path={path} statementDate={entry.date} selected={selected} choose={choose} disabled={saving} />
         </>}
       </div>
       <div className="space-y-3 border-t p-4">

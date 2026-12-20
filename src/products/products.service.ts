@@ -15,6 +15,13 @@ function serializeProduct(product: Product) {
   };
 }
 
+function stockRequest(tx: Prisma.TransactionClient, businessId: string, sourceId: string) {
+  return tx.stockMovement.findFirst({
+    where: { businessId, sourceId, kind: { in: ['count', 'adjustment'] } },
+    select: { productId: true, actorId: true, kind: true, previousStock: true, currentStock: true, delta: true, reason: true },
+  });
+}
+
 async function unitCostFields(
   tx: Prisma.TransactionClient, businessId: string, data: Pick<UpdateProductDto, 'unitCost' | 'unitCostCurrencyCode'>,
 ) {
@@ -162,6 +169,24 @@ export class ProductsService {
     return serializeProduct(product);
   }
 
+  async findStockRequest(businessId: string, productId: string, actorId: string, key: string) {
+    return this.prisma.$transaction(async tx => {
+      // Stock history survives deletion. Only reveal the original result for
+      // a product that still belongs to this owner, even after later movements.
+      const product = await tx.product.findFirst({
+        where: { id: productId, businessId, business: { userId: actorId } }, select: { id: true },
+      });
+      if (!product) return { status: 'deleted', productId };
+      const prior = await stockRequest(tx, businessId, key.toLowerCase());
+      if (!prior) return { status: 'missing', productId };
+      if (prior.productId !== productId || prior.actorId !== actorId) {
+        throw new ConflictException('Referensi stok sudah dipakai untuk perubahan lain.');
+      }
+      const { kind, previousStock, currentStock, delta } = prior;
+      return { status: 'saved', productId, kind, previousStock, currentStock, delta };
+    });
+  }
+
   async changeStock(businessId: string, id: string, actorId: string, dto: AdjustStockDto | StockCountDto) {
     const isCount = 'actualStock' in dto;
     const kind = isCount ? 'count' : 'adjustment';
@@ -171,7 +196,7 @@ export class ProductsService {
     return this.prisma.$transaction(async tx => {
       const product = await tx.product.findFirst({ where: { id, businessId } });
       if (!product) throw new NotFoundException('Produk tidak ditemukan.');
-      const prior = sourceId && await tx.stockMovement.findFirst({ where: { businessId, sourceId, kind: { in: ['count', 'adjustment'] } } });
+      const prior = sourceId && await stockRequest(tx, businessId, sourceId);
       if (prior) {
         if (prior.kind !== kind || prior.productId !== id || prior.actorId !== actorId || prior.reason !== (reason ?? null) ||
             (dto.expectedStock !== undefined && prior.previousStock !== dto.expectedStock) ||

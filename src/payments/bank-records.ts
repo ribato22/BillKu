@@ -1,8 +1,8 @@
 import { BadRequestException, ConflictException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
-import { jakartaDateKey, jakartaDateRange, jakartaDay } from '../common/jakarta-calendar';
+import { bankDateRange, bankDayDistance, jakartaDateKey } from '../common/jakarta-calendar';
 import { refundPortions } from '../invoices/refund-portions';
-import { digest, EntryWithReceipt, entryVersion, inInvoiceUnits, rowView, withReceipt } from './bank-match';
+import { bankDates, digest, EntryWithReceipt, entryVersion, inInvoiceUnits, rowView, withReceipt } from './bank-match';
 import { matchAuditId } from './bank-correction';
 import { documentAmount } from './payment-receipt';
 import { assertPeriodOpen } from '../common/period-lock';
@@ -11,19 +11,20 @@ type Tx = Prisma.TransactionClient;
 export type Kind = 'supplierPayment' | 'supplierRefund' | 'expense' | 'customerRefund';
 export type RecordSelection = { expectedVersion: string } & ({ kind: string; id: string } | { reason: string });
 
-// Never post a second cash movement. Match the effective amount on the
-// original transaction day, including any signed corrections made since.
+// A bank can post before or after the book date. Keep the original date and
+// effective amount, including signed corrections, without posting cash again.
 export async function findRecords(tx: Tx, entry: EntryWithReceipt) {
   const { businessId, currencyCode, direction } = entry;
-  const results: { kind: Kind; id: string; label: string; date: string; amount: string | number;
+  const results: { kind: Kind; id: string; label: string; date: string; dayDistance: number; amount: string | number;
     currencyCode: string; currencyMinorUnit: number }[] = [];
   if (entry.invoiceId || entry.recordId || entry.allocations.length) return results;
   const outgoing = direction === 'outgoing';
-  const date = jakartaDateRange(jakartaDay(entry.date));
+  const date = bankDateRange(entry.date);
   const account = { OR: [{ cashAccountId: null }, { cashAccount: { kind: 'bank', accountKey: entry.accountKey, businessId, currencyCode } }] };
   function add(kind: Kind, id: string, label: string, when: Date, amount: bigint, currencyMinorUnit: number) {
     if (amount > 0n && inInvoiceUnits(entry, { currencyCode, currencyMinorUnit }) === amount) {
-      results.push({ kind, id, label, date: jakartaDateKey(when), amount: documentAmount(amount), currencyCode, currencyMinorUnit });
+      results.push({ kind, id, label, date: jakartaDateKey(when), dayDistance: bankDayDistance(when, entry.date),
+        amount: documentAmount(amount), currencyCode, currencyMinorUnit });
     }
   }
   if (outgoing) {
@@ -109,7 +110,8 @@ export async function findRecords(tx: Tx, entry: EntryWithReceipt) {
   const linked = await tx.bankStatementEntry.findMany({ where: { businessId, recordId: { in: results.map(r => r.id) } },
     select: { recordKind: true, recordId: true } });
   const used = new Set(linked.map(r => r.recordKind + ':' + r.recordId));
-  return results.filter(r => !used.has(r.kind + ':' + r.id)).sort((a, b) => a.label.localeCompare(b.label) || a.id.localeCompare(b.id));
+  return results.filter(r => !used.has(r.kind + ':' + r.id)).sort((a, b) =>
+    a.dayDistance - b.dayDistance || a.date.localeCompare(b.date) || a.label.localeCompare(b.label) || a.id.localeCompare(b.id));
 }
 
 export async function linkRecord(tx: Tx, row: EntryWithReceipt, userId: string, input: RecordSelection) {
@@ -139,6 +141,7 @@ export async function linkRecord(tx: Tx, row: EntryWithReceipt, userId: string, 
   }
   const selected = linking ? (await findRecords(tx, row)).find(r => r.kind === input.kind && r.id === input.id) : null;
   if (linking && !selected) throw new ConflictException('Transaksi tidak lagi cocok atau sudah terhubung dengan mutasi lain.');
+  if (selected) (await bankDates(tx, row)).requireValid(selected.date);
   const updated = await tx.bankStatementEntry.update({
     where: { id, businessId, matchVersion: row.matchVersion },
     data: { recordKind: selected?.kind ?? null, recordId: selected?.id ?? null, recordLabel: selected?.label ?? null,

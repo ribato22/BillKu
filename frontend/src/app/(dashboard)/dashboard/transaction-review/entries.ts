@@ -11,12 +11,15 @@ import { attemptKey, readAttempt as readPayment } from "../payments/payment-atte
 import { orderPath, orderRequestPath, type OrderAction } from "../purchase-orders/order";
 import { readAttempt as readPurchase } from "../purchase-orders/order-attempt";
 import { readTransfer, transferEndpoint } from "../reports/transfer-attempt";
+import { checkClosing, readClosing } from "../reports/closing-attempt";
+import { checkStock, readPendingChange, resultingStock } from "../stock/stock-attempt";
 
 type ReviewStatus = "saved" | "changed" | "missing" | "deleted";
 
 export type ReviewEntry = {
   id: string;
-  kind: "payment" | "transfer" | "balance" | "expense" | "purchase" | "credit" | "delivery" | "return";
+  kind: "payment" | "transfer" | "balance" | "expense" | "purchase" | "credit" | "delivery" | "return" |
+    "stockCount" | "stockAdjustment" | "closeBooks" | "reopenBooks";
   href: string;
   date?: string;
   label?: string;
@@ -67,6 +70,27 @@ async function checkPurchase(action: OrderAction): Promise<ReviewStatus> {
 }
 
 function entryFor(key: string, scope: string, paymentScope: string): ReviewEntry | undefined {
+  if (key === "monthly-close:" + scope) {
+    const ref = readClosing(key);
+    if (!ref) return;
+    return {
+      id: key + ":" + ref.requestId, kind: ref.action === "close" ? "closeBooks" : "reopenBooks",
+      href: "/dashboard/reports/profit-loss?review=month", label: ref.month + " WIB",
+      check: () => checkClosing(ref),
+    };
+  }
+  if (key === "stock:" + scope) {
+    const change = readPendingChange(key);
+    if (!change) return;
+    const { body } = change;
+    const count = "actualStock" in body;
+    // Stock movements get their posting time from the server, never the device.
+    return {
+      id: key + ":" + body.requestId, kind: count ? "stockCount" : "stockAdjustment",
+      href: "/dashboard/stock", label: body.expectedStock + " → " + resultingStock(change),
+      check: () => checkStock(change),
+    };
+  }
   if (key === "billku:expense-attempt:" + scope) {
     const expense = readExpense(key);
     if (!expense) return;

@@ -10,8 +10,8 @@ import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
 import { authService } from "@/lib/auth";
 import { refreshReminderLedger } from "@/lib/db/remote-cache";
-import CandidatePicker from "./candidate-picker";
-import { base, money, type BankEntry, type Candidate } from "./reconciliation";
+import CandidatePicker, { SeparatePayment } from "./candidate-picker";
+import { BankDate, base, money, type BankEntry, type Candidate } from "./reconciliation";
 
 type Mode = "unlink" | "relink" | "move";
 type Impact = {
@@ -54,9 +54,11 @@ export default function CorrectionDialog({ entry, onClose, onReload, onSaved }: 
   const locale = useLocale();
   const path = base + "/" + encodeURIComponent(entry.id);
   const linked = entry.status === "matched" && !entry.createdPayment;
+  const crossDate = linked && !!entry.paymentDate && entry.paymentDate !== entry.date;
   const [mode, setMode] = useState<Mode | null>(linked ? null : "move");
   const [chosen, setChosen] = useState<Candidate | null>(null);
   const [saveExcess, setSaveExcess] = useState(false);
+  const [separate, setSeparate] = useState(false);
   const [reason, setReason] = useState("");
   const [review, setReview] = useState<Review | null>(null);
   const [saved, setSaved] = useState<BankEntry | null>(null);
@@ -68,10 +70,12 @@ export default function CorrectionDialog({ entry, onClose, onReload, onSaved }: 
   const reviewHeading = useRef<HTMLHeadingElement>(null);
   const creditHeading = useRef<HTMLHeadingElement>(null);
   const blocked = problem === "stale" || problem === "denied";
-  const canReview = mode && (mode === "unlink" || chosen) && reason.trim() && (!chosen?.excess || saveExcess);
+  const canReview = mode && (mode === "unlink" || chosen) && reason.trim() && (!chosen?.excess || saveExcess) &&
+    (!chosen?.nearbyVersion || separate);
 
   function select(item: Candidate | null) {
     setChosen(item);
+    setSeparate(false);
     setSaveExcess(false);
     setProblem(null);
   }
@@ -90,6 +94,7 @@ export default function CorrectionDialog({ entry, onClose, onReload, onSaved }: 
     try {
       const body = { mode, expectedVersion: entry.version, reason: reason.trim(),
         ...(chosen && { invoiceId: chosen.id, ...(chosen.paymentId && { paymentId: chosen.paymentId }) }),
+        ...(separate && chosen?.nearbyVersion && { nearbyVersion: chosen.nearbyVersion }),
         ...(chosen?.excess && { saveExcess: true, expectedRemaining: chosen.remaining }),
         ...(review && { reviewVersion: review.reviewVersion }),
       };
@@ -142,7 +147,10 @@ export default function CorrectionDialog({ entry, onClose, onReload, onSaved }: 
           {review && !saved && !problem && <Button type="button" variant="ghost" size="icon-sm" disabled={busy}
             onClick={close} aria-label={common("cancel")}><X aria-hidden="true" /></Button>}
         </div>
-        <DialogDescription className="break-words">{bank("transactionContext", { amount: money(entry.amount, entry, locale), account: entry.account, reference: entry.reference })}</DialogDescription>
+        <DialogDescription className="break-words">
+          {bank("transactionContext", { amount: money(entry.amount, entry, locale), account: entry.account, reference: entry.reference })}
+          <BankDate date={entry.date} />
+        </DialogDescription>
       </DialogHeader>
       <form className="flex min-h-0 flex-col" onSubmit={handleSubmit}>
         <div className="min-h-0 space-y-4 overflow-y-auto px-4 py-4 sm:px-6">
@@ -150,10 +158,14 @@ export default function CorrectionDialog({ entry, onClose, onReload, onSaved }: 
             <div className="space-y-1 text-sm">
               <p className="break-words font-semibold">{t("source")} · {entry.invoiceNumber}</p>
               <p className="text-muted-foreground">{t(linked ? "linkedSource" : entry.status === "reversed" ? "reversedSource" : "bankSource")}</p>
+              {crossDate && entry.paymentDate && <>
+                <BankDate date={entry.paymentDate} statementDate={entry.date} payment />
+                <p>{t("preservePaymentDay")}</p>
+              </>}
             </div>
             {linked && <fieldset className="min-w-0 space-y-2" disabled={busy || blocked}>
               <legend className="mb-2 text-sm font-semibold">{t("action")}</legend>
-              {(["unlink", "relink", "move"] as const).map(value => <label key={value}
+              {(["unlink", "relink", "move"] as const).filter(value => !crossDate || value !== "move").map(value => <label key={value}
                 className="flex cursor-pointer items-start gap-3 rounded-md border p-3 has-checked:border-primary has-checked:bg-accent/40">
                 <input type="radio" name="bank-correction-mode" aria-label={t(value)} aria-describedby={"bank-" + value + "-hint"} checked={mode === value}
                   className="mt-1 accent-primary" onChange={() => { setMode(value); select(null); }} />
@@ -161,8 +173,9 @@ export default function CorrectionDialog({ entry, onClose, onReload, onSaved }: 
                   <span id={"bank-" + value + "-hint"} className="block text-muted-foreground">{t(value + "Hint")}</span></span>
               </label>)}
             </fieldset>}
-            {mode && mode !== "unlink" && <CandidatePicker key={mode} path={path} correction={mode} selected={chosen}
+            {mode && mode !== "unlink" && <CandidatePicker key={mode} path={path} statementDate={entry.date} correction={mode} selected={chosen}
               disabled={busy || blocked} onSelect={select} />}
+            {chosen?.nearbyVersion && <SeparatePayment checked={separate} onChange={setSeparate} disabled={busy || blocked} />}
             {chosen?.excess ? <section className="space-y-2 break-words rounded-lg border p-3 text-sm">
               <h3 className="font-semibold outline-none" ref={creditHeading} tabIndex={-1}>
                 {chosen.invoiceNumber} · {chosen.customerName}
@@ -187,6 +200,8 @@ export default function CorrectionDialog({ entry, onClose, onReload, onSaved }: 
             </h2>
             <div className="space-y-1 text-sm">
               {mode && <p className="font-medium">{t(mode)}</p>}
+              {chosen?.paymentDate && <BankDate date={chosen.paymentDate} statementDate={entry.date} payment />}
+              {chosen?.receiptNumber && <p>{bank("recorded")} · {chosen.receiptNumber}</p>}
               <p className="whitespace-pre-wrap break-words"><span className="text-muted-foreground">{t("reason")} · </span>{reason.trim()}</p>
             </div>
             <div className="grid gap-3 sm:grid-cols-[repeat(auto-fit,minmax(12rem,1fr))]">
