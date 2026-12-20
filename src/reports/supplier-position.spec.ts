@@ -137,6 +137,70 @@ describe('historical supplier position at the end of a Jakarta business day', ()
     return { id: order.id, claim: result.returns[0] };
   }
 
+  // Persist only the report-side effects of a correction. The replacement
+  // is an independent claim and can itself be cancelled on a later date.
+  async function reviseClaim(returnId: string, actualQty: number, createdAt: Date) {
+    const row = await db.purchaseReturn.findUniqueOrThrow({ where: { id: returnId } });
+    const { purchaseOrderId, receiptItemId, actorId, actorName, mode } = row;
+    const total = row.total * BigInt(actualQty) / BigInt(row.qty);
+    const creditAmount = total < row.creditAmount ? total : row.creditAmount;
+    const refundAmount = mode === 'refund' ? total - creditAmount : 0n;
+    const replacementId = actualQty ? randomUUID() : null;
+    const audit = { actorId, actorName, reason: 'Koreksi', payloadHash: 'fixture', createdAt };
+    if (replacementId) await db.purchaseReturn.create({ data: {
+      ...audit, id: replacementId, purchaseOrderId, receiptItemId, mode, requestId: randomUUID(),
+      qty: actualQty, total, creditAmount, refundAmount,
+    } });
+    await db.purchaseReturn.update({ where: { id: returnId }, data: {
+      qty: 0, total: 0, creditAmount: 0, refundAmount: 0, settledAt: createdAt,
+      correction: { create: {
+        ...audit, requestId: randomUUID(), replacementId, previousQty: row.qty, actualQty,
+        previousTotal: row.total, previousCreditAmount: row.creditAmount, previousRefundAmount: row.refundAmount,
+      } },
+    } });
+    await db.purchaseOrder.update({ where: { id: purchaseOrderId }, data: {
+      receivedAmount: { increment: row.creditAmount + row.refundAmount - creditAmount - refundAmount },
+      paidAmount: { increment: row.refundAmount - refundAmount },
+    } });
+    return replacementId;
+  }
+
+  it('keeps prior credit and cash intact when a settled refund is unwound and the return is later cancelled', async () => {
+    const now = jest.spyOn(Date, 'now').mockReturnValue(midnight - 1);
+    const { id, claim } = await claimFor('refund');
+    now.mockReturnValue(midnight + day * 2);
+    const paid = await service.settleReturn(businessId, id, claim.id, {
+      requestId: randomUUID(), expectedVersion: claim.settlementVersion, date: '2025-02-01', refundMethod: 'cash', amount: 60,
+    });
+    await service.correctReturnSettlement(businessId, id, claim.id, paid.returns[0].settlements[0].id, {
+      requestId: randomUUID(), expectedVersion: paid.returns[0].settlementVersion, date: '2025-02-02', actualAmount: 0, reason: 'Batal',
+    });
+    await reviseClaim(claim.id, 0, cutoff(2));
+    for (const [offset, refunded] of [0n, 60n, 0n, 0n].entries()) {
+      expect(await position(offset)).toEqual({
+        supplierPayments: 400n - refunded, supplierRefunds: refunded, supplierPayables: offset < 3 ? 0n : 100n,
+        supplierRefundsDue: offset < 3 ? 100n - refunded : 0n, supplierAdvances: 0n, supplierReplacementsDue: 0n,
+      });
+    }
+  });
+
+  it.each(['refund', 'replacement'] as const)('counts only the current %s claim across two WIB cutoffs', async mode => {
+    jest.spyOn(Date, 'now').mockReturnValue(midnight - 1);
+    const { claim } = await claimFor(mode);
+    const replacement = await reviseClaim(claim.id, 3, cutoff(0));
+    await reviseClaim(replacement!, 0, cutoff(1));
+    const refund = mode === 'refund';
+    expect(await position(-1)).toMatchObject({ supplierPayments: 0n, supplierPayables: 0n });
+    for (const [offset, total] of [200n, 150n, 0n].entries()) {
+      expect(await position(offset, 2)).toEqual({
+        supplierPayments: refund ? 40000n : 50000n, supplierRefunds: 0n, supplierAdvances: 0n,
+        supplierPayables: refund && !total ? 10000n : 0n,
+        supplierRefundsDue: refund && total ? (total - 100n) * 100n : 0n,
+        supplierReplacementsDue: refund ? 0n : total * 100n,
+      });
+    }
+  });
+
   it('reduces debt on return and cash only on the effective settlement and correction days', async () => {
     const now = jest.spyOn(Date, 'now').mockReturnValue(midnight - 1);
     const { id, claim } = await claimFor('refund');

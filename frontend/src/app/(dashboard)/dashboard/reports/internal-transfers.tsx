@@ -6,7 +6,7 @@ import { transferEndpoint, type TransferAttempt, type NewTransfer, type Pair, ty
 export { transferEndpoint, readTransfer, type TransferAttempt } from "./transfer-attempt";
 import { formatMoney, reportUnits } from "@/lib/money";
 import type { Book } from "./opening-cash";
-import { parseTransfer, transferDraft, TransferFields, useTransferCopy, type Transfer } from "./transfer-fields";
+import { parseTransfer, transferDraft, TransferDates, TransferFields, useTransferCopy, type Transfer } from "./transfer-fields";
 import { TransferChange, TransferHistory, type ChangeSelection, type RecordedTransfer } from "./transfer-change";
 
 type Data = {
@@ -71,8 +71,9 @@ export function InternalTransfers({ book, saving, online, pending, back, save, r
           {t("Transfer serupa sudah tercatat. Lanjutkan hanya jika ini transfer yang berbeda.",
             "A similar transfer was recorded. Continue only if this is a separate transfer.")}
         </p>}
-        <p>{name(review.body.sourceId)} → {name(review.body.targetId)} · {review.body.date} WIB</p>
+        <p>{name(review.body.sourceId)} → {name(review.body.targetId)}</p>
         {review.references && <p>{review.references.outgoingReference} → {review.references.incomingReference}</p>}
+        <TransferDates date={review.body.date} outgoingDate={review.references?.outgoingDate} incomingDate={review.references?.incomingDate} />
         <dl className="space-y-2 rounded-lg bg-muted p-3 tabular-nums">
           <div className="flex flex-wrap justify-between gap-x-2">
             <dt>{t("Nominal transfer", "Transfer amount")}</dt><dd>{money(review.body.amount)}</dd>
@@ -118,19 +119,20 @@ export function InternalTransfers({ book, saving, online, pending, back, save, r
             "Record a completed transfer, cash deposit or withdrawal.")}</p>
           <TransferFields book={book} draft={draft} update={setDraft} />
         </> : mode === "pairs" ? <>
-          <p>{data.suggestions.length ? t("Pilih mutasi keluar dan masuk yang sesuai. Periksa kedua referensi sebelum menyetujui.",
-            "Choose the matching debit and credit. Check both references before confirming.") :
+          <p>{data.suggestions.length ? t("Tanggal mutasi bisa berselisih hingga 3 hari WIB. Periksa kedua referensi, tanggal buku, dan biaya.",
+            "Bank dates may differ by up to 3 days (WIB). Check both references, the book date and the fee.") :
             t("Belum ada pasangan mutasi yang sesuai.", "No matching statement entries yet.")}</p>
-          {data.suggestions.slice(0, limit).map(({ outgoingReference, incomingReference, ...row }) => <section
+          {data.suggestions.slice(0, limit).map(({ outgoingReference, incomingReference, outgoingDate, incomingDate, ...row }) => <section
             key={[row.outgoingId, row.incomingId, row.existingId].join(":")} className="space-y-2 rounded-lg border p-3"
             aria-label={outgoingReference + " → " + incomingReference}>
             <p className="font-semibold">{name(row.sourceId)} → {name(row.targetId)}</p>
             <p>{outgoingReference} → {incomingReference}</p>
-            <p className="tabular-nums">{row.date} WIB · {money(row.amount)} · {t("Biaya", "Fee")} {money(row.fee)}</p>
+            <TransferDates date={row.date} outgoingDate={outgoingDate} incomingDate={incomingDate} />
+            <p className="tabular-nums">{money(row.amount)} · {t("Biaya", "Fee")} {money(row.fee)}</p>
             <p className="text-muted-foreground">{row.existingId ? t("Tautkan ke transfer ", "Link to transfer ") + row.existingId.slice(-8) :
               t("Catat transfer baru", "Record a new transfer")}</p>
             <Button variant="outline" className="min-h-11 w-full" onClick={() => setPreview({
-              body: { ...row, requestId: generateId() }, references: { outgoingReference, incomingReference },
+              body: { ...row, requestId: generateId() }, references: { outgoingReference, incomingReference, outgoingDate, incomingDate },
             })}>{t("Pilih pasangan", "Select match")}</Button>
           </section>)}
         </> : !data.history.length ? <p>{t("Belum ada transfer.", "No transfers yet.")}</p> :

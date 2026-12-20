@@ -66,7 +66,7 @@ export function MissingProductCosts() {
           value={search} onChange={event => setSearch(event.target.value)} />
         {visible.length ? <ul className="divide-y rounded-lg border bg-card">
           {visible.map(product => <li key={product.id} className="space-y-2 p-4">
-            <p className="break-words font-medium">{product.name}</p>
+            <p className="break-words font-medium">{product.name}{product.archivedAt && <span className="ml-2 text-xs text-muted-foreground">{t("archived")}</span>}</p>
             <p className="text-sm text-muted-foreground">{t("stockOnHand", { count: product.currentStock!, unit: product.unit })}</p>
             {product.unitCost != null && product.unitCostCurrencyCode && <p className="text-sm text-muted-foreground">
               {t("oldUnitCost", { amount: formatMoney(product.unitCost, product.unitCostCurrencyCode), currency: currency.code })}

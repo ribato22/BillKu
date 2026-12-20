@@ -30,7 +30,7 @@ async function assertStockAvailable(tx: Tx, businessId: string, productId: strin
   for (const movement of movements) {
     if (movement.sourceId && (
       (movement.kind === 'purchase_replacement_correction' && corrections.has(movement.sourceId)) ||
-      (movement.kind === 'purchase_return' && returned.has(movement.sourceId))
+      ((movement.kind === 'purchase_return' || movement.kind === 'purchase_return_correction') && returned.has(movement.sourceId))
     )) available += movement.delta;
     available = Math.max(0, Math.min(available, movement.currentStock));
   }

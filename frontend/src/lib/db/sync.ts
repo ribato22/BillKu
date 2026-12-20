@@ -6,6 +6,7 @@ type BusinessDatabase = ReturnType<typeof getBusinessDb>;
 const entityTables = { customer: "customers", product: "products", invoice: "invoices", payment: "payments" } as const;
 
 class ProductDeletionBlocked extends Error {}
+class TrackingChangeBlocked extends Error {}
 
 export const syncService = {
   async processQueue() {
@@ -17,12 +18,31 @@ export const syncService = {
       let failed = 0;
       let deletedProducts = 0;
       const blockedProducts: string[] = [];
+      const blockedTracking: string[] = [];
       const failedEntities = new Set<string>();
       for (const item of items) {
         if (authService.getCacheScope() !== db.cacheScope) break;
         if (failedEntities.has(item.entityId)) continue;
         try {
-          const backendId = await this.processSingleItem(item, db);
+          let backendId: string | undefined;
+          try {
+            backendId = await this.processSingleItem(item, db);
+          } catch (error) {
+            if (!(error instanceof TrackingChangeBlocked)) throw error;
+            // A receipt may have arrived while the device was offline. Keep the
+            // rejected change out of all retries without discarding other edits.
+            const data = { ...item.data as Record<string, unknown> };
+            delete data.trackStock;
+            await db.transaction("rw", db.syncQueue, db.products, async () => {
+              const product = await db.products.get(item.entityId);
+              blockedTracking.push(product?.name ?? "");
+              await db.products.update(item.entityId, { trackStock: true, deletionBlocked: true });
+              await db.syncQueue.update(item.id!, { data });
+            });
+            if (Object.keys(this.sanitizePayload("product", data)).length) {
+              await this.processSingleItem({ ...item, data }, db);
+            }
+          }
           const entities = db.table(entityTables[item.entityType]);
           await db.transaction("rw", entities, db.syncQueue, db.idMappings, async () => {
             if (backendId) {
@@ -44,7 +64,7 @@ export const syncService = {
             await db.transaction("rw", db.syncQueue, db.products, async () => {
               await db.syncQueue.delete(item.id!);
               if (product?.id === item.entityId && !(await db.products.get(item.entityId))) {
-                await db.products.put({ ...product, syncStatus: "synced" });
+                await db.products.put({ ...product, deletionBlocked: true, syncStatus: "synced" });
               }
             });
             blockedProducts.push(product?.name ?? "");
@@ -59,7 +79,7 @@ export const syncService = {
           failedEntities.add(item.entityId);
         }
       }
-      return { success, failed, deletedProducts, blockedProducts };
+      return { success, failed, deletedProducts, blockedProducts, blockedTracking };
     });
   },
 
@@ -231,6 +251,10 @@ export const syncService = {
     if (operation === 'delete' && item.entityType === 'product') {
       if (response.status === 409) throw new ProductDeletionBlocked();
       if (response.status === 404) return; // A previous delete may have lost its response.
+    }
+    if (operation === 'update' && item.entityType === 'product' && sanitizedData?.trackStock === false &&
+        response.status === 409 && (await response.clone().json().catch(() => null))?.code === 'PRODUCT_IN_USE') {
+      throw new TrackingChangeBlocked();
     }
     if (!response.ok) {
       const errorText = await response.text();

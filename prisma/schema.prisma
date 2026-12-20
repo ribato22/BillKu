@@ -268,6 +268,7 @@ model Product {
   trackStock    Boolean  @default(false) @map("track_stock")
   currentStock  Int      @default(0) @map("current_stock")
   lowStockAlert Int?     @map("low_stock_alert")
+  archivedAt    DateTime? @map("archived_at")
   createdAt     DateTime @default(now()) @map("created_at")
   updatedAt     DateTime @updatedAt @map("updated_at")
 
@@ -1569,12 +1570,37 @@ model PurchaseReturn {
   purchaseOrder PurchaseOrder       @relation(fields: [purchaseOrderId], references: [id], onDelete: Cascade)
   receiptItem   PurchaseReceiptItem @relation(fields: [receiptItemId], references: [id], onDelete: Cascade)
   settlements   PurchaseReturnSettlement[] @relation("ReturnSettlements")
+  correction    PurchaseReturnCorrection? @relation("CorrectedReturn")
+  replaces      PurchaseReturnCorrection? @relation("ReplacementReturn")
   sourceSettlement PurchaseReturnSettlement? @relation("ReplacementClaims", fields: [sourceSettlementId], references: [id], onDelete: NoAction, onUpdate: NoAction)
 
   @@index([purchaseOrderId, settledAt])
   @@index([receiptItemId])
   @@index([sourceSettlementId])
   @@map("purchase_returns")
+}
+
+// An amendment voids the prior claim and optionally issues a new one. Keep the
+// original terms for the audit trail and reports ending before the amendment.
+model PurchaseReturnCorrection {
+  id                   String   @id @default(cuid())
+  returnId             String   @unique @map("return_id")
+  replacementId        String?  @unique @map("replacement_id")
+  requestId            String   @unique @map("request_id")
+  payloadHash          String   @map("payload_hash")
+  previousQty          Int      @map("previous_qty")
+  previousTotal        BigInt   @map("previous_total")
+  previousCreditAmount BigInt   @map("previous_credit_amount")
+  previousRefundAmount BigInt   @map("previous_refund_amount")
+  actualQty            Int      @map("actual_qty")
+  reason               String
+  actorId              String   @map("actor_id")
+  actorName            String   @map("actor_name")
+  createdAt            DateTime @default(now()) @map("created_at")
+  purchaseReturn PurchaseReturn  @relation("CorrectedReturn", fields: [returnId], references: [id], onDelete: Cascade)
+  replacement    PurchaseReturn? @relation("ReplacementReturn", fields: [replacementId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+
+  @@map("purchase_return_corrections")
 }
 
 model PurchaseReturnSettlement {

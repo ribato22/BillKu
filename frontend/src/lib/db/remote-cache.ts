@@ -11,6 +11,7 @@ interface BusinessRow extends ServerRow { businessId: string; updatedAt: string 
 export interface ServerProduct extends BusinessRow {
   name: string; price: number; unitCost?: number | null; unitCostCurrencyCode?: string | null;
   unit: string; trackStock: boolean; currentStock: number; lowStockAlert: number | null;
+  archivedAt?: string | null; deletionBlocked?: boolean;
   isLowStock: boolean; sku?: string;
 }
 interface ServerCustomer extends BusinessRow { name: string; email?: string; phone?: string; address?: string }
@@ -48,7 +49,7 @@ async function fetchRows<T extends ServerRow>(path: string, paginated = true, si
   const rows: T[] = [];
   const pageSize = 100;
   for (let page = 1; ; page++) {
-    const endpoint = paginated ? `${path}?page=${page}&pageSize=${pageSize}` : path;
+    const endpoint = paginated ? `${path}${path.includes("?") ? "&" : "?"}page=${page}&pageSize=${pageSize}` : path;
     const response = await readPage(endpoint, signal, retryRead);
     if (!response.ok) throw new Error(`Gagal memuat ${path} (HTTP ${response.status})`);
     const { data, meta } = await response.json();
@@ -129,17 +130,19 @@ async function refreshCache(load: (db: Database) => Promise<void>, requireFresh 
   }
 }
 
-export function getServerProducts(signal?: AbortSignal) {
-  return fetchRows<ServerProduct>("/products", true, signal);
+export function getServerProducts(signal?: AbortSignal, includeArchived = false, retryRead = false) {
+  return fetchRows<ServerProduct>(includeArchived ? "/products?includeArchived=true" : "/products", true, signal, retryRead);
 }
 
 export function refreshProducts(requireFresh = false) {
   return refreshCache(async db => {
-    const products = await fetchRows<ServerProduct>("/products", true, undefined, requireFresh);
+    // Keep archived IDs in the cache for stock cards, missing costs and restoration.
+    const products = await getServerProducts(undefined, true, requireFresh);
     await db.transaction("rw", db.products, db.idMappings, db.syncQueue, async () => {
       const context = await mergeContext(db);
       await mergeRows<ServerProduct, Product>(db, context, "product", products, (row, local) => ({
         name: row.name, price: row.price,
+        archivedAt: row.archivedAt ?? null, deletionBlocked: row.deletionBlocked,
         unitCost: db.ownerCatalog ? row.unitCost : undefined,
         unitCostCurrencyCode: db.ownerCatalog ? row.unitCostCurrencyCode : undefined,
         unit: row.unit, isActive: local?.isActive ?? true,

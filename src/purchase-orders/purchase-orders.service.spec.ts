@@ -52,6 +52,8 @@ describe('purchase receipts', () => {
   const revise = (expectedVersion: string) => ({
     requestId: randomUUID(), date: jakartaDateKey(new Date()), expectedVersion, reason: 'Salah hitung',
   });
+  // Historical databases can contain untracked items with outstanding receipts.
+  const legacyTrackingOff = () => db.product.update({ where: { id: productId }, data: { trackStock: false } });
   const product = () => db.product.findUniqueOrThrow({ where: { id: productId } });
   const products = () => new ProductsService(db, new AuditService(db));
   const bank = async (date = '2020-01-01', currencyCode = 'IDR', owner = businessId) =>
@@ -277,7 +279,8 @@ describe('purchase receipts', () => {
     await reverseSecond();
     expect(await product()).toMatchObject({ currentStock: 1, unitCost: 40n });
     const reverseThird = await add(0);
-    await products().update(businessId, productId, { unitCost: 62, trackStock: false });
+    await products().update(businessId, productId, { unitCost: 62 });
+    await legacyTrackingOff();
     await reverseThird();
     expect(await product()).toMatchObject({ currentStock: 1, unitCost: 62n });
   });
@@ -378,17 +381,145 @@ describe('purchase receipts', () => {
     expect((await product()).currentStock).toBe(1);
   });
 
+  it('previews, corrects and cancels the original return without double-counting a credit or stock', async () => {
+    const order = await service.create(businessId, { ...request(), orderDate: '2020-01-01' });
+    const received = await service.receiveStock(businessId, order.id);
+    const line = received.history[0].items[0];
+    const original = sendBack(line.returnVersion, 3);
+    const post = () => service.returnPurchase(businessId, order.id, Number(line.id), original);
+    const [row] = (await post()).returns;
+    expect(row).toMatchObject({ maxCorrectableQty: 5, tracksStock: true, activeSettlement: false, correction: null });
+    expect(await product()).toMatchObject({ currentStock: 3, stockValue: '180' });
+    const module = await Test.createTestingModule({ imports: [PrismaModule, PurchaseOrdersModule], providers: [JwtStrategy] })
+      .overrideProvider(PrismaService).useValue(db).compile();
+    const app = module.createNestApplication();
+    app.useGlobalPipes(new ValidationPipe({ whitelist: true, forbidNonWhitelisted: true, transform: true,
+      transformOptions: { enableImplicitConversion: true } }));
+    try {
+      await app.listen(0, '127.0.0.1');
+      const jwt = new JwtService({ secret: getJwtSecret() });
+      const owner = await db.business.findUniqueOrThrow({ where: { id: businessId } });
+      const url = (await app.getUrl()) + '/purchase-orders/' + order.id + '/returns/';
+      const call = async (id: string, body: object, preview = false, user = owner) => {
+        const response = await fetch(url + id + '/corrections' + (preview ? '/preview' : ''), {
+          method: 'POST', body: JSON.stringify(body), headers: { 'Content-Type': 'application/json',
+            Authorization: 'Bearer ' + jwt.sign({ sub: user.userId, businessId: user.id, sessionVersion: 0, type: 'access' }) } });
+        return { status: response.status, data: (await response.json()).data };
+      };
+      const input = { actualQty: 1, expectedVersion: row.correctionVersion };
+      for (const qty of [false, '0', null, 1.5, -1]) {
+        expect((await call(row.id, { ...input, actualQty: qty }, true)).status).toBe(400);
+      }
+      expect((await call(row.id, input, true, await newBusiness())).status).toBe(404);
+      const review = await call(row.id, input, true);
+      expect(review.data).toMatchObject({ previousQty: 3, actualQty: 1, stockDelta: 2, previousDebt: 140,
+        remainingAmount: 280, creditAmount: 70, refundAmount: 0, total: 70 });
+      expect((await product()).currentStock).toBe(3);
+      const confirm = { ...input, requestId: randomUUID(), reason: 'Terhitung tiga kali', reviewVersion: review.data.reviewVersion };
+      expect((await call(row.id, { ...confirm, actualQty: 0 })).status).toBe(409);
+      const result = await call(row.id, confirm);
+      expect(result.status).toBe(201);
+      expect(result.data).toMatchObject({ remainingAmount: 280, paidAmount: 0, pendingRefundAmount: 0 });
+      const amended = result.data.returns.find((r: { qty: number }) => r.qty === 1);
+      expect(result.data.returns).toContainEqual(expect.objectContaining({
+        id: row.id, qty: 0, correction: expect.objectContaining({ previousQty: 3, actualQty: 1, replacementId: amended.id }),
+      }));
+      expect(await product()).toMatchObject({ currentStock: 5, stockValue: '320' });
+      expect((await call(row.id, confirm)).data).toEqual(result.data);
+      expect((await call(row.id, { ...confirm, requestId: randomUUID() })).status).toBe(409);
+      expect((await post()).remainingAmount).toBe(280);
+      await expect(service.findRequest(businessId, 'return-correction', confirm.requestId,
+        { orderId: order.id, targetId: row.id })).resolves.toMatchObject({ status: 'saved', orderId: order.id });
+      const cancel = { actualQty: 0, expectedVersion: amended.correctionVersion };
+      const check = await call(amended.id, cancel, true);
+      expect(check.data).toMatchObject({ remainingAmount: 350, stockDelta: 1 });
+      const body = { ...cancel, reviewVersion: check.data.reviewVersion, requestId: randomUUID(), reason: 'Tidak jadi retur' };
+      expect((await call(amended.id, body)).data).toMatchObject({ remainingAmount: 350, pendingRefundAmount: 0 });
+      expect((await call(amended.id, body)).status).toBe(201);
+      expect(await product()).toMatchObject({ currentStock: 6, stockValue: '390' });
+      expect(await db.stockMovement.count({ where: { productId, kind: 'purchase_return_correction' } })).toBe(2);
+      expect(await db.supplierPayment.count({ where: { purchaseOrderId: order.id } })).toBe(0);
+    } finally { await app.close(); }
+  });
+
+  it('keeps supplier cash intact, rejects stale or locked corrections and releases only an unsettled refund', async () => {
+    const order = await service.create(businessId, { ...request(), orderDate: '2020-01-01' });
+    await service.receiveStock(businessId, order.id);
+    const line = (await service.paySupplier(businessId, order.id, installment(300, 350))).history[0].items[0];
+    const [claim] = (await service.returnPurchase(businessId, order.id, Number(line.id), sendBack(line.returnVersion, 4))).returns;
+    const check = (expectedVersion = claim.correctionVersion) => service.previewReturnCorrection(businessId, order.id, claim.id,
+      { expectedVersion, actualQty: 2 });
+    const view = await check();
+    expect(view).toMatchObject({ previousDebt: 0, creditAmount: 50, refundAmount: 90, remainingAmount: 0, stockDelta: 2 });
+    const change = { requestId: randomUUID(), actualQty: 2, expectedVersion: claim.correctionVersion,
+      reviewVersion: view.reviewVersion, reason: 'Koreksi' };
+    const paid = await service.settleReturn(businessId, order.id, claim.id, settle('transfer'));
+    const current = paid.returns[0];
+    expect(current.activeSettlement).toBe(true);
+    await expect(check(current.correctionVersion)).rejects.toThrow(/penyelesaian/);
+    const undone = await service.correctReturnSettlement(businessId, order.id, claim.id, current.settlements[0].id,
+      { ...revise(current.settlementVersion), actualAmount: 0 });
+    await expect(service.correctReturn(businessId, order.id, claim.id, change)).rejects.toMatchObject({ status: 409 });
+    const expectedVersion = undone.returns[0].correctionVersion;
+    const confirm = { ...change, expectedVersion, reviewVersion: (await check(expectedVersion)).reviewVersion };
+    await db.business.update({ where: { id: businessId }, data: { closedThrough: jakartaDateKey(new Date()).slice(0, 7) } });
+    await expect(service.correctReturn(businessId, order.id, claim.id, confirm)).rejects.toThrow(/sudah ditutup/);
+    expect(await db.purchaseReturnCorrection.count({ where: { returnId: claim.id } })).toBe(0);
+    await db.business.update({ where: { id: businessId }, data: { closedThrough: null } });
+    const corrected = await service.correctReturn(businessId, order.id, claim.id, confirm);
+    expect(corrected).toMatchObject({ receivedAmount: 210, paidAmount: 210, pendingRefundAmount: 90, netPaidAmount: 300 });
+    expect(corrected.payments).toEqual(undone.payments);
+    expect(await product()).toMatchObject({ currentStock: 4, stockValue: '250' });
+  });
+
+  it('revises a replacement claim upward and preserves stock if there is a later change or a failed commit', async () => {
+    const order = await service.create(businessId, request());
+    const line = (await service.receiveStock(businessId, order.id)).history[0].items[0];
+    const [row] = (await service.returnPurchase(businessId, order.id, Number(line.id), sendBack(line.returnVersion, 1, 'replacement'))).returns;
+    const input = { actualQty: 4, expectedVersion: row.correctionVersion };
+    const review = () => service.previewReturnCorrection(businessId, order.id, row.id, input);
+    const proposal = await review();
+    expect(proposal).toMatchObject({ previousDebt: 350, remainingAmount: 350, stockDelta: -3, refundAmount: 0 });
+    const body = { ...input, requestId: randomUUID(), reason: 'Empat rusak', reviewVersion: proposal.reviewVersion };
+    const save = () => service.correctReturn(businessId, order.id, row.id, body);
+    await db.$transaction(tx => moveStock(tx, { businessId, productId, delta: 1, kind: 'adjustment' }));
+    await expect(save()).rejects.toMatchObject({ status: 409 });
+    body.reviewVersion = (await review()).reviewVersion;
+    const before = await product();
+    await db.$executeRawUnsafe("CREATE TRIGGER reject_correction BEFORE INSERT ON purchase_return_corrections BEGIN SELECT RAISE(ABORT, 'rollback'); END");
+    try {
+      await expect(save()).rejects.toThrow();
+      expect(await product()).toEqual(before);
+      expect((await service.findOne(businessId, order.id)).returns).toEqual([row]);
+    } finally { await db.$executeRawUnsafe('DROP TRIGGER reject_correction'); }
+    expect(await save()).toMatchObject({ remainingAmount: 350, pendingReplacementQty: 4 });
+    expect((await product()).currentStock).toBe(3);
+    await expect(service.settleReturn(businessId, order.id, row.id, settle())).rejects.toMatchObject({ status: 409 });
+  });
+
+  it('refuses archived products in new orders but still receives prior purchases once', async () => {
+    const body = request();
+    const old = await service.create(businessId, body);
+    await db.$executeRaw`UPDATE products SET archived_at=CURRENT_TIMESTAMP WHERE id=${productId}`;
+    await expect(service.create(businessId, request())).rejects.toMatchObject({ status: 400 });
+    expect((await service.create(businessId, body)).id).toBe(old.id);
+    const input = receive(old.items[0].id, 5);
+    await service.receiveStock(businessId, old.id, input);
+    expect((await service.receiveStock(businessId, old.id, input)).history).toHaveLength(1);
+    expect((await product()).currentStock).toBe(6);
+  });
+
   it('rejects a stale catalog at creation and receipt, but replays already saved requests after tracking changes', async () => {
     const payload = request();
     const orderBody = { ...payload, items: [{ ...payload.items[0], expectedStockProductId: productId }] };
-    await products().update(businessId, productId, { trackStock: false });
+    await legacyTrackingOff();
     await expect(service.create(businessId, orderBody)).rejects.toMatchObject({ status: 409 });
     await products().update(businessId, productId, { trackStock: true });
     const order = await service.create(businessId, orderBody);
     const first = receive(order.items[0].id, 2);
     const delivery = { ...first, items: [{ ...first.items[0], expectedStockProductId: productId }] };
     await service.receiveStock(businessId, order.id, delivery);
-    await products().update(businessId, productId, { trackStock: false });
+    await legacyTrackingOff();
     expect((await service.create(businessId, orderBody)).id).toBe(order.id);
     expect((await service.receiveStock(businessId, order.id, delivery)).history).toHaveLength(1);
     const next = receive(order.items[0].id, 3, 2);
@@ -425,7 +556,7 @@ describe('purchase receipts', () => {
     await service.update(businessId, order.id, { status: 'sent' });
     const [received] = await Promise.all([service.receiveStock(businessId, order.id), expect(remove()).rejects.toMatchObject({ status: 409 })]);
     expect(received.status).toBe('received');
-    await products().update(businessId, productId, { trackStock: false });
+    await legacyTrackingOff();
     await expect(remove()).rejects.toMatchObject({ status: 409 });
     await service.correctReceipt(businessId, order.id, Number(received.history[0].items[0].id), correct(5, 0));
     await expect(remove()).rejects.toMatchObject({ status: 409 });
@@ -433,7 +564,7 @@ describe('purchase receipts', () => {
     const untracked = { ...next, items: [{ ...next.items[0], expectedStockProductId: null }] };
     await service.receiveStock(businessId, order.id, untracked);
     expect((await product()).currentStock).toBe(1);
-    await expect(remove()).resolves.toEqual({ success: true });
+    await expect(remove()).rejects.toMatchObject({ status: 409 });
   });
 
   it('recognizes credit only on receipt and prevents concurrent or replayed overpayment across businesses', async () => {

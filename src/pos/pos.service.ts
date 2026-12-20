@@ -116,7 +116,7 @@ export class PosService {
       if (!session || session.cashierId !== session.business.userId) throw new BadRequestException('Sesi kasir tidak aktif.');
       const productIds = [...new Set(items.flatMap(item => item.productId ? [item.productId] : []))];
       const products = await tx.product.findMany({
-        where: { businessId, id: { in: productIds } }, select: { id: true, trackStock: true },
+        where: { businessId, archivedAt: null, id: { in: productIds } }, select: { id: true, trackStock: true },
       });
       if (products.length !== productIds.length) throw new BadRequestException('Produk tidak tersedia di usaha ini.');
       const tracked = new Set(products.filter(product => product.trackStock).map(product => product.id));
@@ -155,7 +155,7 @@ export class PosService {
   async searchProducts(businessId: string, q: string) {
     const products = await this.prisma.product.findMany({
       where: {
-        businessId,
+        businessId, archivedAt: null,
         name: { contains: q },
       },
       select: { id: true, name: true, price: true, unit: true, trackStock: true, currentStock: true, lowStockAlert: true },

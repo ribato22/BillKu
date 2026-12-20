@@ -6,6 +6,7 @@ import { liveQuery } from "dexie";
 import { useSearchParams } from "next/navigation";
 import { MissingProductCosts } from "./missing-product-costs";
 import { useAuth } from "@/components/auth-provider";
+import { useSync } from "@/components/sync-provider";
 import { useBusinessCurrency } from "@/components/use-business-currency";
 import { CatalogCsvImport } from "@/components/catalog-csv-import";
 import { formatMoney, toMinorUnits } from "@/lib/money";
@@ -32,7 +33,10 @@ import {
 import { Label } from "@/components/ui/label";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import {
+  Archive,
+  ArchiveRestore,
   Plus,
   Search,
   Pencil,
@@ -43,7 +47,7 @@ import {
   CloudOff,
 } from "lucide-react";
 import { toast } from "sonner";
-import { productService } from "@/lib/db/products";
+import { productInUse, productService } from "@/lib/db/products";
 import { getBusinessDb, type Product } from "@/lib/db";
 import { refreshProducts } from "@/lib/db/remote-cache";
 
@@ -63,8 +67,17 @@ function ProductCatalog() {
   const { role } = useAuth();
   const [currencyRevision, setCurrencyRevision] = useState(0);
   const currency = useBusinessCurrency(currencyRevision);
-  const [products, setProducts] = useState<Product[]>([]);
+  const { isOnline } = useSync();
+  const [catalog, setCatalog] = useState<Product[]>([]);
+  const [view, setView] = useState("active");
+  const [selected, setSelected] = useState<Product | null>(null);
+  const [archiving, setArchiving] = useState(false);
+  const [archiveFailed, setArchiveFailed] = useState(false);
+  const archived = view === "archive";
+  const products = catalog.filter(product => !!product.archivedAt === archived);
+  const archivedCount = catalog.filter(product => product.archivedAt).length;
   const canEdit = role === "owner" || role === "admin";
+  const canAct = role === "owner" || (canEdit && !archived);
   const [loading, setLoading] = useState(true);
   const [searchQuery, setSearchQuery] = useState("");
   const [isDialogOpen, setIsDialogOpen] = useState(false);
@@ -88,7 +101,7 @@ function ProductCatalog() {
     const subscription = liveQuery(() => searchQuery.trim()
       ? productService.search(searchQuery)
       : getBusinessDb().products.orderBy("name").toArray()
-    ).subscribe(setProducts);
+    ).subscribe(setCatalog);
     return () => subscription.unsubscribe();
   }, [searchQuery]);
 
@@ -172,10 +185,11 @@ function ProductCatalog() {
 
       if (editingProduct) {
         await productService.update(editingProduct.id!, productData);
-        toast.success(t("updateSuccess"));
+        toast.info(t("saveQueued"));
       } else {
         await productService.create({ ...productData, currentStock });
-        toast.success(t("addSuccess"));
+        setView("active");
+        toast.info(t("saveQueued"));
       }
       setIsDialogOpen(false);
       loadProducts();
@@ -197,22 +211,40 @@ function ProductCatalog() {
     }
   }
 
+  async function changeArchive() {
+    if (!selected?.id || archiving || !isOnline || role !== "owner") return;
+    setArchiving(true);
+    setArchiveFailed(false);
+    try {
+      await productService.setArchived(selected.id, !selected.archivedAt);
+      toast.success(t(selected.archivedAt ? "restoreDone" : "archiveDone", { name: selected.name }));
+      setSelected(null);
+    } catch {
+      setArchiveFailed(true);
+    } finally {
+      setArchiving(false);
+      void loadProducts();
+    }
+  }
+
+  const trackingLocked = !!editingProduct?.trackStock && productInUse(editingProduct);
+
   function getSyncBadge(status: Product["syncStatus"]) {
     switch (status) {
       case "synced":
         return (
           <Badge variant="outline" className="text-green-600">
-            <Cloud className="mr-1 h-3 w-3" /> Synced
+            <Cloud className="mr-1 h-3 w-3" /> {t("synced")}
           </Badge>
         );
       case "pending":
         return (
           <Badge variant="outline" className="text-yellow-600">
-            <CloudOff className="mr-1 h-3 w-3" /> Pending
+            <CloudOff className="mr-1 h-3 w-3" /> {t("pending")}
           </Badge>
         );
       default:
-        return <Badge variant="destructive">Conflict</Badge>;
+        return <Badge variant="destructive">{t("conflict")}</Badge>;
     }
   }
 
@@ -230,7 +262,8 @@ function ProductCatalog() {
           <CatalogCsvImport kind="products" owner={role === "owner"} currency={currency} onImported={async () => {
             setCurrencyRevision(value => value + 1);
             const rows = await productService.getAll(true);
-            setProducts(rows);
+            setCatalog(rows);
+            setView("active");
             setSearchQuery("");
           }} />
           <Dialog open={isDialogOpen} onOpenChange={setIsDialogOpen}>
@@ -315,6 +348,8 @@ function ProductCatalog() {
                   type="checkbox"
                   id="trackStock"
                   checked={formData.trackStock}
+                  disabled={trackingLocked}
+                  aria-describedby={trackingLocked ? "trackingLocked" : undefined}
                   onChange={(e) =>
                     setFormData({ ...formData, trackStock: e.target.checked })
                   }
@@ -322,6 +357,7 @@ function ProductCatalog() {
                 />
                 <Label htmlFor="trackStock">{t("trackStock")}</Label>
               </div>
+              {trackingLocked && <p id="trackingLocked" className="text-sm text-muted-foreground">{t("trackingLocked")}</p>}
               {role === "owner" && (formData.trackStock || editingProduct?.unitCost != null) &&
                   <div className="space-y-2">
                     <Label htmlFor="unitCost">{t("unitCost")} ({currency?.code ?? "…"})</Label>
@@ -394,12 +430,37 @@ function ProductCatalog() {
         </div>}
       </div>
 
+      <Dialog open={!!selected} onOpenChange={open => { if (!open && !archiving) setSelected(null); }}>
+        {selected && <DialogContent className="max-h-[90dvh] overflow-y-auto sm:max-w-md" showCloseButton={!archiving}>
+          <DialogHeader>
+            <DialogTitle>{t(selected.archivedAt ? "restoreTitle" : "archiveTitle")}</DialogTitle>
+            <DialogDescription>{t(selected.archivedAt ? "restoreHint" : "archiveHint")}</DialogDescription>
+          </DialogHeader>
+          <div className="min-w-0 rounded-lg border p-3">
+            <p className="font-semibold wrap-anywhere">{selected.name}</p>
+            {selected.trackStock && <p className="text-sm text-muted-foreground">
+              {t("stockOnHand", { count: selected.currentStock ?? 0, unit: selected.unit })}
+            </p>}
+          </div>
+          {(!isOnline || archiveFailed) && <p role="alert" className="text-sm text-destructive">
+            {t(isOnline ? "archiveError" : "archiveOffline")}
+          </p>}
+          <DialogFooter>
+            <Button variant="outline" disabled={archiving} onClick={() => setSelected(null)}>{tc("cancel")}</Button>
+            <Button className="min-h-11" disabled={!isOnline || archiving} onClick={changeArchive}>
+              {archiving && <Loader2 className="animate-spin" />}{t(selected.archivedAt ? "restore" : "archive")}
+            </Button>
+          </DialogFooter>
+        </DialogContent>}
+      </Dialog>
+      <Tabs value={view} onValueChange={setView}>
       <Card className="gap-3">
         <CardHeader className="flex flex-wrap items-center justify-between gap-3">
-          <CardTitle className="flex items-baseline gap-2 text-sm font-medium text-muted-foreground">
-            {t("totalProducts")}
-            <span className="bk-amount text-xl font-semibold text-foreground">{products.length}</span>
-          </CardTitle>
+          <CardTitle className="sr-only">{t("totalProducts")}</CardTitle>
+          <TabsList aria-label={t("title")} className="w-full sm:w-auto group-data-[orientation=horizontal]/tabs:h-12">
+            <TabsTrigger value="active">{t("active")} <span className="bk-amount">{catalog.length - archivedCount}</span></TabsTrigger>
+            <TabsTrigger value="archive">{t("archived")} <span className="bk-amount">{archivedCount}</span></TabsTrigger>
+          </TabsList>
           <div className="relative w-full sm:max-w-xs">
             <Search className="absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" />
             <Input
@@ -414,7 +475,9 @@ function ProductCatalog() {
             />
           </div>
         </CardHeader>
+        <TabsContent value={view}>
         <CardContent className="p-0">
+          {role === "owner" && !isOnline && <p role="status" className="px-6 pb-3 text-sm text-muted-foreground">{t("archiveOffline")}</p>}
           {loading ? (
             <div className="flex items-center justify-center py-12">
               <Loader2 className="h-6 w-6 animate-spin text-muted-foreground" />
@@ -422,8 +485,8 @@ function ProductCatalog() {
           ) : products.length === 0 ? (
             <div className="flex flex-col items-center justify-center py-12 text-center">
               <Package className="h-12 w-12 text-muted-foreground/50" />
-              <h3 className="mt-4 text-lg font-semibold">{t("noProducts")}</h3>
-              {canEdit && <><p className="text-muted-foreground">
+              <h3 className="mt-4 text-lg font-semibold">{t(searchQuery.trim() ? "noMatchingCosts" : archived ? "noArchive" : "noProducts")}</h3>
+              {canEdit && !archived && !searchQuery.trim() && <><p className="text-muted-foreground">
                 {t("addFirst")}
               </p>
               <Button className="mt-4" onClick={openCreateDialog}>
@@ -439,7 +502,7 @@ function ProductCatalog() {
                   <TableHead role="columnheader" scope="col" className="text-right">{t("sellingPrice")}</TableHead>
                   <TableHead role="columnheader" scope="col">{tc("unit")}</TableHead>
                   <TableHead role="columnheader" scope="col">{t("syncStatus")}</TableHead>
-                  {canEdit && <TableHead role="columnheader" scope="col" className="w-[100px]">{tc("actions")}</TableHead>}
+                  {canAct && <TableHead role="columnheader" scope="col" className="w-px">{tc("actions")}</TableHead>}
                 </TableRow>
               </TableHeader>
               <TableBody role="rowgroup" className="max-lg:block">
@@ -448,6 +511,9 @@ function ProductCatalog() {
                     <TableCell role="cell" className="max-lg:row-start-1">
                       <div>
                         <div className="font-medium">{product.name}</div>
+                        {product.trackStock && <p className="text-xs text-muted-foreground">
+                          {t("stockOnHand", { count: product.currentStock ?? 0, unit: product.unit })}
+                        </p>}
                         {product.description && (
                           <div className="max-w-[200px] truncate text-sm text-muted-foreground max-lg:max-w-full">
                             {product.description}
@@ -464,10 +530,10 @@ function ProductCatalog() {
                       </p>}
                     </TableCell>
                     <TableCell role="cell" className="max-lg:col-start-2 max-lg:row-start-2 max-lg:text-right max-lg:text-xs max-lg:text-muted-foreground">{product.unit}</TableCell>
-                    <TableCell role="cell" className="max-lg:row-start-3 max-lg:self-center">{getSyncBadge(product.syncStatus)}</TableCell>
-                    {canEdit && <TableCell role="cell" className="max-lg:col-start-2 max-lg:row-start-3">
-                      <div className="flex items-center gap-2 max-lg:justify-end max-lg:[&>button]:size-11">
-                        <Button
+                    <TableCell role="cell" className="max-lg:col-span-2 max-lg:row-start-3 max-lg:self-center">{getSyncBadge(product.syncStatus)}</TableCell>
+                    {canAct && <TableCell role="cell" className="max-lg:col-span-2 max-lg:row-start-4">
+                      <div className="flex items-center gap-2 max-lg:mt-1 max-lg:justify-end max-lg:[&>button]:min-h-11 max-lg:[&>button]:min-w-11">
+                        {!archived && <Button
                           variant="ghost"
                           size="icon"
                           aria-label={tc("edit")}
@@ -475,9 +541,20 @@ function ProductCatalog() {
                           onClick={() => openEditDialog(product)}
                         >
                           <Pencil className="h-4 w-4" />
-                        </Button>
+                        </Button>}
                         {role === "owner" && <Button
+                          variant="outline"
+                          size="sm"
+                          className="max-lg:grow"
+                          disabled={!isOnline || product.syncStatus !== "synced"}
+                          onClick={() => { setArchiveFailed(false); setSelected(product); }}
+                        >
+                          {archived ? <ArchiveRestore /> : <Archive />}{t(archived ? "restore" : "archive")}
+                        </Button>}
+                        {role === "owner" && !archived && <Button
                           aria-label={tc("delete")}
+                          title={productInUse(product) ? t("deleteLocked") : tc("delete")}
+                          disabled={productInUse(product) || product.syncStatus !== "synced"}
                           variant="ghost"
                           size="icon"
                           className="text-destructive"
@@ -493,7 +570,9 @@ function ProductCatalog() {
             </Table>
           )}
         </CardContent>
+        </TabsContent>
       </Card>
+      </Tabs>
     </div>
   );
 }

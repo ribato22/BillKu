@@ -63,6 +63,13 @@ export async function findPurchaseRequest(
       });
       return result(row?.purchaseOrderId, row?.receiptItemId);
     }
+    case 'return-correction': {
+      const row = await db.purchaseReturnCorrection.findUnique({
+        where: { requestId: 'correct-purchase-return:' + ref, purchaseReturn: { purchaseOrder } },
+        select: { returnId: true, purchaseReturn: { select: { purchaseOrderId: true } } },
+      });
+      return result(row?.purchaseReturn.purchaseOrderId, row?.returnId);
+    }
     case 'settlement': {
       const row = await db.purchaseReturnSettlement.findUnique({
         where: { requestId: 'settle-purchase-return:' + ref, purchaseReturn: { purchaseOrder } },

@@ -54,6 +54,45 @@ describe('WIB monthly closing', () => {
   }
   beforeEach(async () => { owner = await business(); });
   const preview = (key = month) => close.preview(owner, key);
+  it.each([false, true])('archives transfers crossing month-end without extra postings (fee alone: %s)', async feeOnly => {
+    const { businessId, userId } = owner;
+    const shared = { businessId, currencyCode: 'IDR', currencyMinorUnit: 0 };
+    const bank = (account: string, amount: number) => db.openingBalance.create({ data: {
+      ...shared, kind: 'bank', amount, account, accountKey: account, date: new Date('2025-01-01') } });
+    const a = await bank('bca', 300000), b = await bank('bri', 0);
+    const fee = feeOnly ? await db.expense.create({ data: { businessId, amount: 2500, date: last,
+      categoryType: 'operational', cashAccountId: a.id, description: 'Biaya bank', currencyCode: 'IDR' } }) : null;
+    const row = await db.internalTransfer.create({ data: { businessId, date: last, sourceId: a.id, targetId: b.id,
+      fee: fee?.amount ?? 0n, feeExpenseId: fee?.id,
+      amount: 200000, currencyCode: 'IDR', actorId: userId, requestId: randomUUID(), payloadHash: 'test' } });
+    for (const incoming of [false, true]) {
+      const account = incoming ? 'bri' : 'bca';
+      await db.bankStatementEntry.create({ data: { ...shared, account, accountKey: account, amount: 200000,
+        date: incoming && !feeOnly ? next : last, direction: incoming ? 'incoming' : 'outgoing', reference: randomUUID(),
+        description: 'Transfer', recordKind: incoming ? 'internalIn' : 'internalOut', recordId: row.id } });
+    }
+    if (fee) {
+      await db.bankStatementEntry.create({ data: { ...shared, account: 'bca', accountKey: 'bca', amount: fee.amount,
+        date: next, direction: 'outgoing', reference: randomUUID(), description: 'Biaya', recordKind: 'expense', recordId: fee.id } });
+      expect(await preview()).toMatchObject({ reviewRequired: true, checks: [{
+        cashReconciliation: { actual: 297500, difference: 0 },
+        transit: [{ outgoingDate: '2025-01-31', incomingDate: '2025-01-31', feeDate: '2025-02-01', fee: 2500 }],
+        accounts: [{ balance: 97500, statementBalance: 100000 }, { balance: 200000, statementBalance: 200000 }],
+      }] });
+      expect((await preview('2025-02')).checks[0]).toMatchObject({ transit: [] });
+      return;
+    }
+    const transit = [{ source: 'bca', target: 'bri', date: '2025-01-31', outgoingDate: '2025-01-31',
+      incomingDate: '2025-02-01', amount: 200000, fee: 0 }];
+    const result = await preview();
+    expect(result).toMatchObject({ reviewRequired: true, checks: [{ transit, cashReconciliation: { actual: 300000, difference: 0 },
+      accounts: [{ balance: 100000, statementBalance: 100000 }, { balance: 200000 }] }] });
+    expect(result.checks[0].accounts[1]).not.toHaveProperty('statementBalance');
+    const lock = await save({ ...await action(), acknowledgeWarnings: true });
+    expect(await close.archive(owner, lock.id)).toMatchObject({ checks: [{ transit }] });
+    expect((await preview('2025-02')).checks[0]).toMatchObject({ transit: [], accounts: [
+      { balance: 100000, statementBalance: 100000 }, { balance: 200000, statementBalance: 200000 }] });
+  });
   const save = (dto: CloseRequest) => close.save(owner, dto);
   async function action(key = month, opening = false): Promise<CloseRequest> {
     return { month: key, action: opening ? 'reopen' : 'close', requestId: randomUUID(),

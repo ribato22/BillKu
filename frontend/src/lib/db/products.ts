@@ -1,5 +1,10 @@
-import { getBusinessDb, generateId, type Product } from "./index";
-import { refreshProducts } from "./remote-cache";
+import { authService } from "../auth";
+import { getBusinessDb, generateId, withBusinessLock, type Product } from "./index";
+import { refreshProducts, type ServerProduct } from "./remote-cache";
+
+export function productInUse(product: Product) {
+  return !!product.deletionBlocked || !!product.currentStock || !!product.archivedAt;
+}
 
 export const productService = {
   // Get all products
@@ -10,7 +15,7 @@ export const productService = {
 
   // Get active products only
   async getActive(): Promise<Product[]> {
-    return (await this.getAll()).filter(product => product.isActive);
+    return (await this.getAll()).filter(product => product.isActive && !product.archivedAt);
   },
 
   async getActiveServerProducts() {
@@ -103,18 +108,48 @@ export const productService = {
     });
   },
 
-  // Delete product (soft delete - set inactive)
-  async delete(id: string): Promise<void> {
-    await this.update(id, { isActive: false });
+  // Archive decisions require the server identity. Never put them in the offline queue.
+  async setArchived(id: string, archived: boolean) {
+    const db = getBusinessDb();
+    return withBusinessLock(db.cacheScope, async () => {
+      const [product, mapping, queued] = await Promise.all([
+        db.products.get(id),
+        db.idMappings.where("[entityType+localId]").equals(["product", id]).first(),
+        db.syncQueue.where("entityId").equals(id).count(),
+      ]);
+      if (!db.ownerCatalog || authService.getCacheScope() !== db.cacheScope || !navigator.onLine ||
+          !mapping || !product || queued || product.syncStatus !== "synced") throw new Error("Product not ready");
+      if (Boolean(product.archivedAt) === archived) return;
+      const path = "/products/" + encodeURIComponent(mapping.backendId);
+      const read = async (response: Response) => {
+        if (!response.ok) throw new Error("Archive status unknown");
+        const row: ServerProduct = (await response.json()).data;
+        if (row.id !== mapping.backendId || row.businessId !== db.businessId || row.archivedAt === undefined ||
+            Boolean(row.archivedAt) !== archived || authService.getCacheScope() !== db.cacheScope) throw new Error("Archive not confirmed");
+        return row;
+      };
+      let result: ServerProduct;
+      try {
+        result = await read(await authService.fetchWithAuth(path + "/archive", {
+          method: "PATCH", body: JSON.stringify({ archived }),
+        }));
+      } catch {
+        // The server may already have committed. Read the status without sending another PATCH.
+        if (!navigator.onLine || authService.getCacheScope() !== db.cacheScope) throw new Error("Archive status unknown");
+        result = await read(await authService.fetchWithAuth(path, { cache: "no-store" }));
+      }
+      await db.products.update(id, { archivedAt: result.archivedAt, deletionBlocked: result.deletionBlocked });
+    });
   },
 
   // Hard delete product
   async hardDelete(id: string): Promise<void> {
     const db = getBusinessDb();
     return db.transaction("rw", db.products, db.syncQueue, async () => {
-      // A purchase order may prevent deletion after this device reconnects.
+      // A product can still become protected after this device goes offline.
       const product = await db.products.get(id);
       if (!product) return;
+      if (productInUse(product) || product.syncStatus !== "synced") throw new Error("Product protected");
       await db.syncQueue.add({
         entityType: "product",
         entityId: id,

@@ -109,12 +109,12 @@ export class MonthlyCloseService {
         ...(row.statement?.count && { statementBalance: row.statement.balance }),
       }));
       const unassignedCount = new Set(book.unassigned.entries.filter(r => BigInt(r.net) !== 0n).map(r => r.group)).size;
-      if (stockIssues.length || BigInt(book.difference) !== 0n ||
+      if (stockIssues.length || book.transit.length || BigInt(book.difference) !== 0n ||
           (accounts.length && unassignedCount) ||
           accounts.some(a => a.statementBalance !== undefined && BigInt(a.statementBalance) !== BigInt(a.balance))) {
         reviewRequired = true;
       }
-      checks.push({ currencyCode, currencyMinorUnit: book.currencyMinorUnit, accounts, cashReconciliation, bankVerification: true,
+      checks.push({ currencyCode, currencyMinorUnit: book.currencyMinorUnit, accounts, transit: book.transit, cashReconciliation, bankVerification: true,
         stock: stockIssues.sort((a, b) => a.id.localeCompare(b.id)), unassignedCount,
         unassignedBalance: book.unassigned.balance, difference: book.difference });
       reports.push({ currencyCode, currencyMinorUnit: profitLoss.currencyMinorUnit, profitLoss, cashFlow, ledger, balanceSheet });

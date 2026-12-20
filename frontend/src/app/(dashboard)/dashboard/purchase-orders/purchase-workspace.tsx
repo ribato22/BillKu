@@ -27,7 +27,7 @@ function pendingAction(action: OrderAction) {
   if (action.payment && !action.paymentId) return "pay";
   if (action.settlementId && (action.body?.actualAmount === "0" || action.body?.actualQty === 0)) return "cancelSettlement";
   // Return and installment correction labels already include the action.
-  if (action.paymentId || action.returnReceiptId || action.settleReturnId) return null;
+  if (action.paymentId || action.returnReceiptId || action.correctReturnId || action.settleReturnId) return null;
   return "receive";
 }
 
@@ -216,7 +216,8 @@ function Purchases({ businessId, storageKey, payables }: { businessId: string; s
       setSelected(data);
       setModal("review");
       refreshLedger(action);
-      toast.success(t(action.returnReceiptId ? "returnSaved" : action.settlementId ? "settlementCorrected" : action.settleReturnId ? "settled" :
+      toast.success(t(action.correctReturnId ? "returnChangeSaved" : action.returnReceiptId ? "returnSaved" :
+        action.settlementId ? "settlementCorrected" : action.settleReturnId ? "settled" :
         action.paymentId ? "paymentCorrectionSaved" : action.payment ? "paymentSaved" : "saved"));
     } catch {
       setPending(action);

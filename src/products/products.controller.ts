@@ -14,7 +14,7 @@ import {
   ForbiddenException,
 } from '@nestjs/common';
 import { ProductsService } from './products.service';
-import { CreateProductDto, UpdateProductDto, AdjustStockDto, StockCountDto } from './dto';
+import { ArchiveProductDto, CreateProductDto, UpdateProductDto, AdjustStockDto, StockCountDto } from './dto';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { CurrentUser, CurrentUserData } from '../auth/decorators';
 import { AuditService } from '../audit/audit.service';
@@ -51,12 +51,14 @@ export class ProductsController {
     @Query('pageSize') pageSize?: number,
     @Query('search') search?: string,
     @Query('lowStock') lowStock?: string,
+    @Query('includeArchived') includeArchived?: string,
   ) {
     const result = await this.productsService.findAll(user.businessId, {
       page,
       pageSize,
       search,
       lowStock: lowStock === 'true',
+      includeArchived: includeArchived === 'true',
     });
     return { ...result, data: result.data.map(product => catalogView(user, product)) };
   }
@@ -123,6 +125,14 @@ export class ProductsController {
       changes: dto as unknown as Record<string, unknown>,
     });
     return { data: catalogView(user, product) };
+  }
+
+  /**
+   * Archive or restore a catalog entry without changing its stock.
+   */
+  @Patch(':id/archive')
+  async archive(@CurrentUser() user: CurrentUserData, @Param('id') id: string, @Body() dto: ArchiveProductDto) {
+    return { data: await this.productsService.setArchived(user.businessId, id, user.userId, dto.archived) };
   }
 
   /**

@@ -1,3 +1,4 @@
+import { checkDocumentProducts } from '../products/document-products';
 import { Injectable, NotFoundException, BadRequestException } from '@nestjs/common';
 import { CreditNote, CreditNoteItem, CreditNoteStatus, Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
@@ -88,17 +89,14 @@ export class CreditNotesService {
       });
       if (!customer) throw new BadRequestException('Customer not found');
       const invoice = dto.invoiceId ? await tx.invoice.findFirst({
-        where: { id: dto.invoiceId, businessId, customerId: dto.customerId }, select: { currencyCode: true },
+        where: { id: dto.invoiceId, businessId, customerId: dto.customerId }, select: { currencyCode: true, items: { select: { productId: true } } },
       }) : null;
       if (dto.invoiceId && !invoice) throw new BadRequestException('Invoice must belong to this customer');
       const currencyCode = dto.currencyCode ?? invoice?.currencyCode ?? customer.business.defaultCurrencyCode;
       if ((invoice && currencyCode !== invoice.currencyCode) || !await tx.currency.count({ where: { code: currencyCode } })) {
         throw new BadRequestException('Invalid credit note currency');
       }
-      const productIds = [...new Set(items.flatMap(item => item.productId ? [item.productId] : []))];
-      if (productIds.length && await tx.product.count({ where: { businessId, id: { in: productIds } } }) !== productIds.length) {
-        throw new BadRequestException('Product not found');
-      }
+      await checkDocumentProducts(tx, businessId, items, invoice?.items);
       const issueDate = new Date(dto.issueDate);
       const prefix = 'CN-' + issueDate.toISOString().slice(0, 7).replace('-', '') + '-';
       const previous = await tx.creditNote.findMany({

@@ -81,27 +81,36 @@ test("a mobile owner resumes a receipt and a correction across tabs without chan
   await action("Tandai dipesan").click();
   await expect(dialog).toContainText("Dipesan");
   expect(await read("products/" + product.id)).toMatchObject({ currentStock: 2, unitCost: 400 });
-  await action("Terima barang").click();
   const quantity = dialog.getByLabel("Jumlah diterima kali ini");
   const receive = "**/api/v1/purchase-orders/*/receive";
-  // A second tab changes stock tracking after the owner has seen the impact preview.
-  for (const previewTracked of [true, false]) {
-    await expect(dialog).toContainText(previewTracked ? "Stok saat ini 2" : "Stok dan harga perolehan tidak berubah");
-    await quantity.fill("3");
-    const trackStock = !previewTracked;
-    const change = await page.request.patch("/api/v1/products/" + product.id, { headers, data: { trackStock } });
-    expect(change.ok()).toBe(true);
-    const conflict = page.waitForResponse(receive);
-    await action("Simpan penerimaan").click();
-    const response = await conflict;
-    expect(response.request().postDataJSON().items[0].expectedStockProductId).toBe(previewTracked ? product.id : null);
-    expect(response.status()).toBe(409);
-    await expect(dialog).toContainText("0 dari 5 diterima");
-    await expect(dialog.getByRole("article")).toHaveCount(0);
-    expect(await read("products/" + product.id)).toMatchObject({ currentStock: 2, unitCost: 400, trackStock });
-    await action("Terima barang").click();
-    await expect(quantity).toHaveValue("");
-  }
+  // An older client may still try to disable tracking while the order is open.
+  const change = await page.request.patch("/api/v1/products/" + product.id, { headers, data: { trackStock: false } });
+  expect(change.status()).toBe(409);
+  expect((await change.json()).code).toBe("PRODUCT_IN_USE");
+  await action("Tutup").click();
+  // Simulate a stale read from before tracking was enabled. Let the real API
+  // validate the receipt against its current catalog and reload the preview.
+  await page.route("**/api/v1/purchase-orders/*", async route => {
+    expect(route.request().method()).toBe("GET");
+    const res = await route.fetch();
+    const json = await res.json();
+    json.data.items[0].product.trackStock = false;
+    await route.fulfill({ response: res, json });
+  }, { times: 1 });
+  await page.getByRole("button", { name: /Pemasok Pusat/ }).click();
+  await action("Terima barang").click();
+  await expect(dialog).toContainText("Stok dan harga perolehan tidak berubah");
+  await quantity.fill("3");
+  const conflict = page.waitForResponse(receive);
+  await action("Simpan penerimaan").click();
+  const response = await conflict;
+  expect(response.request().postDataJSON().items[0].expectedStockProductId).toBeNull();
+  expect(response.status()).toBe(409);
+  await expect(dialog).toContainText("0 dari 5 diterima");
+  await expect(dialog.getByRole("article")).toHaveCount(0);
+  expect(await read("products/" + product.id)).toMatchObject({ currentStock: 2, unitCost: 400, trackStock: true });
+  await action("Terima barang").click();
+  await expect(quantity).toHaveValue("");
   await expect(dialog).toContainText("Stok saat ini 2");
   await quantity.fill("6");
   await expect(action("Simpan penerimaan")).toBeDisabled();
@@ -212,19 +221,26 @@ test("a product needed for a purchase returns to the catalog after rejected onli
     expect(response.ok()).toBe(true);
     return (await response.json()).data;
   }
-  const product = await post("products", { name: "Kopi Arabika", price: 30000, trackStock: true, currentStock: 1 });
-  const order = await post("purchase-orders", {
-    requestId: randomUUID(), vendorName: "Pemasok", orderDate: "2026-12-14",
-    items: [{ productId: product.id, description: product.name, qty: 3, unitPrice: 12750 }],
-  });
-  const row = page.getByRole("row").filter({ hasText: product.name });
   let attempts = 0;
   page.on("request", request => {
-    if (request.method() === "DELETE" && request.url().endsWith("/products/" + product.id)) attempts++;
+    if (request.method() === "DELETE" && request.url().includes("/products/")) attempts++;
   });
-  await page.goto("/dashboard/products");
   for (const offline of [false, true]) {
-    await expect(row).toContainText("Synced");
+    const product = await post("products", { name: "Kopi Arabika " + (offline ? "A" : "B"),
+      price: 30000, trackStock: true, currentStock: 0 });
+    await page.goto("/dashboard/products");
+    const row = page.getByRole("row").filter({ hasText: product.name });
+    await expect(row).toContainText("Tersinkron");
+    await expect(row.getByRole("button", { name: "Hapus" })).toBeEnabled();
+    // The catalog was loaded before another device used this product.
+    const order = await post("purchase-orders", {
+      requestId: randomUUID(), vendorName: "Pemasok", orderDate: "2026-12-14",
+      items: [{ productId: product.id, description: product.name, qty: 3, unitPrice: 12750 }],
+    });
+    if (offline) await post("purchase-orders/" + order.id + "/receive", {
+      requestId: randomUUID(),
+      items: [{ itemId: order.items[0].id, qty: 3, expectedReceivedQty: 0, expectedStockProductId: product.id }],
+    });
     if (offline) await context.setOffline(true);
     page.once("dialog", dialog => dialog.accept());
     const deletion = page.waitForResponse(response => response.request().method() === "DELETE" &&
@@ -236,19 +252,15 @@ test("a product needed for a purchase returns to the catalog after rejected onli
       await context.setOffline(false);
     }
     expect((await deletion).status()).toBe(409);
-    await expect(page.getByText(/Kopi Arabika tetap di katalog karena masih diperlukan/)).toBeVisible();
+    await expect(page.getByText(/Kopi Arabika . tetap di katalog/)).toBeVisible();
     await expect(page.getByText("Produk berhasil dihapus")).toHaveCount(0);
-    await expect(row).toContainText("Synced");
+    await expect(row).toContainText("Tersinkron");
+    await expect(row.getByRole("button", { name: "Hapus" })).toBeDisabled();
     await page.reload();
-    await expect(row).toContainText("Synced");
-    if (!offline) {
-      await post("purchase-orders/" + order.id + "/receive", {
-        requestId: randomUUID(),
-        items: [{ itemId: order.items[0].id, qty: 3, expectedReceivedQty: 0, expectedStockProductId: product.id }],
-      });
-    }
+    await expect(row).toContainText("Tersinkron");
+    await row.getByRole("button", { name: "Edit" }).click();
+    await expect(page.getByRole("dialog").locator("#currentStock")).toHaveValue(offline ? "3" : "0");
+    await expect(page.getByRole("dialog").locator("#trackStock")).toBeDisabled();
   }
-  await row.getByRole("button", { name: "Edit" }).click();
-  await expect(page.getByRole("dialog").locator("#currentStock")).toHaveValue("4");
   expect(attempts).toBe(2);
 });

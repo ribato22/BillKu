@@ -398,7 +398,89 @@ test("a settled supplier installment can be corrected once after a lost response
   ]);
 });
 
-async function supplierSettlement(page: Page, mode: "refund" | "replacement") {
+test("a mobile purchase return correction recovers its original result and cancellation restores debt and stock", async ({ page, context }) => {
+  test.setTimeout(90_000);
+  const { api } = await shop(page);
+  const product = await api("POST", "products", { name: "Kopi", price: 150000, trackStock: true });
+  const order = await api("POST", "purchase-orders", {
+    requestId: randomUUID(), orderDate: "2020-01-01", paymentTerms: "credit", vendorName: "Kebun Kopi",
+    items: [{ productId: product.id, expectedStockProductId: product.id, description: "Kopi", qty: 10, unitPrice: 100000 }],
+  });
+  const path = "purchase-orders/" + order.id;
+  const receipt = await api("POST", path + "/receive", { requestId: randomUUID(), items: [
+    { itemId: order.items[0].id, qty: 10, expectedReceivedQty: 0, expectedStockProductId: product.id },
+  ] });
+  const line = receipt.history[0].items[0];
+  const initial = await api("POST", path + "/receipts/" + line.id + "/returns", {
+    requestId: randomUUID(), expectedVersion: line.returnVersion, mode: "refund", qty: 3, reason: "Segel rusak",
+  });
+  const details = () => api("GET", path);
+  const stock = async () => (await api("GET", "products/" + product.id)).currentStock;
+  await page.goto("/dashboard/purchase-orders");
+  await page.getByRole("button", { name: /Kebun Kopi/ }).click();
+  const dialog = page.getByRole("dialog");
+  const history = dialog.getByRole("region", { name: "Retur pembelian" });
+  const action = (name: string) => dialog.getByRole("button", { name, exact: true });
+  const start = action("Koreksi retur");
+  const qty = dialog.getByLabel("Jumlah retur yang benar");
+  const reason = dialog.getByLabel("Alasan koreksi");
+  const preview = action("Tinjau perubahan");
+  const confirm = dialog.getByRole("checkbox", { name: /sudah memeriksa dampak/ });
+  const save = action("Simpan koreksi retur");
+  await expect(start).toBeVisible();
+  await start.click();
+  await qty.fill("11");
+  await expect(preview).toBeDisabled();
+  await qty.fill("3");
+  await expect(preview).toBeDisabled();
+  await qty.fill("1");
+  await preview.click();
+  await expect(dialog.getByRole("status")).toContainText(/Rp\s?700\.000\s*→\s*Rp\s?900\.000/);
+  await expect(dialog.getByRole("status")).toContainText("Stok akan bertambah 2 unit");
+  expect(await stock()).toBe(7);
+  expect((await details()).remainingAmount).toBe(700000);
+  await expect(save).toBeDisabled();
+  await reason.fill("Hanya satu segel rusak");
+  await confirm.check();
+  await context.setOffline(true);
+  await expect(save).toBeDisabled();
+  await context.setOffline(false);
+  await expect(save).toBeEnabled();
+  await expect(save).toBeInViewport({ ratio: 1 });
+  expect(await dialog.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+  let original: unknown;
+  const correction = "**/api/v1/" + path + "/returns/" + initial.returns[0].id + "/corrections";
+  await page.route(correction, async route => {
+    original = route.request().postDataJSON();
+    const saved = await route.fetch();
+    expect(saved.ok()).toBe(true);
+    await saved.dispose();
+    await route.abort("connectionreset");
+  }, { times: 1 });
+  await save.click();
+  await expect(action("Periksa penyimpanan")).toBeVisible();
+  expect(original).toMatchObject({ actualQty: 1, expectedVersion: initial.returns[0].correctionVersion, reviewVersion: expect.any(String) });
+  await page.reload();
+  await checkRecorded(page, "return-correction", original);
+  await expect(history).toContainText("Retur dikoreksi dari 3 menjadi 1 unit");
+  await expect(history).toContainText("Hanya satu segel rusak");
+  await expect(start).toHaveCount(1);
+  expect(await stock()).toBe(9);
+  expect((await details()).remainingAmount).toBe(900000);
+  await start.click();
+  await dialog.getByRole("radio", { name: "Batalkan retur" }).check();
+  await preview.click();
+  await expect(dialog.getByRole("status")).toContainText(/Rp\s?900\.000\s*→\s*Rp\s?1\.000\.000/);
+  await reason.fill("Pengiriman retur dibatalkan");
+  await confirm.check();
+  await action("Konfirmasi pembatalan").click();
+  await expect(history).toContainText("Retur dibatalkan");
+  await expect(start).toHaveCount(0);
+  expect(await stock()).toBe(10);
+  expect(await details()).toMatchObject({ remainingAmount: 1000000, pendingRefundAmount: 0, payments: [] });
+});
+
+async function cashReturn(page: Page, mode: "refund" | "replacement") {
   const { api } = await shop(page);
   await api("PATCH", "business", { defaultCurrencyCode: "USD" });
   const product = await api("POST", "products", { name: "Benang", price: 850, unit: "pak", currentStock: 0, trackStock: true });
@@ -416,6 +498,65 @@ async function supplierSettlement(page: Page, mode: "refund" | "replacement") {
     requestId: randomUUID(), expectedVersion: line.returnVersion, mode, qty: 4, reason: "Kemasan rusak",
   })).returns[0];
   const claim = path + "/returns/" + pending.id;
+  return { api, path, claim, pending, product, returnPath };
+}
+
+test("a missing purchase return correction needs explicit resend and a later settlement invalidates a stale review", async ({ page, context }) => {
+  test.setTimeout(90_000);
+  const { api, path, claim, product } = await cashReturn(page, "replacement");
+  const endpoint = "/api/v1/" + claim + "/corrections";
+  const posts: { requestId: string }[] = [];
+  context.on("request", request => {
+    if (request.method() === "POST" && request.url().endsWith(endpoint)) posts.push(request.postDataJSON());
+  });
+  await page.goto("/dashboard/purchase-orders");
+  await page.getByRole("button", { name: /Toko Benang/ }).click();
+  const dialog = page.getByRole("dialog");
+  const action = (name: string) => dialog.getByRole("button", { name, exact: true });
+  const confirm = dialog.getByRole("checkbox", { name: /sudah memeriksa dampak/ });
+  await action("Koreksi retur").click();
+  await dialog.getByLabel("Jumlah retur yang benar").fill("2");
+  await action("Tinjau perubahan").click();
+  await expect(dialog.getByRole("status")).toContainText("Sisa pengganti yang ditunggu 2 unit");
+  await expect(dialog.getByRole("status")).toContainText(/US\$\s*12,50/);
+  await dialog.getByLabel("Alasan koreksi").fill("Dua kemasan utuh");
+  await confirm.check();
+  await page.route("**" + endpoint, route => route.abort("connectionreset"), { times: 1 });
+  await action("Simpan koreksi retur").click();
+  await expect(action("Periksa penyimpanan")).toBeVisible();
+  await page.reload();
+  await expect(action("Kirim ulang")).toHaveCount(0);
+  const status = page.waitForRequest(req => new URL(req.url()).pathname.endsWith("/requests/return-correction/" + posts[0].requestId));
+  await action("Periksa penyimpanan").click();
+  expect((await status).method()).toBe("GET");
+  await expect(action("Kirim ulang")).toBeEnabled();
+  expect(posts).toHaveLength(1);
+  expect((await api("GET", "products/" + product.id)).currentStock).toBe(0);
+  await action("Kirim ulang").click();
+  await expect(dialog).toContainText("Retur dikoreksi dari 4 menjadi 2 unit");
+  expect(posts).toHaveLength(2);
+  expect(posts[1]).toEqual(posts[0]);
+  const corrected = await api("GET", path);
+  expect(corrected).toMatchObject({ pendingReplacementQty: 2, remainingAmount: 0, netPaidAmount: 2500 });
+  const active = corrected.returns.find((row: { qty: number }) => row.qty === 2);
+  await action("Koreksi retur").click();
+  await dialog.getByRole("radio", { name: "Batalkan retur" }).check();
+  await action("Tinjau perubahan").click();
+  await dialog.getByLabel("Alasan koreksi").fill("Batal retur");
+  await confirm.check();
+  const activeClaim = path + "/returns/" + active.id;
+  await api("POST", activeClaim + "/settle", { requestId: randomUUID(), expectedVersion: active.settlementVersion,
+    date: active.minimumSettlementDate, qty: 1 });
+  const rejected = page.waitForResponse(res => res.url().endsWith(activeClaim + "/corrections"));
+  await action("Konfirmasi pembatalan").click();
+  expect((await rejected).status()).toBe(409);
+  await expect(action("Koreksi retur")).toBeDisabled();
+  expect((await api("GET", path)).pendingReplacementQty).toBe(1);
+  expect((await api("GET", "products/" + product.id)).currentStock).toBe(3);
+});
+
+async function supplierSettlement(page: Page, mode: "refund" | "replacement") {
+  const { api, path, claim, pending, product, returnPath } = await cashReturn(page, mode);
   const entry = (await api("POST", claim + "/settle", {
     requestId: randomUUID(), expectedVersion: pending.settlementVersion, date: pending.minimumSettlementDate,
     ...(mode === "refund" ? { amount: "2500", refundMethod: "transfer" } : { qty: 3 }),
@@ -436,6 +577,8 @@ async function supplierSettlement(page: Page, mode: "refund" | "replacement") {
 test("a supplier refund correction survives a lost response and cancellation reopens the claim without debt", async ({ page, context }) => {
   test.setTimeout(90_000);
   const { api, entry, corrections, details, stock, dialog, action, history, reason, confirm } = await supplierSettlement(page, "refund");
+  await expect(history).toContainText("Batalkan penerimaan");
+  await expect(action("Koreksi retur")).toBeDisabled();
   const endpoint = "**/api/v1/" + corrections;
   const amount = dialog.getByLabel("Nominal yang benar (USD)");
   const day = dialog.getByLabel("Tanggal koreksi (WIB)");

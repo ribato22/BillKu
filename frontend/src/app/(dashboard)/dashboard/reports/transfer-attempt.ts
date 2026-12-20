@@ -1,10 +1,10 @@
 import { readSubmission } from "@/lib/submission-recovery";
 import type { ChangeAttempt } from "./transfer-change";
-import type { Transfer } from "./transfer-fields";
+import type { StatementDates, Transfer } from "./transfer-fields";
 
 export const transferEndpoint = "/reports/internal-transfers";
-export type Pair = { outgoingId: string; incomingId: string; existingId?: string };
-export type References = { outgoingReference: string; incomingReference: string };
+export type Pair = { outgoingId: string; incomingId: string; existingId?: string; pairVersion: string };
+export type References = StatementDates & { outgoingReference: string; incomingReference: string };
 export type NewTransfer = {
   body: Transfer & Partial<Pair> & { requestId: string };
   references?: References;

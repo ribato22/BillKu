@@ -90,6 +90,13 @@ export class UpdateProductDto extends ProductCostDto {
   lowStockAlert?: number;
 }
 
+export class ArchiveProductDto {
+  // Do not coerce the string "false" to true when implicit conversion is enabled.
+  @Transform(({ obj, key }) => obj[key])
+  @IsBoolean()
+  archived!: boolean;
+}
+
 export class StockCountDto {
   @IsUUID()
   requestId!: string;

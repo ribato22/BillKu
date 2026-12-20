@@ -7,12 +7,12 @@ import { authService } from "@/lib/auth";
 import { generateId } from "@/lib/id";
 import { formatMoney, type MinorAmount } from "@/lib/money";
 import type { Book } from "./opening-cash";
-import { parseTransfer, transferDraft, TransferFields, useTransferCopy, type Transfer, type TransferValues } from "./transfer-fields";
+import { parseTransfer, transferDraft, TransferDates, TransferFields, useTransferCopy, type StatementDates, type Transfer, type TransferValues } from "./transfer-fields";
 
 type Action = "correct" | "cancel";
 type Difference = { before: TransferValues; after: TransferValues | null };
 type Change = Difference & { action: Action; actorName: string; reason: string; createdAt: string };
-export type RecordedTransfer = Transfer & {
+export type RecordedTransfer = Transfer & StatementDates & {
   id: string; revision: number; paired: boolean; feeLinked: boolean; cancelled: boolean; cancelledAt: string | null; changes: Change[];
 };
 export type ChangeSelection = { row: RecordedTransfer; action: Action };
@@ -46,10 +46,11 @@ export function TransferHistory({ book, rows, disabled, change }: {
   const dates = new Intl.DateTimeFormat(useLocale(), { dateStyle: "medium", timeStyle: "short", timeZone: "Asia/Jakarta" });
   return <ol className="divide-y">{rows.map(row => <li key={row.id} className="space-y-2 py-3">
     <div className="flex flex-wrap items-center justify-between gap-1 text-xs text-muted-foreground">
-      <p>{row.date} WIB · {row.id.slice(-8)}</p>
+      <p>{row.id.slice(-8)}</p>
       <p className="font-medium">{row.cancelled ? t("Dibatalkan", "Cancelled") : row.paired ? t("Mutasi cocok", "Matched") : t("Manual", "Manual")}</p>
     </div>
     <Summary book={book} value={row} />
+    <TransferDates date={row.date} outgoingDate={row.outgoingDate} incomingDate={row.incomingDate} />
     {row.cancelled ? <p className="text-muted-foreground">{t("Transfer dan biayanya sudah dikeluarkan dari saldo.",
       "The transfer and its fee no longer count toward balances.")}</p> : row.paired || row.feeLinked ? <div className="text-muted-foreground">
       {row.paired && <p>{t("Lepas pasangan mutasi transfer sebelum mengubah catatan.", "Unlink the matched transfer before making changes.")}</p>}

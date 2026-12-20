@@ -24,9 +24,10 @@ export function PendingReturns({ summary }: { summary: Summary }) {
   </span>;
 }
 
-export function ReturnHistory({ order, settle, returnReplacement, saving }: {
+export function ReturnHistory({ order, settle, returnReplacement, correct, saving }: {
   order: PurchaseDetail; settle: (entry: SupplierReturn, part?: SupplierSettlement) => void; saving: boolean;
   returnReplacement: (line: ReceiptItem, source: SupplierSettlement) => void;
+  correct: (entry: SupplierReturn) => void;
 }) {
   const t = useTranslations("purchaseOrders"), methods = useTranslations("paymentReceipt.methods");
   const dates = new Intl.DateTimeFormat(useLocale(), { timeZone: "Asia/Jakarta", dateStyle: "medium" });
@@ -41,17 +42,23 @@ export function ReturnHistory({ order, settle, returnReplacement, saving }: {
         const line = lines.get(entry.receiptItemId);
         const source = entry.sourceSettlementId && settlements.get(entry.sourceSettlementId);
         const parts = entry.settlements ?? [];
+        const change = entry.correction;
         return <li key={entry.id} className="space-y-2 break-words p-3">
-        <div className="flex flex-wrap justify-between gap-x-3 font-medium">
-          <span>{entry.qty} × {entry.description}</span>
-          <span className="tabular-nums">{orderMoney(order, entry.total)}</span>
+        <div className={"flex flex-wrap justify-between gap-x-3 font-medium" + (change ? " text-muted-foreground line-through" : "")}>
+          <span>{change?.previousQty ?? entry.qty} × {entry.description}</span>
+          <span className="tabular-nums">{orderMoney(order, change?.previousTotal ?? entry.total)}</span>
         </div>
         <p className="text-xs text-muted-foreground">{dates.format(new Date(entry.createdAt))} · {entry.actorName}</p>
         {source && <p className="text-sm font-medium">{t("replacementSource", {
           qty: source.qty, date: dates.format(new Date(source.date)),
         })}</p>}
         <p>{entry.reason}</p>
-        {entry.mode === "replacement" ? <p>{t("exchange")}</p> : <>
+        {change ? <div className="space-y-1 rounded-md bg-muted p-2">
+          <p className="font-semibold">{change.actualQty
+            ? t("returnRevised", { before: change.previousQty, after: change.actualQty }) : t("returnVoided")}</p>
+          <p>{change.reason}</p>
+          <p className="text-xs text-muted-foreground">{dates.format(new Date(change.createdAt))} · {change.actorName}</p>
+        </div> : entry.mode === "replacement" ? <p>{t("exchange")}</p> : <>
           <p>{t("creditValue", { amount: orderMoney(order, entry.creditAmount) })}</p>
           {BigInt(entry.refundAmount) > 0 && <p>{t("refundValue", { amount: orderMoney(order, entry.refundAmount) })}</p>}
         </>}
@@ -70,7 +77,7 @@ export function ReturnHistory({ order, settle, returnReplacement, saving }: {
             <p className="text-xs text-muted-foreground">{dates.format(new Date(change.date))} · {change.actorName}</p>
           </div>)}
           {part.returnedQty > 0 && <p>{t("returnedUnits", { returned: part.returnedQty, available: part.returnableQty })}</p>}
-          {!part.cancelled && <div className="flex flex-wrap gap-2 pt-1">
+          {!change && !part.cancelled && <div className="flex flex-wrap gap-2 pt-1">
             {entry.minimumSettlementDate && entry.settlementVersion &&
               <Button className="min-h-11 max-w-full whitespace-normal" variant="outline" disabled={saving}
                 onClick={() => settle(entry, part)}>{t(entry.mode === "refund" ? "correctFunds" : "correctReplacement")}</Button>}
@@ -79,7 +86,7 @@ export function ReturnHistory({ order, settle, returnReplacement, saving }: {
                 onClick={() => returnReplacement(line, part)}>{t("returnReplacement")}</Button>}
           </div>}
         </article>)}
-        {entry.status === "pending" ? <>
+        {!change && (entry.status === "pending" ? <>
           {!!parts.length && <p className="font-medium tabular-nums">{entry.mode === "refund"
             ? t("refundRemaining", { amount: orderMoney(order, entry.remainingRefundAmount) })
             : t("replacementRemaining", { qty: entry.remainingReplacementQty })}</p>}
@@ -92,7 +99,14 @@ export function ReturnHistory({ order, settle, returnReplacement, saving }: {
             {parts.length <= 1 && entry.refundMethod && " · " + methods(entry.refundMethod)}</p>
           {!parts.length && entry.settledAt && <p className="text-xs text-muted-foreground">{dates.format(new Date(entry.settledAt))}
             {entry.settlementActorName && " · " + entry.settlementActorName}</p>}
-        </>}
+        </>)}
+        {!change && (entry.correctionVersion || entry.activeSettlement) && <div className="space-y-1">
+          <Button className="min-h-11 max-w-full whitespace-normal" variant="outline"
+            disabled={saving || entry.activeSettlement || !entry.correctionVersion} onClick={() => correct(entry)}>
+            {t("correctReturn")}
+          </Button>
+          {entry.activeSettlement && <p className="text-sm text-muted-foreground">{t("returnSettlementFirst")}</p>}
+        </div>}
       </li>;
       })}
     </ul>

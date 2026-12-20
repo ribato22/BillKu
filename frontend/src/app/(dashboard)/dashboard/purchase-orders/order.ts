@@ -105,6 +105,14 @@ export interface SupplierReturn {
   creditAmount: MinorAmount;
   refundAmount: MinorAmount;
   sourceSettlementId: string | null;
+  correctionVersion: string;
+  maxCorrectableQty: number;
+  tracksStock: boolean;
+  activeSettlement: boolean;
+  correction: {
+    previousQty: number; actualQty: number; previousTotal: MinorAmount; previousCreditAmount: MinorAmount;
+    previousRefundAmount: MinorAmount; replacementId: string | null; reason: string; createdAt: string; actorName: string;
+  } | null;
   remainingRefundAmount: MinorAmount;
   remainingReplacementQty: number;
   settlementVersion: string;
@@ -129,6 +137,7 @@ export interface OrderAction {
   orderId?: string;
   receiptItemId?: string;
   returnReceiptId?: string;
+  correctReturnId?: string;
   settleReturnId?: string;
   settlementId?: string;
   payment?: true;
@@ -165,6 +174,7 @@ export function orderPath(action: OrderAction) {
   const path = "/purchase-orders/" + encodeURIComponent(action.orderId);
   if (action.status) return path;
   if (action.returnReceiptId) return path + "/receipts/" + encodeURIComponent(action.returnReceiptId) + "/returns";
+  if (action.correctReturnId) return path + "/returns/" + encodeURIComponent(action.correctReturnId) + "/corrections";
   if (action.settleReturnId) {
     const claim = path + "/returns/" + encodeURIComponent(action.settleReturnId);
     return action.settlementId ? claim + "/settlements/" + encodeURIComponent(action.settlementId) + "/corrections"
@@ -180,11 +190,12 @@ export function orderRequestPath(action: OrderAction) {
   if (!action.body?.requestId || action.status) throw new Error("Missing purchase reference");
   const query = new URLSearchParams();
   if (action.orderId) query.set("orderId", action.orderId);
-  const target = action.paymentId ?? action.receiptItemId ?? action.returnReceiptId ?? action.settlementId ?? action.settleReturnId;
+  const target = action.paymentId ?? action.receiptItemId ?? action.returnReceiptId ?? action.correctReturnId ?? action.settlementId ?? action.settleReturnId;
   if (target) query.set("targetId", target);
   if (action.settlementId && action.settleReturnId) query.set("returnId", action.settleReturnId);
   const kind = !action.orderId ? "create" : action.paymentId ? "payment-correction" : action.payment ? "payment"
     : action.receiptItemId ? "receipt-correction" : action.returnReceiptId ? "return"
+    : action.correctReturnId ? "return-correction"
     : action.settlementId ? "settlement-correction" : action.settleReturnId ? "settlement" : "receive";
   return "/purchase-orders/requests/" + kind + "/" + encodeURIComponent(action.body.requestId) +
     (query.size ? "?" + query.toString() : "");

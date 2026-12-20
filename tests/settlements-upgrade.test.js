@@ -112,6 +112,10 @@ test('upgrade from v1.17 preserves costs, documents and old return settlements w
       VALUES ('legacy-r','legacy-business','legacy-customer','monthly',CURRENT_TIMESTAMP,1,1125,CURRENT_TIMESTAMP)`);
     migrate('20261215090000_document_pricing');
     migrate('20261215100000_document_requests');
+    migrate('20261220010000_product_archive');
+    migrate('20261220020000_purchase_return_corrections');
+    assert.equal(db.prepare('SELECT COUNT(*) n FROM purchase_return_corrections').get().n, 0);
+    assert.equal(db.prepare('SELECT COUNT(*) n FROM purchase_returns').get().n, 4);
     assert.equal(db.prepare('SELECT count(*) n FROM document_create_requests').get().n, 0);
     db.exec(`INSERT INTO document_create_requests (business_id,kind,client_request_id,payload_hash,quotation_id)
       VALUES ('legacy-business','quotation','test','snapshot','legacy-q');

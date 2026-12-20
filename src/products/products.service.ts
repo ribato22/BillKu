@@ -22,6 +22,38 @@ function stockRequest(tx: Prisma.TransactionClient, businessId: string, sourceId
   });
 }
 
+// A product can be referenced even after the last unit leaves the shelf.
+// Optional document foreign keys would otherwise be cleared by a delete.
+const unusedProduct: Prisma.ProductWhereInput = {
+  archivedAt: null, currentStock: 0,
+  items: { none: {} }, recurringInvoiceItems: { none: {} }, quotationItems: { none: {} },
+  salesOrderItems: { none: {} }, creditNoteItems: { none: {} }, purchaseOrderItems: { none: {} },
+  posTransactionItems: { none: {} },
+};
+
+// Stock movements survive legacy deletions and have no product FK. Ignore only
+// initial zero stock and administrative edits with no physical change.
+const stockHistory: Prisma.StockMovementWhereInput = {
+  OR: [{ delta: { not: 0 } }, { kind: { notIn: ['opening', 'edit', 'cost', ...trackingMarkers] } }],
+};
+
+async function unusedIds(tx: Prisma.TransactionClient, businessId: string, products: Product[]) {
+  const ids = products.filter(p => !p.archivedAt && !p.currentStock).map(p => p.id);
+  if (!ids.length) return new Set<string>();
+  const [unused, movements] = await Promise.all([
+    tx.product.findMany({ where: { businessId, id: { in: ids }, ...unusedProduct }, select: { id: true } }),
+    tx.stockMovement.groupBy({ by: ['productId'], where: { businessId, productId: { in: ids }, ...stockHistory } }),
+  ]);
+  const available = new Set(unused.map(p => p.id));
+  for (const { productId } of movements) available.delete(productId);
+  return available;
+}
+
+function productInUse() {
+  return new ConflictException({ statusCode: 409, code: 'PRODUCT_IN_USE',
+    message: 'Produk memiliki stok, riwayat transaksi, atau sudah diarsipkan. Pertahankan kartu stok dan gunakan arsip.' });
+}
+
 async function unitCostFields(
   tx: Prisma.TransactionClient, businessId: string, data: Pick<UpdateProductDto, 'unitCost' | 'unitCostCurrencyCode'>,
 ) {
@@ -49,12 +81,12 @@ export class ProductsService {
    */
   async findAll(
     businessId: string,
-    options: { page?: number; pageSize?: number; search?: string; lowStock?: boolean } = {},
+    options: { page?: number; pageSize?: number; search?: string; lowStock?: boolean; includeArchived?: boolean } = {},
   ) {
     const { page = 1, pageSize = 20, search, lowStock } = options;
     const skip = (page - 1) * pageSize;
 
-    const where: Record<string, unknown> = { businessId };
+    const where: Prisma.ProductWhereInput = { businessId, archivedAt: options.includeArchived ? undefined : null };
     if (search) {
       where.name = { contains: search };
     }
@@ -69,8 +101,10 @@ export class ProductsService {
       this.prisma.product.count({ where }),
     ]);
 
+    const unused = await unusedIds(this.prisma, businessId, products);
     let result = products.map((p) => ({
       ...serializeProduct(p),
+      deletionBlocked: !unused.has(p.id),
       isLowStock: p.trackStock && p.lowStockAlert ? p.currentStock <= p.lowStockAlert : false,
     }));
 
@@ -99,6 +133,7 @@ export class ProductsService {
 
     return {
       ...serializeProduct(product),
+      deletionBlocked: !(await unusedIds(this.prisma, businessId, [product])).has(id),
       isLowStock: product.trackStock && product.lowStockAlert
         ? product.currentStock <= product.lowStockAlert
         : false,
@@ -140,6 +175,9 @@ export class ProductsService {
     const product = await this.prisma.$transaction(async tx => {
       const existing = await tx.product.findFirst({ where: { id, businessId } });
       if (!existing) throw new NotFoundException('Product not found');
+      if (existing.trackStock && data.trackStock === false && !(await unusedIds(tx, businessId, [existing])).has(id)) {
+        throw productInUse();
+      }
       const cost = await unitCostFields(tx, businessId, data);
       const revalue = cost.unitCost !== undefined &&
         (cost.unitCost !== existing.unitCost || cost.unitCostCurrencyCode !== existing.unitCostCurrencyCode);
@@ -167,6 +205,22 @@ export class ProductsService {
       return updated;
     });
     return serializeProduct(product);
+  }
+
+  async setArchived(businessId: string, id: string, userId: string, archived: boolean) {
+    return this.prisma.$transaction(async tx => {
+      const changed = await tx.product.updateMany({
+        where: { id, businessId, archivedAt: archived ? null : { not: null } },
+        data: { archivedAt: archived ? new Date() : null },
+      });
+      const product = await tx.product.findFirst({ where: { id, businessId } });
+      if (!product) throw new NotFoundException('Produk tidak ditemukan.');
+      if (changed.count) await this.audit.log({
+        businessId, userId, resource: 'product', resourceId: id,
+        action: archived ? 'archive' : 'restore', changes: { archivedAt: product.archivedAt },
+      }, tx);
+      return { ...serializeProduct(product), deletionBlocked: !(await unusedIds(tx, businessId, [product])).has(id) };
+    });
   }
 
   async findStockRequest(businessId: string, productId: string, actorId: string, key: string) {
@@ -243,7 +297,7 @@ export class ProductsService {
    */
   async getStockSummary(businessId: string) {
     const products = await this.prisma.product.findMany({
-      where: { businessId, trackStock: true },
+      where: { businessId, trackStock: true, archivedAt: null },
       orderBy: { currentStock: 'asc' },
     });
 
@@ -265,23 +319,17 @@ export class ProductsService {
   }
 
   /**
-   * Delete a product (hard delete since no deletedAt field)
+   * Hard deletion is reserved for unused catalog entries.
    */
   async remove(businessId: string, id: string) {
     return this.prisma.$transaction(async tx => {
       const product = await tx.product.findFirst({ where: { id, businessId } });
       if (!product) throw new NotFoundException('Product not found');
-      // Guard the delete itself so a concurrent order cannot lose its product through ON DELETE SET NULL.
-      const removed = await tx.product.deleteMany({
-        where: {
-          id, businessId,
-          purchaseOrderItems: { none: { OR: [
-            { purchaseOrder: { businessId, status: { in: ['draft', 'sent'] } } },
-            { receipts: { some: { stockProductId: id, actualQty: { gt: 0 } } } },
-          ] } },
-        },
-      });
-      if (!removed.count) throw new ConflictException('Produk ini masih diperlukan untuk pesanan pembelian atau koreksi penerimaan stok.');
+      if (await tx.stockMovement.findFirst({ where: { businessId, productId: id, ...stockHistory }, select: { id: true } })) {
+        throw productInUse();
+      }
+      const removed = await tx.product.deleteMany({ where: { id, businessId, ...unusedProduct } });
+      if (!removed.count) throw productInUse();
       if (product.trackStock) await recordTracking(tx, product, false);
       return { success: true };
     });

@@ -112,7 +112,7 @@ export async function correctPurchase(
   }
   const line = await tx.purchaseReceiptItem.findFirst({
     where: { id: receiptItemId, receipt: { purchaseOrder: { id, businessId } }, item: { purchaseOrderId: id } },
-    include: { item: true, returns: { where: { sourceSettlementId: null }, select: { qty: true } },
+    include: { item: true, returns: { where: { sourceSettlementId: null }, select: { id: true, qty: true } },
       receipt: { include: { purchaseOrder: { include: { business: owner } } } } },
   });
   if (!line) throw new NotFoundException('Penerimaan tidak ditemukan.');
@@ -141,6 +141,7 @@ export async function correctPurchase(
   if (line.stockProductId) await moveStock(tx, {
     businessId, productId: line.stockProductId, delta: -delta, kind: 'purchase_correction',
     actorId: actor.id, sourceId: requestId, reference: order.orderNumber, reason, reverseSource: String(line.id),
+    reversedReturnIds: line.returns.filter(row => row.qty === 0).map(row => row.id),
     previouslyReversed: line.qty - line.actualQty + returned,
   });
   const correction = await tx.purchaseCorrection.create({ data: {

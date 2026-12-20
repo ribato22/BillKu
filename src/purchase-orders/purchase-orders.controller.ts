@@ -1,6 +1,7 @@
 import { Controller, Get, Post, Patch, Delete, Param, Body, Query, UseGuards, ParseIntPipe, Header, ParseUUIDPipe } from '@nestjs/common';
 import { PurchaseOrdersService } from './purchase-orders.service';
 import {
+  CorrectPurchaseReturnDto, PreviewReturnCorrectionDto,
   CorrectPurchaseReceiptDto, CorrectReturnSettlementDto, CorrectSupplierPaymentDto, CreatePurchaseOrderDto, PurchaseReturnDto,
   ReceivePurchaseDto, SettlePurchaseReturnDto, SupplierPaymentDto, UpdatePurchaseOrderDto,
 } from './dto';
@@ -97,6 +98,23 @@ export class PurchaseOrdersController {
     @Param('receiptItemId', ParseIntPipe) receiptItemId: number, @Body() dto: PurchaseReturnDto,
   ) {
     return { data: await this.service.returnPurchase(user.businessId, id, receiptItemId, dto) };
+  }
+
+  @Post(':id/returns/:returnId/corrections/preview')
+  @Header('Cache-Control', 'private, no-store')
+  async previewReturnCorrection(
+    @CurrentUser() user: CurrentUserData, @Param('id') id: string,
+    @Param('returnId') returnId: string, @Body() dto: PreviewReturnCorrectionDto,
+  ) {
+    return { data: await this.service.previewReturnCorrection(user.businessId, id, returnId, dto) };
+  }
+
+  @Post(':id/returns/:returnId/corrections')
+  async correctReturn(
+    @CurrentUser() user: CurrentUserData, @Param('id') id: string,
+    @Param('returnId') returnId: string, @Body() dto: CorrectPurchaseReturnDto,
+  ) {
+    return { data: await this.service.correctReturn(user.businessId, id, returnId, dto) };
   }
 
   @Post(':id/returns/:returnId/settle')

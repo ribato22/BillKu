@@ -281,9 +281,15 @@ Use a generated `JWT_SECRET` unique to the installation and keep it stable acros
 
 The API includes a command for online SQLite snapshots, checksum verification and recovery into an empty volume. The operator guide covers Railway and Docker Compose. [Panduan cadangan dan pemulihan](docs/pemulihan-cadangan.md)
 
-To use the v2.26.0 API and web images, combine `docker-compose.yaml` with `compose.release.yaml`. Keep your volumes and environment. Verify a SQLite backup before updating the API, then the web service. Upgrading from v2.23.0 uses the existing database schema. Reload open tabs. Keep browser storage until you resolve any pending transactions.
+To use the v2.29.0 API and web images, combine `docker-compose.yaml` with `compose.release.yaml`. Keep your volumes and environment. Verify a SQLite backup before updating the API, then the web service. The upgrade from v2.26.0 adds a nullable product archive date and a purchase return correction table. Reload open tabs. Keep browser storage until you resolve any pending transactions.
 
 In **Bank reconciliation**, check existing receipts and records up to three Jakarta calendar days either side of the bank date. Linking preserves the original posting date and receipt. If a similar payment or expense on a nearby date is a separate transaction, confirm this explicitly. A locked period stays protected against new postings.
+
+For internal transfers, review the debit, credit and booking dates and any fee. Both bank entries and the booking must fall within three Jakarta calendar days of each other in open periods. Matching reuses a recorded transfer. A new transfer posts on the debit date. Month-end checks explain transfers crossing the cutoff without changing book or bank dates.
+
+In **Products**, archive a discontinued item to hide it from new orders while keeping inventory, historical documents and return access. Archive and restore require an online owner session and a synchronized item. Existing quotations and recurring schedules keep their original terms.
+
+In **Purchase orders**, review the stock, payable and outstanding claim before correcting the return quantity. To cancel, select **Cancel return** and give a reason. An active refund or replacement blocks changes. Corrections preserve the original record, require open periods and never post a cash refund.
 
 In **Overview → Needs review**, check interrupted payments, customer balances and refunds, expenses, transfers, purchases, credit notes, delivery notes, sales returns, stock changes and month closes or reopenings. Use the same browser, business and owner account. Checking reads the status only. Open the original form to confirm the result or review a missing record before resending. Never repeat a cash refund when checking a return. Review quotations and recurring invoices on their own pages.
 

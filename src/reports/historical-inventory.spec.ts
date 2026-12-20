@@ -5,7 +5,7 @@ import { join, resolve } from 'node:path';
 import { AuditService } from '../audit/audit.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { ProductsService } from '../products/products.service';
-import { carryingValue, moveStock } from '../products/stock-ledger';
+import { carryingValue, moveStock, recordTracking } from '../products/stock-ledger';
 import { historicalInventory } from './historical-inventory';
 
 describe('inventory at the end of a WIB accounting day', () => {
@@ -79,16 +79,28 @@ describe('inventory at the end of a WIB accounting day', () => {
     expect(carryingValue(then.products[0])).toBe(18014398509481982n);
   });
 
-  it('retains valuations across tracking edits and deletion, including cost changes while disabled', async () => {
+  it('keeps an archived product valued without inserting a tracking change', async () => {
     const id = await create();
-    await products.update(businessId, id, { trackStock: false }, userId);
+    await products.setArchived(businessId, id, userId, true);
+    const then = await inventory();
+    expect(then).toMatchObject({ historyIncomplete: false, products: [{ currentStock: 2, stockValue: '200' }] });
+    expect(await inventory(new Date(Date.now() + 1000))).toEqual(then);
+    expect(await db.stockMovement.count({ where: { productId: id } })).toBe(1);
+  });
+
+  it('retains legacy valuations across tracking edits and deletion, including cost changes while disabled', async () => {
+    const id = await create();
+    // Older versions allowed disabling and deleting a product that still held stock.
+    const disabled = await db.product.update({ where: { id }, data: { trackStock: false } });
+    await recordTracking(db, disabled, false, userId);
     await dateNewRows(id, end);
     await products.update(businessId, id, { unitCost: 150 }, userId);
     await dateNewRows(id, after(1));
     await products.update(businessId, id, { trackStock: true }, userId);
     await dateNewRows(id, after(2));
     expect((await products.stockCard(businessId, id)).entries.map(row => row.kind)).toEqual(['edit', 'cost', 'opening']);
-    await products.remove(businessId, id);
+    const removed = await db.product.delete({ where: { id } });
+    await recordTracking(db, removed, false);
     await dateNewRows(id, after(3));
     expect(await inventory()).toMatchObject({ historyIncomplete: false, products: [{ stockValue: '200' }] });
     expect(await inventory(after(2))).toEqual({ historyIncomplete: false, products: [] });
@@ -139,11 +151,11 @@ describe('inventory at the end of a WIB accounting day', () => {
   });
 
   it('rolls back deletion if the tracking marker cannot be recorded', async () => {
-    const id = await create();
+    const { id } = await products.create(businessId, userId, { name: 'Unused', price: 100, trackStock: true });
     await db.$executeRawUnsafe("CREATE TRIGGER fail_marker BEFORE INSERT ON stock_movements BEGIN SELECT RAISE(ABORT, 'test'); END");
     try {
       await expect(products.remove(businessId, id)).rejects.toThrow();
-      expect(await products.findOne(businessId, id)).toMatchObject({ trackStock: true, currentStock: 2 });
+      expect(await products.findOne(businessId, id)).toMatchObject({ trackStock: true, currentStock: 0, deletionBlocked: false });
     } finally {
       await db.$executeRawUnsafe('DROP TRIGGER fail_marker');
     }

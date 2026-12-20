@@ -1,3 +1,4 @@
+import { checkDocumentProducts } from '../products/document-products';
 import { BadRequestException, ConflictException, Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { CreateQuotationDto, ManageQuotationLinkDto, UpdateQuotationDto } from './dto';
@@ -238,14 +239,11 @@ export class QuotationsService {
     return publicQuotationUrl(link.publicId);
   }
 
-  private async checkReferences(tx: Prisma.TransactionClient, businessId: string, customerId?: string, items?: CreateQuotationDto['items']) {
+  private async checkReferences(tx: Prisma.TransactionClient, businessId: string, customerId?: string, items?: CreateQuotationDto['items'], previous?: { productId: string | null }[]) {
     if (customerId && !await tx.customer.findFirst({ where: { id: customerId, businessId, deletedAt: null }, select: { id: true } })) {
       throw new BadRequestException('Customer not found');
     }
-    const productIds = [...new Set((items ?? []).flatMap(item => item.productId ? [item.productId] : []))];
-    if (productIds.length && await tx.product.count({ where: { businessId, id: { in: productIds } } }) !== productIds.length) {
-      throw new BadRequestException('Product not found');
-    }
+    await checkDocumentProducts(tx, businessId, items ?? [], previous);
   }
 
   creationAttempt(businessId: string, key: string) {
@@ -360,7 +358,7 @@ export class QuotationsService {
       }
       if (dto.currencyCode && !await tx.currency.findUnique({ where: { code: dto.currencyCode } })) throw new BadRequestException('Unknown quotation currency');
       if (dto.currencyCode && dto.currencyCode !== existing.currencyCode && !dto.items) throw new BadRequestException('Isi harga tiap item dalam mata uang yang baru.');
-      await this.checkReferences(tx, businessId, dto.customerId, dto.items);
+      await this.checkReferences(tx, businessId, dto.customerId, dto.items, existing.items);
       const pricing = pricingOf(dto, existing);
       const replacement = dto.items && newQuotationItems(dto.items);
       quotationTotals(replacement ?? existing.items, pricing);
@@ -584,7 +582,7 @@ export class QuotationsService {
         items: quote.items.map(item => ({
           productId: item.productId ?? undefined, description: item.description, qty: Number(item.qty), unitPrice: Number(item.unitPrice),
         })),
-      }, (_item, index) => quotationLineTotal(quote.items[index]));
+      }, (_item, index) => quotationLineTotal(quote.items[index]), 'stored');
       const claimed = await tx.quotation.updateMany({
         where: { id, businessId, convertedInvoiceId: null, status: quote.status, contentVersion: quote.contentVersion, nextRevision: null },
         data: { status: 'converted', convertedInvoiceId: invoice.id, convertedWithApproval: quote.status === 'accepted' },
