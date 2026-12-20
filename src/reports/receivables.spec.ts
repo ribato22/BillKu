@@ -753,6 +753,10 @@ describe('receivables across reports', () => {
       returnCount: 1, netSales: 500, totalCost: 300, grossProfit: 200, marginPercent: 40,
     });
     const feb = { from: '2025-02-01', to: '2025-02-28' };
+    // The invoice export is a current snapshot, even when filtered by its original issue date.
+    const { csv } = await reports.exportInvoicesCSV(businessId, { endDate: '2025-01-31' });
+    expect(csv.split('\n')[0]).toMatch(/Paid,Applied Credit,Remaining,Refunded,Net Paid$/);
+    expect(csv).toMatch(/"880","220","0","330","550"$/);
     expect(await reports.getProfitLoss(businessId, { to: '2025-01-31' })).toMatchObject({
       returns: 0, customerRefunds: 0, revenue: 800, taxCollected: 80, costOfGoodsSold: 480, grossProfit: 320,
     });
@@ -817,6 +821,7 @@ describe('receivables across reports', () => {
     await db.salesReturn.update({ where: { id: original.id }, data: { reversedAt: cancelledAt } });
     await db.creditNote.update({ where: { id: original.creditNoteId! }, data: { cancelledAt } });
     const march = { from: '2025-03-01', to: '2025-03-31' };
+    expect((await reports.exportInvoicesCSV(businessId)).csv).toMatch(/"880","0","220","0","880"$/);
     expect(await reports.getProfitLoss(businessId, march)).toMatchObject({
       revenue: 300, costOfGoodsSold: 180, taxCollected: 30, returns: -550, customerRefunds: -330,
     });
@@ -831,6 +836,37 @@ describe('receivables across reports', () => {
     ]));
     expect(ledger.summary).toMatchObject({ balance: -220, transactionCount: 3 });
     expect(await reports.getCashFlowStatement(businessId, march)).toMatchObject({ netCashFlow: 330 });
+  });
+
+  it('exports just the replacement refund after correcting a return', async () => {
+    await returnedSale(1100, 5, true, true);
+    const returns = new SalesReturnsService(db, new AuditService(db));
+    const original = await db.salesReturn.findFirstOrThrow({ where: { businessId }, include: { items: true } });
+    const { invoiceId, actorId } = original;
+    const { version } = await returns.list(businessId, invoiceId, actorId);
+    await returns.revise(businessId, invoiceId, original.id, actorId, {
+      expectedVersion: version, items: [{ invoiceItemId: original.items[0].invoiceItemId, qty: 2, restock: true }],
+      requestId: crypto.randomUUID(), reason: 'Perbaiki jumlah', confirmedRefundDelta: -330,
+    });
+    expect((await reports.exportInvoicesCSV(businessId)).csv).toMatch(/"1100","0","0","220","880"$/);
+  });
+
+  it('sums matching cash returns in the original minor units without rounding large net amounts', async () => {
+    const invoice = await createInvoice('PRECISE', 'paid', 1, 0);
+    const total = 9007199254741999n;
+    await db.invoice.update({ where: { id: invoice.id }, data: {
+      currencyCode: 'USD', currencyMinorUnit: 2, subtotal: total, total,
+      payments: { create: { date: invoice.issueDate, amount: total, currencyCode: 'USD', method: 'cash' } },
+    } });
+    const refund = { businessId, invoiceId: invoice.id, currencyCode: 'USD', creditAmount: 0, remainingAfter: 0,
+      payloadHash: 'fixture', reason: 'Retur', actorId: 'fixture', refundMethod: 'cash' };
+    await db.salesReturn.createMany({ data: [
+      { ...refund, refundAmount: 101 }, { ...refund, refundAmount: 201 },
+      { ...refund, refundAmount: 501, currencyCode: 'IDR' }, { ...refund, refundAmount: 601, businessId: 'other' },
+    ].map((row, index) => ({ ...row, total: row.refundAmount, returnNumber: 'RET-' + index,
+      publicId: crypto.randomUUID(), requestId: crypto.randomUUID() })) });
+    expect((await reports.exportInvoicesCSV(businessId)).csv)
+      .toMatch(/"USD","2","9007199254741999","0","0","302","9007199254741697"$/);
   });
 
   it('counts unknown lines and legacy invoices separately without losing known or zero costs', async () => {

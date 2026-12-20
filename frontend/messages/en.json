@@ -430,6 +430,7 @@
     "failed": "Unable to load the receipt"
   },
   "publicReturn": {
+    "reviewChange": "This return has changed. Review the updated details before printing.",
     "freeInvoice": "Invoice total {amount}",
     "goodsOnly": "No refund or credit note applies.",
     "goodsArchive": "This receipt is no longer valid. The items below are shown for reference only.",
@@ -1587,7 +1588,13 @@
     "newExpense": "New Expense",
     "newExpenseDesc": "Record a business expense",
     "retryExpense": "Check saved expense",
-    "pendingSave": "The expense has not been confirmed. Check again to finish recording it once.",
+    "pendingSave": "Saving is unconfirmed. Check the status without resending the expense.",
+    "notRecorded": "No expense was found. Review the details before resending.",
+    "discard": "Discard draft",
+    "confirmDiscard": "Discard this browser's draft if the expense is still missing? Saved transactions will be kept.",
+    "resend": "Resend",
+    "alreadyDeleted": "This expense was deleted. No new expense was recorded.",
+    "storageError": "Expense not sent. Check your browser storage and try again.",
     "totalExpenses": "Total Expenses",
     "transactionCount": "Transaction Count",
     "categories": "Categories",

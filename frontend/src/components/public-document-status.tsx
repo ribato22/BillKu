@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslations } from "next-intl";
 import { Loader2, RefreshCw } from "lucide-react";
 import { CustomerDocument } from "@/components/customer-document";
@@ -11,7 +11,9 @@ export function usePublicDocument<T>(endpoint: string) {
   const [data, setData] = useState<T | null>(null);
   const [state, setState] = useState<PublicReadState>("loading");
   const [revision, setRevision] = useState(0);
+  const reading = useRef<AbortController | null>(null);
   const refresh = useCallback(() => {
+    reading.current?.abort();
     setData(null);
     setState("loading");
     setRevision(value => value + 1);
@@ -19,6 +21,7 @@ export function usePublicDocument<T>(endpoint: string) {
 
   useEffect(() => {
     const controller = new AbortController();
+    reading.current = controller;
     const { signal } = controller;
     async function load() {
       const result = await readPublicJson<{ data: T }>(endpoint, signal, () => setState("retrying"));
@@ -31,7 +34,80 @@ export function usePublicDocument<T>(endpoint: string) {
     return () => controller.abort();
   }, [endpoint, revision]);
 
-  return { data, setData, state, refresh };
+  return { data, setData, state, setState, refresh };
+}
+
+// Keep the reviewed version on screen only while checking an explicit action.
+// Returning from another app starts a fresh read and invalidates that action.
+export function useVerifiedDocument<T>(endpoint: string, onReset?: () => void) {
+  const { data, setData, state, setState, refresh: reload } = usePublicDocument<T>(endpoint);
+  const [checking, setChecking] = useState(false);
+  const [changed, setChanged] = useState(false);
+  const action = useRef<AbortController | null>(null);
+  const invalidate = useCallback(() => {
+    action.current?.abort();
+    action.current = null;
+    setChecking(false);
+    setChanged(false);
+    onReset?.();
+  }, [onReset]);
+  const refresh = useCallback(() => {
+    invalidate();
+    reload();
+  }, [invalidate, reload]);
+
+  useEffect(() => {
+    let frame: number | undefined;
+    function resume() {
+      if (document.visibilityState !== "visible") {
+        if (frame !== undefined) cancelAnimationFrame(frame);
+        frame = undefined;
+        invalidate();
+        return;
+      }
+      if (frame !== undefined) return;
+      refresh();
+      frame = requestAnimationFrame(() => { frame = undefined; });
+    }
+    function restore(event: PageTransitionEvent) {
+      if (event.persisted) resume();
+    }
+    document.addEventListener("visibilitychange", resume);
+    window.addEventListener("pageshow", restore);
+    return () => {
+      if (frame !== undefined) cancelAnimationFrame(frame);
+      action.current?.abort();
+      document.removeEventListener("visibilitychange", resume);
+      window.removeEventListener("pageshow", restore);
+    };
+  }, [invalidate, refresh]);
+
+  async function verify(): Promise<AbortSignal | null> {
+    if (!data || document.visibilityState !== "visible") return null;
+    action.current?.abort();
+    const controller = new AbortController();
+    action.current = controller;
+    const { signal } = controller;
+    setChecking(true);
+    const result = await readPublicJson<{ data: T }>(endpoint, signal);
+    if (signal.aborted || document.visibilityState !== "visible") return null;
+    setChecking(false);
+    if ("error" in result || !result.value?.data) {
+      invalidate();
+      setData(null);
+      setState("error" in result ? result.error : "failed");
+      return null;
+    }
+    if (JSON.stringify(result.value.data) !== JSON.stringify(data)) {
+      invalidate();
+      setData(result.value.data);
+      setChanged(true);
+      return null;
+    }
+    setChanged(false);
+    return signal;
+  }
+  return { data, setData, state, refresh, checking, changed, verify };
 }
 
 interface StatusProps {

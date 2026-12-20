@@ -430,6 +430,7 @@
     "failed": "Kuitansi belum dapat dimuat"
   },
   "publicReturn": {
+    "reviewChange": "Bukti retur berubah. Periksa rincian terbaru sebelum mencetak.",
     "freeInvoice": "Total faktur {amount}",
     "goodsOnly": "Tidak ada pengembalian dana atau nota kredit.",
     "goodsArchive": "Bukti ini sudah tidak berlaku. Rincian barang di bawah hanya untuk arsip.",
@@ -1587,7 +1588,13 @@
     "newExpense": "Pengeluaran Baru",
     "newExpenseDesc": "Catat pengeluaran bisnis",
     "retryExpense": "Periksa penyimpanan",
-    "pendingSave": "Penyimpanan belum terkonfirmasi. Periksa kembali untuk menyelesaikan pencatatan satu kali.",
+    "pendingSave": "Penyimpanan belum terkonfirmasi. Periksa statusnya tanpa mengirim ulang.",
+    "notRecorded": "Pengeluaran belum ditemukan. Periksa rinciannya sebelum mengirim ulang.",
+    "discard": "Buang draf",
+    "confirmDiscard": "Buang draf di peramban ini jika pengeluaran masih belum tercatat? Transaksi yang sudah tersimpan tetap ada.",
+    "resend": "Kirim ulang",
+    "alreadyDeleted": "Pengeluaran ini sudah dihapus. Tidak ada pencatatan baru.",
+    "storageError": "Pengeluaran belum dikirim. Periksa ruang penyimpanan browser dan coba lagi.",
     "totalExpenses": "Total Pengeluaran",
     "transactionCount": "Jumlah Transaksi",
     "categories": "Kategori",

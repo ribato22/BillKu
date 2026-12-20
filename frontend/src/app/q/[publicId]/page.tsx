@@ -1,11 +1,11 @@
 "use client";
 
-import { use, useEffect, useState } from "react";
+import { use, useCallback, useEffect, useRef, useState } from "react";
 import { PricingBreakdown } from "@/components/document-pricing";
 import { useLocale, useTranslations } from "next-intl";
 import { Button } from "@/components/ui/button";
 import { CustomerDocument, DocumentHeader } from "@/components/customer-document";
-import { PublicDocumentStatus, usePublicDocument } from "@/components/public-document-status";
+import { PublicDocumentStatus, useVerifiedDocument } from "@/components/public-document-status";
 import { PublicPdfButton } from "@/components/public-pdf-button";
 import { API_BASE_URL } from "@/lib/auth";
 import { formatMoney } from "@/lib/money";
@@ -32,15 +32,23 @@ function CustomerOffer({ publicId }: { publicId: string }) {
   const [error, setError] = useState<"failed" | "changed" | null>(null);
   const [selected, setSelected] = useState<Decision | null>(null);
   const [saving, setSaving] = useState(false);
+  const opened = useRef(false);
   const endpoint = API_BASE_URL + "/quotation-approvals/" + encodeURIComponent(publicId);
-  const { data: offer, setData: setOffer, state, refresh } = usePublicDocument<Offer>(endpoint);
+  const reset = useCallback(() => {
+    setSelected(null);
+    setError(null);
+    setSaving(false);
+  }, []);
+  const { data: offer, setData: setOffer, state, refresh, checking, verify, changed } = useVerifiedDocument<Offer>(endpoint, reset);
   const loaded = !!offer;
+  const busy = checking || saving;
 
   useEffect(() => {
-    if (!loaded) return;
+    if (!loaded || opened.current) return;
     // Count a visible document, not a preview fetch or a link opened in a background tab.
     function recordOpen() {
-      if (document.visibilityState !== "visible") return;
+      if (document.visibilityState !== "visible" || opened.current) return;
+      opened.current = true;
       document.removeEventListener("visibilitychange", recordOpen);
       void fetch(endpoint + "/opened", {
         method: "POST", credentials: "omit", cache: "no-store", referrerPolicy: "no-referrer",
@@ -53,41 +61,38 @@ function CustomerOffer({ publicId }: { publicId: string }) {
     return () => document.removeEventListener("visibilitychange", recordOpen);
   }, [loaded, endpoint]);
 
-  useEffect(() => {
-    function restore(event: PageTransitionEvent) {
-      if (!event.persisted) return;
-      setSelected(null);
-      setError(null);
-      refresh();
-    }
-    window.addEventListener("pageshow", restore);
-    return () => window.removeEventListener("pageshow", restore);
-  }, [refresh]);
-
   async function confirm() {
-    if (!selected || saving) return;
-    setSaving(true);
+    if (!selected || busy || offer?.state !== "open") return;
     setError(null);
+    const signal = await verify();
+    if (!signal || signal.aborted || document.visibilityState !== "visible") return;
+    setSaving(true);
     try {
-      const res = await fetch(endpoint + "/decision", { method: "POST", credentials: "omit", cache: "no-store",
+      const res = await fetch(endpoint + "/decision", { method: "POST", credentials: "omit", cache: "no-store", signal,
         headers: { "Content-Type": "application/json" }, body: JSON.stringify({ decision: selected }) });
+      if (signal.aborted) return;
       if (res.status === 404 || res.status === 409) {
-        setSelected(null); setError("changed"); refresh();
+        refresh();
+        setError("changed");
         return;
       }
       if (!res.ok) throw new Error();
-      setOffer((await res.json()).data);
+      const { data } = await res.json();
+      if (signal.aborted) return;
+      setOffer(data);
       setSelected(null);
     } catch {
-      setError("failed");
-    } finally { setSaving(false); }
+      if (!signal.aborted) setError("failed");
+    } finally {
+      if (!signal.aborted) setSaving(false);
+    }
   }
 
   if (!offer) return <PublicDocumentStatus state={state} retry={refresh} missing={t("missing")} />;
   const money = (value: string) => formatMoney(value, offer.currencyCode, offer.currencyMinorUnit);
   const date = new Intl.DateTimeFormat(locale, { day: "numeric", month: "long", year: "numeric", timeZone: "Asia/Jakarta" });
   return <CustomerDocument actions={offer.state !== "expired" &&
-    <PublicPdfButton endpoint={endpoint} number={offer.quotationNumber} refresh={refresh} disabled={saving} />}>
+    <PublicPdfButton endpoint={endpoint} number={offer.quotationNumber} refresh={refresh} disabled={busy} />}>
     <DocumentHeader business={offer.businessName}
       status={<p className="text-sm text-muted-foreground">{t("forCustomer", { name: offer.customerName })}</p>}>
       <h1><span className="bk-title">{t("title")}</span>{" "}
@@ -106,11 +111,13 @@ function CustomerOffer({ publicId }: { publicId: string }) {
     <PricingBreakdown document={offer} digits={offer.currencyMinorUnit} />
     {offer.notes && <p className="whitespace-pre-wrap break-words">{offer.notes}</p>}
     {error && <p role="alert" className="text-destructive print:hidden">{t(error)}</p>}
+    {!error && changed && !selected && offer.state === "open" &&
+      <p role="status" className="text-sm font-medium print:hidden">{t("changed")}</p>}
     {offer.state === "open" ? <section className="space-y-3 print:hidden [&_button]:min-h-11">
       {selected ? <>
         <p>{t(selected === "accepted" ? "confirmAccept" : "confirmReject", { total: money(offer.total) })}</p>
-        <div className="flex flex-wrap gap-2"><Button disabled={saving} onClick={confirm}>{t("confirm")}</Button>
-          <Button variant="outline" disabled={saving} onClick={() => setSelected(null)}>{common("cancel")}</Button></div>
+        <div className="flex flex-wrap gap-2"><Button disabled={busy} aria-busy={busy} onClick={confirm}>{t("confirm")}</Button>
+          <Button variant="outline" disabled={busy} onClick={() => setSelected(null)}>{common("cancel")}</Button></div>
       </> : <div className="flex flex-wrap gap-2">
         <Button onClick={() => setSelected("accepted")}>{t("accept")}</Button>
         <Button variant="outline" onClick={() => setSelected("rejected")}>{t("reject")}</Button>

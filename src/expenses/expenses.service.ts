@@ -66,6 +66,16 @@ export class ExpensesService {
     return expense;
   }
 
+  async findRequest(businessId: string, key: string) {
+    const request = await this.prisma.expenseCreateRequest.findUnique({
+      where: { businessId_idempotencyKey: { businessId, idempotencyKey: key.toLowerCase() } },
+      select: { expenseId: true },
+    });
+    if (!request) return { status: 'missing', expenseId: null };
+    // Deletion clears the foreign key but keeps the request reserved against replay.
+    return { status: request.expenseId ? 'saved' : 'deleted', expenseId: request.expenseId };
+  }
+
   async create(businessId: string, dto: CreateExpenseDto, recordedBy?: string) {
     // Existing API clients submit rupiah when no currency is specified.
     const { currencyCode } = await catalogCurrency(this.prisma, businessId, dto.currencyCode ?? 'IDR');

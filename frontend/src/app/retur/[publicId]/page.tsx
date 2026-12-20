@@ -5,7 +5,7 @@ import Link from "next/link";
 import { useLocale, useTranslations } from "next-intl";
 import { ArrowUpRight, Printer, RefreshCw } from "lucide-react";
 import { CustomerDocument, DocumentHeader } from "@/components/customer-document";
-import { PublicDocumentStatus, usePublicDocument } from "@/components/public-document-status";
+import { PublicDocumentStatus, useVerifiedDocument } from "@/components/public-document-status";
 import { Button } from "@/components/ui/button";
 import { API_BASE_URL } from "@/lib/auth";
 import { formatMoney, type MinorAmount } from "@/lib/money";
@@ -30,7 +30,7 @@ function CustomerReturn({ publicId }: { publicId: string }) {
   const t = useTranslations("publicReturn");
   const receipt = useTranslations("paymentReceipt");
   const locale = useLocale();
-  const { data: proof, state, refresh } = usePublicDocument<ReturnProof>(
+  const { data: proof, state, refresh, checking, changed, verify } = useVerifiedDocument<ReturnProof>(
     API_BASE_URL + "/returns/public/" + encodeURIComponent(publicId),
   );
   if (!proof) return <PublicDocumentStatus state={state} retry={refresh}
@@ -98,8 +98,12 @@ function CustomerReturn({ publicId }: { publicId: string }) {
         </li>)}
       </ul>
     </section>
+    {changed && <p role="status" className="text-sm font-medium print:hidden">{t("reviewChange")}</p>}
     <div className="flex flex-wrap gap-2 border-t pt-5 print:hidden">
-      <Button type="button" className="min-h-11" onClick={() => window.print()}>
+      <Button type="button" className="min-h-11" disabled={checking} aria-busy={checking} onClick={async () => {
+        const signal = await verify();
+        if (signal && !signal.aborted) window.print();
+      }}>
         <Printer aria-hidden />{t(historical ? "printArchive" : "print")}
       </Button>
       {proof.invoicePublicId && <Button asChild variant="outline" className="min-h-11">

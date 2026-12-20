@@ -1,7 +1,7 @@
 "use client";
 
-import { use, useEffect } from "react";
-import { PublicDocumentStatus, usePublicDocument } from "@/components/public-document-status";
+import { use } from "react";
+import { PublicDocumentStatus, useVerifiedDocument } from "@/components/public-document-status";
 import Link from "next/link";
 import { useLocale, useTranslations } from "next-intl";
 import { Button } from "@/components/ui/button";
@@ -90,14 +90,9 @@ export default function StatementPage({ params }: { params: Promise<{ publicId: 
 
 function CustomerStatement({ publicId }: { publicId: string }) {
   const t = useTranslations("customerStatement");
-  const { data: statement, state, refresh } = usePublicDocument<Statement>(
+  const { data: statement, state, refresh } = useVerifiedDocument<Statement>(
     API_BASE_URL + "/statements/public/" + encodeURIComponent(publicId),
   );
-  useEffect(() => {
-    const onShow = (event: PageTransitionEvent) => { if (event.persisted) refresh(); };
-    window.addEventListener("pageshow", onShow);
-    return () => window.removeEventListener("pageshow", onShow);
-  }, [refresh]);
 
   if (!statement) return <PublicDocumentStatus state={state} retry={refresh}
     missing={t("missing")} missingHint={t("missingHint")} />;
