@@ -32,6 +32,7 @@ class ImportBankCsvDto extends BankFileDto {
 }
 
 class ConfirmBankMatchDto {
+  @IsOptional() @Matches(/^[a-f0-9]{64}$/) nearbyVersion?: string;
   @IsString() @IsNotEmpty() @MaxLength(128)
   invoiceId!: string;
 
@@ -47,6 +48,7 @@ class ConfirmBankMatchDto {
 }
 
 class CorrectionDto implements CorrectionInput {
+  @IsOptional() @Matches(/^[a-f0-9]{64}$/) nearbyVersion?: string;
   @Transform(({ obj }) => obj.saveExcess) @IsOptional() @IsBoolean() saveExcess?: boolean;
   @Transform(({ obj }) => obj.expectedRemaining) @IsOptional() @IsInt() @Min(1) expectedRemaining?: number;
   @IsIn(['unlink', 'relink', 'move']) mode!: CorrectionMode;

@@ -3,13 +3,13 @@ import { Prisma } from '@prisma/client';
 import { CurrentUserData } from '../auth/decorators';
 import { jakartaDay } from '../common/jakarta-calendar';
 import { getInvoiceBalance } from '../invoices/invoice-balance';
-import { choices, digest, EntryWithReceipt, entryVersion, Invoice, invoiceSelect, inInvoiceUnits, rowView, withReceipt } from './bank-match';
+import { bankDates, choices, digest, EntryWithReceipt, entryVersion, Invoice, invoiceSelect, inInvoiceUnits, rowView, withReceipt } from './bank-match';
 import { PaymentsService } from './payments.service';
 import { documentAmount, receiptAccessSelect, visibleReceiptId } from './payment-receipt';
 
 export type CorrectionMode = 'unlink' | 'relink' | 'move';
 export interface CorrectionInput {
-  saveExcess?: boolean; expectedRemaining?: number;
+  saveExcess?: boolean; expectedRemaining?: number; nearbyVersion?: string;
   expectedVersion: string; mode: CorrectionMode; invoiceId?: string; paymentId?: string; reason?: string; reviewVersion?: string;
 }
 type Effect = 'keep' | 'cancel' | 'cancelled' | 'create';
@@ -28,6 +28,10 @@ function validate(input: CorrectionInput, commit: boolean) {
     throw new BadRequestException('Pilih jenis koreksi dan muat versi mutasi yang sah.');
   }
   const validId = (v: unknown) => typeof v === 'string' && !!v.trim() && v.length <= 128;
+  if (input.nearbyVersion !== undefined && (input.mode !== 'move' || input.paymentId !== undefined ||
+      typeof input.nearbyVersion !== 'string' || !/^[0-9a-f]{64}$/.test(input.nearbyVersion))) {
+    throw new BadRequestException('Periksa transfer pada tanggal berdekatan sebelum mencatat pembayaran baru.');
+  }
   if (input.saveExcess === true ? (input.mode !== 'move' || input.paymentId !== undefined ||
       !Number.isSafeInteger(input.expectedRemaining) || input.expectedRemaining! < 1) :
       ((input.saveExcess !== undefined && input.saveExcess !== false) || input.expectedRemaining !== undefined)) {
@@ -71,8 +75,8 @@ async function preview(tx: Tx, row: EntryWithReceipt, input: CorrectionInput) {
   if (keep && (!row.paymentId || row.createdPayment)) throw new ConflictException('Jenis koreksi ini hanya tersedia untuk tautan ke pembayaran lama.');
   const original = await invoiceFor(tx, row.businessId, row.invoiceId);
   const previous = original.payments.find(p => p.id === row.paymentId);
-  // Older links compared UTC dates. Keep unlinking those possible without
-  // changing the original receipt, but never move cash across WIB days.
+  // A cross-date match can be released or relinked without changing the
+  // original receipt. Never move cash from its own WIB day to the bank day.
   if (row.paymentId && (!previous || previous.gatewayLinkId || previous.method !== 'transfer' ||
       previous.currencyCode !== row.currencyCode || previous.amount !== inInvoiceUnits(row, original) ||
       (!keep && jakartaDay(previous.date) !== jakartaDay(row.date)))) {
@@ -102,7 +106,9 @@ async function preview(tx: Tx, row: EntryWithReceipt, input: CorrectionInput) {
   if (!input.invoiceId) return { source, target: null };
   const destination = await invoiceFor(tx, row.businessId, input.invoiceId);
   const selected = choices(row, destination, input.saveExcess).find(choice => choice.paymentId === (input.paymentId ?? null));
-  if (!selected || (input.saveExcess && (!selected.excess || selected.remaining !== input.expectedRemaining))) throw stale();
+  if (!selected || selected.nearbyVersion !== input.nearbyVersion ||
+      (input.saveExcess && (!selected.excess || selected.remaining !== input.expectedRemaining))) throw stale();
+  (await bankDates(tx, row)).requireValid(selected.paymentDate);
   const existing = destination.payments.find(payment => payment.id === selected.paymentId);
   const remaining = getInvoiceBalance(destination).remaining;
   const target = {
@@ -118,7 +124,7 @@ export async function correctBankEntry(tx: Tx, payments: PaymentsService, row: E
   validate(input, commit);
   const { businessId, userId } = user;
   const signature = digest([input.expectedVersion, input.mode, input.invoiceId, input.paymentId, input.reviewVersion, input.reason?.trim(),
-    ...(input.saveExcess ? [true, input.expectedRemaining] : [])]);
+    ...(input.saveExcess ? [true, input.expectedRemaining] : []), ...(input.nearbyVersion ? [input.nearbyVersion] : [])]);
   const nextRevision = Number(input.expectedVersion.split('.')[0]) + 1;
   const auditId = matchAuditId(row.id, nextRevision);
   if (entryVersion(row) !== input.expectedVersion) {
@@ -131,7 +137,8 @@ export async function correctBankEntry(tx: Tx, payments: PaymentsService, row: E
     throw stale();
   }
   const reviewed = await preview(tx, row, input);
-  const reviewVersion = digest([input.expectedVersion, input.mode, input.invoiceId, input.paymentId, reviewed]);
+  const reviewVersion = digest([input.expectedVersion, input.mode, input.invoiceId, input.paymentId, reviewed,
+    ...(input.nearbyVersion ? [input.nearbyVersion] : [])]);
   if (!commit) return { ...reviewed, reviewVersion };
   if (input.reviewVersion !== reviewVersion) throw stale();
   // Claim the reviewed generation before any accounting change; every write rolls back if the target fails.
@@ -156,6 +163,7 @@ export async function correctBankEntry(tx: Tx, payments: PaymentsService, row: E
     changes: JSON.stringify({ mode: input.mode, reason, sourceInvoiceId: row.invoiceId, sourcePaymentId: row.paymentId,
       sourceInvoiceNumber: reviewed.source.invoiceNumber, invoiceId: updated.invoiceId, invoiceNumber: updated.invoiceNumber,
       paymentId, createdPayment: updated.createdPayment, revision: updated.matchVersion,
+      ...(input.nearbyVersion && { nearbyVersion: input.nearbyVersion }),
       ...(reviewed.target?.excessAfter && { excess: reviewed.target.excessAfter, currencyMinorUnit: reviewed.target.currencyMinorUnit }),
       sourceReceiptEffect: reviewed.source.receiptEffect, targetReceiptEffect: reviewed.target?.receiptEffect ?? null,
       signature, resultVersion: entryVersion(updated) }) } });

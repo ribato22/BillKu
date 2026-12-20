@@ -117,6 +117,12 @@ export class ReportsController {
     return { data: await this.closing.preview(user, month) };
   }
 
+  @Get('monthly-close/requests/:key')
+  @Header('Cache-Control', 'private, no-store')
+  async monthlyCloseRequest(@CurrentUser() user: CurrentUserData, @Param('key') key: string) {
+    return { data: await this.closing.findRequest(user, key) };
+  }
+
   @Get('monthly-close/:id')
   @Header('Cache-Control', 'private, no-store')
   async archive(@CurrentUser() user: CurrentUserData, @Param('id') id: string) {

@@ -1,15 +1,24 @@
+import { INestApplication, ValidationPipe } from '@nestjs/common';
+import { JwtService } from '@nestjs/jwt';
+import { Test } from '@nestjs/testing';
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import type { CurrentUserData } from '../auth/decorators';
+import { JwtStrategy } from '../auth/jwt.strategy';
+import { getJwtSecret } from '../auth/session-token';
 import { jakartaDateKey } from '../common/jakarta-calendar';
+import { PrismaModule } from '../prisma/prisma.module';
 import { PrismaService } from '../prisma/prisma.service';
 import { ReceivablesService } from '../receivables/receivables.service';
 import { MonthlyCloseService, type CloseRequest } from './monthly-close.service';
+import { ReportsModule } from './reports.module';
 import { ReportsService } from './reports.service';
 
 describe('WIB monthly closing', () => {
+  let app: INestApplication, endpoint: string;
+  const jwt = new JwtService({ secret: getJwtSecret() });
   let dir: string, db: PrismaService, close: MonthlyCloseService, owner: CurrentUserData;
   const month = '2025-01';
   const last = new Date('2025-01-31T16:59:59.999Z');
@@ -25,9 +34,16 @@ describe('WIB monthly closing', () => {
       { code: 'IDR', name: 'Rupiah', symbol: 'Rp', minorUnit: 0, symbolPosition: 'prefix' },
       { code: 'USD', name: 'Dollar', symbol: '$', minorUnit: 2, symbolPosition: 'prefix' },
     ] });
-    close = new MonthlyCloseService(db, new ReportsService(db, new ReceivablesService(db)));
+    const module = await Test.createTestingModule({ imports: [PrismaModule, ReportsModule], providers: [JwtStrategy] })
+      .overrideProvider(PrismaService).useValue(db).compile();
+    app = module.createNestApplication();
+    app.useGlobalPipes(new ValidationPipe({ transform: true, whitelist: true, forbidNonWhitelisted: true }));
+    await app.listen(0, '127.0.0.1');
+    endpoint = await app.getUrl() + '/reports/monthly-close';
+    close = app.get(MonthlyCloseService);
   }, 30000);
   afterAll(async () => {
+    if (app) await app.close();
     if (db) await db.$disconnect();
     if (dir) rmSync(dir, { recursive: true, force: true });
   });
@@ -45,6 +61,63 @@ describe('WIB monthly closing', () => {
   }
   const expense = (amount: number, date = last, currencyCode = 'IDR') => db.expense.create({
     data: { businessId: owner.businessId, currencyCode, date, amount, categoryType: 'other', description: 'Belanja' },
+  });
+
+  async function request(path: string, input?: CloseRequest, user = owner, membershipId?: string) {
+    const token = jwt.sign({ sub: user.userId, businessId: user.businessId, membershipId, sessionVersion: 0, type: 'access' });
+    const res = await fetch(endpoint + path, { method: input ? 'POST' : 'GET', body: input && JSON.stringify(input),
+      headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' } });
+    return { status: res.status, cache: res.headers.get('cache-control'), data: (await res.json()).data };
+  }
+
+  it('recovers lost close and reopen results after another close without changing the lock or either archive', async () => {
+    const { businessId } = owner;
+    const state = () => Promise.all([
+      db.business.findUniqueOrThrow({ where: { id: businessId }, select: { closingRevision: true, closedThrough: true } }),
+      db.monthlyClosure.findMany({ where: { businessId }, orderBy: { revision: 'asc' } }),
+      db.auditLog.count({ where: { businessId, resource: 'monthly-close' } }),
+    ]);
+    await expense(150);
+    const lock = await action();
+    const original = await request('', lock);
+    expect(original.status).toBe(201);
+    const unlock = await action(month, true);
+    const reopened = await request('', unlock);
+    expect(reopened.status).toBe(201);
+    await expense(50);
+    const latest = await save(await action());
+    const before = await state();
+    expect(before[0]).toEqual({ closingRevision: 3, closedThrough: month });
+    expect(before[1].map(r => r.id)).toEqual([original.data.id, reopened.data.id, latest.id]);
+    expect(before[2]).toBe(3);
+    for (const [attempt, result] of [[lock, original], [unlock, reopened]] as const) {
+      for (const key of [attempt.requestId, attempt.requestId.toUpperCase()]) {
+        expect(await request('/requests/' + key)).toEqual({ status: 200, cache: 'private, no-store',
+          data: { status: 'saved', id: result.data.id, month, action: attempt.action } });
+      }
+      expect((await request('', attempt)).data).toEqual(result.data);
+      expect((await request('', { ...attempt, requestId: randomUUID() })).status).toBe(409);
+    }
+    expect(await state()).toEqual(before);
+  });
+
+  it('validates references like the original save and scopes results to the current owner, business and actor', async () => {
+    const attempt = { ...await action(), requestId: 'de305d54-75b4-131b-adb2-eb6b9e546014' };
+    const path = '/requests/' + attempt.requestId;
+    expect((await request(path)).data).toEqual({ status: 'missing' });
+    expect((await request('', attempt)).status).toBe(201);
+    expect((await request(path)).data.status).toBe('saved');
+    expect((await request(path, undefined, await business())).data).toEqual({ status: 'missing' });
+    for (const key of ['invalid', 'de305d54-75b4-931b-adb2-eb6b9e546014']) {
+      expect((await request('/requests/' + key)).status).toBe(400);
+      expect((await request('', { ...attempt, requestId: key })).status).toBe(400);
+    }
+    const { businessId } = owner;
+    const member = await db.businessMember.create({ data: { business: { connect: { id: businessId } },
+      role: 'admin', acceptedAt: last, user: { create: { email: randomUUID() + '@example.test', passwordHash: 'test' } } } });
+    expect((await request(path, undefined, { ...owner, userId: member.userId }, member.id)).status).toBe(403);
+    await db.monthlyClosure.updateMany({ where: { businessId }, data: { actorId: 'previous-owner' } });
+    expect((await request(path)).status).toBe(409);
   });
 
   it('allows reopening but blocks closing through an unposted gateway date even with warnings acknowledged', async () => {

@@ -38,8 +38,8 @@ async function setup(page: Page, baseURL: string, duplicate = false) {
   const dialog = page.getByRole("dialog");
   const button = (name: string) => dialog.getByRole("button", { name, exact: true });
   const recorded = () => api(expenses);
-  const manual = () => api(expenses, { date, amount: 6500, categoryType: "operational",
-    cashAccountId: accountId, description: "Biaya manual", currencyCode: "IDR", idempotencyKey: randomUUID() });
+  const manual = (day = date, assigned = true) => api(expenses, { date: day, amount: 6500, categoryType: "operational",
+    cashAccountId: assigned ? accountId : undefined, description: "Biaya manual", currencyCode: "IDR", idempotencyKey: randomUUID() });
   const balances = () => api(book + "?currencyCode=IDR");
   return { row, create, dialog, button, recorded, manual, accountId, balances };
 }
@@ -83,6 +83,44 @@ test("a mobile owner can confirm an expense once after the server reply is lost"
   expect(await balances()).toMatchObject({ accounts: [{ id: accountId, book: { balance: 93500 } }] });
 });
 
+for (const separate of [false, true]) {
+  test("cross-date expense " + (separate ? "requires explicit consent to create a separate debit" : "links a later entry without another debit"),
+    async ({ page, baseURL }) => {
+      const { row, create, button, dialog, manual, recorded, balances } = await setup(page, baseURL!);
+      await manual("2025-02-04");
+      await create.click();
+      await button("Tinjau pengeluaran").click();
+      const save = button("Simpan dan cocokkan");
+      await expect(save).toBeDisabled();
+      if (!separate) {
+        await button("Pilih catatan").click();
+        await expect(dialog).toContainText("Selisih 3 hari");
+        await dialog.getByRole("radio", { name: /Biaya manual/ }).check();
+        await button("Tautkan catatan").click();
+        await expect(row).toContainText("Pengeluaran · Biaya manual");
+      } else {
+        await dialog.getByRole("checkbox", { name: "Ini pengeluaran berbeda" }).check();
+        await save.click();
+        await expect(row).toContainText("Pengeluaran · Biaya admin");
+      }
+      expect(await recorded()).toHaveLength(separate ? 2 : 1);
+      expect(await balances()).toMatchObject({ accounts: [{ book: { balance: separate ? 87000 : 93500 } }] });
+    });
+}
+
+test("cross-date expense before account opening stays visible but cannot be linked", async ({ page, baseURL }) => {
+  const { create, dialog, button, manual, recorded } = await setup(page, baseURL!);
+  await manual("2025-01-31", false);
+  await create.click();
+  await button("Tinjau pengeluaran").click();
+  await expect(button("Simpan dan cocokkan")).toBeDisabled();
+  await button("Pilih catatan").click();
+  await expect(dialog.getByRole("radio", { name: /Biaya manual/ })).toBeDisabled();
+  await expect(dialog).toContainText("mendahului saldo awal");
+  await expect(button("Tautkan catatan")).toBeDisabled();
+  expect(await recorded()).toHaveLength(1);
+});
+
 test("an existing debit is matched instead of creating a second expense", async ({ page, baseURL }) => {
   const { row, create, button, dialog, manual, recorded } = await setup(page, baseURL!);
   await manual();
@@ -99,16 +137,19 @@ test("an existing debit is matched instead of creating a second expense", async 
 
 test("cross-account warnings require consent and an expense created during review invalidates confirmation", async ({ page, baseURL }) => {
   const { create, button, dialog, manual, recorded } = await setup(page, baseURL!, true);
+  await manual("2025-02-02");
   await create.click();
   await button("Tinjau pengeluaran").click();
   const save = button("Simpan dan cocokkan");
   await expect(save).toBeDisabled();
   await dialog.getByRole("checkbox", { name: /rekening lain/ }).check();
+  await expect(save).toBeDisabled();
+  await dialog.getByRole("checkbox", { name: "Ini pengeluaran berbeda" }).check();
   await expect(save).toBeEnabled();
   await manual();
   await save.click();
   await expect(dialog.getByRole("alert")).toBeVisible();
   await button("Muat ulang mutasi").click();
   await expect(create).toBeVisible();
-  expect(await recorded()).toHaveLength(1);
+  expect(await recorded()).toHaveLength(2);
 });

@@ -38,15 +38,24 @@ Setelah layanan siap, buka [pendaftaran di komputer ini](http://localhost:4001/r
 
 Anda bisa menjalankan pemasang lagi dari folder yang sama. Simpan `.env` beserta kunci sesi di tempat privat. Jika membawa volume dari BillKu v1.1.1, ikuti [prosedur peningkatan versi](https://github.com/ribato22/BillKu#upgrading-a-v111-sqlite-volume) lebih dahulu.
 
-## Image Docker v2.23.0
+## Image Docker v2.26.0
 
-Pasang pembaruan `api` sebelum `frontend`. Pembaruan dari v2.20.0 memakai skema basis data yang sama. Muat ulang tab setelah memperbarui aplikasi.
+Pasang pembaruan `api` sebelum `frontend`. Pembaruan dari v2.23.0 memakai skema basis data yang sama. Muat ulang tab setelah memperbarui aplikasi.
+
+**Rekonsiliasi lintas tanggal.** Periksa transaksi dengan nominal dan mata uang yang sama hingga tiga hari kalender sebelum atau sesudah tanggal mutasi (WIB). BillKu mencari transfer manual, pengeluaran, pembayaran pemasok, dan pengembalian dana pada rekening yang sesuai atau transaksi yang belum diberi rekening. Untuk rekening terdaftar, kedua tanggal harus berada pada atau setelah tanggal saldo awal.
+
+Contohnya, cicilan 30 Juni muncul di bank pada 1 Juli. Pilih kuitansi 30 Juni lalu **Tautkan pembayaran**. Saldo buku Juni tetap mencakup cicilan itu. Mutasi baru masuk saldo bank Juli. Jika tanggal berbeda, lepas atau ubah tautan tanpa memindahkan tanggal pembayaran. Pembagian transfer yang berpotensi menggandakan pembayaran manual harus diperiksa dahulu.
+
+Pilih **Ini pembayaran berbeda** atau **Ini pengeluaran berbeda** hanya jika bukti menunjukkan dua transaksi terpisah. Peringatan duplikasi impor antar-rekening memerlukan konfirmasi tersendiri. Pada bulan terkunci, pencocokan dengan catatan lama tetap bisa dilakukan tanpa membukukan uang baru atau mengubah arsip.
 
 **Penagihan dari CSV.** Gunakan kolom `Collectible` untuk menentukan nominal tagihan. `Book Remaining` menunjukkan sisa berdasarkan pembukuan. Nominal mengikuti satuan terkecil mata uang di setiap baris. Saat pembayaran Midtrans terverifikasi menunggu pembukuan, `Pending Posting` berisi `yes`, `Collectible` bernilai nol dan `Remaining` dikosongkan. Faktur tersebut tidak ikut dalam ekspor tagihan terbuka dan terlambat. Setelah pembayaran dibukukan, unduh ulang CSV sebelum menagih.
 
 **Transaksi yang belum terkonfirmasi.** Buka **Ringkasan usaha → Perlu diperiksa** sebagai pemilik dengan usaha dan peramban yang sama. Pilih **Periksa semua** untuk membaca status pembayaran, saldo pelanggan dan refund, pengeluaran, transfer internal, pembelian dan pembayaran pemasok, nota kredit, surat jalan, serta retur penjualan. Buka setiap transaksi untuk menuntaskan pemeriksaan. Data ini tersimpan di peramban masing-masing. Periksa juga perangkat lain sebelum tutup buku.
 
 Tutup buku menampilkan peringatan untuk transaksi yang belum diperiksa hingga akhir bulan pilihan (WIB), termasuk transaksi tanpa tanggal. Jika daftar berubah, periksa ulang sebelum menyetujui. Pembayaran Midtrans yang masih menunggu pembukuan tetap mencegah penguncian.
+
+- Untuk **Stok opname** atau **Penyesuaian stok**, buka transaksi dari Ringkasan dan pilih **Periksa penyimpanan stok**. Cocokkan jumlah awal, perubahan, dan kartu stok terbaru. Gunakan **Kirim ulang** hanya jika perubahan memang belum tercatat. Jika stok sudah berubah, periksa jumlah fisik kembali.
+- Untuk **Tutup buku** atau **Buka ulang buku**, pilih **Periksa penyimpanan**. Langkah ini hanya membaca status permintaan awal. Jika sudah tercatat, lihat status periode dan riwayat terbaru. Jika belum ditemukan, **Tinjau ulang** akan memeriksa sekali lagi dan memuat laporan terkini. Isi kembali data konfirmasi yang diperlukan sebelum memilih kunci atau buka ulang.
 
 **Perlindungan dari pencatatan ganda.** Periksa riwayat untuk transaksi yang dimulai sebelum pembaruan. Bila koneksi putus atau tab tertutup, buka kembali halaman terkait dengan akun, usaha dan peramban yang sama.
 
@@ -79,9 +88,9 @@ Jika koneksi putus saat menyimpan penawaran atau jadwal baru, buka kembali halam
 
 Jika koneksi putus saat mencatat pembayaran, buka kembali **Pembayaran** di peramban dan akun usaha yang sama. Pilih pembayaran yang belum terkonfirmasi. BillKu memeriksa referensi transaksi dan membuka kuitansi jika sudah tercatat. Jika belum ditemukan, periksa nominal dan rekening sebelum menyimpan ulang. Jangan menghapus data situs selagi ada perubahan atau pembayaran yang masih perlu diperiksa.
 
-Untuk memakai image siap pakai di server Linux AMD64, gunakan berkas Compose dari tag `v2.23.0`. Untuk **instalasi baru**, ambil tag dengan `git clone --branch v2.23.0 https://github.com/ribato22/BillKu.git`, masuk ke folder `BillKu`, lalu salin `.env.example` menjadi `.env`. Ganti `JWT_SECRET` di dalamnya dengan nilai acak privat, misalnya 32 byte yang dibuat oleh pengelola kata sandi. Untuk server dengan HTTPS, atur juga `FRONTEND_URL` dan `COOKIE_SECURE=true`.
+Untuk memakai image siap pakai di server Linux AMD64, gunakan berkas Compose dari tag `v2.26.0`. Untuk **instalasi baru**, ambil tag dengan `git clone --branch v2.26.0 https://github.com/ribato22/BillKu.git`, masuk ke folder `BillKu`, lalu salin `.env.example` menjadi `.env`. Ganti `JWT_SECRET` di dalamnya dengan nilai acak privat, misalnya 32 byte yang dibuat oleh pengelola kata sandi. Untuk server dengan HTTPS, atur juga `FRONTEND_URL` dan `COOKIE_SECURE=true`.
 
-Jika sudah menggunakan **v1.2.0 hingga v2.20.0**, [buat cadangan SQLite dan uji pemulihannya](pemulihan-cadangan.md) terlebih dahulu. Simpan salinan di luar volume aplikasi. Di folder instalasi yang sama, jalankan `git fetch origin tag v2.23.0` lalu `git switch --detach v2.23.0`. Pertahankan berkas `.env` dan volume. Jalankan kedua perintah Compose di bawah untuk memperbarui API dan web.
+Jika sudah menggunakan **v1.2.0 hingga v2.23.0**, [buat cadangan SQLite dan uji pemulihannya](pemulihan-cadangan.md) terlebih dahulu. Simpan salinan di luar volume aplikasi. Di folder instalasi yang sama, jalankan `git fetch origin tag v2.26.0` lalu `git switch --detach v2.26.0`. Pertahankan berkas `.env` dan volume. Jalankan kedua perintah Compose di bawah untuk memperbarui API dan web.
 
 Formulir faktur baru menyimpan satu isian per pengguna dan usaha di peramban ini. Tekan **Buang isian** untuk membersihkannya. Isian lokal belum masuk cadangan server. Di Ringkasan, pemilik dapat mencatat cicilan dari Faktur terbaru dan kembali ke mata uang yang sama.
 
@@ -180,7 +189,7 @@ docker compose -f docker-compose.yaml -f compose.release.yaml pull api frontend
 docker compose -f docker-compose.yaml -f compose.release.yaml up -d --no-build --wait
 ```
 
-Buka `/register` di alamat web instalasi. Kedua image menggunakan tag `v2.23.0`. Web menghubungi layanan `api` di jaringan Compose pada port 4000.
+Buka `/register` di alamat web instalasi. Kedua image menggunakan tag `v2.26.0`. Web menghubungi layanan `api` di jaringan Compose pada port 4000.
 
 ## Upgrade dari v1.1.1 ke v1.2.0
 

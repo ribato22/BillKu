@@ -69,10 +69,16 @@ test("a physical cash count requires fresh consent and survives a lost close res
   expect(first).toMatchObject({ acknowledgeWarnings: true, cashCounts: [{ accountId: account.id, amount: "12343" }] });
   await page.reload();
   await page.getByRole("button", { name: "Periksa penyimpanan" }).click();
-  const retry = page.waitForRequest(req => req.url().endsWith(endpoint) && req.method() === "POST");
+  const calls: string[] = [];
+  page.on("request", req => {
+    if (req.url().includes("/monthly-close/requests/") || (req.url().endsWith(endpoint) && req.method() === "POST")) {
+      calls.push(req.method() + " " + new URL(req.url()).pathname);
+    }
+  });
   await dialog.getByRole("button", { name: "Periksa penyimpanan" }).click();
-  expect((await retry).postDataJSON()).toEqual(first);
   const archive = dialog.getByRole("button", { name: "Lihat arsip" });
+  await expect(archive).toBeVisible();
+  expect(calls).toEqual(["GET /api/v1/reports/monthly-close/requests/" + (first as { requestId: string }).requestId]);
   await archive.click();
   await expect(checks).toContainText("Pemilik menyetujui penutupan dengan catatan");
   await expect(totals).toHaveCount(1);

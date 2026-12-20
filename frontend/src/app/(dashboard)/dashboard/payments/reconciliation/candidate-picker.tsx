@@ -5,10 +5,24 @@ import { useLocale, useTranslations } from "next-intl";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { money, pageSize, Pagination, useLedgerPage, type Candidate } from "./reconciliation";
+import { BankDate, money, pageSize, Pagination, useLedgerPage, type Candidate } from "./reconciliation";
 
-export default function CandidatePicker({ path, correction, disabled, selected, onSelect }: {
-  path: string; correction?: "move" | "relink"; disabled: boolean;
+export function SeparatePayment({ checked, onChange, disabled }: {
+  checked: boolean; onChange: (value: boolean) => void; disabled: boolean;
+}) {
+  const t = useTranslations("bankReconciliation");
+  return <div className="rounded-lg border border-amber-400/60 px-3 pt-3 text-sm">
+    <p id="nearby-payment-hint">{t("nearbyHint")}</p>
+    <label className="flex min-h-11 cursor-pointer items-center gap-3 font-medium">
+      <input type="checkbox" className="size-5 shrink-0 accent-primary" checked={checked} disabled={disabled}
+        aria-describedby="nearby-payment-hint" onChange={event => onChange(event.target.checked)} />
+      {t("separatePayment")}
+    </label>
+  </div>;
+}
+
+export default function CandidatePicker({ path, statementDate, correction, disabled, selected, onSelect }: {
+  path: string; statementDate: string; correction?: "move" | "relink"; disabled: boolean;
   selected: Candidate | null; onSelect: (candidate: Candidate | null) => void;
 }) {
   const t = useTranslations("bankReconciliation");
@@ -44,12 +58,16 @@ export default function CandidatePicker({ path, correction, disabled, selected, 
           const value = item.paymentId ?? item.id;
           return <label key={value}
             className="flex cursor-pointer items-start gap-3 rounded-md border px-3 py-2.5 has-checked:border-primary has-checked:bg-accent/40">
-            <input type="radio" name="bank-invoice" value={value} checked={value === (selected?.paymentId ?? selected?.id)}
+            <input type="radio" name="bank-invoice" value={value} disabled={item.beforeOpening}
+              checked={value === (selected?.paymentId ?? selected?.id)}
               className="mt-1.5 accent-primary" onChange={() => onSelect(item)} />
             <span className="grid min-w-0 flex-1 gap-0.5 break-words text-sm">
               <span className="font-medium">{item.invoiceNumber}</span>
               <span>{item.customerName}</span>
               <span>{t("balance", { amount: money(item.remaining, item, locale) })}</span>
+              {item.kind === "payment" && item.paymentDate && <BankDate date={item.paymentDate} statementDate={statementDate} payment />}
+              {item.beforeOpening && <span className="font-medium text-destructive">{t("beforeOpening")}</span>}
+              {item.nearbyVersion && <span className="font-medium">{correction ? correct("move") : t("newPayment")}</span>}
               {item.excess ? <span className="font-medium text-primary">
                 {locale === "id" ? "Kelebihan" : "Excess"} {money(item.excess, item, locale)}
               </span> : <span className="text-muted-foreground">{t(item.reason)}{item.receiptNumber ? " · " + item.receiptNumber : ""}</span>}

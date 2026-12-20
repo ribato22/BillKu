@@ -281,13 +281,17 @@ Use a generated `JWT_SECRET` unique to the installation and keep it stable acros
 
 The API includes a command for online SQLite snapshots, checksum verification and recovery into an empty volume. The operator guide covers Railway and Docker Compose. [Panduan cadangan dan pemulihan](docs/pemulihan-cadangan.md)
 
-To use the v2.23.0 API and web images, combine `docker-compose.yaml` with `compose.release.yaml`. Keep your volumes and environment. Verify a SQLite backup before updating the API, then the web service. Upgrading from v2.20.0 uses the existing database schema. Reload open tabs. Keep browser storage until you resolve any pending transactions.
+To use the v2.26.0 API and web images, combine `docker-compose.yaml` with `compose.release.yaml`. Keep your volumes and environment. Verify a SQLite backup before updating the API, then the web service. Upgrading from v2.23.0 uses the existing database schema. Reload open tabs. Keep browser storage until you resolve any pending transactions.
 
-In **Overview → Needs review**, check interrupted payments, customer balances and refunds, expenses, transfers, purchases, credit notes, delivery notes and sales returns. Use the same browser, business and owner account. Checking reads the status only. Open the original form to confirm the result or review a missing record before resending. Never repeat a cash refund when checking a return. Month close warns about unresolved local references through the selected month in Jakarta, including undated actions. Review quotations and recurring invoices on their own pages.
+In **Bank reconciliation**, check existing receipts and records up to three Jakarta calendar days either side of the bank date. Linking preserves the original posting date and receipt. If a similar payment or expense on a nearby date is a separate transaction, confirm this explicitly. A locked period stays protected against new postings.
+
+In **Overview → Needs review**, check interrupted payments, customer balances and refunds, expenses, transfers, purchases, credit notes, delivery notes, sales returns, stock changes and month closes or reopenings. Use the same browser, business and owner account. Checking reads the status only. Open the original form to confirm the result or review a missing record before resending. Never repeat a cash refund when checking a return. Review quotations and recurring invoices on their own pages.
+
+For an interrupted stock count or adjustment, check the current stock card before entering another change. Month close warns about unresolved local references through the selected month in Jakarta, including undated actions. If a close or reopen request is missing, **Review again** rechecks the reference and loads a fresh report. Re-enter the confirmation details and review the latest warnings before submitting another request.
 
 For collection lists, use **Collectible** in the invoice CSV. Amounts are in the minor units of each row's currency. **Book Remaining** is the posted balance. When **Pending Posting** is yes, **Collectible** is zero, the legacy **Remaining** field is blank and the invoice stays out of open and overdue collection lists. Re-export after posting. **Refunded** and **Net Paid** keep their original column positions.
 
-[Install or upgrade using the release images](docs/instalasi-mandiri.md#image-docker-v2230)
+[Install or upgrade using the release images](docs/instalasi-mandiri.md#image-docker-v2260)
 
 #### Upgrading a v1.1.1 SQLite volume
 

@@ -19,6 +19,7 @@ export class ConfirmBankExpense extends BankExpenseInput {
   @IsUUID('4') requestId!: string;
   @IsString() @Matches(/^[a-f0-9]{64}$/) reviewVersion!: string;
   @IsOptional() @Transform(({ obj }) => obj.acceptWarnings) @IsBoolean() acceptWarnings?: boolean;
+  @IsOptional() @Transform(({ obj }) => obj.separateExpense) @IsBoolean() separateExpense?: boolean;
 }
 
 export async function expenseFromStatement(tx: Prisma.TransactionClient, userId: string, row: EntryWithReceipt,
@@ -32,7 +33,7 @@ export async function expenseFromStatement(tx: Prisma.TransactionClient, userId:
   const request = confirm && {
     businessId, idempotencyKey: confirm.requestId?.toLowerCase(),
     payloadHash: digest(['bank-expense', userId, id, expectedVersion, categoryType, description,
-      confirm.reviewVersion, confirm.acceptWarnings === true]),
+      confirm.reviewVersion, confirm.acceptWarnings === true, ...(confirm.separateExpense === true ? ['separate-expense'] : [])]),
   };
   if (request) {
     if (!isUUID(request.idempotencyKey, '4')) throw new BadRequestException('Referensi pengeluaran tidak valid.');
@@ -61,9 +62,11 @@ export async function expenseFromStatement(tx: Prisma.TransactionClient, userId:
     select: { id: true } });
   await assertCashAccount(tx, businessId, currencyCode, date, account?.id);
   const records = await findRecords(tx, row);
+  const sameDay = records.filter(r => r.dayDistance === 0);
+  const nearbyCount = records.length - sameDay.length;
   // A transfer can be debited with its fee, or as two statement lines. Before
   // pairing, neither the principal nor the fee is offered by the record picker.
-  if (account && !records.length) {
+  if (account && !sameDay.length) {
     const transfers = await tx.internalTransfer.findMany({ where: {
       businessId, sourceId: account.id, currencyCode, cancelledAt: null, date: jakartaDateRange(jakartaDay(date)),
     }, select: { id: true, amount: true, fee: true } });
@@ -80,7 +83,7 @@ export async function expenseFromStatement(tx: Prisma.TransactionClient, userId:
   if (row.matchVersion > 0) {
     const created = await tx.auditLog.findMany({ where: { businessId, id: { startsWith: origin },
       action: 'create', resource: 'expense' }, select: { resourceId: true } });
-    const hidden = created.map(e => e.resourceId).filter(key => !records.some(r => r.kind === 'expense' && r.id === key));
+    const hidden = created.map(e => e.resourceId).filter(key => !sameDay.some(r => r.kind === 'expense' && r.id === key));
     if (hidden.length && await tx.expense.count({ where: { businessId, id: { in: hidden } } })) {
       throw new ConflictException('Pengeluaran dari mutasi ini masih ada. Periksa rekening dan nominalnya sebelum mencocokkan kembali.');
     }
@@ -89,10 +92,14 @@ export async function expenseFromStatement(tx: Prisma.TransactionClient, userId:
   const reviewVersion = digest([expectedVersion, description, categoryType, account?.id, accountKey,
     currencyCode, date, String(amount), currency.minorUnit, records, warnings]);
   if (!confirm || !request) {
-    return { reviewVersion, existingCount: records.length, possibleDuplicate: warnings.length > 0, accountRegistered: !!account };
+    return { reviewVersion, existingCount: sameDay.length, nearbyCount,
+      possibleDuplicate: warnings.length > 0, accountRegistered: !!account };
   }
   if (confirm.reviewVersion !== reviewVersion) throw new ConflictException('Mutasi atau transaksi berubah. Tinjau ulang pengeluaran.');
-  if (records.length) throw new ConflictException('Sudah ada transaksi yang sesuai. Periksa dan cocokkan catatan yang ada.');
+  if (sameDay.length) throw new ConflictException('Sudah ada transaksi yang sesuai. Periksa dan cocokkan catatan yang ada.');
+  if (nearbyCount && confirm.separateExpense !== true) {
+    throw new ConflictException('Periksa transaksi dengan nominal sama pada tanggal berdekatan sebelum membuat pengeluaran baru.');
+  }
   if (warnings.length && confirm.acceptWarnings !== true) {
     throw new ConflictException('Periksa kemungkinan mutasi ganda di rekening lain.');
   }
@@ -104,6 +111,6 @@ export async function expenseFromStatement(tx: Prisma.TransactionClient, userId:
   await tx.expenseCreateRequest.create({ data: { ...request, expenseId: expense.id } });
   await tx.auditLog.create({ data: { id: origin + row.matchVersion, businessId, userId, action: 'create', resource: 'expense', resourceId: expense.id,
     changes: JSON.stringify({ entryId: id, categoryType, description, amount: Number(amount), currencyCode,
-      cashAccountId: account?.id, duplicateAcknowledged: warnings.length > 0 }) } });
+      cashAccountId: account?.id, duplicateAcknowledged: warnings.length > 0, nearbyCount }) } });
   return linkRecord(tx, row, userId, { expectedVersion, kind: 'expense', id: expense.id });
 }

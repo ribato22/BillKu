@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.26.0] - 2026-12-20
+
+- Match bank entries to existing transfers, expenses, supplier payments and refunds up to three Jakarta calendar days apart. Review the original dates and receipts. Confirm a distinct payment or expense separately when a nearby record may match.
+- Recover interrupted stock counts and adjustments from Overview. Check the original movement, review current stock and resend a missing request only after explicit confirmation.
+- Check interrupted month closes and reopenings without changing the lock or posting again. Return to the current report, review new warnings and confirm separately if the original request was missing.
+- Verify a SQLite backup and update the API before the web service. No schema change from v2.23.0. Reload existing tabs and use the same browser, owner account and business for recovery.
+
 ## [2.23.0] - 2026-12-20
 
 - Use Collectible in invoice CSV exports for collection lists. Book Remaining preserves the ledger balance. Pending Posting flags verified payments awaiting posting, with zero collectible and a blank legacy Remaining field.

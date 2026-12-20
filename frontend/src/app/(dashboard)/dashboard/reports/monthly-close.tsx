@@ -1,8 +1,9 @@
 "use client";
 
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { Suspense, useEffect, useRef, useState, type ReactNode } from "react";
 import { BookLock, Download } from "lucide-react";
 import Link from "next/link";
+import { useSearchParams } from "next/navigation";
 import { useLocale, useTranslations } from "next-intl";
 import { useAuth } from "@/components/auth-provider";
 import { useSync } from "@/components/sync-provider";
@@ -12,15 +13,16 @@ import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { authService } from "@/lib/auth";
 import { generateId } from "@/lib/id";
+import { clearSubmission, retainSubmission } from "@/lib/submission-recovery";
 import { jakartaDay } from "@/lib/jakarta-date";
+import { checkClosing, closingEndpoint as endpoint, readClosing, type ClosingReference } from "./closing-attempt";
 import { throughMonth, useReview } from "../transaction-review/use-review";
 import { MonthFigures, type CurrencyReport } from "./monthly-figures";
 import { ClosingChecks, reviewCash, type CashCount, type ClosingCheck } from "./closing-checks";
 
-const endpoint = "/reports/monthly-close";
-type Action = "close" | "reopen";
-interface Attempt {
-  month: string; action: Action; expectedVersion: string; acknowledgeWarnings: boolean; requestId: string; reason?: string;
+type Action = ClosingReference["action"];
+interface Attempt extends ClosingReference {
+  expectedVersion: string; acknowledgeWarnings: boolean;
   cashCounts?: CashCount[];
   bankBalances?: CashCount[];
 }
@@ -41,19 +43,11 @@ function monthOffset(value: string, offset: number) {
   return new Date(Date.UTC(year, month - 1 + offset, 1)).toISOString().slice(0, 7);
 }
 
-function readPending(key: string): Attempt | null {
-  try {
-    const data = JSON.parse(sessionStorage.getItem(key) ?? "null");
-    return data?.requestId && data.expectedVersion && ["close", "reopen"].includes(data.action) &&
-      /^\d{4}-\d{2}$/.test(data.month) ? data : null;
-  } catch { return null; }
-}
-
 export function MonthlyClose({ initialMonth }: { initialMonth?: string }) {
   const { role, business, user } = useAuth();
   if (role !== "owner" || !business || !user) return null;
   const key = ["monthly-close", business.id, user.id].join(":");
-  return <MonthControl key={key} storageKey={key} initialMonth={initialMonth} />;
+  return <Suspense><MonthControl key={key} storageKey={key} initialMonth={initialMonth} /></Suspense>;
 }
 
 function MonthControl({ storageKey, initialMonth }: { storageKey: string; initialMonth?: string }) {
@@ -62,9 +56,11 @@ function MonthControl({ storageKey, initialMonth }: { storageKey: string; initia
   const { isOnline } = useSync();
   const current = jakartaDay.format(new Date()).slice(0, 7);
   const [month, setMonth] = useState(() => initialMonth || monthOffset(current, -1));
-  const [open, setOpen] = useState(false);
+  const [pending, setPending] = useState(() => readClosing(storageKey));
+  const reviewing = useSearchParams().get("review") === "month";
+  const [open, setOpen] = useState(!!pending && reviewing);
   const [archive, setArchive] = useState("");
-  const [pending, setPending] = useState(() => readPending(storageKey));
+  const [status, setStatus] = useState<"unknown" | "missing" | "failed">("unknown");
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
@@ -73,37 +69,96 @@ function MonthControl({ storageKey, initialMonth }: { storageKey: string; initia
   const title = useRef<HTMLHeadingElement>(null);
   const valid = /^[1-9]\d{3}-(0[1-9]|1[0-2])$/.test(month) && month <= current;
 
+  useEffect(() => {
+    const previous = readClosing(storageKey);
+    if (previous) retainSubmission(storageKey, previous, "resume");
+    function syncPending(event: StorageEvent) {
+      if (sending.current || (event.key !== null && event.key !== storageKey)) return;
+      setPending(readClosing(storageKey));
+      setStatus("unknown");
+      setError("");
+      setNotice("");
+      setArchive("");
+      setRevision(n => n + 1);
+    }
+    window.addEventListener("storage", syncPending);
+    return () => window.removeEventListener("storage", syncPending);
+  }, [storageKey]);
+
   function select(next: string) {
     setNotice("");
     setError("");
     setMonth(next);
   }
 
-  async function save(attempt: Attempt) {
-    if (!navigator.onLine || sending.current) return;
+  function finish(ref: ClosingReference) {
+    clearSubmission(storageKey, ref);
+    setPending(readClosing(storageKey));
+    setStatus("unknown");
+    setMonth(ref.month);
+    setRevision(n => n + 1);
+  }
+
+  async function check() {
+    if (!pending || !navigator.onLine || sending.current) return;
     sending.current = true;
     setSaving(true);
-    try { sessionStorage.setItem(storageKey, JSON.stringify(attempt)); } catch { /* Retain in memory on failure. */ }
+    try {
+      const result = await checkClosing(pending);
+      if (result === "missing" && status !== "missing") {
+        setStatus("missing");
+        return;
+      }
+      // Recheck before replacing the reference with a fresh preview.
+      // If a delayed request already committed, show the resulting history.
+      finish(pending);
+      setNotice(t(result === "saved" ? "verified" : "freshReview"));
+    } catch {
+      setStatus("failed");
+    } finally {
+      sending.current = false;
+      setSaving(false);
+    }
+  }
+
+  async function save(attempt: Attempt) {
+    if (!navigator.onLine || sending.current) return;
+    const { action, month, requestId, reason } = attempt;
+    const reference = { action, month, requestId, reason };
+    if (!retainSubmission(storageKey, reference, "new")) {
+      const other = readClosing(storageKey);
+      if (other) setPending(other);
+      else setError(t("storageError"));
+      return;
+    }
+    sending.current = true;
+    setSaving(true);
     try {
       const response = await authService.fetchWithAuth(endpoint, { method: "POST", body: JSON.stringify(attempt) });
       const result = await response.json().catch(() => null);
       if (response.ok && result?.data?.id) {
-        setMonth(attempt.month);
-        setRevision(n => n + 1);
         setNotice(t(attempt.action === "close" ? "closed" : "reopened", { month: attempt.month }));
       } else if ([400, 403, 404, 409, 422].includes(response.status)) {
-        setMonth(attempt.month);
         setError(locale === "id" && typeof result?.message === "string" ? result.message : t("changed"));
       } else throw new Error();
-      try { sessionStorage.removeItem(storageKey); } catch { /* Already cleared in memory. */ }
-      setPending(null);
-    } catch { setPending(attempt); }
+      finish(reference);
+    } catch {
+      setStatus("unknown");
+      setPending(readClosing(storageKey));
+      setNotice("");
+      setRevision(n => n + 1);
+    }
     finally { sending.current = false; setSaving(false); }
   }
 
   return <Dialog open={open} onOpenChange={next => {
     if (sending.current) return;
-    if (next) { setPending(readPending(storageKey) ?? pending); setArchive(""); select(month); }
+    if (next) { setPending(readClosing(storageKey)); setStatus("unknown"); setArchive(""); select(month); }
+    if (!next && reviewing) {
+      const url = new URL(window.location.href);
+      url.searchParams.delete("review");
+      window.history.replaceState(null, "", url);
+    }
     setOpen(next);
   }}>
     <DialogTrigger asChild><Button variant="outline" className="min-h-11 print:hidden">
@@ -116,11 +171,13 @@ function MonthControl({ storageKey, initialMonth }: { storageKey: string; initia
         <DialogDescription>{t(archive ? "archiveHint" : "scope")}</DialogDescription>
       </DialogHeader>
       {!isOnline && <p role="status" className="px-5 pt-3 text-sm">{t("offline")}</p>}
-      {pending ? <div className="space-y-3 p-5 text-sm">
-        <p role="alert">{t("uncertain")}</p>
-        <p className="font-medium">{t(pending.action)} · {pending.month} WIB</p>
+      {pending ? <div className="space-y-3 overflow-y-auto p-5 text-sm">
+        <p role="alert">{t(status === "failed" ? "checkFailed" : status === "missing" ? "missing" : "uncertain")}</p>
+        <p className="font-medium">{t(pending.action === "close" ? "closeRequest" : "reopenRequest")} · {pending.month} WIB</p>
         {pending.reason && <p className="break-words">{pending.reason}</p>}
-        <Button className="h-11" disabled={saving || !isOnline} onClick={() => save(pending)}>{saving ? common("loading") : t("retry")}</Button>
+        <Button className="h-11" disabled={saving || !isOnline} onClick={check}>
+          {saving ? common("loading") : t(status === "missing" ? "reviewAgain" : "retry")}
+        </Button>
       </div> : error ? <div className="space-y-3 p-5 text-sm">
         <p role="alert">{error}</p>
         <Button disabled={!isOnline} onClick={() => { select(month); setRevision(n => n + 1); }}>{t("reload")}</Button>

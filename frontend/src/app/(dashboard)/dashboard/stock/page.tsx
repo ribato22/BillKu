@@ -21,7 +21,9 @@ import { getBusinessCurrency, type InvoiceCurrency } from "@/components/use-busi
 import { getServerProducts, type ServerProduct as Product } from "@/lib/db/remote-cache";
 import { formatMinor } from "@/lib/money";
 import { useLocale, useTranslations } from "next-intl";
-import { StockDialog, readPendingChange, type StockPanel } from "./stock-dialog";
+import { retainSubmission } from "@/lib/submission-recovery";
+import { readPendingChange } from "./stock-attempt";
+import { StockDialog, type StockPanel } from "./stock-dialog";
 
 function stockCost(product: Product & { stockValue?: number | string | null }, currency: string) {
   if (product.currentStock <= 0) return BigInt(0);
@@ -129,6 +131,22 @@ function StockInventory({ businessId, owner, storageKey }: { businessId: string;
     setLoading(true);
     setRevision(value => value + 1);
   }
+
+  useEffect(() => {
+    if (!owner) return;
+    // Move a tab-only attempt from an older release into shared storage.
+    const previous = readPendingChange(storageKey);
+    if (previous) retainSubmission(storageKey, previous, "resume");
+    function onStorage(event: StorageEvent) {
+      if (event.key !== storageKey && event.key !== null) return;
+      const other = readPendingChange(storageKey);
+      setPending(other);
+      setPanel(current => current?.mode !== "retry" ? current : other ? { target: other.target, mode: "retry" } : null);
+      if (!other) setRevision(value => value + 1);
+    }
+    window.addEventListener("storage", onStorage);
+    return () => window.removeEventListener("storage", onStorage);
+  }, [owner, storageKey]);
 
   useEffect(() => {
     const controller = new AbortController();

@@ -2,10 +2,12 @@ import { Roles } from '../roles/decorators/roles.decorator';
 import {
   Controller,
   Get,
+  Header,
   Post,
   Patch,
   Delete,
   Param,
+  ParseUUIDPipe,
   Body,
   Query,
   UseGuards,
@@ -139,6 +141,13 @@ export class ProductsController {
   @Post(':id/stock-count')
   async count(@CurrentUser() user: CurrentUserData, @Param('id') id: string, @Body() dto: StockCountDto) {
     return { data: await this.productsService.changeStock(user.businessId, id, user.userId, dto) };
+  }
+
+  @Get(':id/stock-requests/:key')
+  @Header('Cache-Control', 'private, no-store')
+  async stockRequest(@CurrentUser() user: CurrentUserData, @Param('id') id: string,
+    @Param('key', new ParseUUIDPipe({ version: '4' })) key: string) {
+    return { data: await this.productsService.findStockRequest(user.businessId, id, user.userId, key) };
   }
 
   @Get(':id/stock-card')
