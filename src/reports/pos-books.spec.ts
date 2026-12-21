@@ -223,6 +223,33 @@ describe('POS in cash books, historical balances and month-end', () => {
     });
   });
 
+  it('links a prior-month refund to a later QRIS payout without backdating the deposit or posting the refund twice', async () => {
+    const { businessId } = user;
+    const account = await books.save(user, { requestId: randomUUID(), account: 'Bank Rona', date: '2025-01-01',
+      kind: 'bank', currencyCode: 'IDR', amount: 0 });
+    const { accountKey } = await db.openingBalance.findUniqueOrThrow({ where: { id: account.id } });
+    const original = await sale({ cashAccountId: account.id });
+    const settled = await sale({ createdAt: next });
+    await db.pOSTransaction.updateMany({ where: { businessId }, data: { paymentMethod: 'qris' } });
+    const refund = await db.pOSReturn.create({ data: { businessId, transactionId: original.id, currencyCode: 'IDR',
+      currencyMinorUnit: 0, paymentMethod: 'qris', total: 40, taxAmount: 0, costAmount: '0', createdAt: last,
+      items: '[]', reason: 'Refund' } });
+    const id = randomUUID();
+    await db.bankStatementEntry.create({ data: {
+      id, businessId, account: 'Bank Rona', accountKey, date: new Date('2025-02-16'), direction: 'incoming', amount: 70,
+      reference: 'QRIS', description: 'Payout', currencyCode: 'IDR', currencyMinorUnit: 0, recordId: id, recordKind: 'pos',
+      posMatch: { create: { allocations: { create: { transactionId: settled.id } } } },
+      posRefunds: { create: { returnId: refund.id, kind: 'qris' } },
+    } });
+    const check = (await close.preview(user, month)).checks[0];
+    expect(check).toMatchObject({ accounts: [{ id: account.id, balance: 70 }], unassignedCount: 0, difference: 0 });
+    expect(check.accounts[0]).not.toHaveProperty('statementBalance');
+    const current = await books.books(db, businessId, 'IDR');
+    expect(current.accounts[0].book.balance).toBe(180);
+    expect(current.accounts[0].book.entries.filter(r => r.id === refund.id)).toMatchObject([
+      { amount: -40, linked: true, correctable: false, assignable: false }]);
+  });
+
   it('attributes a late QRIS payout to the receipt bank without backdating the deposit', async () => {
     const { businessId } = user;
     const account = await books.save(user, { requestId: randomUUID(), account: 'Bank Rona', date: '2025-01-01',

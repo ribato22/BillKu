@@ -17,6 +17,7 @@ import { Checkout } from "./checkout";
 import { PosReceipt } from "./receipt";
 import { saleKey } from "./sale-attempt";
 import { Breakdown, CloseShift, History, OpenShift } from "./shift";
+import type { OpeningFields } from "./shift-handover";
 import { PendingSale, useSale } from "./use-sale";
 import { money, shiftTime, type ActiveShift, type CartLine, type Product, type Register, type Sale, type Shift } from "./types";
 
@@ -92,8 +93,7 @@ function Cashier({ scope, name }: { scope: string; name: string }) {
     };
   }, [revision, refresh]);
 
-  async function changeShift(cash?: number, drawerAccountId?: string, previousSessionId?: string,
-    openingReason?: string, closingReason?: string) {
+  async function changeShift(cash?: number, opening?: OpeningFields, closingReason?: string) {
     if (writing.current || !isOnline || sale.pending || shift === undefined ||
         readSubmission(saleKey(scope)) || (canManage && readSubmission(recovery.key)) || readSubmission(drawer.key) ||
         readSubmission(drawer.changeKey) || !isCurrentPosScope(scope)) return;
@@ -105,7 +105,7 @@ function Cashier({ scope, name }: { scope: string; name: string }) {
       const res = await authService.fetchWithAuth(shift ? "/pos/sessions/" + shift.id + "/close" : "/pos/sessions/open", {
         method: "POST", signal: AbortSignal.timeout(30000),
         body: JSON.stringify(shift ? { closingCash: cash, closingReason, expectedTotalTx: shift.totalTx, expectedVersion: shift.shiftVersion }
-          : { openingCash: cash, drawerAccountId, previousSessionId, openingReason }),
+          : { openingCash: cash, ...opening }),
       });
       if (!res.ok) throw Error("Unconfirmed");
       const { data } = await res.json();
@@ -173,7 +173,7 @@ function Cashier({ scope, name }: { scope: string; name: string }) {
               disabled={disabled} submit={sale.submit} mark={setInCart} />
           </div> : <Breakdown shift={shift} />}
       </>}
-    {panel === "close" && shift && <CloseShift key={shift.id + ":" + shift.shiftVersion} shift={shift} close={(cash, reason) => changeShift(cash, undefined, undefined, undefined, reason)}
+    {panel === "close" && shift && <CloseShift key={shift.id + ":" + shift.shiftVersion} shift={shift} close={(cash, reason) => changeShift(cash, undefined, reason)}
       cancel={() => setPanel(null)} disabled={disabled} />}
     {panel === "history" && <History cancel={() => setPanel(null)} view={item => { setPanel(null); setReceipt(item); }} />}
     {receipt && <PosReceipt sale={receipt} businessName={name} onClose={() => setReceipt(null)}

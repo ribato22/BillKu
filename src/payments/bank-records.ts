@@ -4,11 +4,42 @@ import { bankDateRange, bankDayDistance, jakartaDateKey } from '../common/jakart
 import { refundPortions } from '../invoices/refund-portions';
 import { bankDates, digest, EntryWithReceipt, entryVersion, inInvoiceUnits, matchAuditId, rowView, withReceipt } from './bank-match';
 import { documentAmount } from './payment-receipt';
-import { assertPeriodOpen } from '../common/period-lock';
+import { assertPeriodOpen, isPeriodClosed } from '../common/period-lock';
+import { posReturnScope } from '../reports/report-currency';
+import { exactPrices } from './bank-pos';
 
 type Tx = Prisma.TransactionClient;
-export type Kind = 'supplierPayment' | 'supplierRefund' | 'expense' | 'customerRefund';
+export type Kind = 'supplierPayment' | 'supplierRefund' | 'expense' | 'customerRefund' | 'posRefund';
 export type RecordSelection = { expectedVersion: string } & ({ kind: string; id: string } | { reason: string });
+
+export function posRefundLabel(receiptNumber: string, id: string) {
+  return receiptNumber + ' · #' + id.slice(-8);
+}
+
+// A refund may appear as a bank debit or a deduction on a QRIS payout.
+// Both paths claim the same refund ID and leave the original cash entry intact.
+export function registerRefundScope(entry: EntryWithReceipt, createdAt: Prisma.DateTimeFilter): Prisma.POSReturnWhereInput {
+  return { ...posReturnScope(entry.businessId, entry.currencyCode, createdAt),
+    paymentMethod: { not: 'cash' }, bankRefund: null, OR: exactPrices(entry) };
+}
+
+async function debitRefunds(tx: Tx, entry: EntryWithReceipt) {
+  const { businessId, currencyCode, accountKey } = entry;
+  const bank = await tx.openingBalance.findUnique({
+    where: { businessId_currencyCode_kind_accountKey: { businessId, currencyCode, accountKey, kind: 'bank' } },
+    select: { id: true, date: true, business: { select: { closedThrough: true } } },
+  });
+  if (!bank || isPeriodClosed(bank.business.closedThrough, entry.date) ||
+      jakartaDateKey(entry.date) < jakartaDateKey(bank.date)) return [];
+  const refunds = await tx.pOSReturn.findMany({
+    where: { ...registerRefundScope(entry, bankDateRange(entry.date)),
+      AND: { OR: [{ cashAccountId: bank.id }, { cashAccountId: null }] } },
+    select: { id: true, createdAt: true, total: true, currencyMinorUnit: true,
+      transaction: { select: { receiptNumber: true } } },
+  });
+  return refunds.filter(r => !isPeriodClosed(bank.business.closedThrough, r.createdAt) &&
+    jakartaDateKey(r.createdAt) >= jakartaDateKey(bank.date));
+}
 
 // A bank can post before or after the book date. Keep the original date and
 // effective amount, including signed corrections, without posting cash again.
@@ -32,6 +63,10 @@ export async function matchingRecords(tx: Tx, entry: EntryWithReceipt) {
     }
   }
   if (outgoing) {
+    for (const refund of await debitRefunds(tx, entry)) {
+      add('posRefund', refund.id, posRefundLabel(refund.transaction.receiptNumber, refund.id),
+        refund.createdAt, refund.total, refund.currencyMinorUnit);
+    }
     const currency = await tx.currency.findUniqueOrThrow({ where: { code: currencyCode } });
     const amount = inInvoiceUnits(entry, { currencyCode, currencyMinorUnit: currency.minorUnit });
     if (amount && amount <= 9223372036854775807n) {
@@ -151,6 +186,17 @@ export async function linkRecord(tx: Tx, row: EntryWithReceipt, userId: string, 
   const selected = linking ? (await findRecords(tx, row)).find(r => r.kind === input.kind && r.id === input.id) : null;
   if (linking && !selected) throw new ConflictException('Transaksi tidak lagi cocok atau sudah terhubung dengan mutasi lain.');
   if (selected) (await bankDates(tx, row)).requireValid(selected.date);
+  if (selected?.kind === 'posRefund') {
+    await tx.posRefundAllocation.create({ data: { returnId: selected.id, entryId: id, kind: 'debit' } });
+  } else if (!linking && row.recordKind === 'posRefund' && row.recordId) {
+    const allocation = await tx.posRefundAllocation.findFirst({
+      where: { entryId: id, returnId: row.recordId, kind: 'debit', refund: { businessId } },
+      select: { refund: { select: { createdAt: true } } },
+    });
+    if (!allocation) throw new ConflictException('Tautan refund kasir berubah. Periksa kembali mutasi.');
+    await assertPeriodOpen(tx, businessId, row.date, allocation.refund.createdAt);
+    await tx.posRefundAllocation.delete({ where: { returnId: row.recordId, entryId: id, kind: 'debit' } });
+  }
   const updated = await tx.bankStatementEntry.update({
     where: { id, businessId, matchVersion: row.matchVersion },
     data: { recordKind: selected?.kind ?? null, recordId: selected?.id ?? null, recordLabel: selected?.label ?? null,

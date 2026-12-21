@@ -161,6 +161,9 @@ async function plan(tx: Tx, user: CurrentUserData, shop: Awaited<ReturnType<type
   if (target && isPeriodClosed(shop.closedThrough, target.createdAt)) {
     throw new ConflictException('Periode retur sudah ditutup.');
   }
+  if (target && await tx.posRefundAllocation.findUnique({ where: { returnId: target.id } })) {
+    throw new ConflictException('Lepaskan pencocokan refund di Rekonsiliasi Bank sebelum mengubah retur.');
+  }
   if (target) assertReturnAllocation(row, target);
   const returning = dto.mode === 'return' || !!target;
   if (isPeriodClosed(shop.closedThrough, now) || !returning && isPeriodClosed(shop.closedThrough, row.createdAt)) {
@@ -279,6 +282,7 @@ export class PosAdjustmentService {
         latestReturn: latest ? {
           id: latest.id, createdAt: latest.createdAt, total: documentAmount(latest.total),
           paymentMethod: latest.paymentMethod, cashAccountId: latest.cashAccountId,
+          matched: !!await tx.posRefundAllocation.findUnique({ where: { returnId: latest.id } }),
           closed: isPeriodClosed(shop.closedThrough, latest.createdAt), items: returnItems(latest),
         } : null,
         history: logs.filter(log => owner || log.userId === user.userId).flatMap(({ changes, createdAt }) => {

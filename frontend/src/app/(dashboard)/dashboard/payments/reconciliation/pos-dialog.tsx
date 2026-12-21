@@ -14,16 +14,26 @@ import { methodLabel } from "../../pos/types";
 import { BankDate, base, money, pageSize, Pagination, type BankEntry } from "./reconciliation";
 
 type Receipt = { id: string; receiptNumber: string; date: string; paymentMethod: string; amount: MinorAmount };
-type Review = { receipts: Receipt[]; gross: MinorAmount; fee: MinorAmount; net: MinorAmount; reviewVersion: string; closed?: boolean };
+type Review = {
+  receipts: Receipt[]; refunds?: Receipt[]; refunded?: MinorAmount; gross: MinorAmount;
+  fee: MinorAmount; net: MinorAmount; reviewVersion: string; closed?: boolean;
+};
+type Results = { url: string; receipts: Receipt[]; total: number; refunds: Receipt[]; refundTotal: number };
 const batchLimit = 500;
-type Choice = { selected: Receipt[]; toggle: (item: Receipt) => void; batch: boolean; replace: (items: Receipt[]) => void };
+type Choice = { selected: Receipt[]; toggle: (item: Receipt) => void; batch: boolean };
+
+function matches(items: Receipt[], approved: Receipt[]) {
+  return Array.isArray(items) && items.length === approved.length && approved.every(selected =>
+    items.some(row => row.id === selected.id && row.receiptNumber === selected.receiptNumber &&
+      row.date === selected.date && String(row.amount) === String(selected.amount)));
+}
 
 function feeInput(amount: bigint, digits: number) {
   const padded = amount.toString().padStart(digits + 1, "0");
   return digits ? padded.slice(0, -digits) + "." + padded.slice(-digits) : padded;
 }
 
-function ReceiptLine({ item, entry, choice }: { item: Receipt; entry: BankEntry; choice?: Choice }) {
+function ReceiptLine({ item, entry, choice, refund }: { item: Receipt; entry: BankEntry; choice?: Choice; refund?: boolean }) {
   const locale = useLocale();
   const checked = choice?.selected.some(r => r.id === item.id);
   const disabled = !checked && choice?.selected.length === (choice?.batch ? batchLimit : 20);
@@ -32,6 +42,7 @@ function ReceiptLine({ item, entry, choice }: { item: Receipt; entry: BankEntry;
       <span className="bk-code">{item.receiptNumber}</span>
       <span className="bk-amount">{money(item.amount, entry, locale)}</span>
     </span>
+    {refund && <span className="bk-code text-xs">Refund · #{item.id.slice(-8)}</span>}
     <span className="block text-xs text-muted-foreground">
       {methodLabel(item.paymentMethod, (id, en) => locale === "id" ? id : en)}
       <BankDate date={item.date} statementDate={entry.date} />
@@ -45,17 +56,21 @@ function ReceiptLine({ item, entry, choice }: { item: Receipt; entry: BankEntry;
   </label></li>;
 }
 
-function Candidates({ path, entry, choice }: { path: string; entry: BankEntry; choice: Choice }) {
+function Candidates({ path, entry, choice, returns, replace, clear, setHasRefunds }: {
+  path: string; entry: BankEntry; choice: Choice; returns: Choice;
+  replace: (items: Receipt[]) => void; clear: () => void; setHasRefunds: (value: boolean) => void;
+}) {
   const locale = useLocale();
   const t = (id: string, en: string) => locale === "id" ? id : en;
   const [query, setQuery] = useState("");
   const [page, setPage] = useState(1);
+  const [refundPage, setRefundPage] = useState(1);
   const [revision, setRevision] = useState(0);
-  const [result, setResult] = useState<{ url: string; receipts: Receipt[]; total: number } | null>();
+  const [result, setResult] = useState<Results | null>();
   const min = new Date(Date.parse(entry.date) - 31 * 86400000).toISOString().slice(0, 10);
   const [from, setFrom] = useState(min);
   const [to, setTo] = useState(entry.date);
-  const { batch, replace } = choice;
+  const { batch } = choice;
   const invalid = batch && (!from || !to || from > to || from < min || to > entry.date);
   const url = path + "/pos-candidates?" + new URLSearchParams({
     q: query.trim(), page: batch ? "1" : String(page), pageSize: String(batch ? batchLimit : pageSize),
@@ -63,7 +78,8 @@ function Candidates({ path, entry, choice }: { path: string; entry: BankEntry; c
   });
   function reset() {
     setPage(1);
-    if (batch) replace([]);
+    setRefundPage(1);
+    if (batch) clear();
   }
   useEffect(() => {
     const controller = new AbortController();
@@ -73,14 +89,18 @@ function Candidates({ path, entry, choice }: { path: string; entry: BankEntry; c
         const res = await authService.fetchWithAuth(url, { cache: "no-store", signal: controller.signal });
         if (!res.ok) throw Error();
         const { data } = await res.json();
-        if (!Array.isArray(data?.receipts)) throw Error();
-        if (!controller.signal.aborted) setResult({ url, receipts: data.receipts, total: data.total });
+        if (!Array.isArray(data?.receipts) || (batch && (!Array.isArray(data.refunds) ||
+            typeof data.hasEligibleRefunds !== "boolean" || !Number.isInteger(data.refundTotal)))) throw Error();
+        if (!controller.signal.aborted) {
+          setResult({ url, receipts: data.receipts, total: data.total, refunds: data.refunds ?? [], refundTotal: data.refundTotal ?? 0 });
+          if (batch) setHasRefunds(data.hasEligibleRefunds);
+        }
       } catch {
         if (!controller.signal.aborted) setResult(null);
       }
     }, 200);
     return () => { window.clearTimeout(timer); controller.abort(); };
-  }, [url, revision, invalid]);
+  }, [url, revision, invalid, batch, setHasRefunds]);
   const search = t("Cari nomor struk", "Search receipt number");
   return <>
     {batch ? <>
@@ -115,6 +135,23 @@ function Candidates({ path, entry, choice }: { path: string; entry: BankEntry; c
       {t("Muat ulang struk", "Reload receipts")}
     </Button> : result?.url !== url ? <p role="status">{t("Memuat struk…", "Loading receipts…")}</p> :
       <>
+        {batch && result.refundTotal > 0 && <fieldset className="min-w-0 rounded-lg border px-3">
+          <legend className="px-1 font-semibold">{t("Potongan refund QRIS", "QRIS refunds deducted")}</legend>
+          {result.refundTotal > batchLimit ? <p className="py-3" role="status">
+            {t("Persempit tanggal atau nomor struk hingga tersisa maksimal 500 refund.",
+              "Narrow the dates or receipt number to show up to 500 refunds.")}
+          </p> : <>
+            <p className="py-2 text-muted-foreground">
+              {t("Pilih hanya refund yang dipotong dari pencairan ini. Refund yang dibayar terpisah dicocokkan ke mutasi keluar.",
+                "Choose only refunds deducted from this deposit. Match separate refunds to their own bank debits.")}
+            </p>
+            <Pagination total={result.refundTotal} page={refundPage} onPage={setRefundPage} />
+            <ul className="divide-y divide-dashed">
+              {result.refunds.slice((refundPage - 1) * pageSize, refundPage * pageSize).map(item =>
+                <ReceiptLine key={item.id} entry={entry} item={item} choice={returns} refund />)}
+            </ul>
+          </>}
+        </fieldset>}
         {batch && result.total > batchLimit ? <p role="status">
           {t("Ada ", "Found ")}{result.total}{t(" struk. Persempit tanggal atau nomor struk untuk memilih hingga 500.", " receipts. Narrow the dates or receipt number to select up to 500.")}
         </p> : <>
@@ -146,6 +183,9 @@ export default function PosDialog({ entry, onClose, onReload, onSaved }: {
   const [batch, setBatch] = useState(false);
   const limit = batch ? batchLimit : 20;
   const [selected, setSelected] = useState<Receipt[]>([]);
+  const [refunds, setRefunds] = useState<Receipt[]>([]);
+  const [hasRefunds, setHasRefunds] = useState<boolean>();
+  const [reviewedRefunds, setReviewedRefunds] = useState(false);
   const [feeText, setFeeText] = useState("");
   const [reason, setReason] = useState("");
   const [review, setReview] = useState<Review | null>(null);
@@ -176,18 +216,33 @@ export default function PosDialog({ entry, onClose, onReload, onSaved }: {
     heading.current?.focus();
   }
 
-  function toggle(item: Receipt) {
-    if (batch) setFeeText("");
-    setSelected(items => items.some(row => row.id === item.id) ? items.filter(row => row.id !== item.id) :
+  function setFee(value: string) {
+    setFeeText(value);
+    setReviewedRefunds(false);
+  }
+
+  function clear() {
+    setSelected([]);
+    setRefunds([]);
+    setFee("");
+  }
+
+  function toggle(item: Receipt, refund = false) {
+    if (batch) setFee("");
+    const update = refund ? setRefunds : setSelected;
+    update(items => items.some(row => row.id === item.id) ? items.filter(row => row.id !== item.id) :
       items.length < limit ? [...items, item] : items);
   }
 
   // Candidate amounts are exactly converted by the server to statement precision.
   const gross = selected.reduce((sum, item) => sum + BigInt(item.amount), BigInt(0));
-  const withheld = gross - BigInt(entry.amount);
+  const refunded = refunds.reduce((sum, item) => sum + BigInt(item.amount), BigInt(0));
+  const withheld = gross - refunded - BigInt(entry.amount);
   const fee = toMinorUnits(feeText.trim().replace(",", ".") || "0", entry.currencyMinorUnit);
-  const difference = Number.isSafeInteger(fee) ? gross - BigInt(fee) - BigInt(entry.amount) : null;
-  const valid = unlink ? !!review && !review.closed && !!reason.trim() : !!selected.length && difference === BigInt(0);
+  const difference = Number.isSafeInteger(fee) ? withheld - BigInt(fee) : null;
+  const checkRefunds = batch && hasRefunds && fee > 0;
+  const valid = unlink ? !!review && !review.closed && !!reason.trim() :
+    !!selected.length && difference === BigInt(0) && (!batch || hasRefunds !== undefined) && (!checkRefunds || reviewedRefunds);
   const fmt = (value: MinorAmount) => money(value, entry, locale);
 
   async function confirm() {
@@ -197,7 +252,12 @@ export default function PosDialog({ entry, onClose, onReload, onSaved }: {
     // If the reply gets lost, retry the exact approved request, including its ID.
     const body = retry ?? JSON.stringify({
       expectedVersion: entry.version,
-      ...(unlink ? { reason: reason.trim() } : { transactionIds: selected.map(item => item.id), fee, ...(batch && { qrisBatch: true }) }),
+      ...(unlink ? { reason: reason.trim() } : {
+        transactionIds: selected.map(item => item.id), fee,
+        ...(batch && { qrisBatch: true }),
+        ...(refunds.length && { refundIds: refunds.map(item => item.id) }),
+        ...(checkRefunds && { reviewedRefunds: true }),
+      }),
       ...(review && { reviewVersion: review.reviewVersion, requestId: generateId() }),
     });
     try {
@@ -214,9 +274,8 @@ export default function PosDialog({ entry, onClose, onReload, onSaved }: {
           onSaved();
           return;
         }
-        if (!data?.reviewVersion || !Array.isArray(data.receipts) ||
-          data.receipts.length !== selected.length || !selected.every(item =>
-            data.receipts.some((line: Receipt) => line.id === item.id && String(line.amount) === String(item.amount))) ||
+        if (!data?.reviewVersion || !matches(data.receipts, selected) || !matches(data.refunds ?? [], refunds) ||
+          String(data.refunded ?? 0) !== String(refunded) ||
           String(data.gross) !== String(gross) || String(data.fee) !== String(fee) || String(data.net) !== String(entry.amount)) {
           setError(records("changed"));
         } else setReview(data);
@@ -252,6 +311,9 @@ export default function PosDialog({ entry, onClose, onReload, onSaved }: {
             <BankDate date={entry.date} />
             <dl className="bk-paper space-y-2 p-3">
               <div className="flex justify-between gap-2"><dt>{t("Total struk", "Gross sales")}</dt><dd className="bk-amount">{fmt(review.gross)}</dd></div>
+              {!!review.refunds?.length && <div className="flex justify-between gap-2">
+                <dt>{t("Potongan refund", "Refunds deducted")}</dt><dd className="bk-amount">−{fmt(review.refunded!)}</dd>
+              </div>}
               <div className="flex justify-between gap-2"><dt>{t("Biaya pencairan", "Settlement fee")}</dt><dd className="bk-amount">{fmt(review.fee)}</dd></div>
               <div className="bk-total flex justify-between gap-2 pt-2"><dt>{t("Masuk bank", "Net deposit")}</dt><dd className="bk-amount">{fmt(review.net)}</dd></div>
             </dl>
@@ -263,6 +325,9 @@ export default function PosDialog({ entry, onClose, onReload, onSaved }: {
               {BigInt(review.fee) > 0 && (unlink ? t("Pengeluaran biaya pencairan akan dibatalkan.", "The fee expense will be reversed.") :
                 t("Biaya pencairan dicatat sekali sebagai pengeluaran.", "The fee will be recorded once as an expense."))}
             </p>
+            {!!review.refunds?.length && <p>{unlink ?
+              t("Tautan refund akan dilepas. Retur dan refund tetap tercatat.", "Refunds will be unlinked. Returns and refunds stay on record.") :
+              t("Refund sudah tercatat. Tidak ada dana yang dikirim lagi.", "These refunds are already recorded. No money will be sent again.")}</p>}
             {unlink && (review.closed ? <p role="status">{t("Periode sudah dikunci. Tautan tidak dapat dilepas.",
               "The period is closed. This settlement cannot be unlinked.")}</p> :
               <label className="grid gap-1.5 font-medium">{t("Alasan pelepasan", "Reason for unlinking")}
@@ -272,23 +337,34 @@ export default function PosDialog({ entry, onClose, onReload, onSaved }: {
             <ul className="divide-y divide-dashed">
               {review.receipts.map(item => <ReceiptLine key={item.id} entry={entry} item={item} />)}
             </ul>
+            {!!review.refunds?.length && <>
+              <p className="font-semibold">{t("Potongan refund QRIS", "QRIS refunds deducted")} ({review.refunds.length})</p>
+              <ul className="divide-y divide-dashed">
+                {review.refunds.map(item => <ReceiptLine key={item.id} entry={entry} item={item} refund />)}
+              </ul>
+            </>}
           </> : unlink ? <p role="status">{bank("loading")}</p> :
             <fieldset disabled={busy} className="min-w-0 space-y-3">
               <BankDate date={entry.date} />
               <label className="grid gap-1.5 font-medium">{t("Biaya pencairan", "Settlement fee")}
                 <Input inputMode={entry.currencyMinorUnit ? "decimal" : "numeric"} maxLength={24} value={feeText}
-                  onChange={event => setFeeText(event.target.value)} aria-invalid={difference === null} placeholder="0" />
+                  onChange={event => setFee(event.target.value)} aria-invalid={difference === null} placeholder="0" />
               </label>
               {difference === null && <p role="alert" className="text-destructive">{t("Periksa biaya pencairan.", "Check the settlement fee.")}</p>}
               <div className="grid grid-cols-2 gap-1 rounded-lg bg-secondary p-1">
                 {[false, true].map(mode => <Button key={String(mode)} type="button"
                   variant={mode === batch ? "default" : "ghost"} aria-pressed={mode === batch}
-                  onClick={() => { if (mode !== batch) { setBatch(mode); setSelected([]); setFeeText(""); } }}>
+                  onClick={() => { if (mode !== batch) { setBatch(mode); setHasRefunds(undefined); clear(); } }}>
                   {mode ? t("QRIS massal", "Bulk QRIS") : t("Reguler", "Standard")}
                 </Button>)}
               </div>
-              <Candidates key={String(batch)} path={path} entry={entry} choice={{ selected, toggle, batch,
-                replace: rows => { setSelected(rows); setFeeText(""); } }} />
+              {!batch && selected.some(item => item.paymentMethod === "qris") && <p className="rounded-lg border p-3">
+                {t("Ada refund dalam pencairan ini? Pilih QRIS massal untuk memisahkan refund dari biaya.",
+                  "Does this payout include a refund? Choose Bulk QRIS to separate refunds from fees.")}
+              </p>}
+              <Candidates key={String(batch)} path={path} entry={entry} choice={{ selected, toggle, batch }}
+                returns={{ selected: refunds, toggle: item => toggle(item, true), batch }}
+                clear={clear} replace={rows => { setSelected(rows); setFee(""); }} setHasRefunds={setHasRefunds} />
             </fieldset>}
       </div>
       <div className="space-y-2 border-t p-3">
@@ -297,13 +373,23 @@ export default function PosDialog({ entry, onClose, onReload, onSaved }: {
             <span>{selected.length}/{limit} {t("struk", "receipts")}</span>
             <span className="bk-amount font-medium">{fmt(String(gross))}</span>
           </div>
+          {!!refunds.length && <div className="flex flex-wrap justify-between gap-1">
+            <span>{refunds.length} {t("refund", "refunds")}</span>
+            <span className="bk-amount font-medium">−{fmt(String(refunded))}</span>
+          </div>}
           <div className="flex flex-wrap justify-between gap-1">
-            <span>{t("Selisih setelah biaya", "Difference after fee")}</span>
+            <span>{refunds.length ? t("Sisa selisih", "Remaining difference") : t("Selisih setelah biaya", "Difference after fee")}</span>
             <span className="bk-amount font-medium">{difference === null ? "—" : fmt(String(difference))}</span>
           </div>
-          {batch && withheld > BigInt(0) && withheld <= BigInt(Number.MAX_SAFE_INTEGER) && fee === 0 &&
+          {checkRefunds && difference === BigInt(0) && <label className="flex min-h-11 cursor-pointer items-center gap-3 rounded-lg border p-2">
+            <input type="checkbox" className="size-5 shrink-0 accent-primary" checked={reviewedRefunds}
+              disabled={busy} onChange={event => setReviewedRefunds(event.target.checked)} />
+            {t("Saya sudah memeriksa potongan refund dan biaya pada rincian QRIS.",
+              "I verified refunds and fees against the QRIS statement.")}
+          </label>}
+          {batch && hasRefunds === false && !refunds.length && withheld > BigInt(0) && withheld <= BigInt(Number.MAX_SAFE_INTEGER) && fee === 0 &&
             <Button className="h-auto w-full whitespace-normal" type="button" variant="outline" disabled={busy}
-              onClick={() => setFeeText(feeInput(withheld, entry.currencyMinorUnit))}>
+              onClick={() => setFee(feeInput(withheld, entry.currencyMinorUnit))}>
               {t("Gunakan selisih sebagai biaya", "Use difference as fee")}
             </Button>}
         </div>}

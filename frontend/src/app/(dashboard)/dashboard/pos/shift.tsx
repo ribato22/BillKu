@@ -10,7 +10,7 @@ import { authService } from "@/lib/auth";
 import { useAuth } from "@/components/auth-provider";
 import { useBusinessCurrency } from "@/components/use-business-currency";
 import { DrawerHistory, useDrawerAccounts } from "./drawer";
-import { OpeningHandover, ShiftReview, type StartShift } from "./shift-handover";
+import { IntershiftEntries, OpeningHandover, ShiftReview, type StartShift } from "./shift-handover";
 import { minor, money, methodLabel, shiftTime, type Sale, type Shift } from "./types";
 
 export function OpenShift({ start, disabled, revision = 0 }: { start: StartShift; disabled: boolean; revision?: number }) {
@@ -69,9 +69,6 @@ export function Breakdown({ shift }: { shift: Shift }) {
       .map(([key, amount]) => [methodLabel(key, t), money(shift, amount)]),
     [t("Total penjualan", "Total sales"), money(shift, shift.totalSales)],
     ...(shift.voidCount ? [[t("Struk dibatalkan", "Voided receipts"), String(shift.voidCount)]] : []),
-    ...(shift.previousCash != null ? [[t("Uang akhir sif sebelumnya", "Previous closing cash"), money(shift, shift.previousCash)]] : []),
-    [t("Uang awal", "Opening cash"), money(shift, shift.openingCash)],
-    ...(shift.openingDifference != null ? [[t("Selisih awal", "Opening difference"), money(shift, shift.openingDifference)]] : []),
     ...(BigInt(shift.refundCash ?? 0) > 0 ? [[t("Refund tunai", "Cash refunded"), "−" + money(shift, shift.refundCash)]] : []),
     ...(BigInt(shift.cashIn ?? 0) > 0 ? [[t("Uang masuk", "Cash in"), "+" + money(shift, shift.cashIn)]] : []),
     ...(BigInt(shift.cashOut ?? 0) > 0 ? [[t("Uang keluar", "Cash out"), "−" + money(shift, shift.cashOut)]] : []),
@@ -82,6 +79,22 @@ export function Breakdown({ shift }: { shift: Shift }) {
     ...(shift.difference != null ? [[t("Selisih", "Difference"), money(shift, shift.difference)]] : []),
   ];
   return <dl className="grid grid-cols-1 gap-2 text-sm wrap-anywhere">
+    {shift.previousCash != null && <div className="grid grid-cols-2 gap-x-3">
+      <dt>{t("Uang akhir sif sebelumnya", "Previous closing cash")}</dt>
+      <dd className="bk-amount text-right">{money(shift, shift.previousCash)}</dd>
+      {!!shift.handoverEntries?.length && shift.expectedOpeningCash != null && <dd className="col-span-2 mt-2">
+        <IntershiftEntries entries={shift.handoverEntries} expected={shift.expectedOpeningCash}
+          code={shift.currencyCode} digits={shift.currencyMinorUnit} />
+      </dd>}
+    </div>}
+    <div className="flex justify-between gap-3">
+      <dt>{t("Uang awal", "Opening cash")}</dt>
+      <dd className="bk-amount text-right">{money(shift, shift.openingCash)}</dd>
+    </div>
+    {shift.openingDifference != null && <div className="flex justify-between gap-3">
+      <dt>{t("Selisih awal", "Opening difference")}</dt>
+      <dd className="bk-amount text-right">{money(shift, shift.openingDifference)}</dd>
+    </div>}
     {rows.map(([label, value]) => <div key={label} className="flex justify-between gap-3 last:font-semibold">
       <dt>{label}</dt><dd className="bk-amount text-right">{value}</dd>
     </div>)}

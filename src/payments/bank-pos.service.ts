@@ -6,7 +6,7 @@ import { isPeriodClosed } from '../common/period-lock';
 import { PrismaService } from '../prisma/prisma.service';
 import { bankOwner } from './bank-imports';
 import { digest, type EntryWithReceipt, entryVersion, inInvoiceUnits, matchAuditId, rowView, withReceipt } from './bank-match';
-import { posReceipts, settlementBank, type QrisDates } from './bank-pos';
+import { posReceipts, qrisRefunds, settlementBank, type QrisDates } from './bank-pos';
 import { maxQrisReceipts } from './bank-pos.dto';
 import type { PosConfirmation, PosSelection, PosUnlink } from './bank-pos.dto';
 import { documentAmount } from './payment-receipt';
@@ -25,6 +25,13 @@ async function entry(tx: Tx, user: CurrentUserData, id: string) {
 
 function validate(input: PosSelection) {
   const ids = input?.transactionIds;
+  const refunds = input?.refundIds;
+  if ((input?.reviewedRefunds !== undefined && typeof input.reviewedRefunds !== 'boolean') ||
+      (refunds !== undefined && (!Array.isArray(refunds) || refunds.length > maxQrisReceipts ||
+        new Set(refunds).size !== refunds.length || refunds.some(id => typeof id !== 'string' || !id.trim() || id.length > 128))) ||
+      (!input?.qrisBatch && (refunds?.length || input?.reviewedRefunds))) {
+    throw new BadRequestException('Periksa pilihan refund pada pencairan QRIS massal.');
+  }
   if ((input?.qrisBatch !== undefined && typeof input.qrisBatch !== 'boolean') ||
       !Array.isArray(ids) || !ids.length || ids.length > (input.qrisBatch ? maxQrisReceipts : 20) || new Set(ids).size !== ids.length ||
       ids.some(id => typeof id !== 'string' || !id.trim() || id.length > 128) ||
@@ -51,14 +58,26 @@ async function review(tx: Tx, row: EntryWithReceipt, closedThrough: string | nul
   const ids = input?.transactionIds ?? match!.allocations.map(item => item.transactionId);
   const selected = await posReceipts(tx, row, bank, { ids, linked: !input, qrisBatch: input?.qrisBatch });
   if (!ids.length || ids.length > maxQrisReceipts || selected.length !== ids.length) throw stale();
-  const closed = isPeriodClosed(closedThrough, row.date) || selected.some(item => isPeriodClosed(closedThrough, item.createdAt));
+  const eligible = input && !input.qrisBatch ? [] : await qrisRefunds(tx, row, bank,
+    input ? { closedThrough } : { linked: true });
+  const picked = new Set(input?.refundIds ?? []);
+  const offsets = input ? eligible.filter(item => picked.has(item.line.id)) : eligible;
+  if (input ? offsets.length !== picked.size :
+      offsets.length !== await tx.posRefundAllocation.count({ where: { entryId: id, kind: 'qris' } })) throw stale();
+  if (input && input.fee > 0 && eligible.length && !input.reviewedRefunds) {
+    throw new BadRequestException('Periksa refund QRIS dan biaya secara terpisah sebelum melanjutkan.');
+  }
+  const closed = isPeriodClosed(closedThrough, row.date) ||
+    [...selected, ...offsets].some(item => isPeriodClosed(closedThrough, item.createdAt));
   if (input && closed) throw new ConflictException('Periode mutasi atau penjualan kasir sudah ditutup.');
 
   const receipts = selected.map(item => item.line);
   const gross = receipts.reduce((sum, item) => sum + BigInt(item.amount), 0n);
-  const fee = gross - row.amount;
+  const refunds = offsets.map(item => item.line);
+  const refunded = refunds.reduce((sum, item) => sum + BigInt(item.amount), 0n);
+  const fee = gross - refunded - row.amount;
   if (input && fee !== BigInt(input.fee)) {
-    throw new BadRequestException('Total struk dikurangi biaya harus tepat sama dengan nominal mutasi.');
+    throw new BadRequestException('Total struk dikurangi refund dan biaya harus tepat sama dengan nominal mutasi.');
   }
   if (fee < 0n || fee > BigInt(Number.MAX_SAFE_INTEGER)) throw stale();
   const currency = await tx.currency.findUniqueOrThrow({ where: { code: currencyCode }, select: { minorUnit: true } });
@@ -72,8 +91,9 @@ async function review(tx: Tx, row: EntryWithReceipt, closedThrough: string | nul
       expense.amount !== catalogFee || expense.currencyCode !== currencyCode || expense.categoryType !== 'operational' ||
       expense.date.getTime() !== row.date.getTime() : !!catalogFee)) throw stale();
   const reviewVersion = digest([entryVersion(row), row.date, row.reference, row.accountKey, bank, closedThrough,
-    currency.minorUnit, Number(fee), currencyMinorUnit, selected, expense?.id, expense?.updatedAt]);
-  const result = { reviewVersion, receipts, gross: documentAmount(gross), fee: Number(fee), net: documentAmount(row.amount), closed };
+    currency.minorUnit, Number(fee), currencyMinorUnit, selected, expense?.id, expense?.updatedAt,
+    ...(offsets.length ? [offsets] : []), ...(input?.qrisBatch && input.fee > 0 && eligible.length ? [eligible] : [])]);
+  const result = { reviewVersion, receipts, refunds, refunded: documentAmount(refunded), gross: documentAmount(gross), fee: Number(fee), net: documentAmount(row.amount), closed };
   return { result, bankId: bank.id, catalogFee, expenseId: expense?.id };
 }
 
@@ -87,7 +107,9 @@ async function write(tx: Tx, user: CurrentUserData, id: string, input: PosConfir
   }
   const { row, closedThrough } = await entry(tx, user, id);
   const signature = digest([expectedVersion, requestId.toLowerCase(), input.reviewVersion, reason,
-    selection && [...selection.transactionIds].sort(), selection?.fee, ...(selection?.qrisBatch ? ['qrisBatch'] : [])]);
+    selection && [...selection.transactionIds].sort(), selection?.fee, ...(selection?.qrisBatch ? ['qrisBatch'] : []),
+    ...(selection?.refundIds?.length ? [[...selection.refundIds].sort()] : []),
+    ...(selection?.reviewedRefunds ? ['reviewedRefunds'] : [])]);
   if (entryVersion(row) !== expectedVersion) {
     // A response may be lost before a month closes. Replay only the exact
     // latest event. A subsequent unlink must never resurrect the old match.
@@ -121,7 +143,14 @@ async function write(tx: Tx, user: CurrentUserData, id: string, input: PosConfir
     }
     await tx.posBankMatch.create({ data: { entryId: id, feeExpenseId,
       allocations: { create: selection.transactionIds.map(transactionId => ({ transactionId })) } } });
+    if (result.refunds.length) {
+      await tx.posRefundAllocation.createMany({ data: result.refunds.map(refund => ({
+        entryId: id, returnId: refund.id, kind: 'qris',
+      })) });
+    }
   } else {
+    const released = await tx.posRefundAllocation.deleteMany({ where: { entryId: id, kind: 'qris' } });
+    if (released.count !== result.refunds.length) throw stale();
     await tx.posBankMatch.delete({ where: { entryId: id } });
     if (feeExpenseId) {
       if (await tx.bankStatementEntry.count({ where: { businessId, recordKind: 'expense', recordId: feeExpenseId } })) throw stale();
@@ -131,6 +160,7 @@ async function write(tx: Tx, user: CurrentUserData, id: string, input: PosConfir
     }
   }
   const changes = {
+    ...(result.refunds.length && { posRefunds: result.refunds, posRefundTotal: result.refunded }),
     posSignature: signature, recordKind: 'pos', recordId: id, posReceipts, posFee: result.fee, feeExpenseId,
     currencyCode: row.currencyCode, currencyMinorUnit: row.currencyMinorUnit, gross: result.gross, net: result.net,
     transactionIds: result.receipts.map(item => item.id),
@@ -158,8 +188,16 @@ export class BankPosService {
       const found = bank ? await posReceipts(tx, row, bank, { closedThrough, q: q.trim(), qrisBatch: !!batch, dates: batch }) : [];
       const receipts = found.map(item => item.line).sort((a, b) =>
         Number(BigInt(b.amount) === row.amount) - Number(BigInt(a.amount) === row.amount) || a.dayDistance - b.dayDistance);
-      return { receipts: receipts.slice((page - 1) * pageSize, page * pageSize),
-        page, totalPages: Math.ceil(receipts.length / pageSize), total: receipts.length };
+      // A narrowed date or receipt search must not re-enable the fee shortcut.
+      const all = bank && batch ? await qrisRefunds(tx, row, bank, { closedThrough }) : [];
+      const term = q.trim().toLowerCase();
+      const refunds = batch ? all.map(item => item.line).filter(item =>
+        item.date >= batch.from && item.date <= batch.to &&
+        (item.receiptNumber.toLowerCase().includes(term) || item.id.toLowerCase().includes(term))) : [];
+      const start = (page - 1) * pageSize;
+      return { receipts: receipts.slice(start, start + pageSize),
+        ...(batch && { refunds: refunds.slice(start, start + pageSize), refundTotal: refunds.length, hasEligibleRefunds: all.length > 0 }),
+        page, totalPages: Math.ceil(Math.max(receipts.length, refunds.length) / pageSize), total: receipts.length };
     });
   }
 

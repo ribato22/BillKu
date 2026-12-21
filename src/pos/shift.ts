@@ -41,13 +41,17 @@ export function shiftView(session: POSSession, tickets: Ticket[], refunds: { tot
   const shiftVersion = createHash('sha256').update([
     session.id, tickets.length, voidCount, session.openingCash, ...Object.values(paid), refundCash, ...movements.map(m => m.revision ? m.id + '/' + m.revision : m.id).sort(),
   ].join(':')).digest('hex');
-  const { previousCash, reviewVersion, reviewReason, reviewedAt, reviewerName, ...details } = session;
-  const openingDifference = previousCash == null ? null : session.openingCash - previousCash;
+  const { previousCash, handoverSnapshot, reviewVersion, reviewReason, reviewedAt, reviewerName, ...details } = session;
+  const snapshot: { expectedOpeningCash: string | number; handoverEntries: unknown[] } | null =
+    handoverSnapshot ? JSON.parse(handoverSnapshot) : null;
+  const openingDifference = previousCash == null ? null :
+    session.openingCash - (snapshot ? BigInt(snapshot.expectedOpeningCash) : previousCash);
   const difference = session.closingCash == null ? null : session.closingCash - expected;
   const review = reviewVersion === shiftVersion && reviewReason && reviewedAt && reviewerName
     ? { at: reviewedAt, actorName: reviewerName, reason: reviewReason } : null;
   return {
     ...details,
+    ...(snapshot && { expectedOpeningCash: snapshot.expectedOpeningCash, handoverEntries: snapshot.handoverEntries }),
     previousCash: previousCash == null ? null : documentAmount(previousCash),
     openingDifference: openingDifference === null ? null : documentAmount(openingDifference),
     needsReview: Boolean(session.closedAt && (openingDifference || difference) && !review),

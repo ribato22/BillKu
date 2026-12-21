@@ -39,6 +39,8 @@ export interface Sale extends Currency {
   }[];
 }
 
+export type HandoverEntry = { kind: "in" | "out" | "expense"; amount: MinorAmount; date: string };
+
 export interface Shift extends Currency {
   id: string;
   cashierId: string;
@@ -47,6 +49,8 @@ export interface Shift extends Currency {
   closedAt: string | null;
   previousSessionId: string | null;
   previousCash: MinorAmount | null;
+  handoverEntries?: HandoverEntry[];
+  expectedOpeningCash?: MinorAmount | null;
   openingDifference: MinorAmount | null;
   openingReason: string | null;
   closingReason: string | null;

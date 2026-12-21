@@ -1,6 +1,8 @@
 import { BadRequestException, ConflictException } from '@nestjs/common';
 import type { Prisma } from '@prisma/client';
 import { isUUID } from 'class-validator';
+import { jakartaDateKey, jakartaDateRange, jakartaDay } from '../common/jakarta-calendar';
+import { documentAmount } from '../payments/payment-receipt';
 import { digest } from '../payments/bank-match';
 import { assertRegisterAccount } from '../payments/cash-account';
 import { assertPosActor } from './pos-actor';
@@ -25,11 +27,49 @@ export async function previousShift(tx: Prisma.TransactionClient, businessId: st
   if (await tx.pOSSession.count({ where: { businessId, drawerAccountId, closedAt: null } })) {
     throw new ConflictException('Kas ini masih digunakan di sesi lain.');
   }
-  return tx.pOSSession.findFirst({
+  const prior = await tx.pOSSession.findFirst({
     where: { businessId, drawerAccountId, currencyCode: code, currencyMinorUnit: minorUnit, closedAt: { not: null }, closingCash: { not: null } },
     orderBy: [{ closedAt: 'desc' }, { id: 'desc' }],
     select: { id: true, closingCash: true, closedAt: true },
   });
+  if (!prior?.closedAt || prior.closingCash == null) return null;
+
+  // Date-only ledger entries can predate their recording. Require both the
+  // recording time and the WIB business day to fall in this handover window.
+  const now = new Date();
+  const scope = { businessId, currencyCode: code, drawerMovement: null,
+    date: { gte: jakartaDateRange(jakartaDay(prior.closedAt)).gte, lt: jakartaDateRange(jakartaDay(now)).lt },
+    createdAt: { gt: prior.closedAt, lte: now } };
+  const [transfers, expenses] = await Promise.all([
+    tx.internalTransfer.findMany({
+      where: { ...scope, cancelledAt: null, OR: [{ sourceId: drawerAccountId }, { targetId: drawerAccountId }] },
+      select: { id: true, date: true, createdAt: true, sourceId: true, targetId: true, amount: true, fee: true, revision: true },
+      orderBy: { id: 'asc' },
+    }),
+    tx.expense.findMany({
+      where: { ...scope, cashAccountId: drawerAccountId, transferFee: null, posFee: null },
+      select: { id: true, date: true, createdAt: true, updatedAt: true, amount: true }, orderBy: { id: 'asc' },
+    }),
+  ]);
+  const base = { ...prior, closingCash: documentAmount(prior.closingCash) };
+  if (!transfers.length && !expenses.length) return { base, snapshot: null };
+  let expected = prior.closingCash;
+  const entries: { kind: 'in' | 'out' | 'expense'; amount: number | string; date: string }[] = [];
+  function add(kind: 'in' | 'out' | 'expense', amount: bigint, date: Date) {
+    expected += kind === 'in' ? amount : -amount;
+    entries.push({ kind, amount: documentAmount(amount), date: jakartaDateKey(date) });
+  }
+  for (const row of transfers) {
+    const debit = row.sourceId === drawerAccountId;
+    add(debit ? 'out' : 'in', row.amount, row.date);
+    if (debit && row.fee) add('expense', row.fee, row.date);
+  }
+  for (const row of expenses) add('expense', row.amount, row.date);
+  const handoverVersion = digest([businessId, drawerAccountId, base,
+    transfers.map(t => [t.id, t.revision, t.date, t.sourceId, t.targetId, String(t.amount), String(t.fee)]),
+    expenses.map(e => [e.id, e.updatedAt, e.date, String(e.amount)])]);
+  return { base, snapshot: { handoverVersion, handoverEntries: entries.sort((a, b) => a.date.localeCompare(b.date)),
+    expectedOpeningCash: documentAmount(expected) } };
 }
 
 export type ReviewInput = { requestId: string; reason: string; expectedVersion: string };

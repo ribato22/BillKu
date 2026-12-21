@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.50.0] - 2026-12-21
+
+- Compare opening cash with the previous physical count adjusted for verified transfers, transfer fees and expenses between shifts. Review the entries first. A change before opening requires another review.
+- Owners can reconcile an existing noncash register refund with a bank debit. Matching locks the refund against revisions and cancellation. Unlink with a reason to make a correction.
+- Separate refunds from fees on bulk QRIS settlements. Individual refunds can be linked only once across debits and settlements. The cash book retains the original refund date and records only the actual fee as an expense.
+- Back up SQLite and update the API before the web app. Two additive migrations preserve all previous counts, refunds, and payouts without inferring historical matches.
+
 ## [2.47.0] - 2026-12-21
 
 - Cash refunds check available cash at preview and confirmation. An increased refund only needs the extra amount. The register shows any shortage.

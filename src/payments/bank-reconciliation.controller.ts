@@ -79,7 +79,7 @@ class AllocationDto {
 }
 
 class LinkRecordDto {
-  @IsIn(['expense', 'supplierPayment', 'supplierRefund', 'customerRefund']) kind!: string;
+  @IsIn(['expense', 'supplierPayment', 'supplierRefund', 'customerRefund', 'posRefund']) kind!: string;
   @IsString() @IsNotEmpty() @MaxLength(128) id!: string;
   @IsString() @IsNotEmpty() @MaxLength(80) expectedVersion!: string;
 }

@@ -3,10 +3,10 @@ import { ExpenseCategory, Prisma } from '@prisma/client';
 import { Transform } from 'class-transformer';
 import { IsBoolean, IsEnum, IsOptional, IsString, IsUUID, Matches, MaxLength, isUUID } from 'class-validator';
 import { assertPeriodOpen } from '../common/period-lock';
-import { bankDateRange } from '../common/jakarta-calendar';
+import { bankDateRange, jakartaDateRange, jakartaDay } from '../common/jakarta-calendar';
 import { importWarnings } from './bank-imports';
 import { digest, entryVersion, inInvoiceUnits, rowView, type EntryWithReceipt } from './bank-match';
-import { findRecords, linkRecord } from './bank-records';
+import { findRecords, linkRecord, registerRefundScope } from './bank-records';
 import { assertCashAccount } from './cash-account';
 
 export class BankExpenseInput {
@@ -61,6 +61,12 @@ export async function expenseFromStatement(tx: Prisma.TransactionClient, userId:
   const account = await tx.openingBalance.findFirst({ where: { businessId, currencyCode, accountKey, kind: 'bank' },
     select: { id: true } });
   await assertCashAccount(tx, businessId, currencyCode, date, account?.id);
+  // The picker requires a registered bank. An unassigned same-day refund must
+  // still protect against a second expense before the bank is registered.
+  if (!account && await tx.pOSReturn.findFirst({
+    where: { ...registerRefundScope(row, jakartaDateRange(jakartaDay(date))), cashAccountId: null },
+    select: { id: true },
+  })) throw new ConflictException('Daftarkan rekening di Saldo awal lalu periksa refund kasir dengan nominal yang sama.');
   const records = await findRecords(tx, row);
   const sameDay = records.filter(r => r.dayDistance === 0);
   const nearbyCount = records.length - sameDay.length;

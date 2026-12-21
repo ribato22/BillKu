@@ -16,6 +16,9 @@ interface MatchEvent {
     "linkReceipts" | "unlinkReceipts" | "linkPos" | "unlinkPos";
   posFee?: number | string;
   posReceipts?: string[];
+  posRefunds?: string[];
+  posRefundTotal?: number | string;
+  recordKind?: string;
   lines?: AllocationEffect[];
   excess?: number;
   currencyMinorUnit?: number;
@@ -40,6 +43,7 @@ function InvoiceChange({ label, number, receipt }: { label: string; number: stri
 function HistoryContent({ entry }: { entry: BankEntry }) {
   const t = useTranslations("bankHistory");
   const bank = useTranslations("bankReconciliation");
+  const records = useTranslations("bankRecords");
   const common = useTranslations("common");
   const locale = useLocale();
   const title = useRef<HTMLHeadingElement>(null);
@@ -81,6 +85,13 @@ function HistoryContent({ entry }: { entry: BankEntry }) {
                 <dt className="text-xs text-muted-foreground">{locale === "id" ? "Struk kasir" : "POS receipts"}</dt>
                 <dd className="bk-code text-xs">{event.posReceipts.join(" · ")}</dd>
               </div>}
+              {!!event.posRefunds?.length && event.posRefundTotal != null && <div className="min-w-0 sm:col-span-2">
+                <dt className="text-xs text-muted-foreground">{event.action === "unlinkPos" ?
+                  locale === "id" ? "Tautan refund dilepas" : "Refunds unlinked" :
+                  locale === "id" ? "Potongan refund QRIS" : "QRIS refunds deducted"}</dt>
+                <dd className="bk-amount">{money(event.posRefundTotal, entry, locale)}</dd>
+                <dd className="bk-code wrap-anywhere text-xs">{event.posRefunds.join(" · ")}</dd>
+              </div>}
               {event.posFee != null && <div className="min-w-0">
                 <dt className="text-xs text-muted-foreground">{event.action === "unlinkPos" ?
                   locale === "id" ? "Biaya yang dibatalkan" : "Fee reversed" :
@@ -97,12 +108,12 @@ function HistoryContent({ entry }: { entry: BankEntry }) {
               </div>)}
               {event.sourceRecordLabel ? <div className="min-w-0">
                 <dt className="text-xs text-muted-foreground">{t("sourceRecord")}</dt>
-                <dd className="break-words font-medium">{event.sourceRecordLabel}</dd>
+                <dd className="break-words font-medium">{event.recordKind === "posRefund" && records("posRefund") + " · "}{event.sourceRecordLabel}</dd>
               </div> : (event.sourceInvoiceNumber || event.sourceReceiptEffect || ["move", "relink", "unlink"].includes(event.action)) &&
                 <InvoiceChange label={t("source")} number={event.sourceInvoiceNumber} receipt={event.sourceReceiptEffect} />}
               {event.targetRecordLabel ? <div className="min-w-0">
                 <dt className="text-xs text-muted-foreground">{t("targetRecord")}</dt>
-                <dd className="break-words font-medium">{event.targetRecordLabel}</dd>
+                <dd className="break-words font-medium">{event.recordKind === "posRefund" && records("posRefund") + " · "}{event.targetRecordLabel}</dd>
               </div> : (event.targetInvoiceNumber || event.targetReceiptEffect || ["match", "move", "relink"].includes(event.action)) &&
                 <InvoiceChange label={t("target")} number={event.targetInvoiceNumber} receipt={event.targetReceiptEffect} />}
               {!!event.excess && event.currencyMinorUnit != null && <div className="min-w-0 sm:col-span-2">

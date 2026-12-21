@@ -3,7 +3,7 @@ import { expect, test, type Page } from "@playwright/test";
 
 test.use({ viewport: { width: 360, height: 740 } });
 
-async function fixture(page: Page, baseURL: string) {
+async function fixture(page: Page, baseURL: string, openingCash = 100000, closingCash = 98000) {
   await page.context().addCookies([{ name: "NEXT_LOCALE", value: "id", url: baseURL }]);
   const password = "Tes-Kasir-26";
   const registration = await page.request.post("/api/v1/auth/register", { data: {
@@ -16,20 +16,98 @@ async function fixture(page: Page, baseURL: string) {
     expect(response.ok(), path + " " + response.status()).toBe(true);
     return (await response.json()).data;
   }
-  const account = (account: string) => api("reports/opening-balances", {
-    requestId: randomUUID(), account, kind: "cash", currencyCode: "IDR", amount: 100000,
+  const account = (account: string, amount = 100000) => api("reports/opening-balances", {
+    requestId: randomUUID(), account, kind: "cash", currencyCode: "IDR", amount,
     date: new Date(Date.now() - 86400000).toISOString().slice(0, 10),
   });
-  const drawer = await account("Laci meja depan");
+  const drawer = await account("Laci meja depan", openingCash);
   const spare = await account("Laci meja belakang");
-  const prior = await api("pos/sessions/open", { openingCash: 100000, drawerAccountId: drawer.id });
+  const prior = await api("pos/sessions/open", { openingCash, drawerAccountId: drawer.id });
   await api("pos/sessions/" + prior.id + "/close", {
-    closingCash: 98000, closingReason: "Koin tertinggal", expectedVersion: prior.shiftVersion, expectedTotalTx: 0,
+    closingCash, closingReason: closingCash !== openingCash ? "Koin tertinggal" : undefined,
+    expectedVersion: prior.shiftVersion, expectedTotalTx: 0,
   });
   const button = (name: string) => page.getByRole("button", { name, exact: true });
   const picker = page.getByLabel("Akun kas laci");
   return { api, button, picker, prior, drawer, spare };
 }
+
+async function depositBetweenShifts(page: Page, baseURL: string) {
+  const { api, button, picker, drawer } = await fixture(page, baseURL, 500000, 500000);
+  const date = new Date(Date.now() + 7 * 3600000).toISOString().slice(0, 10);
+  const bank = await api("reports/opening-balances", {
+    requestId: randomUUID(), account: "Bank pemilik", kind: "bank", currencyCode: "IDR", amount: 0, date,
+  });
+  await api("reports/internal-transfers", { sourceId: drawer.id, targetId: bank.id,
+    requestId: randomUUID(), date, amount: 400000, fee: 0 });
+  await page.goto("/dashboard/pos");
+  const cash = page.getByLabel("Uang awal");
+  await cash.fill("100000");
+  await picker.selectOption(drawer.id);
+  const details = page.getByRole("region", { name: "Mutasi antarsif" });
+  await expect(details).toContainText(/Transfer keluar.*400\.000/);
+  await expect(details).toContainText(/Uang awal seharusnya\s*Rp\s?100\.000/);
+  return { api, button, date, drawer, cash, details, open: button("Buka sif"),
+    confirm: page.getByRole("checkbox", { name: /Saya sudah memeriksa mutasi/ }) };
+}
+
+test("a confirmed deposit between shifts explains the new count without creating a second movement",
+  async ({ page, baseURL }) => {
+    const { api, button, open, confirm, drawer } = await depositBetweenShifts(page, baseURL!);
+    await expect(open).toBeDisabled();
+    await expect(page.getByLabel("Alasan selisih awal")).toHaveCount(0);
+    await confirm.check();
+    await open.click();
+    await expect(button("Tutup sif")).toBeVisible();
+    const shift = await api("pos/sessions/active");
+    expect(shift).toMatchObject({ previousCash: 500000, expectedOpeningCash: 100000, openingDifference: 0,
+      expectedCash: 100000, openingReason: null, cashOut: 0 });
+    expect(shift.handoverEntries).toHaveLength(1);
+    await button("Tutup sif").click();
+    await page.getByLabel("Uang akhir").fill("100000");
+    await button("Konfirmasi tutup sif").click();
+    await expect(open).toBeVisible();
+    const [closed] = await api("pos/sessions");
+    expect(closed).toMatchObject({ id: shift.id, needsReview: false, difference: 0 });
+    const book = await api("reports/opening-balances?currencyCode=IDR");
+    const account = book.accounts.find((row: { id: string }) => row.id === drawer.id);
+    expect(account.book.balance).toBe(100000);
+    expect(account.book.entries).toHaveLength(1);
+    await button("Riwayat").click();
+    const history = page.getByRole("dialog");
+    await expect(history).toContainText(/Transfer keluar.*400\.000/);
+    await expect(history).toContainText(/Uang awal seharusnya\s*Rp\s?100\.000/);
+    expect(await history.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+  });
+
+test("only the unexplained cash difference needs a reason and a new expense invalidates the handover",
+  async ({ page, baseURL }) => {
+    const { api, button, open, confirm, cash, drawer, details, date } = await depositBetweenShifts(page, baseURL!);
+    await cash.fill("90000");
+    await expect(page.getByText(/-Rp\s?10\.000/)).toBeVisible();
+    await confirm.check();
+    const reason = page.getByLabel("Alasan selisih awal");
+    await expect(open).toBeDisabled();
+    await reason.fill("Perlu hitung ulang");
+    await api("expenses", { idempotencyKey: randomUUID(), description: "Biaya kurir", categoryType: "operational",
+      cashAccountId: drawer.id, date, amount: 7500, currencyCode: "IDR" });
+    const stale = page.waitForResponse(res => res.url().endsWith("/pos/sessions/open") && res.status() === 409);
+    await open.click();
+    await stale;
+    await expect(details).toContainText(/Uang awal seharusnya\s*Rp\s?92\.500/);
+    await expect(details).toContainText(/Pengeluaran.*7\.500/);
+    await expect(details).not.toContainText("Biaya kurir");
+    await expect(details).not.toContainText("Bank pemilik");
+    await expect(reason).toHaveValue("");
+    await expect(confirm).not.toBeChecked();
+    await reason.fill("Selisih setelah biaya");
+    await expect(open).toBeDisabled();
+    await confirm.check();
+    await open.click();
+    await expect(button("Tutup sif")).toBeVisible();
+    expect(await api("pos/sessions/active")).toMatchObject({ previousCash: 500000, openingDifference: -2500,
+      openingReason: "Selisih setelah biaya", expectedOpeningCash: 92500, expectedCash: 90000 });
+  });
 
 test("handover compares counted cash, records both differences and recovers a lost owner review without postings",
   async ({ page, baseURL }) => {

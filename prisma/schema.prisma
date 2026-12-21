@@ -638,6 +638,7 @@ model BankImport {
 
 // The matched invoice snapshot survives a payment reversal, preventing accidental rebooking.
 model BankStatementEntry {
+  posRefunds PosRefundAllocation[]
   importId          String? @map("import_id")
   batch             BankImport? @relation(fields: [importId], references: [id], onDelete: SetNull)
   id                String   @id @default(cuid())
@@ -1806,6 +1807,7 @@ model POSDrawerMovement {
 }
 
 model POSSession {
+  handoverSnapshot String? @map("handover_snapshot")
   previousSessionId String? @map("previous_session_id")
   previousCash      BigInt? @map("previous_cash")
   openingReason     String? @map("opening_reason")
@@ -1880,7 +1882,20 @@ model POSTransaction {
   @@map("pos_transactions")
 }
 
+// A register refund can fund only one bank debit or net QRIS settlement.
+model PosRefundAllocation {
+  returnId String @id @map("return_id")
+  entryId  String @map("entry_id")
+  kind     String
+  refund   POSReturn @relation(fields: [returnId], references: [id], onDelete: Restrict)
+  entry    BankStatementEntry @relation(fields: [entryId], references: [id], onDelete: Cascade)
+
+  @@index([entryId])
+  @@map("pos_refund_allocations")
+}
+
 model POSReturn {
+  bankRefund PosRefundAllocation?
   cancelledAt       DateTime?        @map("cancelled_at")
   revisedAt         DateTime?        @map("revised_at")
   replacesId        String?          @unique @map("replaces_id")
