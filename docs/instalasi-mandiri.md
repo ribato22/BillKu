@@ -38,15 +38,17 @@ Setelah layanan siap, buka [pendaftaran di komputer ini](http://localhost:4001/r
 
 Anda bisa menjalankan pemasang lagi dari folder yang sama. Simpan `.env` beserta kunci sesi di tempat privat. Jika membawa volume dari BillKu v1.1.1, ikuti [prosedur peningkatan versi](https://github.com/ribato22/BillKu#upgrading-a-v111-sqlite-volume) lebih dahulu.
 
-## Image Docker v2.32.0
+## Image Docker v2.35.0
 
-Pasang pembaruan `api` sebelum `frontend`. Pembaruan dari v2.29.0 tidak mengubah skema basis data. Verifikasi cadangan SQLite sebelum memperbarui API. Setelah web diperbarui, muat ulang tab tanpa menghapus data browser.
+Pasang pembaruan `api` sebelum `frontend`. Pembaruan dari v2.32.0 menambahkan kolom mata uang, rekening penerima, dan HPP untuk transaksi kasir. Tutup sesi kasir sebelum pembaruan, lalu buka sesi baru sesudahnya. Verifikasi cadangan SQLite sebelum memperbarui API. Setelah web diperbarui, muat ulang tab tanpa menghapus data browser.
 
 **Mutasi masuk.** Periksa kemungkinan transfer internal atau pengembalian dari pemasok sebelum mencatat pembayaran pelanggan. Untuk satu setoran gabungan, tautkan 2–20 kuitansi transfer dari faktur berbeda milik satu pelanggan. Rekening, mata uang, dan total harus sesuai, dengan selisih maksimal tiga hari kalender WIB dari mutasi. Melepas tautan memerlukan alasan dan tetap mempertahankan kuitansi serta saldo.
 
-**HPP saat offline.** Jika stok atau nilai persediaan berubah, buka Produk sebagai pemilik. Bandingkan HPP terbaru dan usulan dari perangkat, lalu pilih nilai yang ingin dipakai. Jangan hapus data browser selama ada perubahan yang belum tersinkron. Perbarui integrasi yang mengubah atau mengosongkan HPP sesuai [panduan API produk](api-spec.md#products).
+**HPP saat offline.** Buka Ringkasan sebagai pemilik dan ikuti petunjuk ke Produk. Bandingkan HPP terbaru dan usulan dari perangkat, lalu pilih nilai yang ingin dipakai. Tutup buku menunggu penyelesaian konflik dan sinkronisasi HPP yang memengaruhi bulan tersebut di peramban ini. Periksa juga setiap perangkat lain karena perubahan yang masih tersimpan lokal belum terlihat di server. Pertahankan data peramban sampai sinkronisasi selesai. Perbarui integrasi yang mengubah atau mengosongkan HPP sesuai [panduan API produk](api-spec.md#products).
 
-**Pembayaran manual.** Di Pembayaran, pemilik dapat memperbaiki nominal atau memilih faktur tujuan dengan mata uang dan jumlah desimal yang sama. Tinjau saldo, masukkan alasan, lalu konfirmasi. Bagikan kuitansi pengganti. Jika koneksi terputus, periksa hasil koreksi sebelum mencoba lagi. Untuk pembayaran yang sudah ditautkan ke mutasi, gunakan rekonsiliasi bank.
+**Pembayaran manual.** Di Pembayaran, pemilik dapat memperbaiki tanggal WIB, metode, rekening penerima, nominal, atau faktur tujuan dengan mata uang dan jumlah desimal yang sama. Tanggal asal dan tujuan harus berada dalam periode terbuka. Tinjau perubahan kas dan saldo faktur, masukkan alasan, lalu konfirmasi. Bagikan kuitansi pengganti. Jika koneksi terputus, periksa hasil koreksi sebelum mencoba lagi. Untuk pembayaran yang sudah ditautkan ke mutasi, gunakan rekonsiliasi bank.
+
+**Penjualan kasir.** Penjualan melalui [API kasir](api-spec.md#pos) masuk ke Ringkasan, Buku Kas, Laba Rugi, Neraca, dan arsip tutup buku. Kas bertambah sebesar nilai struk setelah memperhitungkan kembalian. Untuk transaksi baru, pajak dihitung setelah diskon barang dan transaksi, lalu dibulatkan ke satuan terkecil dengan pecahan setengah dibulatkan naik. HPP mengikuti nilai saat barang terjual. Laba masih sementara jika HPP belum lengkap. Periksa struk lama yang ditandai karena mata uang atau jumlah desimalnya belum diketahui. Nilainya dikecualikan dari total.
 
 **Transfer internal.** Di Buku Kas, periksa tanggal keluar, masuk, dan pembukuan. Ketiga tanggal harus berada dalam rentang tiga hari kalender WIB dan periode terbuka. Gunakan transfer yang sudah dicatat jika cocok. Transfer baru mengikuti tanggal debit. Periksa biaya yang dipotong terpisah. Bila tanggal melewati akhir bulan, periksa selisih waktu di pratinjau dan arsip tutup buku.
 
@@ -100,9 +102,9 @@ Jika koneksi putus saat menyimpan penawaran atau jadwal baru, buka kembali halam
 
 Jika koneksi putus saat mencatat pembayaran, buka kembali **Pembayaran** di peramban dan akun usaha yang sama. Pilih pembayaran yang belum terkonfirmasi. BillKu memeriksa referensi transaksi dan membuka kuitansi jika sudah tercatat. Jika belum ditemukan, periksa nominal dan rekening sebelum menyimpan ulang. Jangan menghapus data situs selagi ada perubahan atau pembayaran yang masih perlu diperiksa.
 
-Untuk memakai image siap pakai di server Linux AMD64, gunakan berkas Compose dari tag `v2.32.0`. Untuk **instalasi baru**, ambil tag dengan `git clone --branch v2.32.0 https://github.com/ribato22/BillKu.git`, masuk ke folder `BillKu`, lalu salin `.env.example` menjadi `.env`. Ganti `JWT_SECRET` di dalamnya dengan nilai acak privat, misalnya 32 byte yang dibuat oleh pengelola kata sandi. Untuk server dengan HTTPS, atur juga `FRONTEND_URL` dan `COOKIE_SECURE=true`.
+Untuk memakai image siap pakai di server Linux AMD64, gunakan berkas Compose dari tag `v2.35.0`. Untuk **instalasi baru**, ambil tag dengan `git clone --branch v2.35.0 https://github.com/ribato22/BillKu.git`, masuk ke folder `BillKu`, lalu salin `.env.example` menjadi `.env`. Ganti `JWT_SECRET` di dalamnya dengan nilai acak privat, misalnya 32 byte yang dibuat oleh pengelola kata sandi. Untuk server dengan HTTPS, atur juga `FRONTEND_URL` dan `COOKIE_SECURE=true`.
 
-Jika sudah menggunakan **v1.2.0 hingga v2.29.0**, [buat cadangan SQLite dan uji pemulihannya](pemulihan-cadangan.md) terlebih dahulu. Simpan salinan di luar volume aplikasi. Di folder instalasi yang sama, jalankan `git fetch origin tag v2.32.0` lalu `git switch --detach v2.32.0`. Pertahankan berkas `.env` dan volume. Jalankan kedua perintah Compose di bawah untuk memperbarui API dan web.
+Jika sudah menggunakan **v1.2.0 hingga v2.32.0**, [buat cadangan SQLite dan uji pemulihannya](pemulihan-cadangan.md) terlebih dahulu. Simpan salinan di luar volume aplikasi. Di folder instalasi yang sama, jalankan `git fetch origin tag v2.35.0` lalu `git switch --detach v2.35.0`. Pertahankan berkas `.env` dan volume. Jalankan kedua perintah Compose di bawah untuk memperbarui API dan web.
 
 Formulir faktur baru menyimpan satu isian per pengguna dan usaha di peramban ini. Tekan **Buang isian** untuk membersihkannya. Isian lokal belum masuk cadangan server. Di Ringkasan, pemilik dapat mencatat cicilan dari Faktur terbaru dan kembali ke mata uang yang sama.
 
@@ -201,7 +203,7 @@ docker compose -f docker-compose.yaml -f compose.release.yaml pull api frontend
 docker compose -f docker-compose.yaml -f compose.release.yaml up -d --no-build --wait
 ```
 
-Buka `/register` di alamat web instalasi. Kedua image menggunakan tag `v2.32.0`. Web menghubungi layanan `api` di jaringan Compose pada port 4000.
+Buka `/register` di alamat web instalasi. Kedua image menggunakan tag `v2.35.0`. Web menghubungi layanan `api` di jaringan Compose pada port 4000.
 
 ## Upgrade dari v1.1.1 ke v1.2.0
 

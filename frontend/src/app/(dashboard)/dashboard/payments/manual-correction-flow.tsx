@@ -2,11 +2,12 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
-import { useLocale } from "next-intl";
+import { useLocale, useTranslations } from "next-intl";
 import { Button } from "@/components/ui/button";
 import { useSync } from "@/components/sync-provider";
 import { authService } from "@/lib/auth";
 import { formatMoney } from "@/lib/money";
+import { receiptDate } from "@/lib/receipts";
 import type { HistoryPayment } from "@/lib/payment-history";
 import { clearSubmission, retainSubmission } from "@/lib/submission-recovery";
 import { ManualCorrectionDialog } from "./manual-correction-dialog";
@@ -23,6 +24,7 @@ export function ManualCorrectionFlow({ scope, payment, close, refresh, block }: 
   block: (busy: boolean) => void;
 }) {
   const locale = useLocale();
+  const methods = useTranslations("paymentReceipt.methods");
   const t = (id: string, en: string) => locale === "id" ? id : en;
   const { isOnline } = useSync();
   const key = correctionKey(scope);
@@ -141,6 +143,9 @@ export function ManualCorrectionFlow({ scope, payment, close, refresh, block }: 
             {state.item.sourceInvoiceId !== state.item.body.targetInvoiceId && " → " + state.item.targetInvoiceNumber}
             {" · "}{formatMoney(state.item.body.amount, state.item.currencyCode, state.item.currencyMinorUnit)}
           </p>
+            {state.item.destination && <p className="wrap-anywhere">{receiptDate(state.item.destination.date, locale)}
+              {" · "}{methods(state.item.destination.method)}
+              {" · "}{state.item.destination.account || t("Belum ditentukan", "Unassigned")}</p>}
           {state.status === "checking" ? <p>{t("Memeriksa hasil…", "Checking status…")}</p> :
             state.status === "saving" ? <p>{t("Menyimpan…", "Saving…")}</p> :
             state.status === "missing" ? <>

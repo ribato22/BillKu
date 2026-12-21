@@ -2735,7 +2735,7 @@
     "next": "Review next month ({month})",
     "latest": "View last close ({month})",
     "warning": "Review before locking",
-    "missingCostCount": "{count, plural, one {# invoice line is missing a cost.} other {# invoice lines are missing costs.}}",
+    "missingCostCount": "{count, plural, one {# sales line is missing a cost.} other {# sales lines are missing costs.}}",
     "draftCount": "{count, plural, one {# invoice is still a draft.} other {# invoices are still drafts.}}",
     "unmatchedCount": "{count, plural, one {# bank transaction is unmatched.} other {# bank transactions are unmatched.}}",
     "pending": "{count, plural, one {# change on this device has not synced.} other {# changes on this device have not synced.}} Transactions in locked months may be rejected during sync.",

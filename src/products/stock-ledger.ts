@@ -18,6 +18,7 @@ function rounded(numerator: bigint, denominator: number) {
 type Change = {
   businessId: string;
   productId: string;
+  createdAt?: Date;
   kind: 'purchase' | 'purchase_correction' | 'purchase_return' | 'purchase_return_correction' |
     'purchase_replacement' | 'purchase_replacement_correction' |
     'delivery' | 'delivery_correction' | 'return' | 'return_correction' | 'adjustment' | 'count' | 'sale' | 'edit' | 'cost';
@@ -194,6 +195,7 @@ export async function moveStock(tx: Tx, change: Change) {
   const actor = actorId && await tx.user.findUnique({ where: { id: actorId }, select: { email: true } });
   await tx.stockMovement.create({ data: {
     businessId, productId, kind, actorId, actorName: actor ? actor.email : null, sourceId, reference, reason,
+    createdAt: change.createdAt,
     previousStock, delta, currentStock, previousValue: previousValue?.toString(), stockValue, unitCost, currencyCode,
   } });
   return { ...product, currentStock, stockValue, unitCost, unitCostCurrencyCode: currencyCode };

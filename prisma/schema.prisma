@@ -537,6 +537,7 @@ model CustomerBalanceReversal {
 }
 
 model OpeningBalance {
+  posTransactions   POSTransaction[]
   bankImports       BankImport[]
   supplierPayments  SupplierPayment[]
   customerRefunds   CustomerBalanceUse[]
@@ -1751,6 +1752,8 @@ model POSSession {
   businessId   String   @map("business_id")
   cashierId    String   @map("cashier_id")
   cashierName  String   @map("cashier_name")
+  currencyCode String?  @map("currency_code")
+  currencyMinorUnit Int? @map("currency_minor_unit")
   openingCash  BigInt   @default(0) @map("opening_cash")
   closingCash  BigInt?  @map("closing_cash")
   totalSales   BigInt   @default(0) @map("total_sales")
@@ -1780,6 +1783,10 @@ model POSTransaction {
   receiptNumber String           @map("receipt_number")
   customerName  String?          @map("customer_name")
   paymentMethod POSPaymentMethod @default(cash) @map("payment_method")
+  currencyCode  String?          @map("currency_code")
+  currencyMinorUnit Int?         @map("currency_minor_unit")
+  cashAccountId String?          @map("cash_account_id")
+  cashAccount   OpeningBalance?  @relation(fields: [cashAccountId], references: [id], onDelete: SetNull)
   subtotal      BigInt           @default(0)
   taxAmount     BigInt           @default(0) @map("tax_amount")
   discount      BigInt           @default(0)
@@ -1793,6 +1800,7 @@ model POSTransaction {
   items    POSTransactionItem[]
 
   @@unique([businessId, receiptNumber])
+  @@index([businessId, currencyCode, createdAt])
   @@map("pos_transactions")
 }
 
@@ -1805,10 +1813,12 @@ model POSTransactionItem {
   unitPrice     BigInt @map("unit_price")
   discount      BigInt @default(0)
   amount        BigInt @default(0)
+  costAmount    String? @map("cost_amount")
 
   transaction POSTransaction @relation(fields: [transactionId], references: [id], onDelete: Cascade)
   product     Product?       @relation(fields: [productId], references: [id])
 
+  @@index([transactionId])
   @@map("pos_transaction_items")
 }
 

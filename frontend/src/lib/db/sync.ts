@@ -1,6 +1,7 @@
 import { authService } from "../auth";
 import { localInvoiceTax } from "../invoice-tax";
 import { generateId, getBusinessDb, pendingCostVersion, withBusinessLock, type Product, type SyncQueue } from "./index";
+import { costDay } from "./cost-day";
 import { productCost, type ServerProduct } from "./remote-cache";
 
 type BusinessDatabase = ReturnType<typeof getBusinessDb>;
@@ -45,7 +46,9 @@ async function holdCost(db: BusinessDatabase, id: string, server: ServerProduct)
   const edits = await costEdits(db, id);
   const proposal = edits.at(-1)?.data as CostEdit | undefined;
   if (!proposal) throw new Error("Cost edit unavailable");
+  const days = edits.map(costDay);
   const costConflict = { id: generateId(), unitCost: proposal.unitCost ?? null,
+    proposedDay: days.includes(null) ? null : days.sort()[0],
     unitCostCurrencyCode: proposal.unitCostCurrencyCode ?? null };
   for (const edit of edits) {
     const data = { ...edit.data as CostEdit };

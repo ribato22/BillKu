@@ -2736,7 +2736,7 @@
     "next": "Tinjau bulan berikutnya ({month})",
     "latest": "Lihat bulan terkunci ({month})",
     "warning": "Periksa sebelum mengunci",
-    "missingCostCount": "{count} baris faktur belum memiliki HPP.",
+    "missingCostCount": "{count} baris penjualan belum memiliki HPP.",
     "draftCount": "{count} faktur masih berupa draf.",
     "unmatchedCount": "{count} mutasi bank belum dicocokkan.",
     "pending": "{count} perubahan di perangkat ini belum tersinkron. Transaksi pada bulan yang terkunci bisa ditolak saat sinkronisasi.",

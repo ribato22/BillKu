@@ -9,7 +9,8 @@ export function productInUse(product: Product) {
 type ProductEdit = Partial<Omit<Product, "id" | "createdAt" | "syncStatus" | "costConflict" | "costVersion" | "stockValue">>;
 
 // Called in one Dexie transaction together with the product/decision check.
-async function enqueueEdit(db: ReturnType<typeof getBusinessDb>, id: string, data: ProductEdit, expectedCostVersion?: string) {
+async function enqueueEdit(db: ReturnType<typeof getBusinessDb>, id: string, data: ProductEdit,
+  expectedCostVersion?: string, proposedDay?: string | null) {
   const now = new Date();
   const costRequestId = data.unitCost !== undefined ? generateId() : undefined;
   await db.products.update(id, {
@@ -20,6 +21,7 @@ async function enqueueEdit(db: ReturnType<typeof getBusinessDb>, id: string, dat
   });
   await db.syncQueue.add({
     entityType: "product", entityId: id, operation: "update", createdAt: now, attempts: 0,
+    proposedDay,
     data: { ...data, ...(costRequestId && { costRequestId, expectedCostVersion }) },
   });
 }
@@ -127,7 +129,7 @@ export const productService = {
       await db.products.update(id, { costConflict: undefined });
       if (apply) await enqueueEdit(db, id, {
         unitCost: proposal.unitCost, unitCostCurrencyCode: proposal.unitCostCurrencyCode,
-      }, expectedCostVersion);
+      }, expectedCostVersion, proposal.proposedDay ?? null);
     }));
   },
 

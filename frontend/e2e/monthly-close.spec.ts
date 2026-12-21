@@ -79,7 +79,7 @@ test("mobile owner closes all currencies, checks a lost response without writing
     await selector.fill(month);
     await expect(dialog).toContainText("Bulan sebelumnya ikut terkunci");
     const warning = dialog.getByRole("region", { name: "Periksa sebelum mengunci" });
-    await expect(warning).toContainText("1 baris faktur belum memiliki HPP");
+    await expect(warning).toContainText("1 baris penjualan belum memiliki HPP");
     await expect(warning).toContainText("1 faktur masih berupa draf");
     await expect(warning).toContainText("1 mutasi bank belum dicocokkan");
     await expect(dialog.getByRole("region", { name: "IDR" })).toContainText(/Rp\s?15\.000/);

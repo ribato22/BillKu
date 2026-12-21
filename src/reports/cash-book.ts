@@ -3,10 +3,10 @@ import { bankDateRange, jakartaDateKey, jakartaDay } from '../common/jakarta-cal
 import { refundPortions } from '../invoices/refund-portions';
 import { legacyPayment } from '../purchase-orders/supplier-history';
 import { documentAmount } from '../payments/payment-receipt';
-import { currencyScale } from './report-currency';
+import { currencyScale, posScope } from './report-currency';
 
-type Scope = { currencyCode: string; currencyMinorUnit: number; catalogMinorUnit: number; assets: { cash: number | string } };
-export const accountKinds = ['payment', 'expense', 'supplierPayment', 'supplierRefund', 'legacyPurchase', 'saleRefund', 'balanceRefund'] as const;
+type Scope = { currencyCode: string; currencyMinorUnit: number; catalogMinorUnit: number; assets: { cash: number | string }; legacyPosCount?: number };
+export const accountKinds = ['payment', 'pos', 'expense', 'supplierPayment', 'supplierRefund', 'legacyPurchase', 'saleRefund', 'balanceRefund'] as const;
 export type AccountKind = typeof accountKinds[number];
 type Posting = { id: string; kind: string; date: Date; amount: bigint; label: string;
   assignable: boolean; correctable: boolean; group: string; linked: boolean };
@@ -20,7 +20,7 @@ export async function cashBook(tx: Prisma.TransactionClient, businessId: string,
   // this period. Only the link crosses the cutoff, never the statement amount.
   const linkWindowEnd = bankDateRange(new Date(end.getTime() - 1)).lt;
   const invoice = { ...where, customer: { businessId } };
-  const [accounts, bank, payments, expenses, suppliers, returns, refunds, transfers] = await Promise.all([
+  const [accounts, bank, payments, sales, expenses, suppliers, returns, refunds, transfers] = await Promise.all([
     tx.openingBalance.findMany({ where: { ...where, date }, orderBy: [{ kind: 'asc' }, { accountKey: 'asc' }] }),
     tx.bankStatementEntry.findMany({ where: { ...where, date: { lt: linkWindowEnd } },
       select: { accountKey: true, direction: true, amount: true, currencyMinorUnit: true, date: true,
@@ -28,6 +28,8 @@ export async function cashBook(tx: Prisma.TransactionClient, businessId: string,
     tx.payment.findMany({ where: { invoice, currencyCode, date, balanceUse: null },
       select: { id: true, amount: true, date: true, cashAccountId: true,
         invoice: { select: { invoiceNumber: true, currencyMinorUnit: true } } } }),
+    tx.pOSTransaction.findMany({ where: { ...posScope(businessId, currencyCode, date), total: { gt: 0n } },
+      select: { id: true, cashAccountId: true, receiptNumber: true, createdAt: true, total: true, currencyMinorUnit: true } }),
     tx.expense.findMany({ where: { ...where, date },
       select: { id: true, date: true, cashAccountId: true, description: true, amount: true, transferFee: { select: { id: true } } } }),
     tx.purchaseOrder.findMany({ where, select: { id: true, orderNumber: true, currencyMinorUnit: true, orderDate: true,
@@ -87,6 +89,8 @@ export async function cashBook(tx: Prisma.TransactionClient, businessId: string,
   }
   for (const p of payments) add('payment', p.id, p.date, scaled(p.amount, p.invoice.currencyMinorUnit),
     p.invoice.invoiceNumber, p.cashAccountId);
+  for (const sale of sales) add('pos', sale.id, sale.createdAt, scaled(sale.total, sale.currencyMinorUnit!),
+    sale.receiptNumber, sale.cashAccountId);
   for (const e of expenses) add('expense', e.id, e.date, -scaled(e.amount, catalogMinorUnit), e.description, e.cashAccountId, e.id, !e.transferFee);
   // Explain both sides of the cutoff without backdating either bank entry.
   const transit = transfers.flatMap(t => {
@@ -171,5 +175,6 @@ export async function cashBook(tx: Prisma.TransactionClient, businessId: string,
       ...(a.kind === 'bank' && { statement: { ...statement, balance: documentAmount(statement.balance) } }) };
   });
   return { currencyCode, currencyMinorUnit, catalogMinorUnit, cash: documentAmount(cash),
+    ...(sheet.legacyPosCount && { legacyPosCount: sheet.legacyPosCount }),
     accounts: rows, transit, unassigned: book('', 0n), difference: documentAmount(cash - posted) };
 }

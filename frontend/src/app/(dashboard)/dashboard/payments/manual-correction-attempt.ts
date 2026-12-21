@@ -3,6 +3,8 @@ import { authService } from "@/lib/auth";
 import { readSubmission } from "@/lib/submission-recovery";
 
 const id = z.string().regex(/^[a-z0-9_-]{1,128}$/i);
+export const paymentMethods = ["cash", "transfer", "ewallet", "qris", "other"] as const;
+const method = z.enum(paymentMethods);
 export const correctionAttempt = z.object({
   sourceInvoiceId: id, sourceInvoiceNumber: z.string(), targetInvoiceNumber: z.string(),
   paymentId: id, date: z.string().min(10),
@@ -10,7 +12,10 @@ export const correctionAttempt = z.object({
   body: z.object({
     targetInvoiceId: id, amount: z.int().positive(), reviewVersion: z.string().regex(/^[a-f0-9]{64}$/),
     reason: z.string().trim().min(1).max(500), requestId: z.uuidv4(),
+    date: z.iso.date().optional(), method: method.optional(), cashAccountId: id.nullable().optional(),
   }),
+  // Retain the reviewed destination for display only. The API revalidates the version on retry.
+  destination: z.object({ date: z.iso.date(), method, account: z.string().nullable() }).optional(),
 });
 export type ManualCorrectionAttempt = z.infer<typeof correctionAttempt>;
 export const correctionKey = (scope: string) => "payment-correction:" + scope;

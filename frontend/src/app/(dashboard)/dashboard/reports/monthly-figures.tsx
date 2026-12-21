@@ -1,11 +1,12 @@
 import { useLocale, useTranslations } from "next-intl";
 import { formatMoney, type MinorAmount } from "@/lib/money";
 import { BalancePosition, type BalanceSheetData } from "./balance-position";
+import { PosSummary, type PosFigures } from "./pos-summary";
 
 export interface CurrencyReport {
   currencyCode: string;
   currencyMinorUnit: number;
-  profitLoss: {
+  profitLoss: PosFigures & {
     revenue: MinorAmount;
     costOfGoodsSold: MinorAmount;
     freeGoodsCost?: MinorAmount;
@@ -25,7 +26,7 @@ export function MonthFigures({ reports, archived }: { reports: CurrencyReport[];
   const balance = useTranslations("reports.balanceSheet");
   return <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
     {reports.map(({ currencyCode, currencyMinorUnit, profitLoss, cashFlow, balanceSheet, ledger: { summary } }) => {
-      const partial = profitLoss.missingCostCount > 0;
+      const partial = profitLoss.missingCostCount > 0 || !!profitLoss.legacyPosCount;
       const rows: [string, MinorAmount, boolean?][] = [
         [profit("revenue"), profitLoss.revenue],
         [profit(partial ? "knownCosts" : "costOfGoodsSold"), profitLoss.costOfGoodsSold],
@@ -51,6 +52,7 @@ export function MonthFigures({ reports, archived }: { reports: CurrencyReport[];
             </dd>
           </div>)}
         </dl>
+        <PosSummary data={profitLoss} code={currencyCode} digits={currencyMinorUnit} />
         {balanceSheet ? <div className="mt-3 border-t pt-3">
           <BalancePosition data={balanceSheet} />
         </div> : archived && <p className="mt-3 border-t pt-3 text-muted-foreground">

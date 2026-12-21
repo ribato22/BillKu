@@ -12,6 +12,8 @@ import { calendarDaysPastDue, invoiceListHref, reportJakartaDay } from "@/lib/in
 import { authService } from "@/lib/auth";
 import { useAuth } from "@/components/auth-provider";
 import { PendingGateway } from "./payments/pending-gateway";
+import { CostAlerts } from "./products/cost-review";
+import { LegacyReceipts } from "./reports/pos-summary";
 import { TransactionReview } from "./transaction-review/transaction-review";
 import { ReminderRecovery } from "./reminder-recovery";
 import {
@@ -26,6 +28,8 @@ import {
 
 // Types
 interface DashboardData extends ReportCurrency {
+  legacyPosCount?: number;
+  posCount?: number;
   invoices: {
     total: number;
     draft: number;
@@ -35,6 +39,7 @@ interface DashboardData extends ReportCurrency {
     overdue: number;
   };
   revenue: {
+    posThisMonth?: MinorAmount;
     total: MinorAmount;
     thisMonth: MinorAmount;
     outstanding: MinorAmount;
@@ -171,7 +176,10 @@ function Report({ currency, setCurrency }: { currency: string; setCurrency: (cod
     setRevision(value => value + 1);
   }
 
-  const review = role === "owner" && business && user && <TransactionReview key={business.id + ":" + user.id} />;
+  const review = role === "owner" && business && user && <>
+    <TransactionReview key={business.id + ":" + user.id} />
+    <CostAlerts key={"cost:" + business.id + ":" + user.id} />
+  </>;
   if (loading) {
     return <div role="status" className="flex h-64 items-center justify-center gap-2 text-sm text-muted-foreground">
       <RefreshCw aria-hidden className="size-4 motion-safe:animate-spin" />{tc("loading")}
@@ -190,6 +198,7 @@ function Report({ currency, setCurrency }: { currency: string; setCurrency: (cod
   const dates = new Intl.DateTimeFormat(locale, { timeZone: "UTC", day: "numeric", month: "short", year: "numeric" });
   const monthly = chartData.monthlyRevenue.map(row => ({ ...row, plotted: Number(row.revenue) }));
   const hasInvoices = dashboard.invoices.total > 0;
+  const hasSales = hasInvoices || !!dashboard.posCount;
   const firstInvoice = dashboard.customers.total === 0 && (!currency || dashboard.currencyCode === business?.defaultCurrencyCode);
   const columns = "grid grid-cols-2 gap-x-3 @4xl:grid-cols-[1.45fr_1fr_1fr_1.15fr_1.15fr]";
   const row = role === "owner" ? "grid items-center gap-x-3 @4xl:grid-cols-[minmax(0,1fr)_11rem] print:grid-cols-1" : "";
@@ -207,14 +216,15 @@ function Report({ currency, setCurrency }: { currency: string; setCurrency: (cod
         </div>
         <div className="flex flex-wrap items-end justify-between gap-2 @max-2xl:w-full @max-xs:[&_label]:flex-col @max-xs:[&_label]:items-start @max-xs:[&_label]:gap-1 [&_select]:min-h-11">
           <CurrencyPicker value={dashboard.currencyCode} options={dashboard.availableCurrencies} onChange={setCurrency} />
-          {hasInvoices && <Button asChild className="min-h-11 print:hidden"><Link href="/dashboard/invoices/new"><Plus aria-hidden />{t("newInvoice")}</Link></Button>}
+          {hasSales && <Button asChild className="min-h-11 print:hidden"><Link href="/dashboard/invoices/new"><Plus aria-hidden />{t("newInvoice")}</Link></Button>}
         </div>
       </header>
       {role === "owner" && <PendingGateway />}
       {review}
       {role === "owner" && <ReminderRecovery />}
 
-      {!hasInvoices && <section className="bx-enter-late flex flex-wrap items-center justify-between gap-4 border-y border-primary/25 bg-secondary/50 p-4 sm:p-6" aria-labelledby="empty-ledger">
+      <LegacyReceipts count={dashboard.legacyPosCount} />
+      {!hasSales && <section className="bx-enter-late flex flex-wrap items-center justify-between gap-4 border-y border-primary/25 bg-secondary/50 p-4 sm:p-6" aria-labelledby="empty-ledger">
         <div className="flex min-w-0 items-start gap-4">
           <FilePlus2 aria-hidden className="mt-1 hidden size-6 shrink-0 text-primary @xl:block" />
           <div className="min-w-0">
@@ -242,6 +252,9 @@ function Report({ currency, setCurrency }: { currency: string; setCurrency: (cod
         <div className="col-span-2 min-w-0 py-4 @xl:col-span-1 @xl:p-5">
           <dt className="text-sm font-medium">{t("revenueThisMonth")}</dt>
           <dd className="bk-amount mt-1.5 text-2xl font-semibold tracking-tight wrap-anywhere @4xl:text-3xl">{formatFullCurrency(dashboard.revenue.thisMonth)}</dd>
+          {dashboard.revenue.posThisMonth != null && <dd className="mt-1.5 text-sm text-muted-foreground tabular-nums wrap-anywhere">
+            {locale === "id" ? "Dari kasir" : "From POS"} {formatFullCurrency(dashboard.revenue.posThisMonth)}
+          </dd>}
           <dd className="bk-amount mt-1.5 text-sm text-muted-foreground wrap-anywhere">{t("totalRevenue", { amount: formatFullCurrency(dashboard.revenue.total) })}</dd>
         </div>
         <div className="min-w-0 border-t border-dashed py-3 pr-2 @4xl:border-t-0 @4xl:border-l @4xl:border-solid @4xl:p-5">
@@ -338,7 +351,8 @@ function Report({ currency, setCurrency }: { currency: string; setCurrency: (cod
           </section>
         </div>
 
-        <section className="min-w-0 border-t pt-5" aria-labelledby="revenue-trend">
+      </>}
+      {hasSales && <section className="min-w-0 border-t pt-5" aria-labelledby="revenue-trend">
           <h2 id="revenue-trend" className="mb-4 text-lg font-semibold tracking-tight">{t("revenueTrend")}</h2>
           {monthly.some(month => month.plotted !== 0)
             ? <ResponsiveContainer width="100%" height={230}>
@@ -352,8 +366,7 @@ function Report({ currency, setCurrency }: { currency: string; setCurrency: (cod
                 <Area isAnimationActive={false} type="monotone" dataKey="plotted" stroke="var(--primary)" strokeWidth={2} fill="var(--primary)" fillOpacity={0.09} />
               </AreaChart>
             </ResponsiveContainer> : <p className="py-4 text-sm text-muted-foreground">{t("noRevenueData")}</p>}
-        </section>
-      </>}
+      </section>}
     </div>
   );
 }

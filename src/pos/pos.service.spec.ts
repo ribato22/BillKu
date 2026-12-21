@@ -1,9 +1,10 @@
 import { execFileSync } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { PrismaService } from '../prisma/prisma.service';
 import { PosService } from './pos.service';
+import { jakartaDateKey } from '../common/jakarta-calendar';
 
 describe('POS stock movements', () => {
   let dir: string, db: PrismaService, pos: PosService;
@@ -60,6 +61,96 @@ describe('POS stock movements', () => {
     }]);
     expect(await db.auditLog.count({ where: { businessId, resourceId: first.id } })).toBe(1);
     expect((await pos.getTransactions(businessId, sessionId))).toEqual([first]);
+  });
+
+  it('rounds tax on the discounted basis and freezes exact stock value without disclosing cost', async () => {
+    const payload = { ...sale(), discount: 85, taxPercent: 10 };
+    const first = await pos.createTransaction(businessId, sessionId, payload);
+    expect(first).toMatchObject({ subtotal: 200, taxAmount: 12, total: 127, currencyCode: 'IDR', currencyMinorUnit: 0 });
+    expect(first.items[0]).not.toHaveProperty('costAmount');
+    const item = await db.pOSTransactionItem.findUniqueOrThrow({ where: { id: first.items[0].id } });
+    expect(item).toMatchObject({ costAmount: '67' });
+    expect(first.receiptNumber).toContain(jakartaDateKey(first.createdAt).replace(/-/g, ''));
+    expect(await db.stockMovement.findFirstOrThrow({ where: { businessId } })).toMatchObject({ createdAt: first.createdAt });
+    await db.product.update({ where: { id: productId }, data: { unitCost: 999, stockValue: '999' } });
+    await db.business.update({ where: { id: businessId }, data: { closedThrough: '9999-12' } });
+    await expect(pos.createTransaction(businessId, sessionId, payload)).resolves.toEqual(first);
+    await expect(pos.createTransaction(businessId, sessionId, sale(1))).rejects.toMatchObject({ status: 409 });
+    expect((await pos.getActiveSession(businessId, cashierId)).transactions[0].items[0]).not.toHaveProperty('costAmount');
+    expect(await db.pOSTransactionItem.findUniqueOrThrow({ where: { id: item.id } })).toEqual(item);
+  });
+
+  it('keeps zero, absent and foreign costs distinct and allocates exact cost over repeated product lines', async () => {
+    const service = async (unitCost: number, unitCostCurrencyCode: string) =>
+      db.product.create({ data: { businessId, name: 'Jasa', unitCost, unitCostCurrencyCode } });
+    const local = await service(25, 'IDR');
+    const free = await service(0, 'IDR');
+    const foreign = await service(25, 'USD');
+    const payload = {
+      requestId: randomUUID(), discount: 600, taxPercent: 11, cashReceived: 0,
+      items: [productId, productId, local.id, free.id, foreign.id, null].map((id, index) => ({
+        productName: 'Baris ' + index, productId: id, unitPrice: 50, qty: 2,
+      })),
+    };
+    payload.items[0].qty = 1;
+    payload.items[0].unitPrice = 100;
+    await expect(pos.createTransaction(businessId, sessionId, { ...payload, discount: 601 })).rejects.toMatchObject({ status: 400 });
+    const receipt = await pos.createTransaction(businessId, sessionId, payload);
+    expect(receipt).toMatchObject({ total: 0, taxAmount: 0 });
+    const lines = await db.pOSTransactionItem.findMany({ where: { transactionId: receipt.id }, orderBy: { productName: 'asc' } });
+    expect(lines.map(row => row.costAmount)).toEqual(['33', '67', '50', '0', null, null]);
+    expect(await stock()).toMatchObject({ currentStock: 0, stockValue: '0' });
+    expect(receipt.items.some(item => 'costAmount' in item)).toBe(false);
+  });
+
+  it('uses session currency and validates the selected account before changing stock', async () => {
+    const other = await business();
+    await db.currency.create({ data: { code: 'USD', name: 'Dollar', symbol: '$', minorUnit: 2, symbolPosition: 'prefix' } });
+    await db.business.update({ where: { id: businessId }, data: { defaultCurrencyCode: 'USD' } });
+    const open = (owner: string, code: string, date = new Date(0)) => db.openingBalance.create({ data: {
+      businessId: owner, currencyCode: code, currencyMinorUnit: code === 'USD' ? 2 : 0,
+      kind: 'bank', amount: 0, date, accountKey: randomUUID(), account: 'Bank',
+    } });
+    const account = await open(businessId, 'IDR');
+    const payload = { ...sale(1), paymentMethod: 'qris', cashAccountId: account.id };
+    for (const invalid of [await open(other.id, 'IDR'), await open(businessId, 'USD'), await open(businessId, 'IDR', new Date('2099-01-01'))]) {
+      const wrong = { ...payload, cashAccountId: invalid.id };
+      await expect(pos.createTransaction(businessId, sessionId, wrong)).rejects.toMatchObject({ status: 400 });
+    }
+    const saved = await pos.createTransaction(businessId, sessionId, payload);
+    expect(saved).toMatchObject({ currencyCode: 'IDR', currencyMinorUnit: 0, cashAccountId: account.id });
+    const next = await open(businessId, 'IDR');
+    await db.pOSTransaction.update({ where: { id: saved.id }, data: { cashAccountId: next.id } });
+    const revised = { ...payload, cashAccountId: next.id };
+    await expect(pos.createTransaction(businessId, sessionId, revised)).rejects.toMatchObject({ status: 409 });
+    await expect(pos.createTransaction(businessId, sessionId, payload)).resolves.toMatchObject({ id: saved.id, cashAccountId: next.id });
+    expect((await stock()).currentStock).toBe(2);
+    await pos.closeSession(businessId, sessionId);
+    await expect(pos.openSession(businessId, { cashierId, cashierName: 'Owner' })).resolves.toMatchObject({
+      currencyCode: 'USD', currencyMinorUnit: 2,
+    });
+  });
+
+  it('replays legacy receipts by their original request without assigning currency or repricing taxes', async () => {
+    await db.pOSSession.update({ where: { id: sessionId }, data: { currencyCode: null, currencyMinorUnit: null } });
+    const requestId = randomUUID();
+    const payload = { requestId, discount: 50, taxPercent: 10, items: [{ productName: 'Kopi', unitPrice: 100 }] };
+    const data = { sessionId, customerName: null, paymentMethod: 'cash' as const, subtotal: 100, discount: 50,
+      taxAmount: 10, total: 60, cashReceived: null, changeAmount: null };
+    const items = [{ productId: null, productName: 'Kopi', qty: 1, unitPrice: 100, discount: 0, amount: 100 }];
+    const old = await db.pOSTransaction.create({ data: { businessId, ...data, receiptNumber: 'RCP-OLD', items: { create: items } } });
+    const payloadHash = createHash('sha256').update(JSON.stringify({
+      data: { ...data, subtotal: '100', discount: '50', taxAmount: '10', total: '60' },
+      items: [{ ...items[0], unitPrice: '100', discount: '0', amount: '100' }], taxPercent: 10,
+    })).digest('hex');
+    await db.auditLog.create({ data: { id: 'pos:' + businessId + ':' + requestId, businessId, userId: cashierId,
+      action: 'create', resource: 'pos-transaction', resourceId: old.id, changes: JSON.stringify({ payloadHash }) } });
+    await expect(pos.createTransaction(businessId, sessionId, sale(1))).rejects.toMatchObject({ status: 409 });
+    await pos.closeSession(businessId, sessionId);
+    await expect(pos.createTransaction(businessId, sessionId, payload)).resolves.toMatchObject({
+      id: old.id, total: 60, taxAmount: 10, currencyCode: null,
+    });
+    expect((await stock()).currentStock).toBe(3);
   });
 
   it('rolls back the receipt, movements and stock if a later line would oversell', async () => {

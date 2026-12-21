@@ -1,6 +1,16 @@
 import { BadRequestException } from '@nestjs/common';
 import type { Prisma } from '@prisma/client';
 
+// Old receipts did not record a currency. Never infer one from today's
+// business settings or include an unscaled amount in a cash balance.
+export function posScope(businessId: string, currencyCode: string, createdAt?: Prisma.DateTimeFilter): Prisma.POSTransactionWhereInput {
+  return { businessId, session: { businessId }, currencyCode, currencyMinorUnit: { not: null }, createdAt };
+}
+
+export function legacyPosScope(businessId: string, createdAt?: Prisma.DateTimeFilter): Prisma.POSTransactionWhereInput {
+  return { businessId, session: { businessId }, createdAt, OR: [{ currencyCode: null }, { currencyMinorUnit: null }] };
+}
+
 export async function catalogCurrency(db: Prisma.TransactionClient, businessId: string, requested?: string) {
   const [business, currencies] = await Promise.all([
     db.business.findUniqueOrThrow({ where: { id: businessId }, select: { defaultCurrencyCode: true } }),
@@ -27,12 +37,14 @@ export function currencyScale(from: number, to: number) {
 export async function reportCurrency(db: Prisma.TransactionClient, businessId: string, requested?: string) {
   const scope = await catalogCurrency(db, businessId, requested);
   const where = { businessId, currencyCode: scope.currencyCode };
-  const [sales, purchases, openings] = await Promise.all([
+  const [sales, purchases, openings, pos] = await Promise.all([
     db.invoice.aggregate({ where: { ...where, customer: { businessId } }, _max: { currencyMinorUnit: true } }),
     db.purchaseOrder.aggregate({ where, _max: { currencyMinorUnit: true } }),
     db.openingBalance.aggregate({ where, _max: { currencyMinorUnit: true } }),
+    db.pOSTransaction.aggregate({ where: posScope(businessId, scope.currencyCode), _max: { currencyMinorUnit: true } }),
   ]);
   const currencyMinorUnit = Math.max(scope.currencyMinorUnit,
-    sales._max.currencyMinorUnit ?? 0, purchases._max.currencyMinorUnit ?? 0, openings._max.currencyMinorUnit ?? 0);
+    sales._max.currencyMinorUnit ?? 0, purchases._max.currencyMinorUnit ?? 0, openings._max.currencyMinorUnit ?? 0,
+    pos._max.currencyMinorUnit ?? 0);
   return { ...scope, catalogMinorUnit: scope.currencyMinorUnit, currencyMinorUnit };
 }

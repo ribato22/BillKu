@@ -5,7 +5,7 @@ import { getInvoiceBalance, invoiceBalanceRelations } from '../invoices/invoice-
 import { saleTax } from '../invoices/invoice-margin';
 import { documentAmount } from '../payments/payment-receipt';
 import { carryingValue } from '../products/stock-ledger';
-import { currencyScale, reportCurrency } from './report-currency';
+import { currencyScale, legacyPosScope, posScope, reportCurrency } from './report-currency';
 import { reportDateRange, reportEndExclusive } from './report-period';
 import { historicalInventory, type StockIssue } from './historical-inventory';
 import { supplierPosition } from './supplier-position';
@@ -30,7 +30,7 @@ export async function balanceSheet(db: Tx, businessId: string, requested?: strin
     businessId, currencyCode,
     OR: [{ status: 'applied' }, { status: 'cancelled', cancelledAt: { gte: end } }],
   };
-  const [invoices, spent, openings, suppliers, inventory] = await Promise.all([
+  const [invoices, sales, legacyPosCount, spent, openings, suppliers, inventory] = await Promise.all([
     db.invoice.findMany({
       where: { businessId, currencyCode, customer: { businessId },
         // The live receivables list includes all issued invoices, even those
@@ -48,6 +48,9 @@ export async function balanceSheet(db: Tx, businessId: string, requested?: strin
         balanceUses: { where: { businessId, currencyCode },
           select: { ...invoiceBalanceRelations.balanceUses.select, kind: true, date: true } } },
     }),
+    db.pOSTransaction.findMany({ where: posScope(businessId, currencyCode, through),
+      select: { total: true, taxAmount: true, currencyMinorUnit: true } }),
+    db.pOSTransaction.count({ where: legacyPosScope(businessId, through) }),
     db.expense.findMany({ where: { businessId, currencyCode, date: through }, select: { amount: true } }),
     db.openingBalance.findMany({ where: { businessId, currencyCode, date: through },
       select: { amount: true, currencyMinorUnit: true } }),
@@ -102,9 +105,18 @@ export async function balanceSheet(db: Tx, businessId: string, requested?: strin
       openTax += (saleTax(invoice, paidBase + remaining) - saleTax(invoice, paidBase)) * factor;
     }
   }
+  // Each till sale has settled in full. Opening float and tender returned as
+  // change do not generate income or a second cash movement.
+  let posReceipts = 0n, posTaxCollected = 0n;
+  for (const sale of sales) {
+    const factor = currencyScale(sale.currencyMinorUnit!, currencyMinorUnit);
+    posReceipts += sale.total * factor;
+    posTaxCollected += sale.taxAmount * factor;
+  }
+  collectedTax += posTaxCollected;
   const expenses = spent.reduce((total, expense) => total + expense.amount, 0n) * catalogScale;
   const openingCash = openings.reduce((sum, a) => sum + a.amount * currencyScale(a.currencyMinorUnit, currencyMinorUnit), 0n);
-  const cash = openingCash + receipts - expenses - supplierPayments;
+  const cash = openingCash + receipts + posReceipts - expenses - supplierPayments;
   let valuedStock = 0n;
   let missingCostCount = 0;
   for (const product of products) {
@@ -124,6 +136,8 @@ export async function balanceSheet(db: Tx, businessId: string, requested?: strin
       total: documentAmount(total),
     },
     inventoryValuation: { basis: 'unitCost', applicable: defaultCurrency || products.length > 0, missingCostCount, historyIncomplete },
+    ...(sales.length > 0 && { posCount: sales.length, posReceipts: documentAmount(posReceipts), posTaxCollected: documentAmount(posTaxCollected) }),
+    ...(legacyPosCount > 0 && { legacyPosCount }),
     supplierPayments: documentAmount(supplierPayments), supplierRefunds: documentAmount(supplierRefunds),
     customerRefunds: documentAmount(customerRefunds),
     liabilities: { expenses: documentAmount(expenses), supplierPayables: documentAmount(supplierPayables),

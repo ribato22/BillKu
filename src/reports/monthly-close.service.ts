@@ -58,12 +58,14 @@ export class MonthlyCloseService {
     const canReopen = closedThrough === month;
     const through = reportDateRange(undefined, to);
     const priorDay = new Date(Date.parse(from) - 86400000).toISOString().slice(0, 10);
-    const [invoices, expenses, orders, openings, stock, draftCount, unmatchedCount, pendingGatewayCount] = await Promise.all([
+    const [invoices, expenses, orders, openings, stock, sales, draftCount, unmatchedCount, pendingGatewayCount] = await Promise.all([
       tx.invoice.groupBy({ by: ['currencyCode'], where: { businessId, status: { not: 'draft' } } }),
       tx.expense.groupBy({ by: ['currencyCode'], where: { businessId } }),
       tx.purchaseOrder.groupBy({ by: ['currencyCode'], where: { businessId } }),
       tx.openingBalance.groupBy({ by: ['currencyCode'], where: { businessId, date: through } }),
       tx.stockMovement.groupBy({ by: ['currencyCode'], where: { businessId, currencyCode: { not: null }, currentStock: { gt: 0 } } }),
+      tx.pOSTransaction.groupBy({ by: ['currencyCode'], where: { businessId, session: { businessId }, createdAt: through,
+        currencyCode: { not: null }, currencyMinorUnit: { not: null } } }),
       tx.invoice.count({ where: { businessId, status: 'draft', issueDate: through } }),
       tx.bankStatementEntry.count({ where: { businessId, invoiceId: null, recordId: null, allocations: { none: {} }, date: through } }),
       tx.pendingGatewayPayment.count({ where: { processedAt: null, link: { invoice: { businessId } },
@@ -71,7 +73,7 @@ export class MonthlyCloseService {
           OR: [{ issueDate: through }, { payments: { some: { date: through } } }] } } }] } }),
     ]);
     const currencies = new Set([defaultCurrencyCode, ...[...invoices, ...expenses, ...orders, ...openings].map(r => r.currencyCode)]);
-    for (const { currencyCode } of stock) if (currencyCode) currencies.add(currencyCode);
+    for (const { currencyCode } of [...stock, ...sales]) if (currencyCode) currencies.add(currencyCode);
     const reports = [];
     const checks = [];
     let reviewRequired = false;
@@ -119,7 +121,12 @@ export class MonthlyCloseService {
         unassignedBalance: book.unassigned.balance, difference: book.difference });
       reports.push({ currencyCode, currencyMinorUnit: profitLoss.currencyMinorUnit, profitLoss, cashFlow, ledger, balanceSheet });
     }
-    const snapshot = { month, reports, missingCostCount, draftCount, unmatchedCount, pendingGatewayCount, checks, reviewRequired };
+    // Unidentified receipts cannot be attributed to an individual currency.
+    // Use the shared cutoff count once, even when several currencies are active.
+    const legacyPosCount = reports[0].balanceSheet.legacyPosCount;
+    if (legacyPosCount) reviewRequired = true;
+    const snapshot = { month, reports, missingCostCount, draftCount, unmatchedCount, pendingGatewayCount, checks, reviewRequired,
+      ...(legacyPosCount && { legacyPosCount }) };
     const inconsistent = checks.some(c => BigInt(c.cashReconciliation?.difference ?? 0) !== 0n);
     return { ...snapshot, closedThrough, canClose: canClose && !pendingGatewayCount && !inconsistent,
       canReopen, version: hash([businessId, closingRevision, snapshot]) };
@@ -207,7 +214,7 @@ export class MonthlyCloseService {
       if (closing ? !reviewed.canClose : !reviewed.canReopen) {
         throw new ConflictException('Tutup bulan yang sudah selesai secara berurutan. Hanya bulan terakhir yang dapat dibuka kembali.');
       }
-      const { missingCostCount, unmatchedCount, draftCount } = reviewed;
+      const { missingCostCount, unmatchedCount, draftCount, legacyPosCount } = reviewed;
       let reviewRequired = reviewed.reviewRequired;
       const checks = reviewed.checks.map(check => ({ ...check, accounts: check.accounts.map(a => {
         const amounts = a.kind === 'bank' ? bank : actual;
@@ -240,11 +247,11 @@ export class MonthlyCloseService {
         actorId: userId, actorName: business.user.email,
         snapshot: closing ? JSON.stringify({ month, timeZone: 'Asia/Jakarta', reports: reviewed.reports,
           checks, reviewRequired, acknowledged: acknowledgeWarnings === true,
-          missingCostCount, unmatchedCount, draftCount }) : null,
+          missingCostCount, unmatchedCount, draftCount, legacyPosCount }) : null,
       }, select: { id: true, closedThrough: true } });
       await tx.auditLog.create({ data: { businessId, userId, action, resource: 'monthly-close', resourceId: event.id,
         changes: JSON.stringify({ revision, month, previousMonth: business.closedThrough, closedThrough, reason,
-          missingCostCount, unmatchedCount, draftCount, reviewRequired, acknowledged: acknowledgeWarnings === true }) } });
+          missingCostCount, unmatchedCount, draftCount, legacyPosCount, reviewRequired, acknowledged: acknowledgeWarnings === true }) } });
       return event;
     }, transactionOptions);
   }

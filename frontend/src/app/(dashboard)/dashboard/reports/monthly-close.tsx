@@ -12,12 +12,15 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { authService } from "@/lib/auth";
+import { getBusinessDb, withBusinessLock } from "@/lib/db";
+import { readCostHolds, useCostHolds } from "../products/use-cost-holds";
 import { generateId } from "@/lib/id";
 import { clearSubmission, retainSubmission } from "@/lib/submission-recovery";
 import { jakartaDay } from "@/lib/jakarta-date";
 import { checkClosing, closingEndpoint as endpoint, readClosing, type ClosingReference } from "./closing-attempt";
 import { throughMonth, useReview } from "../transaction-review/use-review";
 import { MonthFigures, type CurrencyReport } from "./monthly-figures";
+import { LegacyReceipts } from "./pos-summary";
 import { ClosingChecks, reviewCash, type CashCount, type ClosingCheck } from "./closing-checks";
 
 type Action = ClosingReference["action"];
@@ -28,10 +31,12 @@ interface Attempt extends ClosingReference {
 }
 const warningKeys = ["missingCostCount", "draftCount", "unmatchedCount"] as const;
 interface Snapshot {
+  legacyPosCount?: number;
   month: string; reports: CurrencyReport[]; createdAt: string; actorName: string;
   checks?: ClosingCheck[]; acknowledged?: boolean; missingCostCount?: number; draftCount?: number; unmatchedCount?: number;
 }
 interface Preview {
+  legacyPosCount?: number;
   month: string; reports: CurrencyReport[]; version: string; closedThrough: string | null;
   canClose: boolean; canReopen: boolean; missingCostCount: number; draftCount: number; unmatchedCount: number;
   pendingGatewayCount?: number; checks?: ClosingCheck[]; reviewRequired?: boolean;
@@ -201,12 +206,20 @@ function MonthControl({ storageKey, initialMonth }: { storageKey: string; initia
 
 function Review({ data, current, saving, select, archive, save, close }: {
   data: Preview; current: string; saving: boolean; select: (month: string) => void;
-  archive: (id: string) => void; save: (attempt: Attempt) => void; close: () => void;
+  archive: (id: string) => void; save: (attempt: Attempt) => Promise<void>; close: () => void;
 }) {
   const t = useTranslations("monthlyClose"), common = useTranslations("common");
   const { isOnline, pendingCount } = useSync();
   const gateway = useTranslations("pendingGateway");
   const review = useReview();
+  const costs = useCostHolds(data.month);
+  const [checkFailed, setCheckFailed] = useState(false);
+  const [checking, setChecking] = useState(false);
+  const mounted = useRef(false);
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
   const local = throughMonth(review.entries, data.month);
   const fingerprint = JSON.stringify([pendingCount, local]);
   const [acknowledgedPending, setAcknowledgedPending] = useState<string | null>(null);
@@ -222,21 +235,39 @@ function Review({ data, current, saving, select, archive, save, close }: {
   const ack = needsReview && acknowledgedPending === fingerprint;
   const action = canReopen ? "reopen" : "close";
   const pendingPayment = (data.pendingGatewayCount ?? 0) > 0;
-  const blocked = pendingPayment || cash.mismatch;
+  const hold = canClose && (!costs || !!costs.conflicts.length || !!costs.pending);
+  const blocked = pendingPayment || cash.mismatch || hold;
   const valid = canReopen ? !!reason.trim() : canClose && !blocked && !cash.invalid && month < current && (!needsReview || ack);
 
-  function submit() {
-    if (!valid) return;
-    if (canClose && JSON.stringify([pendingCount, throughMonth(review.refresh(), month)]) !== fingerprint) {
-      setAcknowledgedPending(null);
-      return;
-    }
-    save({
+  async function submit() {
+    if (!valid || checking || saving) return;
+    const attempt: Attempt = {
       action, month, requestId: generateId(), expectedVersion: data.version, acknowledgeWarnings: ack,
       ...(!canReopen && cash.counts.length > 0 && { cashCounts: cash.counts }),
       ...(!canReopen && cash.bankBalances.length > 0 && { bankBalances: cash.bankBalances }),
       ...(canReopen && { reason: reason.trim() }),
-    });
+    };
+    if (canReopen) return save(attempt);
+    setChecking(true);
+    setCheckFailed(false);
+    try {
+      const db = getBusinessDb();
+      await withBusinessLock(db.cacheScope, async () => {
+        const latest = await readCostHolds(month);
+        if (!mounted.current || authService.getCacheScope() !== db.cacheScope) return;
+        const count = await db.syncQueue.count();
+        if (!mounted.current || latest.conflicts.length || latest.pending ||
+            JSON.stringify([count, throughMonth(review.refresh(), month)]) !== fingerprint) {
+          setAcknowledgedPending(null);
+          return;
+        }
+        await save(attempt);
+      });
+    } catch {
+      setCheckFailed(true);
+    } finally {
+      setChecking(false);
+    }
   }
   return <>
     <div className="min-h-0 space-y-4 overflow-y-auto px-5 py-4 text-sm">
@@ -249,10 +280,24 @@ function Review({ data, current, saving, select, archive, save, close }: {
         {closedThrough && !canReopen && <Button disabled={saving} variant="link" className="min-h-11 px-1"
           onClick={() => select(closedThrough)}>{t("latest", { month: closedThrough })}</Button>}
       </div>
+      {canClose && (checkFailed || costs === null) && <p role="alert" className="text-destructive">
+        {locale === "id" ? "HPP di peramban ini belum dapat diperiksa. Buka kembali pratinjau sebelum mengunci." :
+          "Could not verify local costs. Reopen the preview before closing."}
+      </p>}
+      {hold && costs && <div role="alert" className="rounded-lg border border-amber-400/60 bg-amber-50 p-3 dark:bg-amber-950">
+        {costs.conflicts.length > 0 ? <>
+          <p>{locale === "id" ? "Selesaikan tinjauan HPP sebelum mengunci bulan ini." : "Resolve cost changes before closing this month."}</p>
+          {costs.conflicts.map(product => <Link key={product.id} className="flex min-h-11 items-center font-medium underline wrap-anywhere"
+            href={"/dashboard/products?filter=missing-cost&conflict=" + encodeURIComponent(product.costConflict!.id)}
+            onClick={close}>{product.name}</Link>)}
+        </> : <p>{locale === "id" ? "Tunggu sinkronisasi HPP di peramban ini sebelum mengunci bulan ini." :
+          "Wait for this browser to sync pending product costs before closing."}</p>}
+      </div>}
       {pendingPayment && <div role="alert" className="space-y-2 rounded-lg border border-amber-400/60 bg-amber-50 p-3 dark:bg-amber-950">
         <p>{gateway("blocksClose", { count: data.pendingGatewayCount! })}</p>
         <Button asChild className="min-h-11"><Link href="/dashboard/payments">{gateway("review")}</Link></Button>
       </div>}
+      <LegacyReceipts count={data.legacyPosCount} />
       <ClosingChecks month={month} checks={data.checks} inputs={cashInputs} unmatched={data.unmatchedCount} saving={saving} close={close}
         change={canClose && !blocked ? (id, value) => {
           setCashInputs(values => ({ ...values, [id]: value }));
@@ -303,8 +348,8 @@ function Review({ data, current, saving, select, archive, save, close }: {
     <DialogFooter className="flex-row flex-wrap items-center justify-end gap-2 border-t p-4">
       <Button variant="outline" className="h-11" disabled={saving} onClick={close}>{common("close")}</Button>
       {(canReopen || canClose) && <Button className="min-h-11 whitespace-normal" variant={canReopen ? "destructive" : "default"}
-        disabled={!isOnline || saving || !valid} onClick={submit}>
-        {saving ? common("loading") : t(canReopen ? "confirmReopen" : "confirmClose", { month })}</Button>}
+        disabled={!isOnline || saving || checking || !valid} onClick={submit}>
+        {saving || checking ? common("loading") : t(canReopen ? "confirmReopen" : "confirmClose", { month })}</Button>}
     </DialogFooter>
   </>;
 }
@@ -323,6 +368,7 @@ function Archive({ snapshot, id, back }: { snapshot: Snapshot; id: string; back:
   return <>
     <div className="min-h-0 space-y-3 overflow-y-auto p-5 text-sm">
       <p className="font-semibold">{snapshot.month} WIB</p>
+      <LegacyReceipts count={snapshot.legacyPosCount} />
       <p className="break-words">{dates.format(new Date(snapshot.createdAt))} WIB · {snapshot.actorName}</p>
       {warningKeys.map(key => (snapshot[key] ?? 0) > 0 && <p key={key}>{t(key, { count: snapshot[key]! })}</p>)}
       <ClosingChecks checks={snapshot.checks} archived acknowledged={snapshot.acknowledged} unmatched={snapshot.unmatchedCount} />
