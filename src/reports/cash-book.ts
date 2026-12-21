@@ -26,10 +26,12 @@ export async function cashBook(tx: Prisma.TransactionClient, businessId: string,
       { date: { lt: linkWindowEnd } },
       // A later QRIS settlement still identifies the bank of the earlier
       // receipts. Follow the saved link without changing other match windows.
+      { recordKind: 'pos', posRefunds: { some: { kind: 'qris', refund: posReturnScope(businessId, currencyCode, date) } } },
       { recordKind: 'pos', posMatch: { allocations: { some: { transaction: posScope(businessId, currencyCode, date) } } } },
     ] },
       select: { accountKey: true, direction: true, amount: true, currencyMinorUnit: true, date: true,
           paymentId: true, recordId: true, recordKind: true, allocations: { select: { paymentId: true } },
+          posRefunds: { where: { kind: 'qris' }, select: { returnId: true } },
           posMatch: { select: { feeExpenseId: true, allocations: { select: { transactionId: true } } } } } }),
     tx.payment.findMany({ where: { invoice, currencyCode, date, balanceUse: null },
       select: { id: true, amount: true, date: true, cashAccountId: true,
@@ -73,6 +75,7 @@ export async function cashBook(tx: Prisma.TransactionClient, businessId: string,
     if (entry.recordKind === 'pos' && entry.posMatch) {
       // Attribute each existing receipt separately, keeping its original WIB date.
       for (const part of entry.posMatch.allocations) links.set('pos:' + part.transactionId, id);
+      for (const refund of entry.posRefunds) links.set('posRefund:' + refund.returnId, id);
       if (entry.posMatch.feeExpenseId) links.set('expense:' + entry.posMatch.feeExpenseId, id);
     } else if (entry.recordId) links.set(entry.recordKind + ':' + entry.recordId, id);
     if (entry.recordId && (entry.recordKind === 'internalIn' || entry.recordKind === 'internalOut' || entry.recordKind === 'expense')) {

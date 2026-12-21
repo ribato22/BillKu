@@ -9,7 +9,6 @@ import { assignBarcode, BarcodeInput, findProducts } from './barcode';
 import { minorAmount, prepareSale, SaleInput, saleView } from './sale';
 import { assertPosActor } from './pos-actor';
 import { previousShift, ReviewInput, reviewDifference, varianceNote } from './handover';
-import { documentAmount } from '../payments/payment-receipt';
 import { shiftInclude, shiftView } from './shift';
 
 const saleFields = { items: true, returns: { where: { cancelledAt: null }, select: { total: true } } } as const;
@@ -30,7 +29,7 @@ export class PosService {
       const { defaultCurrency } = await tx.business.findUniqueOrThrow({ where: { id: businessId },
         select: { defaultCurrency: { select: { code: true, minorUnit: true } } } });
       const previous = await previousShift(tx, businessId, defaultCurrency, drawerAccountId);
-      return previous?.closingCash != null ? { ...previous, closingCash: documentAmount(previous.closingCash) } : null;
+      return previous ? { ...previous.base, ...previous.snapshot } : null;
     });
   }
 
@@ -38,7 +37,7 @@ export class PosService {
     return this.prisma.$transaction(tx => reviewDifference(tx, businessId, sessionId, actorId, dto));
   }
 
-  async openSession(businessId: string, dto: { cashierId: string; cashierName: string; openingCash?: number; drawerAccountId?: string; previousSessionId?: string; openingReason?: string }) {
+  async openSession(businessId: string, dto: { cashierId: string; cashierName: string; openingCash?: number; drawerAccountId?: string; previousSessionId?: string; handoverVersion?: string; openingReason?: string }) {
     if (typeof dto.cashierId !== 'string' || !dto.cashierId || typeof dto.cashierName !== 'string' || !dto.cashierName.trim()) {
       throw new BadRequestException('Identitas kasir tidak valid.');
     }
@@ -54,13 +53,16 @@ export class PosService {
       if (active) throw new BadRequestException('Tutup sesi kasir sebelumnya terlebih dahulu.');
       const drawerAccountId = dto.drawerAccountId;
       const previous = drawerAccountId == null ? null : await previousShift(tx, businessId, owner.defaultCurrency, drawerAccountId);
-      if ((dto.previousSessionId ?? null) !== (previous?.id ?? null)) {
+      if ((dto.previousSessionId ?? null) !== (previous?.base.id ?? null) ||
+          (dto.handoverVersion ?? null) !== (previous?.snapshot?.handoverVersion ?? null)) {
         throw new ConflictException('Serah terima berubah. Periksa ulang hitungan terakhir laci ini.');
       }
       if (previous && dto.openingCash == null) throw new BadRequestException('Hitung kas awal laci.');
-      const openingReason = previous && previous.closingCash !== openingCash ? varianceNote(dto.openingReason) : null;
+      const reference = previous && BigInt(previous.snapshot?.expectedOpeningCash ?? previous.base.closingCash);
+      const openingReason = reference !== null && reference !== openingCash ? varianceNote(dto.openingReason) : null;
       const session = await tx.pOSSession.create({ data: {
-        drawerAccountId, previousSessionId: previous?.id, previousCash: previous?.closingCash, openingReason,
+        drawerAccountId, previousSessionId: previous?.base.id, previousCash: previous ? BigInt(previous.base.closingCash) : null, openingReason,
+        handoverSnapshot: previous?.snapshot ? JSON.stringify(previous.snapshot) : null,
         businessId, cashierId: dto.cashierId, cashierName: dto.cashierName.trim(), openingCash,
         currencyCode: owner.defaultCurrency.code, currencyMinorUnit: owner.defaultCurrency.minorUnit,
       } });

@@ -2,9 +2,11 @@ import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { join, resolve } from 'node:path';
+import type { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { PurchaseOrdersService } from '../purchase-orders/purchase-orders.service';
 import { expenseFromStatement } from './bank-expense';
+import { bankHistory } from './bank-history';
 import { entryVersion, withReceipt, type EntryWithReceipt } from './bank-match';
 import { findRecords, linkRecord } from './bank-records';
 import { BankReconciliationService } from './bank-reconciliation.service';
@@ -129,6 +131,152 @@ describe('matching existing bank records across posting dates', () => {
     await expect(check()).rejects.toThrow(/transfer internal/);
     await db.internalTransfer.update({ where: { id: transfer.id }, data: { cancelledAt: new Date() } });
     await expect(check()).resolves.toMatchObject({ existingCount: 0, nearbyCount: 1 });
+  });
+
+  async function registerRefund(extra: Partial<Prisma.POSReturnUncheckedCreateInput> = {}, voidedAt?: Date) {
+    const shopId = extra.businessId ?? businessId;
+    const session = await db.pOSSession.create({ data: { businessId: shopId, cashierId: userId, cashierName: 'Kasir' } });
+    const ticket = await db.pOSTransaction.create({ data: {
+      sessionId: session.id, businessId: shopId, receiptNumber: 'RCP-' + randomUUID(), paymentMethod: 'qris',
+      currencyCode, currencyMinorUnit, total: 100000, createdAt: first, voidedAt,
+    } });
+    const refund = await db.pOSReturn.create({ data: { businessId, transactionId: ticket.id, createdAt: date,
+      currencyCode, currencyMinorUnit, total: 6500, taxAmount: 0, costAmount: '0', paymentMethod: 'transfer',
+      items: '[]', reason: 'Catatan pribadi', ...extra } });
+    return { refund, ticket };
+  }
+
+  it('matches only exact, active noncash register refunds in this bank and shop across the WIB window', async () => {
+    const foreign = await db.business.create({ data: { name: 'Toko lain',
+      user: { create: { email: randomUUID() + '@example.test', passwordHash: 'test' } } } });
+    await registerRefund({ businessId: foreign.id });
+    await registerRefund({ paymentMethod: 'cash' });
+    await registerRefund({ cancelledAt: new Date() });
+    await registerRefund({}, new Date());
+    await registerRefund({ cashAccountId: other });
+    await registerRefund({ currencyCode: 'USD' });
+    await registerRefund({ createdAt: new Date(first.getTime() - 1) });
+    await registerRefund({ createdAt: new Date(last.getTime() + 1) });
+    await registerRefund({ total: 650001, currencyMinorUnit: 2 });
+    const a = await registerRefund({ createdAt: first, cashAccountId: bank });
+    const b = await registerRefund({ createdAt: last, currencyMinorUnit: 2, total: 650000, paymentMethod: 'qris' });
+    const entry = await statement();
+    const records = await findRecords(db, entry);
+    expect(records).toMatchObject([
+      { kind: 'posRefund', id: a.refund.id, date: '2026-01-29', dayDistance: 3, amount: 6500 },
+      { kind: 'posRefund', id: b.refund.id, date: '2026-02-04', dayDistance: 3, amount: 650000, currencyMinorUnit: 2 },
+    ]);
+    expect(records[0].label).toContain(a.ticket.receiptNumber);
+    expect(JSON.stringify(records)).not.toContain(a.refund.reason);
+    expect(await findRecords(db, await statement(6500, 'incoming'))).toEqual([]);
+    await db.pOSReturn.update({ where: { id: a.refund.id }, data: { cancelledAt: new Date() } });
+    await expect(db.$transaction(tx => linkRecord(tx, entry, userId, {
+      id: a.refund.id, kind: 'posRefund', expectedVersion: entryVersion(entry),
+    }))).rejects.toMatchObject({ status: 409 });
+  });
+
+  it('links a register refund only once, records both actions, blocks a duplicate expense and supports exact retries', async () => {
+    const { refund, ticket } = await registerRefund();
+    const entry = await statement();
+    const alt = await statement();
+    const confirm = preview(entry);
+    const review = await confirm.check();
+    expect(review).toMatchObject({ existingCount: 1 });
+    if (!('reviewVersion' in review)) throw new Error('Expected review');
+    await expect(confirm.save(review.reviewVersion, true, true)).rejects.toMatchObject({ status: 409 });
+    const service = new BankReconciliationService(db, new PaymentsService(db));
+    const actor = { userId, businessId, email: 'owner@example.test', role: 'owner' as const };
+    const request = { kind: 'posRefund', id: refund.id, expectedVersion: entryVersion(entry) };
+    const link = () => service.record(actor, entry.id, request);
+    await expect(service.record({ ...actor, userId: randomUUID() }, entry.id, request))
+      .rejects.toMatchObject({ status: 403 });
+    const [linked, replay] = await Promise.all([link(), link()]);
+    expect(linked).toMatchObject({ recordKind: 'posRefund', recordId: refund.id, status: 'matched' });
+    expect(replay).toEqual(linked);
+    const allocation = () => db.posRefundAllocation.findUnique({ where: { returnId: refund.id } });
+    expect(await allocation()).toMatchObject({ kind: 'debit', entryId: entry.id });
+    expect(await findRecords(db, alt)).toEqual([]);
+    await expect(service.record(actor, alt.id, { ...request, expectedVersion: entryVersion(alt) }))
+      .rejects.toMatchObject({ status: 409 });
+    await expect(service.record(actor, entry.id, { ...request, id: 'other' })).rejects.toMatchObject({ status: 409 });
+    const unlink = () => service.record(actor, entry.id, { expectedVersion: linked.version, reason: 'Salah debit' });
+    await close();
+    expect(await link()).toEqual(linked);
+    await expect(unlink()).rejects.toMatchObject({ status: 409 });
+    await db.business.update({ where: { id: businessId }, data: { closedThrough: null } });
+    const released = await unlink();
+    expect(released.status).toBe('unmatched');
+    expect(await allocation()).toBeNull();
+    expect(await unlink()).toEqual(released);
+    await expect(link()).rejects.toMatchObject({ status: 409 });
+    expect((await service.history(businessId, entry.id, 1, 10)).data).toMatchObject([
+      { action: 'unlink', recordKind: 'posRefund', reason: 'Salah debit', sourceRecordLabel: expect.stringContaining(ticket.receiptNumber) },
+      { action: 'match', recordKind: 'posRefund', targetRecordLabel: expect.stringContaining(ticket.receiptNumber) },
+    ]);
+    expect(await findRecords(db, alt)).toMatchObject([{ id: refund.id }]);
+    await service.record(actor, alt.id, { ...request, expectedVersion: entryVersion(alt) });
+    // The linked refund is no longer a candidate for a different debit.
+    expect(await preview(await statement()).check()).toMatchObject({ existingCount: 0, nearbyCount: 0 });
+    expect(await db.pOSReturn.findUnique({ where: { id: refund.id } })).toEqual(refund);
+    expect(await db.expense.count({ where: { businessId } })).toBe(0);
+    expect(await db.payment.count({ where: { invoice: { businessId } } })).toBe(0);
+  });
+
+  it('requires open periods and a registered bank covering the register refund and statement', async () => {
+    const { refund } = await registerRefund({ createdAt: first });
+    const entry = await statement();
+    const match = () => db.$transaction(tx => linkRecord(tx, entry, userId, {
+      id: refund.id, kind: 'posRefund', expectedVersion: entryVersion(entry),
+    }));
+    await db.business.update({ where: { id: businessId }, data: { closedThrough: '2026-01' } });
+    await expect(match()).rejects.toMatchObject({ status: 409 });
+    await db.business.update({ where: { id: businessId }, data: { closedThrough: null } });
+    await db.openingBalance.update({ where: { id: bank }, data: { date } });
+    await expect(match()).rejects.toMatchObject({ status: 409 });
+    await db.openingBalance.delete({ where: { id: bank } });
+    await expect(match()).rejects.toMatchObject({ status: 409 });
+    await registerRefund();
+    await expect(preview(entry).check()).rejects.toMatchObject({ status: 409 });
+  });
+
+  it('rejects an already settled QRIS refund and rolls back the debit reservation if the audit fails', async () => {
+    const { refund } = await registerRefund({ paymentMethod: 'qris' });
+    const payout = await statement(93500, 'incoming');
+    const entry = await statement();
+    const link = () => db.$transaction(tx => linkRecord(tx, entry, userId, {
+      id: refund.id, kind: 'posRefund', expectedVersion: entryVersion(entry),
+    }));
+    await db.posRefundAllocation.create({ data: { returnId: refund.id, entryId: payout.id, kind: 'qris' } });
+    expect(await findRecords(db, entry)).toEqual([]);
+    await expect(link()).rejects.toMatchObject({ status: 409 });
+    await db.posRefundAllocation.delete({ where: { returnId: refund.id } });
+    expect(await findRecords(db, entry)).toMatchObject([{ id: refund.id }]);
+    await db.$executeRawUnsafe("CREATE TRIGGER fail_refund BEFORE INSERT ON audit_logs BEGIN SELECT RAISE(ABORT, 'fail audit'); END");
+    try {
+      await expect(link()).rejects.toThrow();
+    } finally { await db.$executeRawUnsafe('DROP TRIGGER fail_refund'); }
+    expect(await db.posRefundAllocation.findUnique({ where: { returnId: refund.id } })).toBeNull();
+    expect(await db.bankStatementEntry.findUnique({ where: { id: entry.id } }))
+      .toMatchObject({ recordKind: null, recordId: null, matchVersion: entry.matchVersion });
+  });
+
+  it('retains distinct refund references and the separate fee on both QRIS history events', async () => {
+    const entry = await statement(79300, 'incoming');
+    const posRefunds = [
+      { id: 'refund-first-abcdefgh', receiptNumber: 'RCP-1', date: '2026-01-31', amount: 15000, paymentMethod: 'qris' },
+      { id: 'refund-last-ijklmnop', receiptNumber: 'RCP-1', date: '2026-02-01', amount: 5000, paymentMethod: 'qris' },
+    ];
+    for (const mode of ['linkPos', 'unlinkPos']) {
+      await db.auditLog.create({ data: { businessId, userId, resource: 'bank-reconciliation', resourceId: entry.id,
+        action: mode === 'linkPos' ? 'match' : 'correct',
+        changes: JSON.stringify({ mode, posReceipts: ['RCP-1'], posRefunds, posRefundTotal: 20000, posFee: 700, currencyMinorUnit }),
+      } });
+    }
+    const events = (await bankHistory(db, businessId, entry.id, 0, 20)).data;
+    expect(events).toMatchObject(['unlinkPos', 'linkPos'].map(action => ({
+      action, posReceipts: ['RCP-1'], posFee: 700, posRefundTotal: 20000,
+      posRefunds: ['RCP-1 · #abcdefgh', 'RCP-1 · #ijklmnop'],
+    })));
   });
 
   it('suggests active transferred customer balance and sales refunds on the original dates only', async () => {

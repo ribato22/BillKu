@@ -69,7 +69,7 @@ export function AdjustmentForm({ detail, mode, busy, t, review, cancel, owner, m
     if (tax) draft.taxPercent = minor(tax, 0);
     if (method === "cash" && cash) draft.cashReceived = minor(cash, digits);
   }
-  const editable = !!latestReturn && !latestReturn.closed;
+  const editable = !!latestReturn && !latestReturn.closed && !latestReturn.matched;
   const valid = mode === "cancelReturn" ? editable : returning ? (!revising || editable) &&
     selected.length > 0 && returnItems.every(({ qty }, i) => qty >= 1 && qty <= selected[i].left) : mode === "void" || (
     items.every(row => Number.isSafeInteger(row.unitPrice)) && Number.isSafeInteger(draft.discount) &&

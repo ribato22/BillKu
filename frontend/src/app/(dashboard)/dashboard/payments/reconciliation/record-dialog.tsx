@@ -99,7 +99,8 @@ export default function RecordDialog({ entry, onClose, onSaved, onReload }: {
         <p className="break-words"><BankDate date={entry.date} />{entry.description}</p>
         {error ? <p role="alert" className="text-destructive">{error}</p> : entry.recordKind ? <>
           <p className="break-words rounded-lg bg-muted p-3 font-medium">{t(entry.recordKind)} · {entry.recordLabel}</p>
-          <p>{t(entry.recordKind === "internalIn" || entry.recordKind === "internalOut" ? "unlinkTransfer" : "unlinkHint")}</p>
+          <p>{t(entry.recordKind === "internalIn" || entry.recordKind === "internalOut" ? "unlinkTransfer" :
+            entry.recordKind === "posRefund" ? "unlinkPosRefund" : "unlinkHint")}</p>
           <label className="grid gap-1.5 font-medium">{correction("reason")}
             <Textarea required maxLength={500} disabled={saving} value={reason} onChange={event => setReason(event.target.value)} />
           </label>
@@ -110,7 +111,7 @@ export default function RecordDialog({ entry, onClose, onSaved, onReload }: {
       </div>
       <div className="space-y-3 border-t p-4">
         {!error && selected && <p role="status" className="max-h-[20dvh] overflow-y-auto break-words text-sm">
-          {t("preview", { amount: moneyLabel, label: selected.label })}
+          {t(selected.kind === "posRefund" ? "posRefundPreview" : "preview", { amount: moneyLabel, label: selected.label })}
         </p>}
         {!isOnline && !error && <p role="status" className="text-sm">{t("offline")}</p>}
         <DialogFooter className="grid grid-cols-[auto_1fr] sm:flex">

@@ -56,7 +56,7 @@ export interface BankEntry extends Currency {
 export interface BankRecord extends Currency {
   beforeOpening?: boolean;
   id: string;
-  kind: "expense" | "supplierPayment" | "supplierRefund" | "customerRefund" | "internalIn" | "internalOut";
+  kind: "expense" | "supplierPayment" | "supplierRefund" | "customerRefund" | "posRefund" | "internalIn" | "internalOut";
   date: string;
   label: string;
   amount: number | string;

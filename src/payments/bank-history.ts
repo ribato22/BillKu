@@ -1,5 +1,6 @@
 import { NotFoundException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
+import { posRefundLabel } from './bank-records';
 
 type Audit = { id: string; createdAt: Date; actorEmail: string; action: 'match' | 'correct'; changes: string | null };
 
@@ -51,9 +52,15 @@ export async function bankHistory(tx: Prisma.TransactionClient, businessId: stri
         posReceipts: details.posReceipts.filter(value => typeof value === 'string'),
         posFee: details.posFee, currencyMinorUnit: details.currencyMinorUnit,
       }),
+      ...(pos && Array.isArray(details.posRefunds) && details.posRefunds.length > 0 && {
+        posRefunds: details.posRefunds.flatMap(row => typeof row?.id === 'string' && typeof row.receiptNumber === 'string'
+          ? [posRefundLabel(row.receiptNumber, row.id)] : []),
+        posRefundTotal: details.posRefundTotal,
+      }),
       ...(allocated && Array.isArray(details.lines) && { lines: details.lines.map(({ invoiceNumber, previousAmount, amount, receiptEffect, excess, previousExcess }) =>
         ({ invoiceNumber, previousAmount, amount, receiptEffect, ...(excess && { excess }), ...(previousExcess && { previousExcess }) })) }),
       ...(typeof details.excess === 'number' && { excess: details.excess, currencyMinorUnit: details.currencyMinorUnit }),
+      ...(details.recordKind === 'posRefund' && { recordKind: 'posRefund' }),
       ...(typeof details.sourceRecordLabel === 'string' && { sourceRecordLabel: details.sourceRecordLabel }),
       ...(typeof details.recordLabel === 'string' && { targetRecordLabel: details.recordLabel }),
       sourceInvoiceNumber: isMatch ? null : numberFor(details.sourceInvoiceNumber, details.sourceInvoiceId),

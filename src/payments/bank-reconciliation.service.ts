@@ -181,8 +181,17 @@ export class BankReconciliationService {
   }
 
   async record(user: CurrentUserData, id: string, input: RecordSelection) {
-    return this.prisma.$transaction(async tx =>
-      linkRecord(tx, await this.entry(tx, user.businessId, id), user.userId, input));
+    try {
+      return await this.prisma.$transaction(async tx => {
+        await bankOwner(tx, user);
+        return linkRecord(tx, await this.entry(tx, user.businessId, id), user.userId, input);
+      });
+    } catch (error) {
+      if (error instanceof Prisma.PrismaClientKnownRequestError && ['P2002', 'P2025'].includes(error.code)) {
+        throw new ConflictException('Mutasi atau pencocokan berubah. Periksa kembali transaksi.');
+      }
+      throw error;
+    }
   }
 
   async candidates(businessId: string, id: string, q: string, page: number, pageSize: number, correction?: string, includeExcess = false) {

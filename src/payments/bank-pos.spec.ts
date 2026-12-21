@@ -8,6 +8,7 @@ import { PrismaService } from '../prisma/prisma.service';
 import { bankHistory } from './bank-history';
 import { entryVersion, withReceipt, type EntryWithReceipt } from './bank-match';
 import { exactPosSources } from './bank-pos';
+import { linkRecord } from './bank-records';
 import { BankPosService } from './bank-pos.service';
 
 describe('Bank deposits from register sales', () => {
@@ -58,6 +59,101 @@ describe('Bank deposits from register sales', () => {
     businessId = user.businessId;
     accountId = (await account('bank')).id;
     sessionId = (await db.pOSSession.create({ data: { businessId, cashierId: user.userId, cashierName: 'Pemilik' } })).id;
+  });
+
+  const refund = (transactionId: string, total: number, extra: Partial<Prisma.POSReturnUncheckedCreateInput> = {}) =>
+    db.pOSReturn.create({ data: { businessId, transactionId, total, taxAmount: 0, costAmount: '0',
+      currencyCode: 'IDR', currencyMinorUnit: 0, paymentMethod: 'qris', items: '[]', reason: 'Retur', createdAt: date, ...extra } });
+  const range = { from: '2025-01-04', to: '2025-02-04' };
+
+  it('takes two QRIS refunds out of the net settlement, keeping one real fee and releasing the original refunds on unlink', async () => {
+    const row = await deposit(79300);
+    const receipt = await sale();
+    const one = await refund(receipt.id, 12000, { createdAt: first });
+    const two = await refund(receipt.id, 8000);
+    const ids = [one.id, two.id];
+    const input = { ...choice(row, [receipt.id], 700), qrisBatch: true, refundIds: ids, reviewedRefunds: true };
+    expect(await bank.candidates(user, row.id, '', 1, 1, range)).toMatchObject({
+      refundTotal: 2, total: 1, totalPages: 2, refunds: [expect.any(Object)], hasEligibleRefunds: true });
+    expect(await bank.candidates(user, row.id, 'invalid', 1, 20, range)).toMatchObject({
+      refundTotal: 0, hasEligibleRefunds: true });
+    await expect(bank.preview(user, row.id, { ...input, fee: 20700, refundIds: [], reviewedRefunds: false }))
+      .rejects.toMatchObject({ status: 400 });
+    await expect(bank.preview(user, row.id, { ...input, refundIds: [one.id, one.id] })).rejects.toMatchObject({ status: 400 });
+    await expect(bank.preview(user, row.id, { ...input, qrisBatch: false })).rejects.toMatchObject({ status: 400 });
+    const preview = await bank.preview(user, row.id, input);
+    expect(preview).toMatchObject({ gross: 100000, fee: 700, refunded: 20000, net: 79300 });
+    const saved = { ...input, reviewVersion: preview.reviewVersion, requestId: randomUUID() };
+    const linked = await bank.match(user, row.id, saved);
+    expect(await bank.match(user, row.id, saved)).toEqual(linked);
+    await expect(bank.match(user, row.id, { ...saved, refundIds: [one.id] })).rejects.toMatchObject({ status: 409 });
+    expect(await expenses()).toMatchObject([{ amount: 700n }]);
+    const detail = await bank.detail(user, row.id);
+    expect(detail).toMatchObject({ refunded: 20000, fee: 700, net: 79300, closed: false });
+    const other = await deposit(79300);
+    const next = await sale();
+    await expect(bank.preview(user, other.id, { ...input, expectedVersion: entryVersion(other), transactionIds: [next.id] }))
+      .rejects.toMatchObject({ status: 409 });
+    const unlink = { expectedVersion: linked.version, reviewVersion: detail.reviewVersion, reason: 'Salah batch', requestId: randomUUID() };
+    await db.business.update({ where: { id: businessId }, data: { closedThrough: '2025-02' } });
+    await expect(bank.unlink(user, row.id, unlink)).rejects.toMatchObject({ status: 409 });
+    await db.business.update({ where: { id: businessId }, data: { closedThrough: null } });
+    const released = await bank.unlink(user, row.id, unlink);
+    expect(await bank.unlink(user, row.id, unlink)).toEqual(released);
+    expect(await expenses()).toEqual([]);
+    expect(await db.posRefundAllocation.count({ where: { entryId: row.id } })).toBe(0);
+    expect(await db.pOSReturn.count({ where: { businessId, cancelledAt: null } })).toBe(2);
+  });
+
+  it('rechecks refund eligibility and bank reservations after preview without posting a partial fee', async () => {
+    const row = await deposit(79300);
+    const receipt = await sale();
+    const another = await sale();
+    const good = await refund(another.id, 20000);
+    const disallowed = [
+      await refund(receipt.id, 20000, { paymentMethod: 'transfer' }),
+      await refund(receipt.id, 20000, { paymentMethod: 'cash' }),
+      await refund(receipt.id, 20000, { cashAccountId: (await account('other')).id }),
+      await refund(receipt.id, 20000, { createdAt: new Date('2025-01-03T16:59:59Z') }),
+      await refund(receipt.id, 20000, { createdAt: new Date('2025-02-04T17:00:00Z') }),
+      await refund(receipt.id, 20000, { cancelledAt: date }),
+      await refund(receipt.id, 20000, { currencyCode: 'USD' }),
+      await refund(receipt.id, 20000, { businessId: (await shop()).businessId }),
+    ];
+    const input = { ...choice(row, [receipt.id], 700), qrisBatch: true, refundIds: [good.id], reviewedRefunds: true };
+    for (const bad of disallowed) {
+      await expect(bank.preview(user, row.id, { ...input, refundIds: [bad.id] })).rejects.toMatchObject({ status: 409 });
+    }
+    const preview = await bank.preview(user, row.id, input);
+    const debit = await deposit(20000, { direction: 'outgoing' });
+    await db.posRefundAllocation.create({ data: { entryId: debit.id, returnId: good.id, kind: 'debit' } });
+    await expect(bank.match(user, row.id, { ...input, reviewVersion: preview.reviewVersion, requestId: randomUUID() }))
+      .rejects.toMatchObject({ status: 409 });
+    expect(await expenses()).toEqual([]);
+    expect(await db.posBankAllocation.count({ where: { entryId: row.id } })).toBe(0);
+    expect((await db.bankStatementEntry.findUniqueOrThrow({ where: { id: row.id } })).matchVersion).toBe(0);
+  });
+
+  it('allows only one claim when a QRIS deposit and a debit compete for the same refund', async () => {
+    const receipt = await sale();
+    const returned = await refund(receipt.id, 20000);
+    const incoming = await deposit(79300);
+    const debit = await deposit(20000, { direction: 'outgoing' });
+    const input = { ...choice(incoming, [receipt.id], 700), qrisBatch: true, refundIds: [returned.id], reviewedRefunds: true };
+    const { reviewVersion } = await bank.preview(user, incoming.id, input);
+    const results = await Promise.allSettled([
+      bank.match(user, incoming.id, { ...input, reviewVersion, requestId: randomUUID() }),
+      db.$transaction(tx => linkRecord(tx, debit, user.userId,
+        { kind: 'posRefund', id: returned.id, expectedVersion: entryVersion(debit) })),
+    ]);
+    expect(results.filter(r => r.status === 'fulfilled')).toHaveLength(1);
+    const claimed = await db.posRefundAllocation.findUniqueOrThrow({ where: { returnId: returned.id } });
+    const qris = claimed.kind === 'qris';
+    expect(claimed.entryId).toBe(qris ? incoming.id : debit.id);
+    expect(await db.bankStatementEntry.count({ where: { businessId, recordId: { not: null } } })).toBe(1);
+    expect(await expenses()).toHaveLength(qris ? 1 : 0);
+    expect(await db.posBankAllocation.count({ where: { transactionId: receipt.id } })).toBe(qris ? 1 : 0);
+    expect((await db.pOSReturn.findUniqueOrThrow({ where: { id: returned.id } })).total).toBe(20000n);
   });
 
   it('settles 100 QRIS receipts across a weekend, checks exact fees and releases every receipt on unlink', async () => {

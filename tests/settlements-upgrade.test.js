@@ -138,9 +138,14 @@ test('upgrade from v1.17 preserves costs, documents and old return settlements w
     migrate('20261221070000_pos_drawer');
     migrate('20261221080000_drawer_changes');
     migrate('20261221090000_shift_handovers');
+    migrate('20261221110000_drawer_handovers');
+    migrate('20261221111000_pos_refund_allocations');
     const legacyShift = db.prepare('SELECT * FROM pos_sessions WHERE id=?').get('session');
     assert.equal(legacyShift.previous_cash, null);
     assert.equal(legacyShift.review_version, null);
+    assert.equal(legacyShift.handover_snapshot, null);
+    assert.equal(db.prepare('SELECT count(*) n FROM pos_refund_allocations').get().n, 0);
+    assert.throws(() => db.exec("INSERT INTO pos_refund_allocations VALUES ('old','missing','debit')"), /FOREIGN KEY/);
     assert.deepEqual(Object.values(db.prepare('SELECT total,cancelled_at,revised_at,replaces_id FROM pos_returns WHERE id=?')
       .get('old')), [10, null, null, null]);
     assert.equal(db.prepare('SELECT drawer_account_id FROM pos_sessions WHERE id=?').get('session').drawer_account_id, null);

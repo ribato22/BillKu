@@ -34,7 +34,7 @@ export type ReceiptDetail = {
   saleDrawerAccountId: string | null; refundDrawerAccountId: string | null;
   returned: { id: string; qty: number }[]; missingCosts: string[];
   latestReturn: {
-    id: string; createdAt: string; closed: boolean; total: MinorAmount; paymentMethod: string; items: ReturnItem[];
+    id: string; createdAt: string; closed: boolean; matched?: boolean; total: MinorAmount; paymentMethod: string; items: ReturnItem[];
   } | null;
 };
 const id = z.string().regex(/^[a-z0-9_-]+$/i);
@@ -363,7 +363,10 @@ function Overview({ detail, edit, locale, t, owner }: {
         <span>Refund · {methodLabel(latestReturn.paymentMethod, t)}</span>
         <strong className="bk-amount">{money(sale, latestReturn.total)}</strong>
       </p>
-      {latestReturn.closed
+      {latestReturn.matched
+        ? <p>{t("Refund sudah dicocokkan. Lepaskan tautannya di Rekonsiliasi Bank sebelum mengubah retur.",
+          "Refund matched. Unlink it in Bank Reconciliation before changing this return.")}</p>
+        : latestReturn.closed
         ? <p>{t("Periode retur ini sudah ditutup.", "This return belongs to a closed period.")}</p>
         : <div className="flex flex-wrap gap-2">
           <Button variant="outline" className="grow" onClick={() => edit("reviseReturn")}>{label("reviseReturn", t)}</Button>

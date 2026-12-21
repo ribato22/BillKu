@@ -85,6 +85,65 @@ describe('cash drawer and linked books over HTTP', () => {
     url = '/pos/sessions/' + sessionId + '/drawer';
   });
 
+  it('reconciles a bank deposit between shifts once and preserves both counts and the verified breakdown', async () => {
+    await db.pOSSession.update({ where: { id: sessionId }, data: { openingCash: 500000 } });
+    expect((await close((await current()).shiftVersion, 500000)).status).toBe(201);
+    const transfer = await db.internalTransfer.create({ data: {
+      requestId: randomUUID(), businessId: shopId, payloadHash: 'test', actorId: 'owner',
+      sourceId: drawer, targetId: bank, amount: 400000, date: new Date(), currencyCode: 'IDR',
+    } });
+    const query = '/pos/sessions/handover?drawerAccountId=' + drawer;
+    const preview = (await call(query)).data;
+    expect(preview).toMatchObject({ closingCash: 500000, expectedOpeningCash: 100000, handoverVersion: expect.any(String),
+      handoverEntries: [{ kind: 'out', amount: 400000, date: jakartaDateKey(transfer.date) }] });
+    const open = { openingCash: 100000, drawerAccountId: drawer, previousSessionId: sessionId };
+    expect((await call('/pos/sessions/open', open)).status).toBe(409);
+    const confirmed = { ...open, handoverVersion: preview.handoverVersion };
+    expect((await call('/pos/sessions/open', { ...confirmed, openingCash: 90000 })).status).toBe(400);
+    const next = (await call('/pos/sessions/open', confirmed)).data;
+    expect(next).toMatchObject({ previousCash: 500000, expectedOpeningCash: 100000, openingDifference: 0,
+      openingCash: 100000, expectedCash: 100000, handoverEntries: preview.handoverEntries });
+    expect((await call('/pos/sessions/' + next.id + '/close', { closingCash: 100000 })).data.needsReview).toBe(false);
+    expect((await call(query)).data).toEqual({ id: next.id, closingCash: 100000, closedAt: expect.any(String) });
+    expect(await db.internalTransfer.count({ where: { businessId: shopId } })).toBe(1);
+    await db.internalTransfer.update({ where: { id: transfer.id }, data: { cancelledAt: new Date() } });
+    expect((await call('/pos/sessions')).data[0]).toMatchObject({ openingDifference: 0, handoverEntries: preview.handoverEntries });
+  });
+
+  it('invalidates changed or cancelled intershift entries, includes fees once, and ignores old or future expenses', async () => {
+    await call(url, await move('expense', 1000));
+    expect((await close((await current()).shiftVersion, 9000)).status).toBe(201);
+    const query = '/pos/sessions/handover?drawerAccountId=' + drawer;
+    const start = (handoverVersion: string) => call('/pos/sessions/open', {
+      openingCash: 8300, drawerAccountId: drawer, previousSessionId: sessionId, handoverVersion, openingReason: 'Periksa uang koin',
+    });
+    const makeExpense = (amount: number, date = new Date()) => db.expense.create({ data: { businessId: shopId, date,
+      categoryType: 'operational', description: 'Private expense', currencyCode: 'IDR', amount, cashAccountId: drawer } });
+    await makeExpense(99999, new Date('2024-05-01'));
+    await makeExpense(99999, new Date('2099-05-01'));
+    const transfer = await db.internalTransfer.create({ data: {
+      requestId: randomUUID(), businessId: shopId, payloadHash: 'test', actorId: 'owner',
+      sourceId: drawer, targetId: bank, amount: 2000, date: new Date(), currencyCode: 'IDR',
+      fee: 200, feeExpenseId: (await makeExpense(200)).id,
+    } });
+    const first = (await call(query)).data;
+    expect(first.expectedOpeningCash).toBe(6800);
+    await db.internalTransfer.update({ where: { id: transfer.id }, data: { revision: { increment: 1 }, amount: 2500 } });
+    expect((await start(first.handoverVersion)).status).toBe(409);
+    const changed = (await call(query)).data;
+    await db.internalTransfer.update({ where: { id: transfer.id }, data: { cancelledAt: new Date(), feeExpenseId: null } });
+    await db.expense.delete({ where: { id: transfer.feeExpenseId! } });
+    expect((await start(changed.handoverVersion)).status).toBe(409);
+    await db.internalTransfer.create({ data: {
+      requestId: randomUUID(), businessId: shopId, payloadHash: 'test', actorId: 'owner',
+      sourceId: safe, targetId: drawer, amount: 500, date: new Date(), currencyCode: 'IDR',
+    } });
+    await makeExpense(1100);
+    const last = (await call(query)).data;
+    expect(JSON.stringify(last)).not.toContain('Private expense');
+    expect((await start(last.handoverVersion)).data).toMatchObject({ openingDifference: -100, expectedOpeningCash: 8400 });
+  });
+
   it('requires the preceding count from this drawer and reasons for both handover and closing gaps', async () => {
     const open = '/pos/sessions/open';
     const prior = (await current()).shiftVersion;

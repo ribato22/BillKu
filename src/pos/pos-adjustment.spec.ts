@@ -325,6 +325,27 @@ describe('Register receipt adjustments', () => {
     expect(await stock()).toMatchObject({ currentStock: 3, stockValue: '100' });
   });
 
+  it.each(['debit', 'qris'])('locks a %s refund even if bank matching occurs after a cancellation preview', async kind => {
+    const { id, items } = await sale();
+    const line = { id: items[0].id, qty: 1, restock: true };
+    await adjust.save(user, id, await confirm(id, { mode: 'return',
+      paymentMethod: kind === 'debit' ? 'transfer' : 'qris', items: [line] }));
+    const latest = (await adjust.detail(user, id)).latestReturn!;
+    const cancel = await confirm(id, { mode: 'cancelReturn', returnId: latest.id });
+    const entry = await db.bankStatementEntry.create({ data: { businessId, reference: randomUUID(), description: 'Bank',
+      account: 'Bank', accountKey: 'bank', date: new Date(), amount: 110, currencyCode: 'IDR', currencyMinorUnit: 0,
+      direction: kind === 'debit' ? 'outgoing' : 'incoming' } });
+    await db.posRefundAllocation.create({ data: { entryId: entry.id, returnId: latest.id, kind } });
+    expect((await adjust.detail(user, id)).latestReturn).toMatchObject({ matched: true });
+    await expect(adjust.save(user, id, cancel)).rejects.toMatchObject({ status: 409 });
+    await expect(adjust.preview(user, id, { mode: 'reviseReturn', returnId: latest.id,
+      items: [{ ...line, restock: false }] })).rejects.toMatchObject({ status: 409 });
+    expect((await stock()).currentStock).toBe(2);
+    await db.posRefundAllocation.delete({ where: { returnId: latest.id } });
+    await adjust.save(user, id, await confirm(id, { mode: 'cancelReturn', returnId: latest.id }));
+    expect((await stock()).currentStock).toBe(1);
+  });
+
   it('requires the latest active return, its original payment route, a real change and an open period', async () => {
     const { id, items } = await sale();
     const line = { id: items[0].id, qty: 1, restock: true };

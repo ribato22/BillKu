@@ -33,13 +33,13 @@ export class PosController {
   @Post('sessions/open')
   async openSession(
     @CurrentUser() user: CurrentUserData,
-    @Body() dto: { cashierId?: string; cashierName?: string; openingCash?: number; drawerAccountId?: string; previousSessionId?: string; openingReason?: string },
+    @Body() dto: { cashierId?: string; cashierName?: string; openingCash?: number; drawerAccountId?: string; previousSessionId?: string; handoverVersion?: string; openingReason?: string },
   ) {
     if (dto?.cashierId && dto.cashierId !== user.userId) throw new BadRequestException('Identitas kasir tidak sesuai.');
     const sessionDto = {
       cashierId: user.userId,
       cashierName: user.role === 'owner' && dto?.cashierName || user.email,
-      previousSessionId: dto?.previousSessionId, openingReason: dto?.openingReason,
+      previousSessionId: dto?.previousSessionId, handoverVersion: dto?.handoverVersion, openingReason: dto?.openingReason,
       openingCash: dto?.openingCash, drawerAccountId: dto?.drawerAccountId,
     };
     const data = await this.service.openSession(user.businessId, sessionDto);

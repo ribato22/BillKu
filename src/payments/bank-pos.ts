@@ -1,5 +1,6 @@
 import type { Prisma } from '@prisma/client';
 import { BadRequestException } from '@nestjs/common';
+import { posReturnScope } from '../reports/report-currency';
 import { reportDateRange } from '../reports/report-period';
 import { bankDateRange, bankDayDistance, jakartaDateKey, jakartaDateRange, jakartaDay, posBankWindowDays } from '../common/jakarta-calendar';
 import { isPeriodClosed } from '../common/period-lock';
@@ -41,7 +42,7 @@ type Search = {
 
 // Let the database filter the warning query by exact receipt totals, even
 // when a currency has changed precision since the sale.
-function exactPrices(row: EntryWithReceipt) {
+export function exactPrices(row: EntryWithReceipt) {
   const prices: { total: bigint; currencyMinorUnit: number }[] = [];
   for (let digits = 0; digits <= 9; digits++) {
     const total = inInvoiceUnits(row, { currencyCode: row.currencyCode, currencyMinorUnit: digits });
@@ -79,6 +80,32 @@ export async function posReceipts(tx: Tx, row: EntryWithReceipt, bank: Bank, sea
       line: { id: sale.id, receiptNumber: sale.receiptNumber, date, paymentMethod: sale.paymentMethod,
         amount: documentAmount(amount), currencyCode, currencyMinorUnit, dayDistance: bankDayDistance(sale.createdAt, row.date) },
     }];
+  });
+}
+
+// A provider can deduct a refund for a receipt settled in an earlier batch.
+// Use the refund's own date and bank, independent of the original sale date.
+export async function qrisRefunds(tx: Tx, row: EntryWithReceipt, bank: Bank,
+  search: { linked?: boolean; closedThrough?: string | null } = {}) {
+  const { businessId, currencyCode, currencyMinorUnit } = row;
+  const returns = await tx.pOSReturn.findMany({
+    where: {
+      ...posReturnScope(businessId, currencyCode, search.linked ? undefined : qrisRange(row.date)),
+      paymentMethod: 'qris', total: { gt: 0n }, OR: [{ cashAccountId: null }, { cashAccountId: bank.id }],
+      bankRefund: search.linked ? { entryId: row.id, kind: 'qris' } : null,
+    },
+    select: { id: true, createdAt: true, total: true, paymentMethod: true, cashAccountId: true,
+      currencyMinorUnit: true, transaction: { select: { receiptNumber: true } } },
+    orderBy: [{ createdAt: 'desc' }, { id: 'asc' }],
+  });
+  return returns.flatMap(refund => {
+    const date = jakartaDateKey(refund.createdAt);
+    if (date < jakartaDateKey(bank.date) || isPeriodClosed(search.closedThrough ?? null, refund.createdAt)) return [];
+    const amount = inInvoiceUnits({ ...row, amount: refund.total, currencyMinorUnit: refund.currencyMinorUnit }, row);
+    if (!amount) return [];
+    return [{ createdAt: refund.createdAt, cashAccountId: refund.cashAccountId, digits: refund.currencyMinorUnit,
+      line: { id: refund.id, receiptNumber: refund.transaction.receiptNumber, date, paymentMethod: refund.paymentMethod,
+        amount: documentAmount(amount), currencyCode, currencyMinorUnit, dayDistance: bankDayDistance(refund.createdAt, row.date) } }];
   });
 }
 

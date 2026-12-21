@@ -7,6 +7,9 @@ export const maxQrisReceipts = 500;
 
 export class PosSelection {
   @original() @IsOptional() @IsBoolean() qrisBatch?: boolean;
+  @original() @IsOptional() @IsBoolean() reviewedRefunds?: boolean;
+  @original() @IsOptional() @IsArray() @ArrayUnique() @ArrayMaxSize(maxQrisReceipts)
+  @IsString({ each: true }) @MaxLength(128, { each: true }) refundIds?: string[];
   @Matches(/^\d{1,10}\.[a-f0-9]{64}$/) expectedVersion!: string;
   @original() @IsArray() @ArrayUnique() @ArrayMinSize(1) @ArrayMaxSize(maxQrisReceipts)
   @IsString({ each: true }) @MaxLength(128, { each: true }) transactionIds!: string[];

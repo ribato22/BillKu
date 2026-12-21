@@ -10,16 +10,58 @@ import { Input } from "@/components/ui/input";
 import type { InvoiceCurrency } from "@/components/use-business-currency";
 import { authService } from "@/lib/auth";
 import { generateId } from "@/lib/id";
-import { formatMoney } from "@/lib/money";
-import { shiftTime, type Shift } from "./types";
+import { formatMoney, type MinorAmount } from "@/lib/money";
+import { shiftTime, type HandoverEntry, type Shift } from "./types";
 
+const nonnegative = z.union([z.number().int().nonnegative(), z.string().regex(/^\d+$/)]);
 const handover = z.object({
   id: z.string().min(1),
-  closingCash: z.union([z.number().int().nonnegative(), z.string().regex(/^\d+$/)]).nullable(),
+  closingCash: nonnegative.nullable(),
   closedAt: z.string().refine(value => Number.isFinite(Date.parse(value))),
+  handoverVersion: z.string().min(1).optional(),
+  expectedOpeningCash: z.union([z.number().int(), z.string().regex(/^-?\d+$/)]).optional(),
+  handoverEntries: z.array(z.object({
+    kind: z.enum(["in", "out", "expense"]),
+    amount: nonnegative,
+    date: z.iso.date(),
+  })).optional(),
+}).refine(row => {
+  if (!row.handoverEntries?.length) return !row.handoverVersion && row.expectedOpeningCash == null;
+  if (!row.handoverVersion || row.expectedOpeningCash == null || row.closingCash == null) return false;
+  const expected = row.handoverEntries.reduce((sum, item) =>
+    item.kind === "in" ? sum + BigInt(item.amount) : sum - BigInt(item.amount), BigInt(row.closingCash));
+  return expected === BigInt(row.expectedOpeningCash);
 }).nullable();
 
-export type StartShift = (amount: number, drawerAccountId?: string, previousSessionId?: string, openingReason?: string) => void;
+export type OpeningFields = {
+  drawerAccountId?: string; previousSessionId?: string; openingReason?: string; handoverVersion?: string;
+};
+export type StartShift = (amount: number, fields: OpeningFields) => void;
+
+export function IntershiftEntries({ entries, expected, code, digits }: {
+  entries: HandoverEntry[]; expected: MinorAmount; code: string; digits: number;
+}) {
+  const locale = useLocale();
+  const t = (id: string, en: string) => locale === "id" ? id : en;
+  const date = new Intl.DateTimeFormat(locale, { day: "numeric", month: "short", year: "numeric", timeZone: "UTC" });
+  const labels = { in: t("Transfer masuk", "Incoming transfer"), out: t("Transfer keluar", "Outgoing transfer"),
+    expense: t("Pengeluaran", "Expense") };
+  return <section aria-label={t("Mutasi antarsif", "Between-shift movements")} className="grid min-w-0 gap-2 rounded-md bg-muted p-3">
+    <h3 className="font-semibold">{t("Mutasi antarsif", "Between-shift movements")}</h3>
+    <ul className="max-h-44 divide-y overflow-auto">
+      {entries.map((entry, index) => <li key={index} className="flex flex-wrap items-center justify-between gap-x-2 py-1">
+        <span>{labels[entry.kind]}<time dateTime={entry.date} className="block text-xs text-muted-foreground">
+          {date.format(new Date(entry.date))}
+        </time></span>
+        <span className="bk-amount">{entry.kind === "in" ? "+" : "−"}{formatMoney(entry.amount, code, digits)}</span>
+      </li>)}
+    </ul>
+    <div className="flex flex-wrap justify-between gap-x-2 border-t border-dashed pt-2">
+      <span>{t("Uang awal seharusnya", "Expected opening cash")}</span>
+      <strong className="bk-amount">{formatMoney(expected, code, digits)}</strong>
+    </div>
+  </section>;
+}
 
 export function OpeningHandover({ drawer, revision, currency, amount, start, disabled }: {
   drawer?: string; revision: number; currency: InvoiceCurrency | null; amount: number; start: StartShift; disabled: boolean;
@@ -28,7 +70,8 @@ export function OpeningHandover({ drawer, revision, currency, amount, start, dis
   const t = (id: string, en: string) => locale === "id" ? id : en;
   const [retry, setRetry] = useState(0);
   const [result, setResult] = useState<{ revision: number; retry: number; occupied?: boolean; data?: z.infer<typeof handover> }>();
-  const [note, setNote] = useState<{ id: string; text: string }>();
+  const [note, setNote] = useState<{ key: string; text: string }>();
+  const [confirmed, setConfirmed] = useState("");
   useEffect(() => {
     if (!drawer) return;
     const controller = new AbortController();
@@ -50,9 +93,13 @@ export function OpeningHandover({ drawer, revision, currency, amount, start, dis
 
   const current = result?.revision === revision && result.retry === retry;
   const previous = current && drawer ? result.data : undefined;
-  const diff = previous?.closingCash != null && Number.isSafeInteger(amount) ? BigInt(amount) - BigInt(previous.closingCash) : null;
+  const expected = previous?.expectedOpeningCash ?? previous?.closingCash;
+  const diff = expected != null && Number.isSafeInteger(amount) ? BigInt(amount) - BigInt(expected) : null;
   const mismatch = diff != null && diff !== BigInt(0);
-  const reason = note && note.id === previous?.id ? note.text : "";
+  const version = previous?.handoverVersion;
+  const key = previous?.id + ":" + (version ?? "");
+  const reason = note?.key === key ? note.text : "";
+  const checked = confirmed === key;
   const waiting = !!drawer && previous === undefined;
   return <>
     {waiting && (!current ? <p role="status" className="text-sm">{t("Memeriksa serah terima…", "Checking handover…")}</p> :
@@ -68,17 +115,27 @@ export function OpeningHandover({ drawer, revision, currency, amount, start, dis
         <span>{t("Uang akhir sif sebelumnya", "Previous closing cash")}</span>
         <strong className="bk-amount">{previous.closingCash == null ? "—" : formatMoney(previous.closingCash, currency.code, currency.minorUnit)}</strong>
       </div>
+      {version && previous.handoverEntries && expected != null && <>
+        <IntershiftEntries entries={previous.handoverEntries} expected={expected} code={currency.code} digits={currency.minorUnit} />
+        <label className="flex min-h-11 items-start gap-2 py-1">
+          <input type="checkbox" className="mt-0.5 size-5 shrink-0 accent-primary" disabled={disabled}
+            checked={checked} onChange={e => setConfirmed(e.target.checked ? key : "")} />
+          {t("Saya sudah memeriksa mutasi ini dan memastikan uang berpindah setelah sif sebelumnya ditutup.",
+            "I checked that these movements took place after the previous shift closed.")}
+        </label>
+      </>}
       {previous.closingCash != null && <div aria-live="polite" className="flex flex-wrap justify-between gap-2">
         <span>{t("Selisih awal", "Opening difference")}</span>
         <strong className="bk-amount">{diff == null ? "—" : formatMoney(String(diff), currency.code, currency.minorUnit)}</strong>
       </div>}
       {mismatch && <label className="grid gap-1 font-medium">{t("Alasan selisih awal", "Reason for opening difference")}
         <Input required maxLength={500} value={reason} disabled={disabled}
-          onChange={e => setNote({ id: previous.id, text: e.target.value })} />
+          onChange={e => setNote({ key, text: e.target.value })} />
       </label>}
     </div>}
-    <Button className="w-full" disabled={disabled || waiting || !Number.isSafeInteger(amount) || (mismatch && !reason.trim())}
-      onClick={() => start(amount, drawer, previous?.id, mismatch ? reason.trim() : undefined)}>
+    <Button className="w-full" disabled={disabled || waiting || !Number.isSafeInteger(amount) || (mismatch && !reason.trim()) || (!!version && !checked)}
+      onClick={() => start(amount, { drawerAccountId: drawer, previousSessionId: previous?.id,
+        openingReason: mismatch ? reason.trim() : undefined, handoverVersion: version })}>
       {t("Buka sif", "Open shift")}<ArrowRight aria-hidden />
     </Button>
   </>;
