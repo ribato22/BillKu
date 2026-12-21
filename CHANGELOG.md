@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.38.0] - 2026-12-21
+
+- Open **Sales → Point of sale** as an owner. Look up products by name or barcode, apply a discount and tax, record cash, transfer or manually confirmed QRIS, share a receipt or print at 58/80 mm. Check interrupted sales before resending. Compare actual cash with the expected drawer balance when closing a shift.
+- Complete missing POS item costs in Profit and loss. Review the impact, document the evidence and correct earlier manual entries in open periods. Inventory-derived costs stay fixed. The balance sheet description now explicitly includes POS sales.
+- Reconcile one incoming bank statement entry with 1–20 noncash receipts. An explicit withheld fee is recorded once as an operating expense. Unlinking reverses the assignment and fee while preserving sales, stock and costs. Exact POS transfers are flagged when recording a new invoice payment.
+- Verify a backup before upgrading from v2.35.0. The two additive migrations add per-business barcodes and POS bank matches. Update the API first and then the web client. Keep local browser data while any sale is pending.
+
 ## [2.35.0] - 2026-12-21
 
 - Correct a manual receipt's Jakarta date, payment method or receiving account alongside the amount and invoice. Review the cash movements and invoice balances before confirming. An interrupted correction can be checked and retried without issuing another receipt.

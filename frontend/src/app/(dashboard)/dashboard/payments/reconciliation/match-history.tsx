@@ -12,7 +12,10 @@ interface MatchEvent {
   id: string;
   createdAt: string;
   actorEmail: string;
-  action: "match" | "move" | "relink" | "unlink" | "correct" | "allocate" | "reallocate" | "unallocate" | "linkReceipts" | "unlinkReceipts";
+  action: "match" | "move" | "relink" | "unlink" | "correct" | "allocate" | "reallocate" | "unallocate" |
+    "linkReceipts" | "unlinkReceipts" | "linkPos" | "unlinkPos";
+  posFee?: number | string;
+  posReceipts?: string[];
   lines?: AllocationEffect[];
   excess?: number;
   currencyMinorUnit?: number;
@@ -65,12 +68,25 @@ function HistoryContent({ entry }: { entry: BankEntry }) {
         : <ol aria-label={t("events")} className="space-y-4">
           {result.data.map(event => <li key={event.id} className="space-y-2 border-l-2 border-primary/35 pl-3">
             <div>
-              <h3 className="font-semibold">{t(event.sourceRecordLabel && event.action === "unlink" ? "recordUnlinked" : "action." + event.action)}</h3>
+              <h3 className="font-semibold">{event.action === "linkPos" ?
+                (locale === "id" ? "Pencairan kasir ditautkan" : "POS settlement linked") :
+                event.action === "unlinkPos" ? (locale === "id" ? "Tautan pencairan kasir dilepas" : "POS settlement unlinked") :
+                t(event.sourceRecordLabel && event.action === "unlink" ? "recordUnlinked" : "action." + event.action)}</h3>
               <p className="break-words text-xs text-muted-foreground">
                 <time dateTime={event.createdAt}>{dates.format(new Date(event.createdAt))}</time> · {event.actorEmail}
               </p>
             </div>
             <dl className="grid gap-2 sm:grid-cols-2">
+              {!!event.posReceipts?.length && <div className="min-w-0 sm:col-span-2">
+                <dt className="text-xs text-muted-foreground">{locale === "id" ? "Struk kasir" : "POS receipts"}</dt>
+                <dd className="bk-code text-xs">{event.posReceipts.join(" · ")}</dd>
+              </div>}
+              {event.posFee != null && <div className="min-w-0">
+                <dt className="text-xs text-muted-foreground">{event.action === "unlinkPos" ?
+                  locale === "id" ? "Biaya yang dibatalkan" : "Fee reversed" :
+                  locale === "id" ? "Biaya pencairan" : "Settlement fee"}</dt>
+                <dd className="bk-amount">{money(event.posFee, entry, locale)}</dd>
+              </div>}
               {event.lines?.map(line => <div key={line.invoiceNumber} className="min-w-0 space-y-0.5 break-words">
                 <dt className="font-medium">{line.invoiceNumber}</dt>
                 <dd className="tabular-nums">{money(line.previousAmount, entry, locale)} → {money(line.amount, entry, locale)}</dd>

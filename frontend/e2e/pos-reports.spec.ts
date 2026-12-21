@@ -37,6 +37,8 @@ test("cashier receipt appears once in Overview, cash, profit and ledger after re
   for (const value of ["1 struk", "100.000", "60.000"]) await expect(pos).toContainText(value);
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
   await page.goto("/dashboard/reports/balance-sheet");
+  await expect(page.getByText(/Kas mencakup .*penjualan kasir/)).toBeVisible();
+  await expect(page.getByText(/kasir .*belum termasuk/i)).toHaveCount(0);
   await expect(page.getByText(/Dari kasir.*100\.000/)).toBeVisible();
   const sheet = await api("reports/balance-sheet");
   expect(sheet.assets).toMatchObject({ cash: 100000, receivables: 0, inventory: 60000 });
@@ -55,4 +57,33 @@ test("unpriced POS items flag provisional profit without inventing a missing inv
   await expect(page.getByText(/HPP belum lengkap untuk 1 struk kasir/)).toBeVisible();
   await expect(page.getByText(/baris pada 0 faktur/)).toHaveCount(0);
   await expect(page.getByRole("region", { name: "Penjualan kasir" })).toContainText("10.000");
+});
+
+test("owner completes POS costs in profit, retries one lost response and can review its history", async ({ page, baseURL }) => {
+  const { api, sale } = await cashier(page, baseURL!);
+  const receipt = await api(sale, { requestId: randomUUID(), taxPercent: 10,
+    items: [{ productName: "Racikan khusus", qty: 2, unitPrice: 50000 }] });
+  await page.goto("/dashboard/reports/profit-loss");
+  await page.getByRole("button", { name: "Lengkapi HPP struk" }).click();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByRole("button", { name: new RegExp(receipt.receiptNumber) }).click();
+  await dialog.getByLabel("HPP per unit · Racikan khusus").fill("30000");
+  await dialog.getByLabel("Dasar perhitungan").fill("Bukti bahan baku 013");
+  await dialog.getByRole("button", { name: "Tinjau perubahan" }).click();
+  await expect(dialog).toContainText("60.000");
+  await expect(dialog).toContainText("40.000");
+  await page.route("**/pos/costs/" + receipt.id, async route => {
+    const saved = await route.fetch();
+    expect(saved.ok()).toBe(true);
+    await route.abort("failed");
+  }, { times: 1 });
+  await dialog.getByRole("button", { name: "Simpan HPP" }).click();
+  await dialog.getByRole("button", { name: "Coba lagi" }).click();
+  await expect(page.getByRole("region", { name: "Laba Kotor", exact: true })).toContainText("40.000");
+  await expect(page.getByText(/HPP belum lengkap untuk/)).toHaveCount(0);
+  await page.getByRole("button", { name: "Riwayat HPP struk" }).click();
+  await dialog.getByRole("button", { name: new RegExp(receipt.receiptNumber) }).click();
+  await expect(dialog.getByText("Bukti bahan baku 013", { exact: true })).toHaveCount(1);
+  expect((await api("reports/balance-sheet")).assets.cash).toBe(110000);
+  expect(await api(sale)).toEqual([receipt]);
 });

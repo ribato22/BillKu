@@ -1,0 +1,152 @@
+import { randomUUID } from "node:crypto";
+import { expect, test, type Page } from "@playwright/test";
+
+test.use({ viewport: { width: 360, height: 720 }, timezoneId: "America/Los_Angeles" });
+
+const day = (offset = 0) => new Date(Date.now() + (offset * 24 + 7) * 3600000).toISOString().slice(0, 10);
+const bank = "bank-reconciliation";
+
+async function setup(page: Page, url: string) {
+  await page.context().addCookies([{ name: "NEXT_LOCALE", value: "id", url }]);
+  const registered = await page.request.post("/api/v1/auth/register", { data: {
+    businessName: "Kedai Rona", email: randomUUID() + "@example.test", password: "Pencairan-Kasir-26",
+  } });
+  expect(registered.ok()).toBe(true);
+  const headers = { Authorization: "Bearer " + (await registered.json()).data.accessToken };
+  async function api(path: string, data?: object, method = data ? "POST" : "GET") {
+    const res = await page.request.fetch("/api/v1/" + path, { method, headers, data });
+    expect(res.ok(), path + " " + res.status()).toBe(true);
+    return (await res.json()).data;
+  }
+
+  const account = "Bank Rona";
+  const { id: accountId } = await api("reports/opening-balances", {
+    requestId: randomUUID(), account, kind: "bank", currencyCode: "IDR", date: day(-4), amount: 0,
+  });
+  const product = await api("products", {
+    name: "Biji kopi", price: 50000, unitCost: 25000, trackStock: true, currentStock: 5,
+  });
+  const shift = await api("pos/sessions/open", { openingCash: 0 });
+  const sell = (paymentMethod: string, qty: number) => api("pos/sessions/" + shift.id + "/transactions", {
+    requestId: randomUUID(), cashAccountId: accountId, paymentMethod,
+    items: [{ productId: product.id, productName: product.name, unitPrice: 50000, qty }],
+  });
+  async function upload(reference: string, amount: number, date = day()) {
+    const csv = "date,reference,description,amount,currency\n" + [date, reference, "Pencairan", amount, "IDR"].join(",");
+    const input = { account, accountId, csv };
+    const { reviewVersion } = await api(bank + "/preview", input);
+    await api(bank + "/import", { ...input, reviewVersion, requestId: randomUUID(), acceptWarnings: true });
+    return (await api(bank)).find((row: { reference: string }) => row.reference === reference);
+  }
+  const dialog = page.getByRole("dialog");
+  const button = (name: string) => dialog.getByRole("button", { name, exact: true });
+  const choose = (name: string) => dialog.getByRole("checkbox", { name: new RegExp(name) }).check();
+  const open = async (name: string) => {
+    await page.goto("/dashboard/payments/reconciliation?accountId=" + accountId);
+    return page.getByRole("region", { name, exact: true });
+  };
+  const book = () => api("reports/opening-balances?currencyCode=IDR");
+  return { api, accountId, product, sell, upload, open, dialog, button, choose, book };
+}
+
+test("the invoice flow warns about a POS transfer and linking that receipt never pays the invoice", async ({ page, baseURL }) => {
+  const { api, product, sell, upload, open, dialog, button, choose, book } = await setup(page, baseURL!);
+  const receipt = await sell("transfer", 2);
+  const customer = await api("customers", { name: "Warung Pagi" });
+  const invoice = await api("invoices", { customerId: customer.id, issueDate: day(-1), dueDate: day(),
+    items: [{ description: "Pesanan lain", qty: 1, unitPrice: 100000 }] });
+  await api("invoices/" + invoice.id + "/status", { status: "sent" }, "PATCH");
+  await upload("POS-TRF", 100000);
+  const row = await open("POS-TRF");
+  await row.getByRole("button", { name: "Pilih faktur", exact: true }).click();
+  await dialog.getByRole("radio", { name: new RegExp(invoice.invoiceNumber) }).click();
+  await expect(dialog).toContainText("Penjualan kasir");
+  await expect(dialog).toContainText(receipt.receiptNumber);
+  await expect(button("Konfirmasi pembayaran")).toBeDisabled();
+  await button("Batal").click();
+  await row.getByRole("button", { name: "Tautkan struk kasir" }).click();
+  await choose(receipt.receiptNumber);
+  await button("Tinjau pencairan").click();
+  await button("Konfirmasi pencairan").click();
+  await expect(row.getByRole("button", { name: "Lepas pencairan" })).toBeVisible();
+  await expect(row.getByRole("button", { name: "Pilih faktur" })).toHaveCount(0);
+  expect(await api("invoices/" + invoice.id + "/payments")).toHaveLength(0);
+  expect(await api("reports/dashboard")).toMatchObject({ posCount: 1, revenue: { total: 100000, outstanding: 100000 } });
+  expect(await book()).toMatchObject({ cash: 100000, difference: 0, accounts: [{
+    book: { balance: 100000, entries: [{ kind: "pos", label: receipt.receiptNumber, linked: true, correctable: false }] },
+    statement: { balance: 100000, unmatched: 0 },
+  }] });
+  expect((await api("products/" + product.id)).currentStock).toBe(3);
+  // A second statement entry must not be able to claim an already-linked receipt.
+  const other = await upload("POS-OTHER", 100000, day(-1));
+  expect((await api(bank + "/" + other.id + "/pos-candidates")).receipts).toHaveLength(0);
+});
+
+test("a QRIS and card payout survives a lost reply, charges one fee and unlinks without reversing sales", async ({ page, baseURL }) => {
+  const { api, accountId, product, sell, upload, open, dialog, button, choose, book } = await setup(page, baseURL!);
+  const first = await sell("qris", 2);
+  const second = await sell("debit_card", 1);
+  const entry = await upload("POS-BATCH", 149000);
+  const row = await open("POS-BATCH");
+  await row.getByRole("button", { name: "Tautkan struk kasir" }).click();
+  await choose(first.receiptNumber);
+  await choose(second.receiptNumber);
+  const preview = button("Tinjau pencairan");
+  await expect(preview).toBeDisabled();
+  await dialog.getByLabel("Biaya pencairan").fill("1000");
+  await preview.click();
+  for (const value of ["150.000", "1.000", "149.000"]) await expect(dialog).toContainText(value);
+  expect(await dialog.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+  const path = "**/" + bank + "/" + entry.id + "/pos";
+  let original: unknown;
+  await page.route(path, async route => {
+    original = route.request().postDataJSON();
+    const saved = await route.fetch();
+    expect(saved.ok()).toBe(true);
+    await saved.dispose();
+    await route.abort("connectionreset");
+  }, { times: 1 });
+  await button("Konfirmasi pencairan").click();
+  const retry = button("Kirim ulang");
+  await expect(retry).toBeVisible();
+  const replay = page.waitForRequest(path);
+  await retry.click();
+  expect((await replay).postDataJSON()).toEqual(original);
+  const unlink = row.getByRole("button", { name: "Lepas pencairan" });
+  await expect(unlink).toBeVisible();
+  expect(await api("expenses")).toMatchObject([{ amount: "1000", cashAccountId: accountId }]);
+  const matched = await book();
+  expect(matched).toMatchObject({ cash: 149000, difference: 0, accounts: [{
+    book: { balance: 149000 }, statement: { balance: 149000, unmatched: 0 },
+  }] });
+  expect(matched.accounts[0].book.entries).toHaveLength(3);
+  for (const posting of matched.accounts[0].book.entries) expect(posting).toMatchObject({ linked: true, correctable: false });
+
+  async function verifySales(fee: number) {
+    expect(await api("reports/profit-loss")).toMatchObject({ posCount: 2, revenue: 150000, costOfGoodsSold: 75000,
+      grossProfit: 75000, totalExpenses: fee, netProfit: 75000 - fee });
+    const ledger = await api("reports/general-ledger");
+    expect(ledger.summary).toMatchObject({ totalCredit: 150000, totalDebit: fee });
+    expect(ledger.entries.map((line: { type: string }) => line.type).sort()).toEqual([
+      ...(fee ? ["EXPENSE"] : []), "OPENING_BALANCE", "POS_SALE", "POS_SALE",
+    ]);
+    expect((await api("products/" + product.id)).currentStock).toBe(2);
+    expect(await api("pos/sessions/active")).toMatchObject({ totalTx: 2, totalSales: 150000, expectedCash: 0 });
+  }
+  await verifySales(1000);
+  await unlink.click();
+  await expect(button("Konfirmasi pelepasan")).toBeDisabled();
+  const reason = "Pencairan untuk kelompok struk lain";
+  await dialog.getByLabel("Alasan pelepasan").fill(reason);
+  await button("Konfirmasi pelepasan").click();
+  await expect(row.getByRole("button", { name: "Tautkan struk kasir" })).toBeVisible();
+  expect(await api("expenses")).toEqual([]);
+  expect(await book()).toMatchObject({ cash: 150000, difference: 0, accounts: [{
+    book: { balance: 150000 }, statement: { balance: 149000, unmatched: 1 },
+  }] });
+  await verifySales(0);
+  await row.getByRole("button", { name: "Lihat riwayat" }).click();
+  await expect(dialog.getByRole("heading", { name: "Pencairan kasir ditautkan" })).toHaveCount(1);
+  await expect(dialog.getByRole("heading", { name: "Tautan pencairan kasir dilepas" })).toHaveCount(1);
+  for (const value of [first.receiptNumber, second.receiptNumber, "1.000", reason]) await expect(dialog).toContainText(value);
+});

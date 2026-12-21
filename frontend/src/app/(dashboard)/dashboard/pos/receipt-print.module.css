@@ -1,0 +1,60 @@
+/* The selected printer sets the paper length. Restrict only the ink width. */
+@page billkuPosRoll { size: auto; margin: 0; }
+
+@media print {
+  /* Radix mounts this dialog directly under body, alongside the cash register. */
+  :global(body):has(.shell) {
+    page: billkuPosRoll;
+    display: block !important;
+    overflow: visible !important;
+    padding: 0 !important;
+    margin: 0 !important;
+  }
+  :global(body):has(.shell) > :not(.shell),
+  .shell > :not(.desk) { display: none !important; }
+
+  .shell, .shell .desk {
+    display: block;
+    position: static;
+    transform: none;
+    translate: none;
+    animation: none;
+    width: 100%;
+    height: auto;
+    max-width: none;
+    max-height: none;
+    overflow: visible;
+    padding: 0;
+    margin: 0;
+    border: 0;
+    box-shadow: none;
+    background: white;
+  }
+  .shell article {
+    width: 58mm;
+    max-width: 100%;
+    margin-inline: auto;
+    padding: 3mm 5mm;
+    font-size: 9pt;
+    line-height: 1.25;
+    mask: none;
+    color: black;
+    background: white;
+  }
+  .shell article[data-paper="80"] { width: 80mm; padding-inline: 4mm; }
+  .shell article * {
+    font-size: inherit;
+    line-height: inherit;
+    color: black;
+    letter-spacing: normal;
+    border-color: black;
+    min-width: 0;
+    max-width: 100%;
+  }
+  .shell article :is(header, li, dl) { break-inside: avoid; }
+  .shell article :is(ol, dl, footer) { margin-block: 2mm 0; }
+  .shell article ol { padding-block: 2mm; }
+  .shell article div { column-gap: 1.5mm; }
+  .shell article :is(header p:first-child, [data-total="true"]) { font-size: 10pt; }
+  .shell article dl div { margin-block: 1mm 0; padding-block: 0; }
+}

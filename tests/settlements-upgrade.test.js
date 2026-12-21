@@ -121,6 +121,13 @@ test('upgrade from v1.17 preserves costs, documents and old return settlements w
       INSERT INTO pos_transaction_items(id,transaction_id,product_name,unit_price,amount)
       VALUES ('part','sale','Item',100,100)`);
     migrate('20261221010000_pos_reporting');
+    migrate('20261221020000_pos_barcodes');
+    migrate('20261221030000_pos_bank_matches');
+    for (const table of ['pos_bank_matches', 'pos_bank_allocations']) {
+      assert.equal(db.prepare('SELECT count(*) n FROM ' + table).get().n, 0);
+    }
+    assert.equal(db.prepare('SELECT count(*) n FROM products WHERE barcode IS NOT NULL').get().n, 0);
+    assert.equal(db.prepare("SELECT COUNT(*) n FROM pragma_index_list('products') WHERE name='products_business_id_barcode_key' AND [unique]=1").get().n, 1);
     // Old tickets carry no reliable evidence of currency or historical cost.
     assert.deepEqual(Object.values(db.prepare(`SELECT s.total_sales,s.currency_code,s.currency_minor_unit,
         t.receipt_number,t.total,t.currency_code AS code,t.currency_minor_unit AS digits,t.cash_account_id,i.amount,i.cost_amount

@@ -3,10 +3,16 @@ import { isUUID } from 'class-validator';
 import { PrismaService } from '../prisma/prisma.service';
 import { jakartaDateKey } from '../common/jakarta-calendar';
 import { assertPeriodOpen } from '../common/period-lock';
-import { documentAmount } from '../payments/payment-receipt';
 import { assertCashAccount } from '../payments/cash-account';
 import { carryingValue, moveStock } from '../products/stock-ledger';
+import { assignBarcode, BarcodeInput, findProducts } from './barcode';
 import { minorAmount, prepareSale, SaleInput, saleView } from './sale';
+import { shiftView, tenderFields } from './shift';
+
+function saleRequest(businessId: string, requestId: string) {
+  if (!isUUID(requestId)) throw new BadRequestException('Referensi transaksi tidak valid.');
+  return 'pos:' + businessId + ':' + requestId.toLowerCase();
+}
 
 @Injectable()
 export class PosService {
@@ -25,33 +31,41 @@ export class PosService {
       if (!owner) throw new BadRequestException('Kasir tidak terdaftar di usaha ini.');
       const active = await tx.pOSSession.findFirst({ where: { businessId, cashierId: dto.cashierId, closedAt: null } });
       if (active) throw new BadRequestException('Tutup sesi kasir sebelumnya terlebih dahulu.');
-      return tx.pOSSession.create({ data: {
+      const session = await tx.pOSSession.create({ data: {
         businessId, cashierId: dto.cashierId, cashierName: dto.cashierName.trim(), openingCash,
         currencyCode: owner.defaultCurrency.code, currencyMinorUnit: owner.defaultCurrency.minorUnit,
       } });
+      return { ...shiftView(session, []), transactions: [] };
     });
   }
 
-  async closeSession(businessId: string, sessionId: string, closingCash?: number) {
+  async closeSession(businessId: string, sessionId: string, closingCash?: number, expectedTotalTx?: number) {
     const cash = closingCash === undefined ? null : minorAmount(closingCash);
+    if (expectedTotalTx !== undefined && (!Number.isSafeInteger(expectedTotalTx) || expectedTotalTx < 0)) {
+      throw new BadRequestException('Periksa jumlah transaksi sif.');
+    }
     return this.prisma.$transaction(async tx => {
-      const session = await tx.pOSSession.findFirst({
+      const result = await tx.pOSSession.findFirst({
         where: { id: sessionId, businessId },
-        include: { transactions: { where: { businessId }, select: { total: true, paymentMethod: true } } },
+        include: { transactions: { where: { businessId }, select: tenderFields } },
       });
-      if (!session) throw new NotFoundException('Session not found');
-      if (session.closedAt) throw new BadRequestException('Session already closed');
-      const totalSales = session.transactions.reduce((sum, sale) => sum + sale.total, 0n);
-      const cashSales = session.transactions.reduce((sum, sale) => sum + (sale.paymentMethod === 'cash' ? sale.total : 0n), 0n);
+      if (!result) throw new NotFoundException('Sif tidak ditemukan.');
+      const { transactions, ...session } = result;
+      // Sales are append-only. A new ticket in another tab changes the
+      // count even if its total is zero or it was paid electronically.
+      if (expectedTotalTx !== undefined && expectedTotalTx !== transactions.length) {
+        throw new ConflictException('Jumlah transaksi berubah. Periksa kembali rekap sif.');
+      }
+      if (session.closedAt) {
+        if (expectedTotalTx !== undefined && session.closingCash === cash) return shiftView(session, transactions);
+        throw new ConflictException('Sif ini sudah ditutup. Periksa riwayat sif.');
+      }
+      const totalSales = transactions.reduce((sum, sale) => sum + sale.total, 0n);
       const updated = await tx.pOSSession.update({
         where: { id: sessionId, businessId },
-        data: { closedAt: new Date(), closingCash: cash, totalSales, totalTx: session.transactions.length },
+        data: { closedAt: new Date(), closingCash: cash, totalSales, totalTx: transactions.length },
       });
-      return {
-        ...updated, openingCash: documentAmount(session.openingCash), closingCash: closingCash ?? null,
-        totalSales: documentAmount(totalSales),
-        difference: cash === null ? null : documentAmount(cash - session.openingCash - cashSales),
-      };
+      return shiftView(updated, transactions);
     });
   }
 
@@ -62,9 +76,7 @@ export class PosService {
     });
     if (!session) throw new NotFoundException('No active session');
     return {
-      ...session,
-      openingCash: Number(session.openingCash),
-      totalSales: Number(session.totalSales),
+      ...shiftView(session, session.transactions),
       transactions: session.transactions.map(saleView),
     };
   }
@@ -75,23 +87,20 @@ export class PosService {
         limit > 100 || (page - 1) * limit > 2147483647) {
       throw new BadRequestException('Halaman sesi kasir tidak valid.');
     }
-    const [data, total] = await Promise.all([
+    const [data, total] = await this.prisma.$transaction([
       this.prisma.pOSSession.findMany({
         where: { businessId },
-        orderBy: { openedAt: 'desc' },
+        orderBy: [{ openedAt: 'desc' }, { id: 'desc' }],
         skip: (page - 1) * limit,
         take: limit,
-        include: { _count: { select: { transactions: true } } },
+        include: { transactions: { where: { businessId }, select: tenderFields } },
       }),
       this.prisma.pOSSession.count({ where: { businessId } }),
     ]);
 
     return {
-      data: data.map((s) => ({
-        ...s,
-        openingCash: Number(s.openingCash),
-        closingCash: s.closingCash === null ? null : documentAmount(s.closingCash),
-        totalSales: documentAmount(s.totalSales),
+      data: data.map(({ transactions, ...session }) => ({
+        ...shiftView(session, transactions), _count: { transactions: transactions.length },
       })),
       pagination: { page, limit, total, totalPages: Math.ceil(total / limit) },
     };
@@ -99,9 +108,21 @@ export class PosService {
 
   // ======================== TRANSACTIONS ========================
 
+  async getRequest(businessId: string, requestId: string) {
+    const id = saleRequest(businessId, requestId);
+    const prior = await this.prisma.auditLog.findFirst({
+      where: { id, businessId, resource: 'pos-transaction', action: 'create' }, select: { resourceId: true },
+    });
+    if (!prior) return { status: 'missing' as const };
+    const ticket = await this.prisma.pOSTransaction.findFirst({
+      where: { id: prior.resourceId, businessId, session: { businessId } }, include: { items: true },
+    });
+    if (!ticket) throw new ConflictException('Transaksi kasir sebelumnya tidak ditemukan.');
+    return { status: 'saved' as const, sale: saleView(ticket) };
+  }
+
   async createTransaction(businessId: string, sessionId: string, dto: SaleInput) {
-    if (!isUUID(dto?.requestId)) throw new BadRequestException('Referensi transaksi tidak valid.');
-    const request = 'pos:' + businessId + ':' + dto.requestId.toLowerCase();
+    const request = saleRequest(businessId, dto?.requestId);
     return this.prisma.$transaction(async tx => {
       // A connection may drop just before the cashier closes the session.
       const prior = await tx.auditLog.findUnique({ where: { id: request } });
@@ -182,14 +203,10 @@ export class PosService {
   }
 
   async searchProducts(businessId: string, q: string) {
-    const products = await this.prisma.product.findMany({
-      where: {
-        businessId, archivedAt: null,
-        name: { contains: q },
-      },
-      select: { id: true, name: true, price: true, unit: true, trackStock: true, currentStock: true, lowStockAlert: true },
-      take: 20,
-    });
-    return products.map(product => ({ ...product, price: documentAmount(product.price) }));
+    return this.prisma.$transaction(tx => findProducts(tx, businessId, q));
+  }
+
+  async setBarcode(businessId: string, userId: string, productId: string, input: BarcodeInput) {
+    return this.prisma.$transaction(tx => assignBarcode(tx, businessId, userId, productId, input));
   }
 }

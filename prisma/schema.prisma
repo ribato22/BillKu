@@ -260,6 +260,7 @@ model Product {
   id            String   @id @default(cuid())
   businessId    String   @map("business_id")
   name          String
+  barcode       String?
   price         BigInt   @default(0)
   unitCost      BigInt?  @map("unit_cost")
   unitCostCurrencyCode String? @map("unit_cost_currency_code")
@@ -281,6 +282,7 @@ model Product {
   purchaseOrderItems   PurchaseOrderItem[]
   posTransactionItems  POSTransactionItem[]
 
+  @@unique([businessId, barcode])
   @@index([businessId, name])
   @@map("products")
 }
@@ -655,6 +657,7 @@ model BankStatementEntry {
   business          Business @relation(fields: [businessId], references: [id], onDelete: Cascade)
   payment           Payment? @relation(fields: [paymentId], references: [id], onDelete: SetNull)
   allocations       BankAllocation[]
+  posMatch          PosBankMatch?
 
   @@unique([businessId, accountKey, reference])
   @@index([importId])
@@ -675,6 +678,27 @@ model BankAllocation {
 
   @@id([entryId, invoiceId])
   @@map("bank_allocations")
+}
+
+// The statement reconciles existing receipts. Only a withheld fee posts new money.
+model PosBankMatch {
+  entryId      String              @id @map("entry_id")
+  entry        BankStatementEntry  @relation(fields: [entryId], references: [id], onDelete: Restrict)
+  feeExpenseId String?             @unique @map("fee_expense_id")
+  feeExpense   Expense?            @relation(fields: [feeExpenseId], references: [id], onDelete: Restrict)
+  allocations  PosBankAllocation[]
+
+  @@map("pos_bank_matches")
+}
+
+model PosBankAllocation {
+  entryId       String          @map("entry_id")
+  transactionId String          @unique @map("transaction_id")
+  match         PosBankMatch    @relation(fields: [entryId], references: [entryId], onDelete: Cascade)
+  transaction   POSTransaction  @relation(fields: [transactionId], references: [id], onDelete: Restrict)
+
+  @@id([entryId, transactionId])
+  @@map("pos_bank_allocations")
 }
 
 // Keep a reversed offline operation from being booked again when its original request is retried.
@@ -1181,6 +1205,7 @@ model Expense {
   cashAccountId String? @map("cash_account_id")
   cashAccount OpeningBalance? @relation(fields: [cashAccountId], references: [id], onDelete: SetNull)
   transferFee InternalTransfer?
+  posFee      PosBankMatch?
   id           String          @id @default(cuid())
   businessId   String          @map("business_id")
   categoryType ExpenseCategory @map("category_type")
@@ -1798,6 +1823,7 @@ model POSTransaction {
   business Business              @relation(fields: [businessId], references: [id], onDelete: Cascade)
   session  POSSession             @relation(fields: [sessionId], references: [id])
   items    POSTransactionItem[]
+  bankAllocation PosBankAllocation?
 
   @@unique([businessId, receiptNumber])
   @@index([businessId, currencyCode, createdAt])

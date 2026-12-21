@@ -1,6 +1,7 @@
 import { BadRequestException, Controller, Get, Post, Param, Body, Query, UseGuards } from '@nestjs/common';
 import { PosService } from './pos.service';
 import type { SaleInput } from './sale';
+import type { BarcodeInput } from './barcode';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { CurrentUser, CurrentUserData } from '../auth/decorators';
 
@@ -22,12 +23,13 @@ export class PosController {
       openingCash: dto?.openingCash,
     };
     const data = await this.service.openSession(user.businessId, sessionDto);
-    return { data: { ...data, openingCash: Number(data.openingCash), totalSales: Number(data.totalSales) } };
+    return { data };
   }
 
   @Post('sessions/:id/close')
-  async closeSession(@CurrentUser() user: CurrentUserData, @Param('id') id: string, @Body() body: { closingCash?: number }) {
-    const data = await this.service.closeSession(user.businessId, id, body?.closingCash);
+  async closeSession(@CurrentUser() user: CurrentUserData, @Param('id') id: string,
+    @Body() body: { closingCash?: number; expectedTotalTx?: number }) {
+    const data = await this.service.closeSession(user.businessId, id, body?.closingCash, body?.expectedTotalTx);
     return { data };
   }
 
@@ -44,6 +46,11 @@ export class PosController {
   }
 
   // Transactions
+  @Get('requests/:requestId')
+  async getRequest(@CurrentUser() user: CurrentUserData, @Param('requestId') requestId: string) {
+    return { data: await this.service.getRequest(user.businessId, requestId) };
+  }
+
   @Post('sessions/:sessionId/transactions')
   async createTransaction(@CurrentUser() user: CurrentUserData, @Param('sessionId') sessionId: string, @Body() dto: SaleInput) {
     const data = await this.service.createTransaction(user.businessId, sessionId, dto);
@@ -61,5 +68,10 @@ export class PosController {
   async searchProducts(@CurrentUser() user: CurrentUserData, @Query('q') q: string) {
     const data = await this.service.searchProducts(user.businessId, q || '');
     return { data };
+  }
+
+  @Post('products/:id/barcode')
+  async setBarcode(@CurrentUser() user: CurrentUserData, @Param('id') id: string, @Body() input: BarcodeInput) {
+    return { data: await this.service.setBarcode(user.businessId, user.userId, id, input) };
   }
 }

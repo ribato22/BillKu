@@ -164,7 +164,7 @@ export default function DashboardLayout({
               <Link className="text-primary underline" href="/dashboard/invoices">{t("returnArchive")}</Link></div>}</div>
         </SidebarInset>
       </SidebarProvider>
-      <PWAInstallPrompt />
+      {pathname !== "/dashboard/pos" && <PWAInstallPrompt />}
     </>
   );
 }

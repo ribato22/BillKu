@@ -241,6 +241,11 @@ date,reference,description,amount,currency
 | `GET /bank-reconciliation/:id/receipt-candidates?q=&page=1&pageSize=20` | List eligible existing transfer receipts for a combined deposit. |
 | `POST /bank-reconciliation/:id/receipts/preview` | Supply `expectedVersion` and `paymentIds` for 2–20 distinct invoices of one customer, or an empty array to unlink the whole set. The account, currency and exact sum must match within three Jakarta calendar days of the deposit. |
 | `POST /bank-reconciliation/:id/receipts` | Repeat the selection with `reviewVersion` from the preview. Unlinking requires a private `reason` (1–500 characters). Linking and unlinking leave the payments intact. |
+| `GET /bank-reconciliation/:id/pos-candidates?q=&page=1&pageSize=20` | List unlinked noncash receipts on the registered bank account or with no account. Each must be in the same currency, within three Jakarta calendar days of the incoming entry, and eligible for reconciliation. |
+| `POST /bank-reconciliation/:id/pos/preview` | Supply `expectedVersion`, 1–20 distinct `transactionIds` and integer `fee` in statement minor units, including zero. Review the gross sum, fee and net deposit. The net must match exactly. |
+| `POST /bank-reconciliation/:id/pos` | Repeat the selection with the preview's `reviewVersion` and a fresh UUID v4 `requestId`. A positive fee creates one operating expense on the bank date. Retry the identical request on a lost reply. |
+| `GET /bank-reconciliation/:id/pos` | Read the linked receipts, fee, period lock status and current review version. |
+| `POST /bank-reconciliation/:id/pos/unlink` | Send current `expectedVersion`, `reviewVersion` from the linked detail, a fresh UUID v4 `requestId` and private `reason`. All affected periods must be open. Removing the link also removes its fee expense and preserves the original receipts and inventory movements. |
 | `POST /bank-reconciliation/:id/correction/preview` | Send the listed entry's `expectedVersion`, the `mode`, and target identifiers when required. Returns the before/after balances, receipt effects and a `reviewVersion`. |
 | `POST /bank-reconciliation/:id/correction` | Send the same selection with the returned `reviewVersion` and a private `reason` of up to 500 characters. Returns the updated bank entry. |
 
@@ -280,11 +285,25 @@ Under **Settings → Payment gateway**, enter the Server Key for API access and 
 
 ## POS
 
+These operations require the business owner. Transfer and QRIS are manual payment records. Check that funds have arrived before recording the sale.
+
 Open a register with `POST /pos/sessions/open`. The session captures the business currency and precision. Close pre-upgrade sessions with `POST /pos/sessions/:id/close` and open a new session before making new sales.
+
+Read `GET /pos/sessions/active` for receipts and live totals by method. `expectedCash` includes opening cash and net cash sales after change. Close with `closingCash` and the reviewed `expectedTotalTx` to detect a subsequent sale. The result includes the signed `difference`. Browse shifts at `GET /pos/sessions?page=1&limit=20` and retrieve tickets at `GET /pos/sessions/:sessionId/transactions`.
+
+Use `GET /pos/products/search?q=...` for active products. An exact barcode match comes first. `POST /pos/products/:id/barcode` accepts `barcode` and `expectedBarcode` as strings or null. Preserve leading zeros. Use null to clear a code. Codes must be unique within a business, including archived products.
 
 `POST /pos/sessions/:sessionId/transactions` accepts a UUID `requestId` and 1–100 `items` with `productName`, `unitPrice` and optional `productId`, `qty` and `discount`. Send amounts as nonnegative integers in minor units. Optional sale fields include `customerName`, `paymentMethod`, `cashReceived`, `cashAccountId`, `discount` and integer `taxPercent` (0–100). Use a receiving account in the register currency that is open on the sale date. Retry an interrupted sale with the identical request and ID, including after closing the session.
 
 New sales apply item discounts, then the cart discount, then tax rounded half up. Cash reports use the receipt total after change. Profit excludes collected tax and uses the recorded cost at sale time. Unknown costs leave profit provisional. Older receipts with incomplete currency information are flagged and excluded from totals. POS sales do not create invoices or appear as invoice CSV rows.
+
+If the connection drops, query `GET /pos/requests/:requestId` before sending the sale again. A saved result includes the original receipt. A missing result permits an explicit retry with the same payload.
+
+### POS cost reviews
+
+Use `GET /pos/costs?currencyCode=IDR&from=2026-12-01&to=2026-12-31&page=1` with the profit report's Jakarta date range. Use `missing=1` for incomplete receipts or `missing=0` for manually completed receipts. Inventory-derived amounts cannot be edited. For each receipt, `costAmount` is the whole line cost.
+
+Submit `reviewVersion` and `items` with `id` and nonnegative integer `unitCost` in the receipt's original minor units to `POST /pos/costs/:id/preview`. Include every missing line. Check `costAfter` and `grossAfter` and repeat the submission to `POST /pos/costs/:id` with a private `reason` and UUID v4 `requestId`. Preserve the entire body on retries. After a conflict reload the receipt and review again. Costs are private and affect profit without changing the receipt, cash, tax or inventory.
 
 ## Receivables
 

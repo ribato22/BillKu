@@ -259,11 +259,12 @@
     }
   },
   "bankRecords": {
+    "pos": "Pencairan kasir",
     "receipts": "Kuitansi yang sudah terbit",
     "select": "Cocokkan catatan",
     "search": "Cari catatan",
     "outgoingHint": "Pilih pengeluaran, pembayaran pemasok, atau pengembalian dana pelanggan yang sudah tercatat.",
-    "incomingHint": "Pilih dana dari pemasok yang sudah tercatat. Untuk pembayaran pelanggan, gunakan Pilih faktur.",
+    "incomingHint": "Pilih dana dari pemasok yang sudah tercatat. Untuk penjualan kasir, kembali ke mutasi lalu pilih Tautkan struk kasir. Untuk pembayaran pelanggan, pilih Pilih faktur.",
     "available": "Nominal dan mata uang sama, selisih tanggal hingga 3 hari (WIB)",
     "empty": "Tidak ada catatan yang cocok. Periksa pencarian, tanggal WIB, nominal, mata uang, atau tautan ke mutasi lain.",
     "expense": "Pengeluaran",
@@ -481,6 +482,7 @@
   },
   "transactionReview": {
     "paymentCorrection": "Koreksi pembayaran",
+    "posSale": "Penjualan kasir",
     "title": "Perlu diperiksa",
     "closeBooks": "Tutup buku",
     "reopenBooks": "Buka ulang buku",
@@ -836,6 +838,7 @@
     "finance": "Keuangan",
     "management": "Manajemen",
     "sales": "Penjualan",
+    "pos": "Kasir",
     "operations": "Operasional",
     "templates": "Templat faktur",
     "customFields": "Kolom tambahan",
@@ -1896,7 +1899,7 @@
       "reviewProductCosts": "Lengkapi harga perolehan di katalog",
       "costBasis": "Nilai persediaan memakai rata-rata tertimbang sebelum harga per unit dibulatkan.",
       "inventoryCurrency": "Mata uang utama usaha adalah {currency}. Belum ada stok dengan harga perolehan dalam mata uang yang dipilih.",
-      "cashScope": "Kas mencakup saldo awal, pembayaran faktur, pengembalian dana, pengeluaran, dan pembayaran pemasok. Penjualan kasir (POS) belum termasuk.",
+      "cashScope": "Kas mencakup saldo awal, pembayaran faktur, penjualan kasir, pengembalian dana, pengeluaran, dan pembayaran pemasok.",
       "basisUnavailable": "Dasar perhitungan stok belum tersedia dari server.",
       "title": "Neraca",
       "subtitle": "Laporan neraca / posisi keuangan",

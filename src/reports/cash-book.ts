@@ -24,7 +24,8 @@ export async function cashBook(tx: Prisma.TransactionClient, businessId: string,
     tx.openingBalance.findMany({ where: { ...where, date }, orderBy: [{ kind: 'asc' }, { accountKey: 'asc' }] }),
     tx.bankStatementEntry.findMany({ where: { ...where, date: { lt: linkWindowEnd } },
       select: { accountKey: true, direction: true, amount: true, currencyMinorUnit: true, date: true,
-        paymentId: true, recordId: true, recordKind: true, allocations: { select: { paymentId: true } } } }),
+          paymentId: true, recordId: true, recordKind: true, allocations: { select: { paymentId: true } },
+          posMatch: { select: { feeExpenseId: true, allocations: { select: { transactionId: true } } } } } }),
     tx.payment.findMany({ where: { invoice, currencyCode, date, balanceUse: null },
       select: { id: true, amount: true, date: true, cashAccountId: true,
         invoice: { select: { invoiceNumber: true, currencyMinorUnit: true } } } }),
@@ -59,7 +60,11 @@ export async function cashBook(tx: Prisma.TransactionClient, businessId: string,
     const id = valid ? account.id : null;
     if (entry.paymentId) links.set('payment:' + entry.paymentId, id);
     for (const part of entry.allocations) links.set('payment:' + part.paymentId, id);
-    if (entry.recordId) links.set(entry.recordKind + ':' + entry.recordId, id);
+    if (entry.recordKind === 'pos' && entry.posMatch) {
+      // Attribute each existing receipt separately, keeping its original WIB date.
+      for (const part of entry.posMatch.allocations) links.set('pos:' + part.transactionId, id);
+      if (entry.posMatch.feeExpenseId) links.set('expense:' + entry.posMatch.feeExpenseId, id);
+    } else if (entry.recordId) links.set(entry.recordKind + ':' + entry.recordId, id);
     if (entry.recordId && (entry.recordKind === 'internalIn' || entry.recordKind === 'internalOut' || entry.recordKind === 'expense')) {
       transferDates.set(entry.recordKind + ':' + entry.recordId, entry.date);
     }

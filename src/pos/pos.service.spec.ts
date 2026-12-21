@@ -41,6 +41,76 @@ describe('POS stock movements', () => {
     } })).id;
   });
 
+  it('reports live method totals, isolates drawer cash and blocks a close reviewed before another sale', async () => {
+    await pos.closeSession(businessId, sessionId, 0);
+    const opened = await pos.openSession(businessId, { cashierId, cashierName: 'Owner', openingCash: 50 });
+    expect(opened).toMatchObject({ openingCash: 50, totalSales: 0, totalTx: 0, cashSales: 0, expectedCash: 50, transactions: [] });
+    const payload = { ...sale(1), cashReceived: 200 };
+    await pos.createTransaction(businessId, opened.id, payload);
+    await pos.createTransaction(businessId, opened.id, payload);
+    await pos.createTransaction(businessId, opened.id, { ...sale(1), paymentMethod: 'qris', discount: 10 });
+    const live = { totalSales: 190, totalTx: 2, cashSales: 100, expectedCash: 150, byMethod: { cash: 100, qris: 90, transfer: 0 } };
+    expect(await pos.getActiveSession(businessId, cashierId)).toMatchObject(live);
+    expect((await pos.getSessions(businessId)).data.find(row => row.id === opened.id)).toMatchObject(live);
+    await expect(pos.closeSession(businessId, opened.id, 150, 1)).rejects.toMatchObject({ status: 409 });
+    await expect(pos.closeSession(businessId, opened.id, 150, -1)).rejects.toMatchObject({ status: 400 });
+    const closed = await pos.closeSession(businessId, opened.id, 140, 2);
+    expect(closed).toMatchObject({ ...live, difference: -10, closingCash: 140 });
+    expect((await pos.getSessions(businessId)).data.find(row => row.id === opened.id)).toMatchObject({ ...live, difference: -10 });
+    expect(await pos.closeSession(businessId, opened.id, 140, 2)).toEqual(closed);
+    await expect(pos.closeSession(businessId, opened.id, 150, 2)).rejects.toMatchObject({ status: 409 });
+  });
+
+  it('checks an interrupted sale without posting again, across shifts and only in its business', async () => {
+    const body = sale();
+    await expect(pos.getRequest(businessId, 'invalid')).rejects.toMatchObject({ status: 400 });
+    expect(await pos.getRequest(businessId, body.requestId)).toEqual({ status: 'missing' });
+    const saved = await pos.createTransaction(businessId, sessionId, body);
+    await pos.closeSession(businessId, sessionId);
+    expect(await pos.getRequest(businessId, body.requestId.toUpperCase())).toEqual({ status: 'saved', sale: saved });
+    expect(await pos.getRequest((await business()).id, body.requestId)).toEqual({ status: 'missing' });
+    expect((await stock()).currentStock).toBe(1);
+    expect(await db.stockMovement.count({ where: { businessId } })).toBe(1);
+  });
+
+  it('searches an exact barcode before product names, protects assignments and withholds product costs', async () => {
+    const barcode = '001788';
+    const product = await db.product.create({ data: { businessId, name: barcode } });
+    const foreign = await business();
+    const elsewhere = await db.product.create({ data: { businessId: foreign.id, name: 'Kopi' } });
+    const assign = (id: string, code: string | null, expectedBarcode: string | null = null) =>
+      pos.setBarcode(businessId, cashierId, id, { barcode: code, expectedBarcode });
+    await expect(assign(elsewhere.id, barcode)).rejects.toMatchObject({ status: 404 });
+    await pos.setBarcode(foreign.id, foreign.userId, elsewhere.id, { barcode, expectedBarcode: null });
+    for (const code of [' ', 'a\rb', 'x'.repeat(65)]) {
+      await expect(assign(productId, code)).rejects.toMatchObject({ status: 400 });
+    }
+    const item = await assign(productId, ' ' + barcode + ' ');
+    expect(item).toMatchObject({ id: productId, barcode, price: 0 });
+    expect(item).not.toHaveProperty('unitCost');
+    expect(await assign(productId, barcode)).toEqual(item);
+    await expect(assign(product.id, barcode)).rejects.toMatchObject({ status: 409 });
+    await expect(assign(productId, '00009')).rejects.toMatchObject({ status: 409 });
+    expect((await pos.searchProducts(businessId, barcode)).map(row => row.id)).toEqual([productId, product.id]);
+    expect((await pos.searchProducts(businessId, 'Kopi'))[0]).toEqual(item);
+    expect(await pos.searchProducts(businessId, '0178')).toContainEqual(item);
+    await assign(productId, null, barcode);
+    await assign(product.id, barcode);
+    await db.product.update({ where: { id: product.id }, data: { archivedAt: new Date() } });
+    await expect(assign(product.id, null, barcode)).rejects.toMatchObject({ status: 404 });
+    expect(await pos.searchProducts(businessId, barcode)).toEqual([]);
+    expect(await db.auditLog.count({ where: { businessId, resourceId: productId } })).toBe(2);
+  });
+
+  it('keeps exact barcode hits above a full page of name matches', async () => {
+    const barcode = 'abc123';
+    await db.product.createMany({ data: Array.from({ length: 25 }, (_, i) => ({ businessId, name: barcode + i })) });
+    await pos.setBarcode(businessId, cashierId, productId, { barcode, expectedBarcode: null });
+    const matches = await pos.searchProducts(businessId, barcode);
+    expect(matches).toHaveLength(20);
+    expect(matches[0]).toMatchObject({ id: productId, barcode });
+  });
+
   it('replays one receipt and one tracked stock change after concurrent retries and session close', async () => {
     const service = await db.product.create({ data: { businessId, name: 'Antar', currentStock: 0 } });
     const payload = { ...sale(), cashReceived: 250 };

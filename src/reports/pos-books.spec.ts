@@ -4,6 +4,11 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import type { CurrentUserData } from '../auth/decorators';
 import { PosService } from '../pos/pos.service';
+import { ExpensesService } from '../expenses/expenses.service';
+import { entryVersion, withReceipt } from '../payments/bank-match';
+import { linkRecord, matchingRecords } from '../payments/bank-records';
+import { bankHistory } from '../payments/bank-history';
+import { depositSources } from '../payments/bank-source';
 import { PrismaService } from '../prisma/prisma.service';
 import { ReceivablesService } from '../receivables/receivables.service';
 import { MonthlyCloseService } from './monthly-close.service';
@@ -60,6 +65,47 @@ describe('POS in cash books, historical balances and month-end', () => {
       currencyCode: 'IDR', currencyMinorUnit: 0, ...fields,
     } });
   };
+
+  it('warns about an unlinked noncash sale, then attributes it and locks the linked sale and fee across WIB month end', async () => {
+    const { businessId } = user;
+    const account = await books.save(user, { requestId: randomUUID(), account: 'Bank Rona', date: '2025-01-01',
+      kind: 'bank', currencyCode: 'IDR', amount: 0 });
+    const { accountKey } = await db.openingBalance.findUniqueOrThrow({ where: { id: account.id } });
+    const row = (reference: string, amount: number, direction = 'incoming') => db.bankStatementEntry.create({ data: {
+      businessId, account: 'Bank Rona', accountKey, date: next, direction, amount, reference, description: 'Testing',
+      currencyCode: 'IDR', currencyMinorUnit: 0,
+    }, include: withReceipt });
+    const first = await sale();
+    const statement = await row('EQUAL', 110);
+    expect(await depositSources(db, statement)).toBeUndefined();
+    await db.pOSTransaction.update({ where: { id: first.id }, data: { paymentMethod: 'qris' } });
+    expect(await depositSources(db, statement)).toMatchObject({ records: [{ kind: 'pos', label: expect.stringContaining(first.receiptNumber) }] });
+    const second = await sale({ cashAccountId: account.id, createdAt: next, total: 70 });
+    await db.pOSTransaction.update({ where: { id: second.id }, data: { paymentMethod: 'debit_card' } });
+    const fee = await db.expense.create({ data: { businessId, amount: 5, description: 'Biaya', currencyCode: 'IDR',
+      categoryType: 'operational', date: next, cashAccountId: account.id } });
+    const payout = await row('COMBINED', 175);
+    const match = await db.bankStatementEntry.update({ where: { id: payout.id }, data: {
+      recordId: payout.id, recordKind: 'pos', posMatch: { create: { feeExpenseId: fee.id,
+        allocations: { create: [{ transactionId: first.id }, { transactionId: second.id }] } } },
+    }, include: withReceipt });
+    expect(await depositSources(db, statement)).toBeUndefined();
+    expect(await books.list(user)).toMatchObject({ cash: 175, difference: 0,
+      accounts: [{ book: { balance: 175, entries: expect.arrayContaining(
+        [first.id, second.id, fee.id].map(id => expect.objectContaining({ id, linked: true, correctable: false, assignable: false }))) } }] });
+    await expect(db.$transaction(tx => linkRecord(tx, match, user.userId, {
+      expectedVersion: entryVersion(match), reason: 'Manual',
+    }))).rejects.toMatchObject({ status: 409 });
+    expect(await matchingRecords(db, await row('FEE', 5, 'outgoing'))).toEqual([]);
+    const expenses = new ExpensesService(db);
+    await expect(expenses.update(businessId, fee.id, { amount: 9 })).rejects.toMatchObject({ status: 409 });
+    await expect(expenses.remove(businessId, fee.id)).rejects.toMatchObject({ status: 409 });
+    await db.auditLog.create({ data: { businessId, userId: user.userId, action: 'match', resource: 'bank-reconciliation',
+      resourceId: payout.id, changes: JSON.stringify({ mode: 'linkPos', posFee: 5, posReceipts: [first.receiptNumber, second.receiptNumber] }) } });
+    expect((await bankHistory(db, businessId, payout.id, 0, 10)).data).toMatchObject([
+      { action: 'linkPos', posFee: 5, posReceipts: [first.receiptNumber, second.receiptNumber] },
+    ]);
+  });
 
   it('matches the change in equity to net profit after a discounted cash sale, shift close and retry', async () => {
     const { businessId } = user;
