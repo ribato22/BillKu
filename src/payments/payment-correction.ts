@@ -1,8 +1,9 @@
 import { BadRequestException, ConflictException, NotFoundException } from '@nestjs/common';
-import type { Prisma } from '@prisma/client';
+import { PaymentMethod, type Prisma } from '@prisma/client';
 import { Transform } from 'class-transformer';
-import { IsInt, IsNotEmpty, IsString, IsUUID, Matches, Max, MaxLength, Min } from 'class-validator';
+import { IsEnum, IsInt, IsNotEmpty, IsOptional, IsString, IsUUID, Matches, Max, MaxLength, Min, ValidateIf } from 'class-validator';
 import type { CurrentUserData } from '../auth/decorators';
+import { jakartaDateKey } from '../common/jakarta-calendar';
 import { assertPeriodOpen, isPeriodClosed } from '../common/period-lock';
 import { getInvoiceBalance, invoiceBalanceSelect } from '../invoices/invoice-balance';
 import { pendingCount } from '../payment-gateway/pending-payment';
@@ -17,6 +18,18 @@ export class ReviewPaymentCorrection {
 
   @Transform(({ obj }) => obj.amount)
   @IsInt() @Min(1) @Max(Number.MAX_SAFE_INTEGER) amount!: number;
+
+  @Transform(({ obj }) => obj.date)
+  @ValidateIf((_, value) => value !== undefined)
+  @Matches(/^\d{4}-\d{2}-\d{2}$/) date?: string;
+
+  @Transform(({ obj }) => obj.method)
+  @ValidateIf((_, value) => value !== undefined)
+  @IsEnum(PaymentMethod) method?: PaymentMethod;
+
+  // Omit to keep the existing selection, send null to remove it.
+  @Transform(({ obj }) => obj.cashAccountId)
+  @IsOptional() @IsString() @IsNotEmpty() @MaxLength(128) cashAccountId?: string | null;
 }
 
 export class ConfirmPaymentCorrection extends ReviewPaymentCorrection {
@@ -75,8 +88,8 @@ async function original(tx: Tx, user: CurrentUserData, invoiceId: string, id: st
   if (!canCorrect(payment) || overpaid || (invoice.status === 'paid' && remaining) || remaining + payment.amount > max) {
     throw new ConflictException('Pembayaran ini tidak dapat dikoreksi secara terpisah.');
   }
-  await assertCashAccount(tx, user.businessId, payment.currencyCode, payment.date, payment.cashAccountId);
-  return { payment, remaining };
+  const account = await assertCashAccount(tx, user.businessId, payment.currencyCode, payment.date, payment.cashAccountId);
+  return { payment, remaining, account };
 }
 
 function destination(user: CurrentUserData, source: Invoice) {
@@ -115,13 +128,33 @@ function side(invoice: Invoice, before: bigint, after: bigint) {
     before: Number(before), after: Number(after) };
 }
 
+function posting(date: Date, method: PaymentMethod, account: Awaited<ReturnType<typeof assertCashAccount>>, delta: number) {
+  return { date: jakartaDateKey(date), method, cashAccountId: account?.id ?? null, account: account?.account ?? null,
+    kind: account?.kind ?? null, delta };
+}
+
 async function review(tx: Tx, user: CurrentUserData, invoiceId: string, id: string, input: ReviewPaymentCorrection,
   confirming: boolean) {
-  const { payment, remaining } = await original(tx, user, invoiceId, id);
+  const { payment, remaining, account } = await original(tx, user, invoiceId, id);
   const { invoice } = payment;
   const amount = BigInt(input.amount);
   const same = invoiceId === input.targetInvoiceId;
-  if (same && amount === payment.amount) throw new BadRequestException('Nominal pembayaran belum berubah.');
+  const method = input.method ?? payment.method;
+  const accountId = input.cashAccountId === undefined ? payment.cashAccountId : input.cashAccountId;
+  // Preserve the actual timestamp whenever the WIB day has not changed.
+  const changedDay = input.date !== undefined && input.date !== jakartaDateKey(payment.date);
+  const date = changedDay ? new Date(input.date + 'T00:00:00.000Z') : payment.date;
+  if (changedDay) {
+    if (!Number.isFinite(date.getTime()) || jakartaDateKey(date) !== input.date || input.date > jakartaDateKey(new Date())) {
+      throw new BadRequestException('Pilih tanggal pembayaran WIB yang sah hingga hari ini.');
+    }
+    await assertPeriodOpen(tx, user.businessId, date);
+  }
+  if (same && amount === payment.amount && method === payment.method && !changedDay && accountId === payment.cashAccountId) {
+    throw new BadRequestException('Data pembayaran belum berubah.');
+  }
+  const nextAccount = !changedDay && accountId === payment.cashAccountId ? account :
+    await assertCashAccount(tx, user.businessId, payment.currencyCode, date, accountId);
   const target = same ? null : await tx.invoice.findFirst({
     where: { ...destination(user, invoice), id: input.targetInvoiceId }, select: invoiceFields,
   });
@@ -140,11 +173,13 @@ async function review(tx: Tx, user: CurrentUserData, invoiceId: string, id: stri
     target: target ? side(target, available, available - amount) : null,
     amount: input.amount, originalAmount: Number(payment.amount),
     currencyCode: invoice.currencyCode, currencyMinorUnit: invoice.currencyMinorUnit,
+    cashBefore: posting(payment.date, payment.method, account, -Number(payment.amount)),
+    cashAfter: posting(date, method, nextAccount, input.amount),
   };
   const reviewVersion = digest([user.businessId, id, payment.date, payment.method, payment.cashAccountId, payment.note,
     payment.receiptPublicId, payment.accessRevokedAt, payment.accessExpiresAt, invoice.customerId, invoice.updatedAt,
     target?.customerId, target?.updatedAt, preview]);
-  return { payment, preview: { ...preview, reviewVersion } };
+  return { payment, date, preview: { ...preview, reviewVersion } };
 }
 
 export async function previewCorrection(tx: Tx, user: CurrentUserData, invoiceId: string, id: string, input: ReviewPaymentCorrection) {
@@ -183,17 +218,20 @@ export async function correctPayment(tx: Tx, payments: PaymentsService, user: Cu
   invoiceId: string, id: string, input: ConfirmPaymentCorrection) {
   const { businessId, userId } = user;
   const { amount, requestId, reviewVersion, reason, targetInvoiceId } = input;
-  const signature = digest([invoiceId, id, targetInvoiceId, amount, reason, reviewVersion]);
+  // Keep pre-upgrade retries readable. An omitted account differs from a deliberate null.
+  const { date, method, cashAccountId } = input;
+  const signature = digest([invoiceId, id, targetInvoiceId, amount, reason, reviewVersion,
+    ...(date !== undefined || method !== undefined || cashAccountId !== undefined ? [{ date, method, cashAccountId }] : [])]);
   const previous = await correctionResult(tx, user, invoiceId, id, requestId, signature);
   if (previous.status !== 'missing') return previous;
-  const { payment, preview } = await review(tx, user, invoiceId, id, input, true);
+  const { payment, date: postingDate, preview } = await review(tx, user, invoiceId, id, input, true);
   if (reviewVersion !== preview.reviewVersion) throw stale();
   await payments.cancelInTransaction(tx, businessId, invoiceId, id, user, { reason });
   // The correction audit owns the request key, independently of ordinary
   // payment requests. Reusing an existing payment would lose this receipt.
   const next = await payments.recordInTransaction(tx, businessId, targetInvoiceId, {
-    amount, date: payment.date.toISOString(), method: payment.method,
-    cashAccountId: payment.cashAccountId ?? undefined, note: payment.note ?? undefined,
+    amount, date: postingDate.toISOString(), method: preview.cashAfter.method,
+    cashAccountId: preview.cashAfter.cashAccountId ?? undefined, note: payment.note ?? undefined,
   }, userId);
   if (payment.accessRevokedAt || payment.accessExpiresAt) {
     await tx.payment.update({ where: { id: next.id, invoiceId: targetInvoiceId },
@@ -203,6 +241,7 @@ export async function correctPayment(tx: Tx, payments: PaymentsService, user: Cu
     id: auditId(businessId, requestId), businessId, userId, action: 'correct', resource: 'payment', resourceId: id,
     changes: JSON.stringify({ invoiceId, targetInvoiceId, replacementPaymentId: next.id, signature, reason, reviewVersion,
       amount, originalAmount: preview.originalAmount, currencyCode: preview.currencyCode, currencyMinorUnit: preview.currencyMinorUnit,
+      cashBefore: preview.cashBefore, cashAfter: preview.cashAfter,
       invoiceNumber: preview.source.invoiceNumber, receiptNumber: receiptNumber(payment.receiptPublicId, payment.originalReceiptNumber),
       correctedTo: { invoiceNumber: (preview.target ?? preview.source).invoiceNumber, receiptNumber: next.receiptNumber } }),
   } });

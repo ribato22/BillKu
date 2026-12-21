@@ -25,7 +25,7 @@ export interface Product {
   unitCostCurrencyCode?: string | null;
   stockValue?: string | null;
   costVersion?: string;
-  costConflict?: { id: string; unitCost: number | null; unitCostCurrencyCode: string | null };
+  costConflict?: { id: string; unitCost: number | null; unitCostCurrencyCode: string | null; proposedDay?: string | null };
   trackStock?: boolean;
   currentStock?: number;
   archivedAt?: string | null;
@@ -95,6 +95,8 @@ export interface Payment {
 
 // Sync queue for offline operations
 export interface SyncQueue {
+  // A decision on a held cost can arrive in a later month. Null means the original day is unknown.
+  proposedDay?: string | null;
   id?: number;
   entityType: "customer" | "product" | "invoice" | "payment";
   entityId: string;

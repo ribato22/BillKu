@@ -9,6 +9,8 @@ import { jakartaDay } from "@/lib/jakarta-date";
 import { formatMoney, reportUnits, type MinorAmount } from "@/lib/money";
 
 export interface BalanceSheetData extends ReportCurrency {
+  posReceipts?: MinorAmount;
+  legacyPosCount?: number;
   asOf: string;
   defaultCurrencyCode: string;
   openingCash?: MinorAmount;

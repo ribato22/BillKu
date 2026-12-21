@@ -28,6 +28,7 @@ type Props = {
 };
 
 const kinds: Record<string, [string, string]> = {
+  pos: ["Penjualan kasir", "POS sale"],
   payment: ["Pembayaran pelanggan", "Customer payment"],
   expense: ["Pengeluaran", "Expense"],
   supplierPayment: ["Pembayaran pemasok", "Supplier payment"],

@@ -76,7 +76,8 @@ function entryFor(key: string, scope: string, paymentScope: string): ReviewEntry
     if (!attempt) return;
     return {
       id: key + ":" + attempt.body.requestId, kind: "paymentCorrection", href: "/dashboard/payments",
-      date: day(attempt.date), label: numberLabel(attempt.sourceInvoiceNumber),
+      // Both sides matter if a correction moves cash across month-end.
+      date: [day(attempt.date), day(attempt.body.date)].filter(Boolean).sort()[0], label: numberLabel(attempt.sourceInvoiceNumber),
       check: async () => (await checkCorrection(attempt)).status,
     };
   }

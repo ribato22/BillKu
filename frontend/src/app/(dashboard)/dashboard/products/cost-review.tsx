@@ -1,14 +1,17 @@
 import { useEffect, useState } from "react";
+import Link from "next/link";
+import { ArrowUpRight } from "lucide-react";
 import { useLocale, useTranslations } from "next-intl";
 import { toast } from "sonner";
 import { useSync } from "@/components/sync-provider";
-import { getBusinessCurrency, type InvoiceCurrency } from "@/components/use-business-currency";
+import { getBusinessCurrency, useBusinessCurrency, type InvoiceCurrency } from "@/components/use-business-currency";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
 import { getBusinessDb, type Product } from "@/lib/db";
 import { productService } from "@/lib/db/products";
 import { refreshProducts } from "@/lib/db/remote-cache";
 import { formatMoney } from "@/lib/money";
+import { useCostHolds } from "./use-cost-holds";
 
 type Snapshot = {
   product: Product;
@@ -22,30 +25,74 @@ function useCopy() {
   return (id: string, en: string) => locale === "id" ? id : en;
 }
 
-function CostImpact({ product, proposal, currency }: Snapshot) {
+function useValuation(product: Product, proposal: Snapshot["proposal"], currency: InvoiceCurrency | null) {
   const t = useCopy();
   const currentCode = product.unitCostCurrencyCode;
   const nextCode = proposal.unitCostCurrencyCode;
-  const stock = BigInt(product.currentStock!);
+  const stock = Number.isSafeInteger(product.currentStock) ? BigInt(product.currentStock!) : null;
   // The carrying value can differ from quantity × rounded weighted cost.
-  const current = product.unitCost == null ? null : product.stockValue != null
+  const current = product.unitCost == null || stock === null ? null : product.stockValue != null
     ? BigInt(product.stockValue) : BigInt(product.unitCost) * stock;
-  const next = proposal.unitCost === null ? null :
+  const next = proposal.unitCost === null || stock === null ? null :
     proposal.unitCost === product.unitCost && currentCode === nextCode ? current : BigInt(proposal.unitCost) * stock;
   const difference = current !== null && next !== null && currentCode && currentCode === nextCode ? next - current : null;
   const display = (amount: number | bigint | null | undefined, code?: string | null) =>
     amount == null ? t("Belum dinilai", "Unknown") : !code ? t("Mata uang tidak diketahui", "Unknown currency")
-      : formatMoney(String(amount), code, code === currency.code ? currency.minorUnit : undefined);
+      : formatMoney(String(amount), code, code === currency?.code ? currency.minorUnit : undefined);
+  return { currentCode, nextCode, current: display(current, currentCode), next: display(next, nextCode),
+    difference: difference === null ? "—" : display(difference, currentCode), display };
+}
+
+export function CostAlerts() {
+  const holds = useCostHolds();
+  const t = useCopy();
+  if (holds === null) return <p role="status" className="text-sm text-destructive print:hidden">
+    {t("Tinjauan HPP di perangkat ini belum bisa dimuat.", "Could not load cost reviews on this device.")}
+  </p>;
+  if (!holds?.conflicts.length) return null;
+  return <section aria-labelledby="cost-alerts" className="border-y border-amber-500/50 bg-amber-50/60 px-4 py-4 text-sm dark:bg-amber-950/20 sm:px-6 print:hidden">
+    <h2 id="cost-alerts" className="text-base font-semibold">{t("HPP perlu ditinjau", "Review inventory costs")}</h2>
+    <p className="mt-1 text-muted-foreground">{t("Periksa usulan di perangkat ini sebelum menutup buku.",
+      "Review the proposed costs on this device before closing the books.")}</p>
+    <ConflictList conflicts={holds.conflicts} />
+  </section>;
+}
+
+function ConflictList({ conflicts }: { conflicts: Product[] }) {
+  const currency = useBusinessCurrency();
+  return <ul className="mt-3 max-h-72 divide-y overflow-y-auto border-t" aria-live="polite">
+    {conflicts.map(product => <ConflictRow key={product.costConflict!.id} product={product} currency={currency} />)}
+  </ul>;
+}
+
+function ConflictRow({ product, currency }: { product: Product; currency: InvoiceCurrency | null }) {
+  const t = useCopy();
+  const proposal = product.costConflict!;
+  const { current, next, difference } = useValuation(product, proposal, currency);
+  return <li><Link href={"/dashboard/products?filter=missing-cost&conflict=" + encodeURIComponent(proposal.id)}
+    prefetch={false} className="flex items-center justify-between gap-3 rounded-sm py-3 outline-offset-[-2px] hover:bg-secondary/60">
+    <div className="min-w-0 space-y-1 wrap-anywhere">
+      <p className="font-semibold">{product.name}{product.archivedAt && " · " + t("Diarsipkan", "Archived")}</p>
+      <p className="tabular-nums">{t("Nilai stok", "Stock value")} {current} → {next}</p>
+      <p className="text-xs font-medium tabular-nums">{t("Selisih", "Change")} {difference}</p>
+    </div>
+    <ArrowUpRight aria-hidden className="size-4 shrink-0 text-primary" />
+  </Link></li>;
+}
+
+function CostImpact({ product, proposal, currency }: Snapshot) {
+  const t = useCopy();
+  const { currentCode, nextCode, current, next, difference, display } = useValuation(product, proposal, currency);
   return <div className="space-y-3 text-sm">
     <dl className="space-y-2 tabular-nums [&>div]:flex [&>div]:flex-wrap [&>div]:justify-between [&>div]:gap-x-3 [&_dd]:font-medium">
       <div><dt>{t("Stok saat ini", "Current stock")}</dt><dd>{product.currentStock} {product.unit}</dd></div>
       <div><dt>{t("Harga terbaru", "Current unit cost")}</dt><dd>{display(product.unitCost, currentCode)}</dd></div>
       <div><dt>{t("Harga saya", "My unit cost")}</dt><dd>{proposal.unitCost === null
         ? t("Kosongkan harga", "Clear cost") : display(proposal.unitCost, nextCode)}</dd></div>
-      <div className="border-t pt-2"><dt>{t("Nilai stok saat ini", "Current stock value")}</dt><dd>{display(current, currentCode)}</dd></div>
-      <div><dt>{t("Nilai setelah perubahan", "Revised stock value")}</dt><dd>{display(next, nextCode)}</dd></div>
+      <div className="border-t pt-2"><dt>{t("Nilai stok saat ini", "Current stock value")}</dt><dd>{current}</dd></div>
+      <div><dt>{t("Nilai setelah perubahan", "Revised stock value")}</dt><dd>{next}</dd></div>
       <div className="font-semibold"><dt>{t("Selisih nilai stok", "Change in value")}</dt>
-        <dd>{difference === null ? "—" : display(difference, currentCode)}</dd></div>
+        <dd>{difference}</dd></div>
     </dl>
     {proposal.unitCost === null ? <p className="text-amber-900 dark:text-amber-200">
       {t("Jika harga dikosongkan, nilai stok ini tidak bisa dihitung di Neraca sampai harga diisi kembali.",

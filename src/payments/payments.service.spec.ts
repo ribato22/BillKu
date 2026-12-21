@@ -3,7 +3,10 @@ import { JwtService } from '@nestjs/jwt';
 import { Test } from '@nestjs/testing';
 import { JwtStrategy } from '../auth/jwt.strategy';
 import { getJwtSecret } from '../auth/session-token';
-import { PaymentsController } from './payments.controller';
+import { PaymentsController, PaymentsListController } from './payments.controller';
+import { ReportsService } from '../reports/reports.service';
+import { ReceivablesService } from '../receivables/receivables.service';
+import { cashBook } from '../reports/cash-book';
 import { randomUUID } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -12,6 +15,7 @@ import { PrismaService } from '../prisma/prisma.service';
 import { InvoiceNumberingService } from '../invoice-numbering/invoice-numbering.service';
 import { InvoicesService } from '../invoices/invoices.service';
 import { PaymentsService } from './payments.service';
+import { digest } from './bank-match';
 import { BankReconciliationService } from './bank-reconciliation.service';
 import { CreditNotesService } from '../credit-notes/credit-notes.service';
 import { InvoiceTemplateService } from '../invoices/invoice-template.service';
@@ -64,7 +68,7 @@ describe('invoice payments', () => {
   }
 
   async function paymentApp() {
-    const module = await Test.createTestingModule({ controllers: [PaymentsController], providers: [
+    const module = await Test.createTestingModule({ controllers: [PaymentsController, PaymentsListController], providers: [
       JwtStrategy, { provide: PrismaService, useValue: db }, { provide: PaymentsService, useValue: payments },
     ] }).compile();
     const app = module.createNestApplication();
@@ -111,6 +115,9 @@ describe('invoice payments', () => {
       const input = { ...change, ...confirm, reviewVersion: review.body.reviewVersion };
       const saved = await request('', input);
       expect(saved.body).toMatchObject({ status: 'saved', invoiceId: second });
+      // A response lost before the upgrade must still match the original v2.32 request.
+      const audit = await db.auditLog.findFirstOrThrow({ where: { businessId, resourceId: original.id, action: 'correct' } });
+      expect(JSON.parse(audit.changes!).signature).toBe(digest([first, original.id, second, change.amount, confirm.reason, input.reviewVersion]));
       expect(saved.body.receiptPublicId).not.toBe(original.receiptPublicId);
       expect((await request('', input)).body).toEqual(saved.body);
       expect((await request('', { ...input, amount: 190000 })).ok).toBe(false);
@@ -151,6 +158,140 @@ describe('invoice payments', () => {
   });
 
   describe('manual correction', () => {
+    const account = (kind: 'cash' | 'bank', start: string, tenant = businessId, currencyCode = 'IDR') =>
+      db.openingBalance.create({ data: {
+        businessId: tenant, currencyCode, currencyMinorUnit: 0, account: kind === 'bank' ? 'Bank Uji' : 'Kas Uji',
+        accountKey: randomUUID(), kind, date: new Date(start), amount: 0,
+      } });
+
+    it('moves a manual receipt between WIB months and accounts without changing the paid balance', async () => {
+      const { app, first, original, request, confirm, token } = await correction(300000);
+      try {
+        const bank = await account('bank', '2025-02-01');
+        const cash = await account('cash', '2025-01-31');
+        await db.payment.update({ where: { id: original.id }, data: {
+          date: new Date('2025-01-31T17:00:00Z'), cashAccountId: bank.id,
+        } });
+        const list = async (bearer: string) => fetch((await app.getUrl()) + '/payments?includeCancelled=true',
+          { headers: { Authorization: 'Bearer ' + bearer } });
+        const member = await db.user.create({ data: { email: randomUUID() + '@example.test', passwordHash: 'fixture' } });
+        const staff = await db.businessMember.create({ data: { businessId, userId: member.id, role: 'staff', acceptedAt: new Date() } });
+        expect((await list(token(member.id, businessId, staff.id))).status).toBe(403);
+        expect((await (await list(token())).json()).data).toContainEqual(expect.objectContaining({
+          id: original.id, status: 'active', cashAccountId: bank.id,
+        }));
+        const reports = new ReportsService(db, new ReceivablesService(db));
+        const inflows = async (day: string) =>
+          (await reports.getCashFlowStatement(businessId, { from: day, to: day })).operatingActivities.inflows;
+        expect(await inflows('2025-02-01')).toMatchObject({ total: 300000, byMethod: { transfer: 300000 } });
+        const change = { targetInvoiceId: first, amount: 300000, date: '2025-01-31', method: 'cash', cashAccountId: cash.id };
+        const review = await request('/preview', change);
+        expect(review.ok).toBe(true);
+        const cashBefore = { date: '2025-02-01', method: 'transfer', cashAccountId: bank.id, kind: 'bank', account: bank.account, delta: -300000 };
+        const cashAfter = { date: change.date, method: change.method, cashAccountId: cash.id, kind: 'cash', account: cash.account, delta: 300000 };
+        expect(review.body).toMatchObject({ cashBefore, cashAfter, source: { before: 0, after: 0 } });
+        const input = { ...change, ...confirm, reviewVersion: review.body.reviewVersion };
+        for (const modified of [{ date: '2025-02-01' }, { method: 'other' }, { cashAccountId: null }]) {
+          expect((await request('', { ...input, ...modified })).status).toBe(409);
+        }
+        const result = await request('', input);
+        expect(result.body).toMatchObject({ status: 'saved', invoiceId: first });
+        expect(await payments.getSummary(businessId, first)).toMatchObject({ paymentCount: 1, remaining: 0, isPaid: true });
+        expect(await inflows('2025-01-31')).toMatchObject({ total: 300000, byMethod: { cash: 300000 } });
+        expect(await inflows('2025-02-01')).toMatchObject({ total: 0 });
+        const ledger = await cashBook(db, businessId, { currencyCode: 'IDR', currencyMinorUnit: 0, catalogMinorUnit: 0,
+          assets: { cash: 300000 } }, new Date('2025-02-01T17:00:00Z'));
+        expect(ledger.difference).toBe(0);
+        expect(ledger.accounts.find(a => a.id === cash.id)?.book).toMatchObject({ balance: 300000, entries: [{ date: change.date }] });
+        expect(ledger.accounts.find(a => a.id === bank.id)?.book).toMatchObject({ balance: 0, entries: [] });
+        const audit = await db.auditLog.findFirstOrThrow({ where: { businessId, resourceId: original.id, action: 'correct' } });
+        expect(JSON.parse(audit.changes!)).toMatchObject({ cashBefore, cashAfter });
+        const receipt = await payments.findPublicReceipt(result.body.receiptPublicId);
+        expect(receipt).toMatchObject({ amount: 300000, currentRemaining: 0, method: 'cash', date: new Date(change.date) });
+        expect(await payments.findPublicReceipt(original.receiptPublicId)).toMatchObject({ status: 'cancelled' });
+        for (const value of [cash.account, cash.id, bank.account, bank.id, confirm.reason]) {
+          expect(JSON.stringify(receipt)).not.toContain(value);
+        }
+        await db.business.update({ where: { id: businessId }, data: { closedThrough: '2025-02' } });
+        expect((await request('', input)).body).toEqual(result.body);
+        for (const modified of [{ date: '2025-02-01' }, { method: 'other' }, { cashAccountId: null }]) {
+          expect((await request('', { ...input, ...modified })).status).toBe(409);
+        }
+      } finally {
+        await db.business.update({ where: { id: businessId }, data: { closedThrough: null } });
+        await app.close();
+      }
+    });
+
+    it.each([{ method: 'ewallet' }, { date: '2024-02-29' }])('accepts a standalone edit %j, keeping omitted fields', async edit => {
+      const { app, first, original, request, confirm } = await correction();
+      try {
+        const change = { targetInvoiceId: first, amount: 300000, ...edit };
+        const preview = await request('/preview', change);
+        expect(preview.ok).toBe(true);
+        expect(preview.body.cashAfter).toMatchObject({ date, method: 'transfer', cashAccountId: null, account: null, ...edit });
+        const saved = await request('', { ...confirm, ...change, reviewVersion: preview.body.reviewVersion });
+        expect(saved.ok).toBe(true);
+        expect(await db.payment.findUniqueOrThrow({ where: { id: saved.body.paymentId } })).toMatchObject({
+          method: preview.body.cashAfter.method, date: new Date(preview.body.cashAfter.date), cashAccountId: null,
+        });
+        expect(await payments.findPublicReceipt(original.receiptPublicId)).toMatchObject({ status: 'cancelled' });
+      } finally { await app.close(); }
+    });
+
+    it('validates new dates, account ownership and currency, rechecking the target period and reviewed account', async () => {
+      const { app, first, original, request, confirm } = await correction();
+      try {
+        const other = await db.business.create({ data: { name: 'Lain', user: { create: {
+          email: randomUUID() + '@example.test', passwordHash: 'fixture',
+        } } } });
+        const cash = await account('cash', '2025-01-31');
+        const foreign = await account('bank', '2025-01-01', other.id);
+        const usd = await account('bank', '2025-01-01', businessId, 'USD');
+        const change = { targetInvoiceId: first, amount: 300000, date: '2025-01-31', cashAccountId: cash.id };
+        for (const invalid of [{ date: '2025-01-30' }, { date: '2025-02-29' }, { date: '2999-01-01' }, { date: null },
+          { date: '2025-01-31T00:00:00Z' }, { method: null }, { method: 'gateway' }, { method: ['cash'] },
+          { cashAccountId: '' }, { cashAccountId: usd.id }, { cashAccountId: foreign.id }]) {
+          expect((await request('/preview', { ...change, ...invalid })).status).toBe(400);
+        }
+        const review = await request('/preview', change);
+        expect(review.ok).toBe(true);
+        const input = { ...change, ...confirm, reviewVersion: review.body.reviewVersion };
+        await db.business.update({ where: { id: businessId }, data: { closedThrough: '2025-01' } });
+        expect((await request('/preview', change)).status).toBe(409);
+        expect((await request('', input)).status).toBe(409);
+        await db.business.update({ where: { id: businessId }, data: { closedThrough: null } });
+        await db.openingBalance.update({ where: { id: cash.id }, data: { account: 'Nama baru' } });
+        expect((await request('', input)).status).toBe(409);
+        expect(await payments.findPublicReceipt(original.receiptPublicId)).toMatchObject({ amount: 300000 });
+      } finally {
+        await db.business.update({ where: { id: businessId }, data: { closedThrough: null } });
+        await app.close();
+      }
+    });
+
+    it('distinguishes clearing the account from retaining it and preserves the timestamp within a WIB day', async () => {
+      const { app, first, original, request, confirm } = await correction();
+      try {
+        const bank = await account('bank', '2025-02-01');
+        const when = new Date('2025-01-31T18:15:26Z');
+        await db.payment.update({ where: { id: original.id }, data: { date: when, cashAccountId: bank.id } });
+        const current = { targetInvoiceId: first, amount: 300000, date: '2025-02-01' };
+        expect((await request('/preview', current)).status).toBe(400);
+        expect((await request('/preview', { ...current, date: '2025-01-31' })).status).toBe(400);
+        const change = { ...current, method: 'cash', cashAccountId: null };
+        const review = await request('/preview', change);
+        expect(review.body.cashAfter).toMatchObject({ cashAccountId: null, account: null, kind: null });
+        const input = { ...change, ...confirm, reviewVersion: review.body.reviewVersion };
+        const saved = await request('', input);
+        expect(saved.ok).toBe(true);
+        expect((await request('', { ...input, cashAccountId: undefined })).status).toBe(409);
+        expect(await db.payment.findUniqueOrThrow({ where: { id: saved.body.paymentId } })).toMatchObject({
+          method: 'cash', date: when, cashAccountId: null,
+        });
+      } finally { await app.close(); }
+    });
+
     it('keeps concurrent correction retries separate from an existing payment with the same request key', async () => {
       const { app, second, original, request, change, confirm } = await correction();
       try {

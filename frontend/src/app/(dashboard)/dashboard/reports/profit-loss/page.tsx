@@ -10,11 +10,12 @@ import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/com
 import { CurrencyPicker, type ReportCurrency } from "@/components/report-currency";
 import { HistoricalCosts } from "@/components/historical-costs";
 import { MonthlyClose } from "../monthly-close";
+import { LegacyReceipts, PosSummary, type PosFigures } from "../pos-summary";
 import { formatMoney, type MinorAmount } from "@/lib/money";
 import { authService } from "@/lib/auth";
 import { defaultReportPeriod } from "@/lib/jakarta-date";
 
-interface ProfitLossData extends ReportCurrency {
+interface ProfitLossData extends ReportCurrency, PosFigures {
   revenue: MinorAmount;
   costOfGoodsSold: MinorAmount;
   freeGoodsCost?: MinorAmount;
@@ -113,7 +114,7 @@ function Report({ data, applied, refresh }: {
   const t = useTranslations("reports.profitLoss"), expenses = useTranslations("expenses");
   const ledger = useTranslations("billingLedger");
   const locale = useLocale();
-  const provisional = data.missingInvoiceCount > 0;
+  const provisional = data.missingCostCount > 0 || data.missingInvoiceCount > 0 || !!data.missingPosCount || !!data.legacyPosCount;
   const hasReturns = BigInt(data.returns ?? 0) !== BigInt(0) || BigInt(data.customerRefunds ?? 0) !== BigInt(0);
   const hasReversals = BigInt(data.returns ?? 0) < 0 || BigInt(data.customerRefunds ?? 0) < 0;
   const money = (value: MinorAmount) => formatMoney(value, data.currencyCode, data.currencyMinorUnit);
@@ -135,12 +136,21 @@ function Report({ data, applied, refresh }: {
   ];
 
   return <>
-    {provisional && <div role="status" className="flex gap-3 rounded-xl border border-amber-300 bg-amber-50 p-4 text-sm text-amber-950 dark:border-amber-800 dark:bg-amber-950 dark:text-amber-100">
+    <LegacyReceipts count={data.legacyPosCount} />
+    {(data.missingCostCount > 0 || data.missingInvoiceCount > 0 || !!data.missingPosCount) && <div role="status" className="flex gap-3 rounded-xl border border-amber-300 bg-amber-50 p-4 text-sm text-amber-950 dark:border-amber-800 dark:bg-amber-950 dark:text-amber-100">
       <AlertTriangle aria-hidden className="size-5 shrink-0" />
       <div className="space-y-1">
         <p className="font-semibold">{t("provisional")}</p>
-        <p>{t("missingCosts", { lines: data.missingCostCount, invoices: data.missingInvoiceCount })}</p>
-        {review}
+        {!!data.missingPosCount && <p>{locale === "id"
+          ? `HPP belum lengkap untuk ${data.missingPosCount} struk kasir. Laba bisa terlihat lebih tinggi.`
+          : `Some costs are missing on ${data.missingPosCount} POS receipt(s). Profit may be overstated.`}</p>}
+        {data.missingInvoiceCount > 0 && <>
+          <p>{data.missingPosCount ? (locale === "id"
+            ? `HPP juga belum lengkap pada ${data.missingInvoiceCount} faktur.`
+            : `Costs are also incomplete on ${data.missingInvoiceCount} invoice(s).`) :
+            t("missingCosts", { lines: data.missingCostCount, invoices: data.missingInvoiceCount })}</p>
+          {review}
+        </>}
       </div>
     </div>}
     <div className="bk-paper grid divide-y overflow-hidden sm:grid-cols-2 sm:divide-x sm:divide-y-0">
@@ -177,14 +187,16 @@ function Report({ data, applied, refresh }: {
           <ReportLine name={t("totalExpenses")} value={money(data.totalExpenses)} />
           <ReportLine name={net} value={money(data.netProfit)} total />
         </dl>
+        <PosSummary data={data} code={data.currencyCode} digits={data.currencyMinorUnit} />
         <div className="bk-perforation space-y-2 pt-4 text-sm text-muted-foreground">
           <p>{t("invoiceCount", { count: data.invoiceCount })} · {t("taxCollected", { amount: money(data.taxCollected) })}</p>
           {hasReturns && <p className="break-words">{t(hasReversals ? "returnChanges" : "returns", {
             total: money(data.returns), refunds: money(data.customerRefunds),
           })}</p>}
-          <p>{hasReturns ? t("returnBasis") : ledger("cashBasis")} {t("costBasis")}</p>
+          {(!data.posCount || data.invoiceCount > 0 || hasReturns) &&
+            <p>{hasReturns ? t("returnBasis") : ledger("cashBasis")} {t("costBasis")}</p>}
           {data.freeGoodsCost != null && BigInt(data.freeGoodsCost) !== BigInt(0) && <p>{t("freeGoodsBasis")}</p>}
-          {!provisional && review}
+          {!provisional && (!data.posCount || data.invoiceCount > 0) && review}
         </div>
       </CardContent>
     </Card>

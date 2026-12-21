@@ -96,6 +96,10 @@ async function receiveStock(page: Page, headers: Record<string, string>, endpoin
 
 test("an offline cost-only edit preserves the newer selling price after a stock receipt", async ({ page, context, baseURL }) => {
   const { headers, endpoint } = await setup(page, baseURL!, 10);
+  const now = new Date();
+  const month = new Date(now.getTime() + 7 * 3600000).toISOString().slice(0, 7);
+  const start = Date.parse(month + "-01T00:00:00+07:00");
+  await page.clock.setFixedTime(start);
   await row(page).getByRole("button", { name: "Edit", exact: true }).click();
   await context.setOffline(true);
   const dialog = page.getByRole("dialog");
@@ -110,6 +114,13 @@ test("an offline cost-only edit preserves the newer selling price after a stock 
   const saved = (await (await page.request.get(endpoint, { headers })).json()).data;
   expect(saved).toMatchObject({ price: 31000, unit: "pak", currentStock: 20, unitCost: 15000, stockValue: "300000" });
   await expect(row(page)).toContainText("31.000");
+  // A proposal made exactly at midnight in Jakarta must not block the previous month.
+  await page.clock.setFixedTime(now);
+  await page.goto("/dashboard/reports/profit-loss");
+  await page.getByRole("button", { name: "Tutup buku", exact: true }).click();
+  const previous = new Date(start - 1).toISOString().slice(0, 7);
+  await expect(dialog.getByRole("button", { name: "Kunci " + previous, exact: true })).toBeEnabled();
+  await expect(dialog).not.toContainText("Selesaikan tinjauan HPP");
 });
 
 for (const apply of [false, true]) {
@@ -150,6 +161,58 @@ for (const apply of [false, true]) {
       await expect(row(page)).toContainText("Tersinkron");
       await expect(review).toHaveCount(0);
       expect(await product()).toMatchObject({ unitCost: apply ? 11000 : 15000, currentStock: 20, price: 27000 });
+    });
+}
+
+for (const apply of [false, true]) {
+  test("WIB closing follows a cost conflict across tabs until " + (apply ? "the approved cost syncs" : "the owner keeps current cost"),
+    async ({ page, context, baseURL }) => {
+      await page.setViewportSize({ width: 360, height: 720 });
+      const { headers, endpoint } = await setup(page, baseURL!, 10);
+      const now = new Date();
+      const month = new Date(now.getTime() + 7 * 3600000).toISOString().slice(0, 7);
+      const start = Date.parse(month + "-01T00:00:00+07:00");
+      const previous = new Date(start - 1).toISOString().slice(0, 7);
+      const dialog = page.getByRole("dialog");
+      await row(page).getByRole("button", { name: "Edit", exact: true }).click();
+      await context.setOffline(true);
+      await page.clock.setFixedTime(start - 1);
+      await dialog.locator("#unitCost").fill("11000");
+      await dialog.getByRole("button", { name: "Simpan" }).click();
+      await expect(row(page)).toContainText("Menunggu");
+      await page.clock.setFixedTime(now);
+      await receiveStock(page, headers, endpoint);
+      await context.setOffline(false);
+      await expect(row(page).getByRole("button", { name: "Tinjau harga perolehan" })).toBeEnabled();
+      await page.goto("/dashboard");
+      const costs = page.getByRole("region", { name: "HPP perlu ditinjau" });
+      await expect(costs).toContainText(name, { timeout: 5500 });
+      for (const amount of ["300.000", "220.000", "80.000"]) await expect(costs).toContainText(amount);
+      const other = await context.newPage();
+      await other.goto("/dashboard/reports/profit-loss");
+      await other.getByRole("button", { name: "Tutup buku", exact: true }).click();
+      const closing = other.getByRole("dialog");
+      const lock = closing.getByRole("button", { name: "Kunci " + previous, exact: true });
+      await expect(closing).toContainText("Selesaikan tinjauan HPP");
+      await expect(lock).toBeDisabled();
+      await costs.getByRole("link", { name: new RegExp(name) }).click();
+      await page.getByRole("button", { name: "Tinjau harga perolehan" }).click();
+      if (apply) {
+        await page.route("**" + endpoint, route => route.request().method() === "PATCH"
+          ? route.abort("connectionreset") : route.continue());
+        await dialog.getByRole("checkbox", { name: /sudah memeriksa dampak/i }).check();
+      }
+      await dialog.getByRole("button", { name: apply ? /Terapkan harga saya/i : /Pertahankan harga terbaru/i }).click();
+      if (apply) {
+        await expect(closing).toContainText("Tunggu sinkronisasi HPP");
+        await expect(lock).toBeDisabled();
+        await page.unroute("**" + endpoint);
+        await page.reload();
+      }
+      await expect(lock).toBeEnabled();
+      await page.goto("/dashboard");
+      await expect(costs).toHaveCount(0);
+      expect((await (await page.request.get(endpoint, { headers })).json()).data.unitCost).toBe(apply ? 11000 : 15000);
     });
 }
 

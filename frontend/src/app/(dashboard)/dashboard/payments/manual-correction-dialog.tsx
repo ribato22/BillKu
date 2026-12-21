@@ -3,6 +3,7 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { useLocale, useTranslations } from "next-intl";
 import { useSync } from "@/components/sync-provider";
+import { CashAccountPicker } from "@/components/cash-account-picker";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
@@ -11,16 +12,21 @@ import { Textarea } from "@/components/ui/textarea";
 import { authService } from "@/lib/auth";
 import { generateId } from "@/lib/id";
 import { minorUnits, toMinorUnits } from "@/lib/money";
-import type { HistoryPayment } from "@/lib/payment-history";
+import { jakartaDay, type HistoryPayment } from "@/lib/payment-history";
 import { receiptDate } from "@/lib/receipts";
-import type { ManualCorrectionAttempt } from "./manual-correction-attempt";
+import { paymentMethods, type ManualCorrectionAttempt } from "./manual-correction-attempt";
 import { money, pageSize, Pagination, useLedgerPage } from "./reconciliation/reconciliation";
 
 type Invoice = { id: string; invoiceNumber: string; customerName: string };
 type Candidate = Invoice & { remaining: number };
 type Impact = Invoice & { before: number; after: number };
+type Posting = {
+  date: string; method: HistoryPayment["method"]; account: string | null;
+  cashAccountId: string | null; delta: number;
+};
 type Review = {
   source: Impact; target: Impact | null; amount: number; originalAmount: number;
+  cashBefore: Posting; cashAfter: Posting;
   currencyCode: string; currencyMinorUnit: number; reviewVersion: string;
 };
 
@@ -100,6 +106,11 @@ export function ManualCorrectionDialog({ payment, onClose, onSubmit }: {
   const original = String(payment.amount).padStart(digits + 1, "0");
   const [input, setInput] = useState(digits ? original.slice(0, -digits) + (id ? "," : ".") + original.slice(-digits) : original);
   const [move, setMove] = useState(false);
+  const originalDate = jakartaDay.format(new Date(payment.date));
+  const [date, setDate] = useState(originalDate);
+  const [method, setMethod] = useState(payment.method);
+  const [account, setAccount] = useState(payment.cashAccountId ?? "");
+  const today = jakartaDay.format(new Date());
   const [selected, setSelected] = useState<Candidate | null>(null);
   const [reason, setReason] = useState("");
   const [review, setReview] = useState<Review | null>(null);
@@ -112,7 +123,13 @@ export function ManualCorrectionDialog({ payment, onClose, onSubmit }: {
   const alert = useRef<HTMLParagraphElement>(null);
   const amount = toMinorUnits(input.trim().replace(",", "."), digits);
   const tooHigh = selected && amount > selected.remaining;
-  const valid = amount > 0 && !tooHigh && (move ? !!selected : amount !== payment.amount) && !!reason.trim();
+  const changes = {
+    ...(date !== originalDate && { date }),
+    ...(method !== payment.method && { method }),
+    ...(account !== (payment.cashAccountId ?? "") && { cashAccountId: account || null }),
+  };
+  const valid = amount > 0 && !tooHigh && !!date && (date === originalDate || date <= today) && !!reason.trim() &&
+    (move ? !!selected : amount !== payment.amount || Object.keys(changes).length > 0);
   const canSubmit = valid && isOnline && (!review?.target || checked);
   const targetInvoiceId = selected?.id ?? payment.invoiceId;
 
@@ -134,26 +151,31 @@ export function ManualCorrectionDialog({ payment, onClose, onSubmit }: {
           sourceInvoiceId: payment.invoiceId, sourceInvoiceNumber: payment.invoiceNumber, paymentId: payment.id, date: payment.date,
           targetInvoiceNumber: (review.target ?? review.source).invoiceNumber, currencyCode: review.currencyCode,
           currencyMinorUnit: review.currencyMinorUnit,
-          body: { targetInvoiceId, amount, reviewVersion: review.reviewVersion, reason: reason.trim(), requestId: generateId() },
+          destination: { date, method, account: review.cashAfter.account },
+          body: { targetInvoiceId, amount, ...changes, reviewVersion: review.reviewVersion, reason: reason.trim(), requestId: generateId() },
         });
         return;
       }
       const response = await authService.fetchWithAuth(path + "/preview", {
-        method: "POST", body: JSON.stringify({ targetInvoiceId, amount }),
+        method: "POST", body: JSON.stringify({ targetInvoiceId, amount, ...changes }),
       });
       if ([401, 403].includes(response.status)) {
         setError(id ? "Masuk sebagai pemilik usaha untuk mengoreksi pembayaran." : "Sign in as the business owner to correct a payment.");
         return;
       }
       if ([400, 404, 409, 422].includes(response.status)) {
-        setError(id ? "Koreksi belum bisa dilakukan. Periksa sisa tagihan, status pembayaran, dan periode tutup buku." :
-          "Cannot apply this correction. Check the balance due, payment status and closed periods.");
+        setError(id ? "Periksa sisa tagihan dan rekening. Tanggal lama dan baru harus berada dalam periode yang masih terbuka." :
+          "Check the balance and account. Both dates must be in open periods.");
         return;
       }
       if (!response.ok) throw new Error();
       const { data }: { data: Review } = await response.json();
       if (!/^[a-f0-9]{64}$/.test(data?.reviewVersion) || data.source?.id !== payment.invoiceId || data.originalAmount !== payment.amount ||
           data.currencyCode !== payment.currencyCode || data.currencyMinorUnit !== digits || data.amount !== amount ||
+          data.cashBefore?.date !== originalDate || data.cashBefore.method !== payment.method ||
+          data.cashBefore.cashAccountId !== (payment.cashAccountId ?? null) || data.cashBefore.delta !== -payment.amount ||
+          data.cashAfter?.date !== date || data.cashAfter.method !== method || data.cashAfter.delta !== amount ||
+          data.cashAfter.cashAccountId !== (account || null) ||
           (move ? data.target?.id !== targetInvoiceId : data.target !== null) ||
           [data.source, data.target].some(side => side && (!Number.isSafeInteger(side.before) || !Number.isSafeInteger(side.after) ||
             side.before < 0 || side.after < 0))) {
@@ -193,7 +215,7 @@ export function ManualCorrectionDialog({ payment, onClose, onSubmit }: {
                 <input type="radio" name="manual-correction-mode" className="size-4 shrink-0 accent-primary" checked={value === move}
                   onChange={() => { setMove(value); setSelected(null); }} />
                 {value ? (id ? "Pindahkan ke faktur lain" : "Move to another invoice") :
-                  (id ? "Ubah nominal di faktur ini" : "Change amount on this invoice")}
+                  (id ? "Koreksi di faktur ini" : "Correct on this invoice")}
               </label>)}
             </div>
             {move && <DestinationPicker path={path} selected={selected} onSelect={setSelected} format={format} />}
@@ -212,6 +234,22 @@ export function ManualCorrectionDialog({ payment, onClose, onSubmit }: {
                       "Enter a positive amount without grouping separators. Up to " + digits + " decimal places."}
               </p>
             </div>
+            <div className="grid min-w-0 grid-cols-1 gap-3 sm:grid-cols-2">
+              <div className="grid min-w-0 grid-cols-1 gap-2">
+                <Label htmlFor="manual-date">{id ? "Tanggal pembayaran (WIB)" : "Payment date (WIB)"}</Label>
+                <Input id="manual-date" type="date" required value={date} max={originalDate > today ? originalDate : today}
+                  className="min-h-11 min-w-0" onChange={event => setDate(event.target.value)} />
+              </div>
+              <div className="grid min-w-0 grid-cols-1 gap-2">
+                <Label htmlFor="manual-method">{id ? "Metode pembayaran" : "Payment method"}</Label>
+                <select id="manual-method" value={method} className="min-h-11 min-w-0 rounded-md border bg-background px-3"
+                  onChange={event => setMethod(event.target.value as Posting["method"])}>
+                  {paymentMethods.map(m => <option key={m} value={m}>{receipt("methods." + m)}</option>)}
+                </select>
+              </div>
+            </div>
+            <CashAccountPicker direction="incoming" currencyCode={payment.currencyCode} date={date} value={account}
+              onChange={setAccount} disabled={busy} />
             <div className="space-y-1.5">
               <Label htmlFor="manual-reason">{id ? "Alasan koreksi" : "Reason for correction"}</Label>
               <Textarea id="manual-reason" required maxLength={500} value={reason} onChange={event => setReason(event.target.value)} />
@@ -225,9 +263,19 @@ export function ManualCorrectionDialog({ payment, onClose, onSubmit }: {
               <BalanceReview invoice={review.source} title={id ? "Faktur asal" : "Original invoice"} format={format} />
               {review.target && <BalanceReview invoice={review.target} title={id ? "Faktur tujuan" : "Destination invoice"} format={format} />}
             </div>
+            <section aria-labelledby="cash-impact" className="divide-y divide-dashed rounded-md border px-3">
+              <h3 id="cash-impact" className="py-2 font-medium">{id ? "Dampak pada Buku Kas" : "Cash book impact"}</h3>
+              {[review.cashBefore, review.cashAfter].map((row, i) => <div key={i} className="py-2">
+                <div className="flex flex-wrap items-baseline justify-between gap-x-2">
+                  <span>{row.account || (id ? "Belum ditentukan" : "Unassigned")}</span>
+                  <strong className="bk-amount">{row.delta > 0 ? "+" : "−"}{format(Math.abs(row.delta))}</strong>
+                </div>
+                <p className="text-xs text-muted-foreground">{receiptDate(row.date, locale)} · {receipt("methods." + row.method)}</p>
+              </div>)}
+            </section>
             <p className="whitespace-pre-wrap"><span className="text-muted-foreground">{id ? "Alasan koreksi" : "Reason"} · </span>{reason.trim()}</p>
-            <p>{id ? "BillKu akan membatalkan kuitansi lama dan menerbitkan penggantinya. Tanggal, metode, rekening, dan catatan tetap sama." :
-              "BillKu will cancel the old receipt and issue a replacement. The date, method, account and note stay the same."}</p>
+            <p>{id ? "Kuitansi lama akan dibatalkan. Kuitansi pengganti tetap memuat catatan pembayaran semula." :
+              "The new receipt will replace the cancelled receipt and keep the original payment note."}</p>
             {review.target && <label className="flex min-h-11 cursor-pointer items-start gap-3 font-medium">
               <input type="checkbox" className="size-5 shrink-0 accent-primary" checked={checked} required disabled={busy}
                 onChange={event => setChecked(event.target.checked)} />

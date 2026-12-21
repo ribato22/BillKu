@@ -1,6 +1,5 @@
 import { BadRequestException } from '@nestjs/common';
 import { POSPaymentMethod, Prisma } from '@prisma/client';
-import { isUUID } from 'class-validator';
 import { createHash } from 'node:crypto';
 import { documentAmount } from '../payments/payment-receipt';
 
@@ -11,6 +10,7 @@ export type SaleInput = {
   taxPercent?: number;
   discount?: number;
   cashReceived?: number;
+  cashAccountId?: string | null;
   items: { productId?: string | null; productName: string; qty?: number; unitPrice: number; discount?: number }[];
 };
 
@@ -19,8 +19,8 @@ export function minorAmount(value: number) {
   return BigInt(value);
 }
 
-export function prepareSale(sessionId: string, dto: SaleInput) {
-  if (!isUUID(dto?.requestId) || !Array.isArray(dto.items) || !dto.items.length || dto.items.length > 100) {
+export function prepareSale(sessionId: string, dto: SaleInput, legacyReplay = false) {
+  if (!Array.isArray(dto.items) || !dto.items.length || dto.items.length > 100) {
     throw new BadRequestException('Isi referensi transaksi dan 1 sampai 100 baris penjualan.');
   }
   const items = dto.items.map(item => {
@@ -45,9 +45,17 @@ export function prepareSale(sessionId: string, dto: SaleInput) {
   }
   const subtotal = items.reduce((sum, item) => sum + item.amount, 0n);
   const discount = minorAmount(dto.discount ?? 0);
-  const taxAmount = subtotal * BigInt(taxPercent) / 100n;
+  if (!legacyReplay && discount > subtotal) throw new BadRequestException('Diskon melebihi subtotal.');
+  // Legacy receipt requests were signed with truncated pre-discount tax.
+  // Never use that calculation for a new posting.
+  const taxAmount = legacyReplay ? subtotal * BigInt(taxPercent) / 100n
+    : ((subtotal - discount) * BigInt(taxPercent) + 50n) / 100n;
   const total = subtotal + taxAmount - discount;
   const cashReceived = dto.cashReceived == null ? null : minorAmount(dto.cashReceived);
+  const { cashAccountId } = dto;
+  if (cashAccountId != null && (typeof cashAccountId !== 'string' || !cashAccountId.trim() || cashAccountId.length > 128)) {
+    throw new BadRequestException('Pilih kas atau rekening yang valid.');
+  }
   if (total < 0n || subtotal > 9223372036854775807n || total > 9223372036854775807n ||
       (cashReceived !== null && cashReceived < total)) {
     throw new BadRequestException('Periksa jumlah pembayaran dan diskon transaksi.');
@@ -55,6 +63,7 @@ export function prepareSale(sessionId: string, dto: SaleInput) {
   const data = {
     sessionId, customerName: dto.customerName?.trim() || null, paymentMethod: paymentMethod as POSPaymentMethod,
     subtotal, discount, taxAmount, total, cashReceived, changeAmount: cashReceived === null ? null : cashReceived - total,
+    ...(cashAccountId != null && { cashAccountId }),
   };
   const payloadHash = createHash('sha256').update(JSON.stringify({ data, items, taxPercent },
     (_, value) => typeof value === 'bigint' ? value.toString() : value)).digest('hex');
@@ -70,8 +79,8 @@ export function saleView(sale: Prisma.POSTransactionGetPayload<{ include: { item
     total: documentAmount(sale.total),
     cashReceived: sale.cashReceived === null ? null : documentAmount(sale.cashReceived),
     changeAmount: sale.changeAmount === null ? null : documentAmount(sale.changeAmount),
-    items: sale.items.map(i => ({
-      ...i, unitPrice: documentAmount(i.unitPrice), discount: documentAmount(i.discount), amount: documentAmount(i.amount),
+    items: sale.items.map(({ costAmount, ...line }) => ({
+      ...line, unitPrice: documentAmount(line.unitPrice), discount: documentAmount(line.discount), amount: documentAmount(line.amount),
     })),
   };
 }

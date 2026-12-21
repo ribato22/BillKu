@@ -114,6 +114,20 @@ test('upgrade from v1.17 preserves costs, documents and old return settlements w
     migrate('20261215100000_document_requests');
     migrate('20261220010000_product_archive');
     migrate('20261220020000_purchase_return_corrections');
+    db.exec(`INSERT INTO pos_sessions(id,business_id,cashier_id,cashier_name,total_sales,total_tx)
+      VALUES ('session','legacy-business','legacy-user','Owner',110,1);
+      INSERT INTO pos_transactions(id,business_id,session_id,receipt_number,subtotal,tax_amount,total)
+      VALUES ('sale','legacy-business','session','RCP-1',100,10,110);
+      INSERT INTO pos_transaction_items(id,transaction_id,product_name,unit_price,amount)
+      VALUES ('part','sale','Item',100,100)`);
+    migrate('20261221010000_pos_reporting');
+    // Old tickets carry no reliable evidence of currency or historical cost.
+    assert.deepEqual(Object.values(db.prepare(`SELECT s.total_sales,s.currency_code,s.currency_minor_unit,
+        t.receipt_number,t.total,t.currency_code AS code,t.currency_minor_unit AS digits,t.cash_account_id,i.amount,i.cost_amount
+      FROM pos_transactions t JOIN pos_sessions s ON s.id=t.session_id
+      JOIN pos_transaction_items i ON i.transaction_id=t.id`).get()), [110,null,null,'RCP-1',110,null,null,null,100,null]);
+    assert.throws(() => db.exec("UPDATE pos_transactions SET cash_account_id='missing'"), /FOREIGN KEY/);
+    assert.deepEqual(counts(), v123);
     assert.equal(db.prepare('SELECT COUNT(*) n FROM purchase_return_corrections').get().n, 0);
     assert.equal(db.prepare('SELECT COUNT(*) n FROM purchase_returns').get().n, 4);
     assert.equal(db.prepare('SELECT count(*) n FROM document_create_requests').get().n, 0);

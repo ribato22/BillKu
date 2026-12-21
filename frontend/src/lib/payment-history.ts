@@ -11,6 +11,7 @@ export type HistoryPayment = {
   customerName: string;
   date: string;
   method: Payment["paymentMethod"];
+  cashAccountId?: string | null;
   amount: number;
   note?: string | null;
   currencyCode: string;

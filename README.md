@@ -281,11 +281,15 @@ Use a generated `JWT_SECRET` unique to the installation and keep it stable acros
 
 The API includes a command for online SQLite snapshots, checksum verification and recovery into an empty volume. The operator guide covers Railway and Docker Compose. [Panduan cadangan dan pemulihan](docs/pemulihan-cadangan.md)
 
-To use the v2.32.0 API and web images, combine `docker-compose.yaml` with `compose.release.yaml`. Keep your volumes and environment. Verify a SQLite backup before updating the API, then the web service. The upgrade from v2.29.0 does not change the database schema. Reload open tabs. Keep browser storage until you resolve any pending transactions.
+To use the v2.35.0 API and web images, combine `docker-compose.yaml` with `compose.release.yaml`. Keep your volumes and environment. Verify a SQLite backup before updating the API, then the web service. The upgrade from v2.32.0 adds nullable POS currency, account and cost snapshots. Close any old register sessions before upgrading and open new ones afterwards. Reload open tabs. Keep browser storage until you resolve any pending transactions.
 
 In **Bank reconciliation**, check existing receipts and records up to three Jakarta calendar days either side of the bank date. Review possible internal transfers and supplier refunds before confirming a separate customer payment. For a combined deposit, select 2–20 existing transfer receipts from different invoices for one customer. The amounts must add up exactly. Linking and unlinking preserve cash balances and receipts.
 
-In **Products**, review pending offline cost edits against the latest quantity and inventory value. Integrations that edit or clear costs need the [updated product API](docs/api-spec.md#products). In **Payments**, owners can correct a manual amount or move a payment to another invoice. Check both balances before confirming. Share the replacement receipt after the correction.
+In **Overview**, follow pending cost changes to **Products** and compare them with the latest stock valuation. Month-end closing waits for relevant edits in this browser to sync. Check each device for offline changes before closing. Integrations that edit or clear costs need the [updated product API](docs/api-spec.md#products).
+
+In **Payments**, owners can correct a manual payment's date, method, receiving account, amount or target invoice. Check the cash movements and invoice balances before confirming. Share the replacement receipt after the correction.
+
+Sales through the [POS API](docs/api-spec.md#pos) appear in cash and profit reports without creating invoices. Profit is provisional if a sale lacks cost data. Review older receipts with missing currency details separately as their amounts are excluded from totals.
 
 For internal transfers, review the debit, credit and booking dates and any fee. Both bank entries and the booking must fall within three Jakarta calendar days of each other in open periods. Matching reuses a recorded transfer. A new transfer posts on the debit date. Month-end checks explain transfers crossing the cutoff without changing book or bank dates.
 

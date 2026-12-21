@@ -115,9 +115,14 @@ function margin(profit: bigint, revenue: bigint) {
   return Number((profit < 0n) !== (revenue < 0n) ? -hundredths : hundredths) / 100;
 }
 
+export const posProfitSelect = {
+  currencyMinorUnit: true, total: true, taxAmount: true, items: { select: { costAmount: true } },
+} as const;
+type PosSale = Prisma.POSTransactionGetPayload<{ select: typeof posProfitSelect }>;
+
 export function cashProfit(
   invoices: ProfitInvoice[], expenses: Pick<Expense, 'amount' | 'categoryType'>[], currencyMinorUnit: number,
-  startDate?: Date, endExclusive?: Date, catalogMinorUnit = currencyMinorUnit,
+  startDate?: Date, endExclusive?: Date, catalogMinorUnit = currencyMinorUnit, sales: PosSale[] = [],
 ) {
   let revenue = 0n, taxCollected = 0n, costOfGoodsSold = 0n;
   let customerRefunds = 0n, returns = 0n, freeGoodsCost = 0n;
@@ -155,8 +160,34 @@ export function cashProfit(
     if (end.incomplete) missingInvoiceCount++;
   }
 
-  // Supplier settlements belong to cash flow. Their inventory cost enters
-  // profit through the invoice snapshot as the customer pays.
+  costOfGoodsSold += freeGoodsCost;
+
+  // A register sale is settled and fulfilled at once. Each frozen line cost
+  // is for the whole quantity, even on a fully discounted ticket.
+  let posRevenue = 0n, posTax = 0n, posCost = 0n, missingPosCount = 0;
+  for (const sale of sales) {
+    const factor = currencyScale(sale.currencyMinorUnit!, currencyMinorUnit);
+    posRevenue += (sale.total - sale.taxAmount) * factor;
+    posTax += sale.taxAmount * factor;
+    let missing = 0;
+    for (const { costAmount } of sale.items) {
+      if (costAmount === null || !/^\d+$/.test(costAmount)) {
+        missing++;
+        continue;
+      }
+      const value = BigInt(costAmount) * factor;
+      posCost += value;
+      if (sale.total === 0n) freeGoodsCost += value;
+    }
+    if (missing) missingPosCount++;
+    missingCostCount += missing;
+  }
+  revenue += posRevenue;
+  taxCollected += posTax;
+  costOfGoodsSold += posCost;
+
+  // Supplier settlements belong to cash flow. The issued invoice or receipt
+  // already accounts for inventory costs.
   const totals = new Map<Expense['categoryType'], bigint>();
   const expenseScale = currencyScale(catalogMinorUnit, currencyMinorUnit);
   let totalExpenses = 0n;
@@ -166,11 +197,12 @@ export function cashProfit(
     totals.set(categoryType, (totals.get(categoryType) ?? 0n) + value);
   }
   const expenseBreakdown = [...totals].map(([category, amount]) => ({ category, amount: documentAmount(amount) }));
-  costOfGoodsSold += freeGoodsCost;
   const grossProfit = revenue - costOfGoodsSold;
   const netProfit = grossProfit - totalExpenses;
   return {
     currencyMinorUnit, invoiceCount: invoices.length, missingCostCount, missingInvoiceCount,
+    ...(sales.length && { posCount: sales.length, missingPosCount, posRevenue: documentAmount(posRevenue),
+      posTaxCollected: documentAmount(posTax), posCostOfGoodsSold: documentAmount(posCost) }),
     freeGoodsCost: documentAmount(freeGoodsCost),
     customerRefunds: documentAmount(customerRefunds), returns: documentAmount(returns),
     revenue: documentAmount(revenue), taxCollected: documentAmount(taxCollected),

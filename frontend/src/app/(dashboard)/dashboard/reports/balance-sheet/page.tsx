@@ -15,6 +15,7 @@ import { authService } from "@/lib/auth";
 import { useSync } from "@/components/sync-provider";
 import { MonthlyClose } from "../monthly-close";
 import { OpeningCash } from "../opening-cash";
+import { LegacyReceipts } from "../pos-summary";
 import { IncompleteStock, PriorMonth, readPosition, type BalanceSheetData } from "../balance-position";
 
 export default function BalanceSheetPage() {
@@ -107,7 +108,7 @@ function Report({ currency, setCurrency, reviewTransfer, asOf, compare }: {
 
   const valuation = data?.inventoryValuation;
   const missingCost = Boolean(valuation?.applicable && valuation.missingCostCount > 0);
-  const partial = missingCost || !!valuation?.historyIncomplete;
+  const partial = missingCost || !!valuation?.historyIncomplete || !!data?.legacyPosCount;
   const inventoryLabel = t(partial ? "knownInventory" : "inventory");
   const equityLabel = t(partial ? "knownEquity" : "equity");
   const lineClass = "flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1 border-t py-3";
@@ -131,6 +132,7 @@ function Report({ currency, setCurrency, reviewTransfer, asOf, compare }: {
       {data && (
         <>
           {valuation?.historyIncomplete && <IncompleteStock />}
+          <LegacyReceipts count={data.legacyPosCount} />
           {missingCost && valuation && <div role="status" className="rounded-lg border border-amber-300 bg-amber-50 p-4 text-sm text-amber-950 dark:border-amber-800 dark:bg-amber-950 dark:text-amber-100">
             <p>{t("missingCosts", { count: valuation.missingCostCount, currency: data.defaultCurrencyCode })}</p>
             {!asOf && <Link href="/dashboard/products?filter=missing-cost" className="mt-2 inline-block font-medium underline underline-offset-4">{t("reviewProductCosts")}</Link>}
@@ -188,6 +190,9 @@ function Report({ currency, setCurrency, reviewTransfer, asOf, compare }: {
                 <div>
                   <div className={lineClass}>
                     <div>{t("cash")}
+                      {data.posReceipts != null && <p className="text-xs text-muted-foreground">
+                        {id ? "Dari kasir" : "From POS"} {formatCurrency(data.posReceipts)}
+                      </p>}
                       {data.openingCash != null && Number(data.openingCash) !== 0 && <p className="text-xs text-muted-foreground">
                         {id ? "Termasuk saldo awal" : "Includes opening balances"} {formatCurrency(data.openingCash)}
                       </p>}

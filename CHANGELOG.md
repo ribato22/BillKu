@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.35.0] - 2026-12-21
+
+- Correct a manual receipt's Jakarta date, payment method or receiving account alongside the amount and invoice. Review the cash movements and invoice balances before confirming. An interrupted correction can be checked and retried without issuing another receipt.
+- Review offline cost changes from Overview. Month-end closing waits for relevant cost conflicts and pending synchronizations in the current browser. Resolve pending edits on each device before closing.
+- Include POS sales in Overview, cash reports, profit, the balance sheet and month-end archives. Each new receipt captures the register currency and precision, an optional account and the cost of the goods sold. Missing costs make profit provisional. Tax on new sales is rounded half up after line and cart discounts.
+- Back up SQLite and close old register sessions before upgrading from v2.32.0. The migration adds nullable POS fields. Update the API first, then the web app and reopen register sessions. Receipts without reliable currency details are flagged and excluded from totals. Existing receipt amounts and archived months are unchanged.
+
 ## [2.32.0] - 2026-12-21
 
 - Review possible internal transfers and supplier refunds before posting a customer deposit. Link one deposit to 2–20 existing receipts from the same customer without counting the cash twice.

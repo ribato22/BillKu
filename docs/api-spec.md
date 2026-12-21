@@ -188,7 +188,7 @@ Owner-only manual corrections use `/invoices/:invoiceId/payments/:id/correction`
 - `POST /preview` accepts `targetInvoiceId` and a positive integer `amount` in minor units. Confirm by posting to the base path with the same fields, the returned `reviewVersion`, a private `reason` (1–500 characters) and a fresh UUID v4 `requestId`.
 - `GET /requests/:requestId` checks the outcome without posting a payment. A saved replacement returns `saved`, an absent request returns `missing` and a subsequently removed replacement returns `deleted`. Keep the request ID on retries.
 
-The replacement retains the original payment date, account and method. Review both balances again if the preview expires. Closed periods, bank matches, gateway payments and dependent balances or returns have separate safeguards.
+From v2.35.0, the preview and confirmation also accept `date` (Jakarta calendar date, `YYYY-MM-DD`), `method` (`cash`, `transfer`, `qris`, `ewallet` or `other`) and `cashAccountId` (account ID or `null` to unassign). Omitted fields keep the original values. Use the same payload in both steps. A changed date must be no later than today in Jakarta. Both periods must be open and the account must be valid on the target date and in the invoice currency. Check `cashBefore`, `cashAfter` and the invoice balances again if the preview expires. Bank matches, gateway payments and dependent balances or returns have separate safeguards.
 
 `POST /invoices/:id/payments`
 
@@ -277,6 +277,14 @@ Set the merchant's Midtrans notification URL to the installation's public HTTPS 
 On an IDR invoice, **Create payment link** calls `POST /invoices/:id/payment-link` for the outstanding amount. Share the BillKu customer page at `/pay/:linkId`. BillKu verifies the notification's signature, retrieves the order's status from Midtrans and posts a confirmed payment once. Review `overpaid` if the customer also made a manual payment.
 
 Under **Settings → Payment gateway**, enter the Server Key for API access and the Signature Secret Key from the same Midtrans environment for webhook verification. Legacy configurations that still use the same value for both can leave the signature field blank. Each secret is write-only. Omitting it or leaving it blank on update preserves the stored value. See [Midtrans access keys](https://docs.midtrans.com/docs/access-keys).
+
+## POS
+
+Open a register with `POST /pos/sessions/open`. The session captures the business currency and precision. Close pre-upgrade sessions with `POST /pos/sessions/:id/close` and open a new session before making new sales.
+
+`POST /pos/sessions/:sessionId/transactions` accepts a UUID `requestId` and 1–100 `items` with `productName`, `unitPrice` and optional `productId`, `qty` and `discount`. Send amounts as nonnegative integers in minor units. Optional sale fields include `customerName`, `paymentMethod`, `cashReceived`, `cashAccountId`, `discount` and integer `taxPercent` (0–100). Use a receiving account in the register currency that is open on the sale date. Retry an interrupted sale with the identical request and ID, including after closing the session.
+
+New sales apply item discounts, then the cart discount, then tax rounded half up. Cash reports use the receipt total after change. Profit excludes collected tax and uses the recorded cost at sale time. Unknown costs leave profit provisional. Older receipts with incomplete currency information are flagged and excluded from totals. POS sales do not create invoices or appear as invoice CSV rows.
 
 ## Receivables
 
