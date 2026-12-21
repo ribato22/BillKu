@@ -1,5 +1,6 @@
 import { BadRequestException, Controller, Get, Post, Param, Body, Query, UseGuards } from '@nestjs/common';
 import { PosService } from './pos.service';
+import type { ReviewInput } from './handover';
 import type { SaleInput } from './sale';
 import type { BarcodeInput } from './barcode';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
@@ -18,15 +19,27 @@ export class PosController {
 
   // Sessions
   @Roles('cashier', 'supervisor')
+  @Get('sessions/handover')
+  async handover(@CurrentUser() user: CurrentUserData, @Query('drawerAccountId') drawerAccountId: string) {
+    return { data: await this.service.handover(user.businessId, drawerAccountId) };
+  }
+
+  @Post('sessions/:id/review')
+  async review(@CurrentUser() user: CurrentUserData, @Param('id') id: string, @Body() dto: ReviewInput) {
+    return { data: await this.service.reviewSession(user.businessId, id, user.userId, dto) };
+  }
+
+  @Roles('cashier', 'supervisor')
   @Post('sessions/open')
   async openSession(
     @CurrentUser() user: CurrentUserData,
-    @Body() dto: { cashierId?: string; cashierName?: string; openingCash?: number; drawerAccountId?: string },
+    @Body() dto: { cashierId?: string; cashierName?: string; openingCash?: number; drawerAccountId?: string; previousSessionId?: string; openingReason?: string },
   ) {
     if (dto?.cashierId && dto.cashierId !== user.userId) throw new BadRequestException('Identitas kasir tidak sesuai.');
     const sessionDto = {
       cashierId: user.userId,
       cashierName: user.role === 'owner' && dto?.cashierName || user.email,
+      previousSessionId: dto?.previousSessionId, openingReason: dto?.openingReason,
       openingCash: dto?.openingCash, drawerAccountId: dto?.drawerAccountId,
     };
     const data = await this.service.openSession(user.businessId, sessionDto);
@@ -36,9 +49,9 @@ export class PosController {
   @Roles('cashier', 'supervisor')
   @Post('sessions/:id/close')
   async closeSession(@CurrentUser() user: CurrentUserData, @Param('id') id: string,
-    @Body() body: { closingCash?: number; expectedTotalTx?: number; expectedVersion?: string }) {
-    const data = await this.service.closeSession(user.businessId, id, body?.closingCash, body?.expectedTotalTx, body?.expectedVersion, shiftOwner(user));
-    return { data };
+    @Body() body: { closingCash?: number; closingReason?: string; expectedTotalTx?: number; expectedVersion?: string }) {
+    const data = await this.service.closeSession(user.businessId, id, body?.closingCash, body?.expectedTotalTx, body?.expectedVersion, shiftOwner(user), body?.closingReason);
+    return { data: user.role === 'owner' ? data : { ...data, review: null } };
   }
 
   @Roles('cashier', 'supervisor')
@@ -52,7 +65,8 @@ export class PosController {
   @Roles('cashier', 'supervisor')
   @Get('sessions')
   async getSessions(@CurrentUser() user: CurrentUserData, @Query('page') page?: number, @Query('limit') limit?: number) {
-    return this.service.getSessions(user.businessId, { page, limit }, shiftOwner(user));
+    const result = await this.service.getSessions(user.businessId, { page, limit }, shiftOwner(user));
+    return user.role === 'owner' ? result : { ...result, data: result.data.map(row => ({ ...row, review: null })) };
   }
 
   // Transactions

@@ -1,0 +1,9 @@
+ALTER TABLE "pos_sessions" ADD COLUMN "previous_session_id" TEXT;
+ALTER TABLE "pos_sessions" ADD COLUMN "previous_cash" BIGINT;
+ALTER TABLE "pos_sessions" ADD COLUMN "opening_reason" TEXT;
+ALTER TABLE "pos_sessions" ADD COLUMN "closing_reason" TEXT;
+ALTER TABLE "pos_sessions" ADD COLUMN "review_version" TEXT;
+ALTER TABLE "pos_sessions" ADD COLUMN "review_reason" TEXT;
+ALTER TABLE "pos_sessions" ADD COLUMN "reviewed_at" DATETIME;
+ALTER TABLE "pos_sessions" ADD COLUMN "reviewer_name" TEXT;
+CREATE INDEX "pos_sessions_business_id_drawer_account_id_closed_at_idx" ON "pos_sessions"("business_id", "drawer_account_id", "closed_at");

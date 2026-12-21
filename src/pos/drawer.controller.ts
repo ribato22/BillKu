@@ -3,6 +3,7 @@ import { CurrentUser, CurrentUserData } from '../auth/decorators';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { Roles } from '../roles/decorators/roles.decorator';
 import { DrawerInput, DrawerService } from './drawer.service';
+import type { ConfirmDrawerChange, DrawerChange } from './drawer-change';
 
 @Controller('pos')
 @UseGuards(JwtAuthGuard)
@@ -27,5 +28,19 @@ export class DrawerController {
   @Roles('supervisor')
   async save(@CurrentUser() user: CurrentUserData, @Param('sessionId') sessionId: string, @Body() body: DrawerInput) {
     return { data: await this.service.save(user, sessionId, body) };
+  }
+
+  @Post('sessions/:sessionId/drawer/:id/change/preview')
+  @Header('Cache-Control', 'private, no-store')
+  async preview(@CurrentUser() user: CurrentUserData, @Param('sessionId') sessionId: string,
+    @Param('id') id: string, @Body() body: DrawerChange) {
+    return { data: await this.service.preview(user, sessionId, id, body) };
+  }
+
+  @Post('sessions/:sessionId/drawer/:id/change')
+  @Header('Cache-Control', 'private, no-store')
+  async change(@CurrentUser() user: CurrentUserData, @Param('sessionId') sessionId: string,
+    @Param('id') id: string, @Body() body: ConfirmDrawerChange) {
+    return { data: await this.service.change(user, sessionId, id, body) };
   }
 }

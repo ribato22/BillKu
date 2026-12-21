@@ -10,7 +10,8 @@ import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/compone
 import { Input } from "@/components/ui/input";
 import { authService } from "@/lib/auth";
 import { generateId } from "@/lib/id";
-import { attempt, kinds, listMovements, postOrCheck, useDrawerRecovery, type Action, type Attempt, type Movement } from "./drawer-recovery";
+import { ChangeHistory, DrawerChange, type Edit } from "./drawer-change";
+import { attempt, kinds, listMovements, postOrCheck, useDrawerRecovery, type Action, type Attempt, type ChangeAttempt, type Movement } from "./drawer-recovery";
 import { minor, money, shiftTime, type Shift, type Translate } from "./types";
 
 export { useDrawerRecovery };
@@ -46,9 +47,23 @@ function title(kind: Movement["kind"], t: Translate) {
   return t("Biaya operasional", "Operating expense");
 }
 
-export function DrawerHistory({ shift, expanded = false }: { shift: Shift; expanded?: boolean }) {
+function options(accounts: Account[] | null | undefined, shift: Shift, kind: Movement["kind"]) {
+  return accounts?.filter(item => item.id !== shift.drawerAccountId &&
+    (kind === "in" || item.kind === (kind === "deposit" ? "bank" : "cash"))) ?? accounts;
+}
+
+export function DrawerHistory({ shift, expanded = false, readOnly = false }: { shift: Shift; expanded?: boolean; readOnly?: boolean }) {
   const [open, setOpen] = useState(expanded);
   const [rows, setRows] = useState<Movement[] | null>();
+  const [edit, setEdit] = useState<Edit>();
+  const [notice, setNotice] = useState("");
+  const [reload, setReload] = useState(0);
+  const { user, business, role } = useAuth();
+  const { isOnline } = useSync();
+  const scope = business?.id + ":" + user?.id;
+  const recovery = useDrawerRecovery(scope);
+  const canChange = !readOnly && role === "owner" && user && business && shift.currencyCode && shift.currencyMinorUnit != null;
+  const accounts = useDrawerAccounts(edit?.action === "correct" && edit.row.kind !== "expense" ? shift.currencyCode ?? undefined : undefined);
   const locale = useLocale();
   const t: Translate = (id, en) => locale === "id" ? id : en;
   useEffect(() => {
@@ -58,19 +73,35 @@ export function DrawerHistory({ shift, expanded = false }: { shift: Shift; expan
       if (!controller.signal.aborted) setRows(result.reverse());
     }).catch(() => { if (!controller.signal.aborted) setRows(null); });
     return () => controller.abort();
-  }, [open, shift.id, shift.shiftVersion]);
+  }, [open, shift.id, shift.shiftVersion, reload]);
   return <details open={open} onToggle={e => setOpen(e.currentTarget.open)} className="text-sm wrap-anywhere">
     <summary className="cursor-pointer py-2 font-medium">{t("Riwayat uang laci", "Drawer history")}</summary>
+    {notice && <p role="status" className="font-medium">{notice}</p>}
     {open && (!rows ? <p>{rows === null ? t("Riwayat gagal dimuat. Tutup dan buka kembali.", "Could not load history. Reopen to retry.") :
       t("Memuat…", "Loading…")}</p> : !rows.length ? <p>{t("Belum ada pergerakan.", "No movements yet.")}</p> :
       <ol className="divide-y divide-dashed">{rows.map(row => <li key={row.id} className="space-y-1 py-3">
         <div className="flex flex-wrap justify-between gap-1 font-medium">
           <span>{title(row.kind, t)}</span>
-          <span className="bk-amount">{row.kind === "in" ? "+" : "−"}{money(shift, row.amount)}</span>
+          <span className={row.cancelledAt ? "bk-amount text-muted-foreground line-through" : "bk-amount"}>
+            {row.kind === "in" ? "+" : "−"}{money(shift, row.amount)}
+          </span>
         </div>
+        {!!row.revision && <p className="text-xs font-medium">{row.cancelledAt ? t("Dibatalkan", "Cancelled") :
+          t("Dikoreksi", "Corrected")}</p>}
         <p>{row.counterName && row.counterName + " · "}{row.reason}</p>
         <p className="text-xs text-muted-foreground">{row.actorName} · {shiftTime(row.createdAt, locale)}</p>
+        {role === "owner" && <ChangeHistory shift={shift} row={row} t={t} />}
+        {canChange && !row.cancelledAt && Number.isSafeInteger(row.revision) &&
+          <fieldset className="flex min-w-0 flex-wrap gap-2 pt-1" disabled={!isOnline || !!recovery.pending || !!recovery.change || recovery.corrupt}>
+            <Button variant="outline" onClick={() => { setNotice(""); setEdit({ row, action: "correct" }); }}>{t("Koreksi", "Correct")}</Button>
+            <Button variant="ghost" onClick={() => { setNotice(""); setEdit({ row, action: "cancel" }); }}>
+              {t("Batalkan mutasi", "Cancel movement")}
+            </Button>
+          </fieldset>}
       </li>)}</ol>)}
+    {edit && canChange && <DrawerChange edit={edit} heading={title(edit.row.kind, t)} scope={scope}
+      changeKey={recovery.changeKey} accounts={options(accounts, shift, edit.row.kind)} shift={shift} t={t}
+      close={message => { setEdit(undefined); if (message) { setNotice(message); setReload(value => value + 1); } }} />}
   </details>;
 }
 
@@ -87,8 +118,7 @@ function MovementForm({ shift, t, disabled, save }: {
   const value = minor(amount, digits);
   const incoming = kind === "in";
   const expense = kind === "expense";
-  const other = accounts?.filter(item => item.id !== shift.drawerAccountId &&
-    (incoming || item.kind === (kind === "deposit" ? "bank" : "cash")));
+  const other = options(accounts, shift, kind);
   const counter = other?.find(item => item.id === account);
   const accountLabel = incoming ? t("Rekening asal", "From account") : t("Rekening tujuan", "To account");
   const enough = incoming || !Number.isSafeInteger(value) || BigInt(value) <= BigInt(shift.expectedCash);
@@ -173,19 +203,21 @@ export function DrawerControls({ scope, shift, disabled, recovery, refresh }: {
   const [error, setError] = useState("");
   const [saved, setSaved] = useState("");
   const held = useRef(false);
-  const { key, pending, corrupt } = recovery;
-  async function run(item: Attempt, action: Action) {
-    if (held.current || !isOnline || ((action === "new" || action === "resume") && !canWrite)) return;
+  const { key, pending, change, changeKey, corrupt } = recovery;
+  async function run(item: Attempt | ChangeAttempt, action: Action) {
+    const changing = "movementId" in item;
+    if (held.current || !isOnline || (changing && role !== "owner") || ((action === "new" || action === "resume") && !canWrite)) return;
     held.current = true;
     setBusy(true);
     setMissing("");
     setError("");
     setSaved("");
     try {
-      const result = await postOrCheck(scope, key, item, action, t);
+      const result = await postOrCheck(scope, changing ? changeKey : key, item, action, t);
       if (result.missing) setMissing(item.body.requestId);
       else if (result.error) setError(result.error);
       else if (result.saved) setSaved(item.body.requestId);
+      if (changing) setOpen("");
       refresh();
     } catch {
       setOpen("");
@@ -200,17 +232,23 @@ export function DrawerControls({ scope, shift, disabled, recovery, refresh }: {
     error ? <p role="alert" className="text-destructive">{error}</p> :
     saved ? <p role="status" className="font-medium text-primary">{t("Pergerakan tersimpan.", "Movement saved.")}</p> : null;
   if (corrupt) return <p role="alert">{t("Referensi uang laci rusak. Periksa riwayat sif.", "Invalid drawer reference. Review shift history.")}</p>;
-  if (pending) return <section className="bk-paper space-y-2 p-3 text-sm wrap-anywhere">
-    <h2 className="font-medium">{t("Pergerakan laci belum terkonfirmasi", "Drawer movement unconfirmed")}</h2>
-    <p>{title(pending.body.kind, t)} · {money(pending, pending.body.amount)} · {pending.body.reason}</p>
+  const item = change ?? pending;
+  if (item) return <section className="bk-paper space-y-2 p-3 text-sm wrap-anywhere">
+    <h2 className="font-medium">{change ? t("Perubahan laci belum terkonfirmasi", "Drawer change unconfirmed") :
+      t("Pergerakan laci belum terkonfirmasi", "Drawer movement unconfirmed")}</h2>
+    {change ? <p>{title(change.kind, t)} · {change.body.action === "correct" ?
+      t("Koreksi", "Correction") + " · " + money(change, change.body.amount) : t("Pembatalan", "Cancellation")} · {change.body.reason}</p> :
+      pending && <p>{title(pending.body.kind, t)} · {money(pending, pending.body.amount)} · {pending.body.reason}</p>}
     {status}
-    <Button disabled={busy || !isOnline} onClick={() => run(pending, "check")}>{t("Periksa pergerakan", "Check movement")}</Button>
-    {missing === pending.body.requestId && <>
+    <Button disabled={busy || !isOnline || (!!change && role !== "owner")} onClick={() => run(item, "check")}>
+      {change ? t("Periksa perubahan laci", "Check drawer change") : t("Periksa pergerakan", "Check movement")}
+    </Button>
+    {missing === item.body.requestId && <>
       <p>{t("Pergerakan belum ditemukan. Periksa uang laci sebelum mengirim ulang.", "Movement not found. Check the drawer before retrying.")}</p>
-      {canWrite && <Button variant="outline" disabled={busy || !isOnline} onClick={() => run(pending, "resume")}>
+      {canWrite && <Button variant="outline" disabled={busy || !isOnline} onClick={() => run(item, "resume")}>
         {t("Simpan ulang", "Retry movement")}
       </Button>}
-      <Button variant="ghost" disabled={busy || !isOnline} onClick={() => run(pending, "discard")}>
+      <Button variant="ghost" disabled={busy || !isOnline} onClick={() => run(item, "discard")}>
         {t("Batalkan percobaan", "Discard attempt")}
       </Button>
     </>}
@@ -231,7 +269,7 @@ export function DrawerControls({ scope, shift, disabled, recovery, refresh }: {
       </div>
       {status}
       {canWrite && <MovementForm key={saved} shift={shift} t={t} disabled={disabled || busy} save={item => run(item, "new")} />}
-      <DrawerHistory shift={shift} expanded />
+      <DrawerHistory shift={shift} expanded readOnly={disabled || busy} />
     </DialogContent>
   </Dialog>;
 }

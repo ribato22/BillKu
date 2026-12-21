@@ -11,6 +11,7 @@ import { cashBook } from './cash-book';
 import { currencyScale } from './report-currency';
 import { documentAmount } from '../payments/payment-receipt';
 import type { StockIssue } from './historical-inventory';
+import { monthlyShifts } from './monthly-shifts';
 
 type Tx = Prisma.TransactionClient;
 export interface CloseRequest {
@@ -125,11 +126,13 @@ export class MonthlyCloseService {
     // Use the shared cutoff count once, even when several currencies are active.
     const legacyPosCount = reports[0].balanceSheet.legacyPosCount;
     if (legacyPosCount) reviewRequired = true;
-    const snapshot = { month, reports, missingCostCount, draftCount, unmatchedCount, pendingGatewayCount, checks, reviewRequired,
+    const { shifts, version: shiftVersion } = await monthlyShifts(tx, businessId, from, to);
+    const snapshot = { month, reports, missingCostCount, draftCount, unmatchedCount, pendingGatewayCount, checks, reviewRequired, shifts,
       ...(legacyPosCount && { legacyPosCount }) };
     const inconsistent = checks.some(c => BigInt(c.cashReconciliation?.difference ?? 0) !== 0n);
-    return { ...snapshot, closedThrough, canClose: canClose && !pendingGatewayCount && !inconsistent,
-      canReopen, version: hash([businessId, closingRevision, snapshot]) };
+    return { ...snapshot, closedThrough,
+      canClose: canClose && !pendingGatewayCount && !inconsistent && !shifts?.openCount && !shifts?.unresolvedCount,
+      canReopen, version: hash([businessId, closingRevision, snapshot, ...(shiftVersion ? [shiftVersion] : [])]) };
   }
 
   async preview(user: CurrentUserData, month: string) {
@@ -211,6 +214,9 @@ export class MonthlyCloseService {
       if (closing && reviewed.pendingGatewayCount) {
         throw new ConflictException('Selesaikan pembayaran Midtrans yang tertunda sebelum menutup bulan ini.');
       }
+      if (closing && (reviewed.shifts?.openCount || reviewed.shifts?.unresolvedCount)) {
+        throw new ConflictException('Tutup sif yang masih aktif dan tinjau selisih kas di Kasir sebelum menutup bulan ini.');
+      }
       if (closing ? !reviewed.canClose : !reviewed.canReopen) {
         throw new ConflictException('Tutup bulan yang sudah selesai secara berurutan. Hanya bulan terakhir yang dapat dibuka kembali.');
       }
@@ -246,7 +252,7 @@ export class MonthlyCloseService {
         businessId, requestId, payloadHash, revision, action, month, reason, closedThrough, previousMonth: business.closedThrough,
         actorId: userId, actorName: business.user.email,
         snapshot: closing ? JSON.stringify({ month, timeZone: 'Asia/Jakarta', reports: reviewed.reports,
-          checks, reviewRequired, acknowledged: acknowledgeWarnings === true,
+          checks, shifts: reviewed.shifts, reviewRequired, acknowledged: acknowledgeWarnings === true,
           missingCostCount, unmatchedCount, draftCount, legacyPosCount }) : null,
       }, select: { id: true, closedThrough: true } });
       await tx.auditLog.create({ data: { businessId, userId, action, resource: 'monthly-close', resourceId: event.id,

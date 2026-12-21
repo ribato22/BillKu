@@ -45,6 +45,13 @@ export interface Shift extends Currency {
   cashierName: string;
   openedAt: string;
   closedAt: string | null;
+  previousSessionId: string | null;
+  previousCash: MinorAmount | null;
+  openingDifference: MinorAmount | null;
+  openingReason: string | null;
+  closingReason: string | null;
+  needsReview: boolean;
+  review?: { at: string; actorName: string; reason: string } | null;
   openingCash: MinorAmount;
   closingCash: MinorAmount | null;
   totalSales: MinorAmount;

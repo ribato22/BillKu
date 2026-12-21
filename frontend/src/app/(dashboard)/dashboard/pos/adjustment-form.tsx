@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useState, type Ref } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { CashAccountPicker } from "@/components/cash-account-picker";
@@ -21,9 +21,10 @@ function decimal(value: MinorAmount, digits: number) {
   return digits ? raw.slice(0, -digits) + "." + raw.slice(-digits) : raw;
 }
 
-export function AdjustmentForm({ detail, mode, busy, t, review, cancel, owner }: {
+export function AdjustmentForm({ detail, mode, busy, t, review, cancel, owner, methodRef, onSelectAll }: {
   detail: ReceiptDetail; mode: Draft["mode"]; busy: boolean; t: Translate; review: (input: Draft) => void; cancel: () => void;
   owner: boolean;
+  methodRef: Ref<HTMLSelectElement>; onSelectAll: () => void;
 }) {
   const { sale, returned, latestReturn } = detail;
   const revising = mode === "reviseReturn";
@@ -89,7 +90,10 @@ export function AdjustmentForm({ detail, mode, busy, t, review, cancel, owner }:
         "Edit quantities or conditions on the latest return. Enter 0 to remove a line.")}</p>}
       <div className="flex flex-wrap items-center justify-between gap-2">
         <span>{t("Pilih barang dan jumlah", "Choose items and quantities")}</span>
-        <Button variant="outline" onClick={() => setQuantities(Object.fromEntries(available.map(line => [line.id, String(line.left)])))}>
+        <Button variant="outline" onClick={() => {
+          onSelectAll();
+          setQuantities(Object.fromEntries(available.map(line => [line.id, String(line.left)])));
+        }}>
           {t("Retur semua", "Return all")}
         </Button>
       </div>
@@ -140,7 +144,7 @@ export function AdjustmentForm({ detail, mode, busy, t, review, cancel, owner }:
     </>}
     {(mode === "correct" || mode === "return") && <>
       <label className="grid gap-1">{returning ? t("Metode refund", "Refund method") : t("Metode pembayaran", "Payment method")}
-        <select className="min-h-11 rounded-md border bg-card px-3 text-base" value={method}
+        <select ref={methodRef} className="min-h-11 rounded-md border bg-card px-3 text-base" value={method}
           onChange={e => { setMethod(e.target.value); setAccount(""); setCash(""); }}>
           {["cash", "qris", "transfer", "debit_card", "credit_card", "ewallet"].map(key =>
             <option key={key} value={key}>{methodLabel(key, t)}</option>)}

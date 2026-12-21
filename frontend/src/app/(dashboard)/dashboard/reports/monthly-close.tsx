@@ -17,6 +17,7 @@ import { readCostHolds, useCostHolds } from "../products/use-cost-holds";
 import { generateId } from "@/lib/id";
 import { clearSubmission, retainSubmission } from "@/lib/submission-recovery";
 import { jakartaDay } from "@/lib/jakarta-date";
+import { formatMoney, type MinorAmount } from "@/lib/money";
 import { checkClosing, closingEndpoint as endpoint, readClosing, type ClosingReference } from "./closing-attempt";
 import { throughMonth, useReview } from "../transaction-review/use-review";
 import { MonthFigures, type CurrencyReport } from "./monthly-figures";
@@ -30,12 +31,33 @@ interface Attempt extends ClosingReference {
   bankBalances?: CashCount[];
 }
 const warningKeys = ["missingCostCount", "draftCount", "unmatchedCount"] as const;
+type Cashier = { cashierId: string; cashierName: string; currencyCode: string | null; currencyMinorUnit: number | null };
+interface ShiftChecks {
+  openCount: number; carryoverCount: number; closedCount: number; unresolvedCount: number;
+  summaries: (Cashier & {
+    closedCount: number; unresolvedCount: number;
+    openingDifference: MinorAmount; absoluteOpeningDifference: MinorAmount;
+    difference: MinorAmount; absoluteDifference: MinorAmount;
+  })[];
+  exceptions: (Cashier & {
+    sessionId: string; openedAt: string; closedAt: string | null; status: "open" | "carryover" | "unresolved" | "approved";
+    openingDifference: MinorAmount | null; openingReason: string | null; difference: MinorAmount | null; reason: string | null;
+    reviewer?: string; reviewReason?: string; reviewedAt?: string;
+  })[];
+}
+
+function shiftsBlockClose(shifts?: ShiftChecks) {
+  return !!shifts && (shifts.openCount > 0 || shifts.unresolvedCount > 0);
+}
+
 interface Snapshot {
+  shifts?: ShiftChecks;
   legacyPosCount?: number;
   month: string; reports: CurrencyReport[]; createdAt: string; actorName: string;
   checks?: ClosingCheck[]; acknowledged?: boolean; missingCostCount?: number; draftCount?: number; unmatchedCount?: number;
 }
 interface Preview {
+  shifts?: ShiftChecks;
   legacyPosCount?: number;
   month: string; reports: CurrencyReport[]; version: string; closedThrough: string | null;
   canClose: boolean; canReopen: boolean; missingCostCount: number; draftCount: number; unmatchedCount: number;
@@ -236,7 +258,7 @@ function Review({ data, current, saving, select, archive, save, close }: {
   const action = canReopen ? "reopen" : "close";
   const pendingPayment = (data.pendingGatewayCount ?? 0) > 0;
   const hold = canClose && (!costs || !!costs.conflicts.length || !!costs.pending);
-  const blocked = pendingPayment || cash.mismatch || hold;
+  const blocked = pendingPayment || cash.mismatch || hold || shiftsBlockClose(data.shifts);
   const valid = canReopen ? !!reason.trim() : canClose && !blocked && !cash.invalid && month < current && (!needsReview || ack);
 
   async function submit() {
@@ -298,6 +320,7 @@ function Review({ data, current, saving, select, archive, save, close }: {
         <Button asChild className="min-h-11"><Link href="/dashboard/payments">{gateway("review")}</Link></Button>
       </div>}
       <LegacyReceipts count={data.legacyPosCount} />
+      {data.shifts && <ShiftReport shifts={data.shifts} close={close} />}
       <ClosingChecks month={month} checks={data.checks} inputs={cashInputs} unmatched={data.unmatchedCount} saving={saving} close={close}
         change={canClose && !blocked ? (id, value) => {
           setCashInputs(values => ({ ...values, [id]: value }));
@@ -369,6 +392,7 @@ function Archive({ snapshot, id, back }: { snapshot: Snapshot; id: string; back:
     <div className="min-h-0 space-y-3 overflow-y-auto p-5 text-sm">
       <p className="font-semibold">{snapshot.month} WIB</p>
       <LegacyReceipts count={snapshot.legacyPosCount} />
+      {snapshot.shifts && <ShiftReport shifts={snapshot.shifts} />}
       <p className="break-words">{dates.format(new Date(snapshot.createdAt))} WIB · {snapshot.actorName}</p>
       {warningKeys.map(key => (snapshot[key] ?? 0) > 0 && <p key={key}>{t(key, { count: snapshot[key]! })}</p>)}
       <ClosingChecks checks={snapshot.checks} archived acknowledged={snapshot.acknowledged} unmatched={snapshot.unmatchedCount} />
@@ -379,6 +403,65 @@ function Archive({ snapshot, id, back }: { snapshot: Snapshot; id: string; back:
       <Button className="h-11" onClick={download}><Download aria-hidden />{t("download")}</Button>
     </DialogFooter>
   </>;
+}
+
+function ShiftReport({ shifts, close }: { shifts: ShiftChecks; close?: () => void }) {
+  const locale = useLocale();
+  const id = locale === "id";
+  const title = id ? "Sif kasir" : "Register shifts";
+  const dates = new Intl.DateTimeFormat(locale, { timeZone: "Asia/Jakarta", dateStyle: "medium", timeStyle: "short" });
+  const time = (value: string) => dates.format(new Date(value)) + " WIB";
+  const money = (row: Cashier, amount: MinorAmount) => row.currencyCode && row.currencyMinorUnit != null ?
+    formatMoney(amount, row.currencyCode, row.currencyMinorUnit) : id ? "Mata uang tidak tersedia" : "Currency unavailable";
+  const status = {
+    open: id ? "Terbuka" : "Open", carryover: id ? "Ditutup setelah akhir bulan" : "Closed in a later month",
+    unresolved: id ? "Belum diselesaikan" : "Unresolved", approved: id ? "Diselesaikan" : "Resolved",
+  };
+  const { openCount, unresolvedCount, carryoverCount, closedCount, summaries, exceptions } = shifts;
+  return <section aria-label={title} className="space-y-3 border-y border-dashed py-3 wrap-anywhere">
+    <h3 className="font-semibold">{title}</h3>
+    {shiftsBlockClose(shifts) && <div role="alert" className="space-y-1 rounded-lg border border-amber-400/60 bg-amber-50 p-3 dark:bg-amber-950">
+      <p className="font-medium">{id ? "Selesaikan sif sebelum mengunci bulan ini." : "Resolve shifts before locking this month."}</p>
+      {openCount > 0 && <p>{id ? openCount + " sif masih terbuka." : "Open shifts · " + openCount}</p>}
+      {unresolvedCount > 0 && <p>{id ? unresolvedCount + " sif dengan selisih belum diselesaikan." : "Unresolved shifts · " + unresolvedCount}</p>}
+      <p>{id ? "Pemeriksaan mencakup sif bulan sebelumnya." : "The check includes shifts from earlier months."}</p>
+      {close && <Button asChild variant="outline" className="min-h-11">
+        <Link href="/dashboard/pos?review=shifts" onClick={close}>{id ? "Buka riwayat sif" : "Open shift history"}</Link>
+      </Button>}
+    </div>}
+    {carryoverCount > 0 && <p>{id ? carryoverCount + " sif ditutup setelah akhir bulan. Selisihnya masuk ke bulan penutupan." :
+      "Shifts closed later · " + carryoverCount + ". Differences count toward the closing month."}</p>}
+    {closedCount > 0 && <p>{id ? closedCount + " sif ditutup bulan ini." : "Shifts closed this month · " + closedCount}</p>}
+    {summaries.map(row => <div key={[row.cashierId, row.currencyCode, row.currencyMinorUnit].join(":")} className="space-y-1">
+      <h4 className="font-medium">{row.cashierName} · {row.currencyCode ?? "—"} · {row.closedCount} {id ? "sif" : "closed"}</h4>
+      <dl>{[
+        [id ? "Selisih awal bersih" : "Net opening difference", row.openingDifference],
+        [id ? "Total selisih awal absolut" : "Absolute opening differences", row.absoluteOpeningDifference],
+        [id ? "Selisih akhir bersih" : "Net closing difference", row.difference],
+        [id ? "Total selisih akhir absolut" : "Absolute closing differences", row.absoluteDifference],
+      ].map(([label, amount]) => <div key={label} className="flex flex-wrap justify-between gap-x-2">
+        <dt className="text-muted-foreground">{label}</dt>
+        <dd className="bk-amount">{money(row, amount)}</dd>
+      </div>)}</dl>
+      {row.unresolvedCount > 0 && <p>{id ? row.unresolvedCount + " sif perlu ditinjau pemilik." : "Awaiting owner review · " + row.unresolvedCount}</p>}
+    </div>)}
+    {summaries.length > 0 && <p className="text-xs text-muted-foreground">{id ?
+      "Total absolut menjumlahkan semua kekurangan dan kelebihan tanpa saling mengurangi." :
+      "Absolute totals add shortages and overages without offsetting them."}</p>}
+    {exceptions.length > 0 && <details>
+      <summary className="cursor-pointer py-3 font-medium">{id ? "Rincian sif" : "Shift details"} ({exceptions.length})</summary>
+      <ol className="divide-y divide-dashed">{exceptions.map(row => <li key={row.sessionId} className="space-y-1 py-2">
+        <h4 className="font-medium">{row.cashierName} · {status[row.status]}</h4>
+        <p className="text-xs text-muted-foreground">{time(row.openedAt)}{row.closedAt && " → " + time(row.closedAt)}</p>
+        {row.openingDifference != null && <p>{id ? "Selisih awal" : "Opening difference"} · {money(row, row.openingDifference)}</p>}
+        {row.openingReason && <p>{row.openingReason}</p>}
+        {row.difference != null && <p>{id ? "Selisih akhir" : "Closing difference"} · {money(row, row.difference)}</p>}
+        {row.reason && <p>{row.reason}</p>}
+        {row.reviewedAt && <p className="text-xs text-muted-foreground">{row.reviewer} · {time(row.reviewedAt)}</p>}
+        {row.reviewReason && <p>{row.reviewReason}</p>}
+      </li>)}</ol>
+    </details>}
+  </section>;
 }
 
 function Read<T extends { month: string; reports: CurrencyReport[] }>({ path, children }: {

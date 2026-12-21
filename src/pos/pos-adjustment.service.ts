@@ -12,6 +12,7 @@ import { assertPosActor } from './pos-actor';
 import { assertReturnAllocation, drawerAccount, planReturn, postReturn, refundShift, returnItems, returnedLines, reviseReturn } from './pos-return';
 import { restoreStock } from './restore-stock';
 import { minorAmount, saleView } from './sale';
+import { readShift } from './shift';
 
 export type Adjustment = {
   mode: 'correct' | 'void' | 'return' | 'reviseReturn' | 'cancelReturn';
@@ -124,6 +125,27 @@ function correction(row: Ticket, dto: Adjustment, paymentMethod: POSPaymentMetho
     cashReceived, changeAmount: cashReceived === null ? null : cashReceived - total } };
 }
 
+// Read and validate the drawer in the same transaction as the posting. Only
+// a net outflow consumes cash. A smaller refund can repair an old negative shift.
+async function checkCash(tx: Tx, user: CurrentUserData, row: Ticket, sessionId: string | null, required: bigint) {
+  if (required <= 0n) return null;
+  if (!sessionId) throw stale();
+  const shift = await readShift(tx, user.businessId, sessionId);
+  if (shift.currencyCode !== row.currencyCode || shift.currencyMinorUnit !== row.currencyMinorUnit) throw stale();
+  const available = BigInt(shift.expectedCash);
+  if (available < required) {
+    const ownShift = shift.cashierId === user.userId;
+    if (!ownShift && user.role !== 'owner') throw new ConflictException('Saldo laci tidak cukup. Hubungi pemilik usaha.');
+    throw new ConflictException({
+      statusCode: 409, code: 'INSUFFICIENT_CASH', message: 'Uang tunai di laci tidak cukup untuk perubahan ini.',
+      available: documentAmount(available), required: documentAmount(required), shortage: documentAmount(required - available),
+      currencyCode: shift.currencyCode, currencyMinorUnit: shift.currencyMinorUnit, sessionId, shiftVersion: shift.shiftVersion,
+      canTopUp: ownShift && !shift.closedAt && !!shift.drawerAccountId,
+    });
+  }
+  return [shift.shiftVersion, shift.closedAt, shift.drawerAccountId];
+}
+
 async function plan(tx: Tx, user: CurrentUserData, shop: Awaited<ReturnType<typeof authorizedShop>>, id: string, dto: Adjustment) {
   const { businessId } = user;
   const { row, saleVersion } = await receipt(tx, businessId, id);
@@ -163,6 +185,12 @@ async function plan(tx: Tx, user: CurrentUserData, shop: Awaited<ReturnType<type
     }
   }
   const edit = dto.mode === 'correct' ? correction(row, dto, paymentMethod, cashAccountId) : null;
+  const cashReview = returning
+    ? refund && paymentMethod === 'cash'
+      ? await checkCash(tx, user, row, refund.data.sessionId, refund.data.total - (target?.total ?? 0n))
+      : null
+    : await checkCash(tx, user, row, row.sessionId, (row.paymentMethod === 'cash' ? row.total : 0n)
+      - (edit?.data.paymentMethod === 'cash' ? edit.data.total : 0n));
   const beforeTotal = row.total - row.returns.reduce((sum, r) => sum + r.total, 0n);
   const afterTotal = returning ? beforeTotal + (target?.total ?? 0n) - (refund?.data.total ?? 0n) : edit?.data.total ?? 0n;
   // Keep the names reviewed by the owner in the event even if the account
@@ -188,7 +216,8 @@ async function plan(tx: Tx, user: CurrentUserData, shop: Awaited<ReturnType<type
       edit?.changes.map(({ id, productName, qty, unitPrice, originalPrice }) => ({
         id, productName, qty, unitPrice: documentAmount(unitPrice), beforeUnitPrice: documentAmount(originalPrice),
       })) ?? [],
-    reviewVersion: digest([shop, saleVersion, account, beforeAccountName, dto.mode, edit, refund, jakartaDateKey(now)]),
+    reviewVersion: digest([shop, saleVersion, account, beforeAccountName, dto.mode, edit, refund, jakartaDateKey(now),
+      ...(cashReview ?? [])]),
   };
   return { row, edit, refund, target, now, result };
 }

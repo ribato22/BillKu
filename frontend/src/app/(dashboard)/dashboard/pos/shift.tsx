@@ -2,7 +2,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import { useLocale } from "next-intl";
-import { ArrowRight, ChevronRight, Store } from "lucide-react";
+import { ChevronRight, Store } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
@@ -10,9 +10,10 @@ import { authService } from "@/lib/auth";
 import { useAuth } from "@/components/auth-provider";
 import { useBusinessCurrency } from "@/components/use-business-currency";
 import { DrawerHistory, useDrawerAccounts } from "./drawer";
+import { OpeningHandover, ShiftReview, type StartShift } from "./shift-handover";
 import { minor, money, methodLabel, shiftTime, type Sale, type Shift } from "./types";
 
-export function OpenShift({ start, disabled }: { start: (amount: number, drawerAccountId?: string) => void; disabled: boolean }) {
+export function OpenShift({ start, disabled, revision = 0 }: { start: StartShift; disabled: boolean; revision?: number }) {
   const locale = useLocale();
   const t = (id: string, en: string) => locale === "id" ? id : en;
   const [initial, setInitial] = useState("");
@@ -33,8 +34,8 @@ export function OpenShift({ start, disabled }: { start: (amount: number, drawerA
         <Input inputMode={currency?.minorUnit ? "decimal" : "numeric"} placeholder="0" value={initial}
           maxLength={24} onChange={event => setInitial(event.target.value)} aria-invalid={!!currency && !Number.isFinite(amount)} />
       </label>
-      <p className="text-sm text-muted-foreground">{t("Masukkan jumlah uang tunai di laci untuk menghitung selisih saat menutup sif.",
-        "Enter the cash in the drawer to check the difference at the end of your shift.")}</p>
+      <p className="text-sm text-muted-foreground">{t("Hitung uang tunai di laci. Masukkan 0 jika laci kosong.",
+        "Count the cash in the drawer. Enter 0 if the drawer is empty.")}</p>
       {!!drawers?.length && <div className="space-y-2 text-sm">
         <label className="grid min-w-0 grid-cols-1 gap-1 font-medium">{t("Akun kas laci", "Drawer cash account")}
           <select className="min-h-11 w-full min-w-0 truncate rounded-md border bg-card px-3 text-base font-normal"
@@ -51,10 +52,8 @@ export function OpenShift({ start, disabled }: { start: (amount: number, drawerA
       {drawers?.length === 0 && <p className="text-sm text-muted-foreground">{t("Untuk mencatat pergerakan laci, pemilik perlu menambah akun kas di Saldo awal.",
         "To record drawer movements, the owner needs to add a cash account in Opening balances.")}</p>}
       {currency && !Number.isFinite(amount) && <p role="alert" className="text-sm text-destructive">{t("Periksa nominal.", "Check the amount.")}</p>}
-      <Button className="w-full" disabled={disabled || !Number.isFinite(amount) || (!!drawer && !selected)}
-        onClick={() => start(amount, selected?.id)}>
-        {t("Buka sif", "Open shift")}<ArrowRight aria-hidden />
-      </Button>
+      <OpeningHandover key={selected?.id ?? ""} start={start} drawer={selected?.id} revision={revision}
+        amount={amount} currency={currency} disabled={disabled || (!!drawer && !selected) || (!!drawer && !initial.trim())} />
     </div>
   </section>;
 }
@@ -70,7 +69,9 @@ export function Breakdown({ shift }: { shift: Shift }) {
       .map(([key, amount]) => [methodLabel(key, t), money(shift, amount)]),
     [t("Total penjualan", "Total sales"), money(shift, shift.totalSales)],
     ...(shift.voidCount ? [[t("Struk dibatalkan", "Voided receipts"), String(shift.voidCount)]] : []),
+    ...(shift.previousCash != null ? [[t("Uang akhir sif sebelumnya", "Previous closing cash"), money(shift, shift.previousCash)]] : []),
     [t("Uang awal", "Opening cash"), money(shift, shift.openingCash)],
+    ...(shift.openingDifference != null ? [[t("Selisih awal", "Opening difference"), money(shift, shift.openingDifference)]] : []),
     ...(BigInt(shift.refundCash ?? 0) > 0 ? [[t("Refund tunai", "Cash refunded"), "−" + money(shift, shift.refundCash)]] : []),
     ...(BigInt(shift.cashIn ?? 0) > 0 ? [[t("Uang masuk", "Cash in"), "+" + money(shift, shift.cashIn)]] : []),
     ...(BigInt(shift.cashOut ?? 0) > 0 ? [[t("Uang keluar", "Cash out"), "−" + money(shift, shift.cashOut)]] : []),
@@ -80,22 +81,33 @@ export function Breakdown({ shift }: { shift: Shift }) {
     ...(shift.closingCash != null ? [[t("Uang akhir", "Closing cash"), money(shift, shift.closingCash)]] : []),
     ...(shift.difference != null ? [[t("Selisih", "Difference"), money(shift, shift.difference)]] : []),
   ];
-  return <dl className="grid gap-2 text-sm">
+  return <dl className="grid grid-cols-1 gap-2 text-sm wrap-anywhere">
     {rows.map(([label, value]) => <div key={label} className="flex justify-between gap-3 last:font-semibold">
       <dt>{label}</dt><dd className="bk-amount text-right">{value}</dd>
     </div>)}
+    {shift.openingReason && <div>
+      <dt className="text-muted-foreground">{t("Alasan selisih awal", "Reason for opening difference")}</dt>
+      <dd>{shift.openingReason}</dd>
+    </div>}
+    {shift.closingReason && <div>
+      <dt className="text-muted-foreground">{t("Alasan selisih akhir", "Reason for closing difference")}</dt>
+      <dd>{shift.closingReason}</dd>
+    </div>}
   </dl>;
 }
 
 export function CloseShift({ shift, close, cancel, disabled, staff = false }: {
-  shift: Shift; close: (amount?: number) => void; cancel: () => void; disabled: boolean; staff?: boolean;
+  shift: Shift; close: (amount?: number, closingReason?: string) => void; cancel: () => void; disabled: boolean; staff?: boolean;
 }) {
   const locale = useLocale();
   const t = (id: string, en: string) => locale === "id" ? id : en;
   const [amount, setAmount] = useState("");
+  const [reason, setReason] = useState("");
   const legacy = !shift.currencyCode || shift.currencyMinorUnit == null;
   const value = minor(amount, shift.currencyMinorUnit ?? 0);
   const valid = Number.isSafeInteger(value);
+  const diff = valid && !legacy ? BigInt(value) - BigInt(shift.expectedCash) : null;
+  const mismatch = diff != null && diff !== BigInt(0);
   return <Dialog open onOpenChange={open => { if (!open && !(staff && disabled)) cancel(); }}>
     <DialogContent showCloseButton={!staff || !disabled} className="max-h-[90dvh] grid-cols-1 overflow-y-auto p-5 wrap-anywhere">
       <DialogTitle>{staff ? t("Tutup sif staf", "Close staff shift") : t("Tutup sif", "Close shift")}</DialogTitle>
@@ -103,7 +115,7 @@ export function CloseShift({ shift, close, cancel, disabled, staff = false }: {
       {staff && <p className="text-sm">{t("Pastikan staf sudah berhenti berjualan. Hitung uang di laci staf sebelum menutup sif ini.",
         "Make sure this cashier has stopped selling. Count their drawer before closing this shift.")}</p>}
       <Breakdown shift={shift} />
-      {shift.drawerAccountId && <DrawerHistory shift={shift} />}
+      {shift.drawerAccountId && <DrawerHistory shift={shift} readOnly />}
       {!legacy && <>
         <label className="bk-perforation space-y-1 pt-3 text-sm font-medium">{t("Uang akhir", "Closing cash")}
           <Input inputMode={shift.currencyMinorUnit ? "decimal" : "numeric"} value={amount} placeholder={shift.currencyCode ?? ""}
@@ -111,10 +123,14 @@ export function CloseShift({ shift, close, cancel, disabled, staff = false }: {
         </label>
         <div aria-live="polite" className="flex justify-between gap-3 text-sm">
           <span>{t("Selisih", "Difference")}</span>
-          <span className="bk-amount font-semibold">{valid ? money(shift, String(BigInt(value) - BigInt(shift.expectedCash))) : "—"}</span>
+          <span className="bk-amount font-semibold">{diff != null ? money(shift, String(diff)) : "—"}</span>
         </div>
+        {mismatch && <label className="grid gap-1 text-sm font-medium">{t("Alasan selisih akhir", "Reason for closing difference")}
+          <Input required maxLength={500} value={reason} disabled={disabled} onChange={e => setReason(e.target.value)} />
+        </label>}
       </>}
-      <Button disabled={disabled || (!legacy && !valid)} onClick={() => close(legacy ? undefined : value)}>
+      <Button disabled={disabled || (!legacy && !valid) || (mismatch && !reason.trim())}
+        onClick={() => close(legacy ? undefined : value, mismatch ? reason.trim() : undefined)}>
         {staff ? t("Konfirmasi tutup sif staf", "Confirm close staff shift") : t("Konfirmasi tutup sif", "Confirm close shift")}
       </Button>
     </DialogContent>
@@ -165,6 +181,7 @@ export function History({ view, cancel }: { view: (sale: Sale) => void; cancel: 
   const [search, setSearch] = useState("");
   const query = search.trim();
   const [expanded, setExpanded] = useState<string | null>();
+  const [refresh, setRefresh] = useState<{ id: string }>();
   const [history, setHistory] = useState<{ data: Shift[]; pagination: { page: number; totalPages: number } } | null>();
   const [closing, setClosing] = useState<Shift>();
   const [busy, setBusy] = useState(false);
@@ -172,19 +189,22 @@ export function History({ view, cancel }: { view: (sale: Sale) => void; cancel: 
   const [failed, setFailed] = useState(false);
   const writing = useRef(false);
   const other = (shift: Shift) => role === "owner" && !!user && !!shift.cashierId && user.id !== shift.cashierId;
-  async function closeStaff(cash?: number) {
+  function updateShift(updated: Shift) {
+    setHistory(current => current && { ...current, data: current.data.map(row => row.id === updated.id ? updated : row) });
+  }
+  async function closeStaff(cash?: number, closingReason?: string) {
     if (!closing || !other(closing) || writing.current || authService.getCacheScope() !== business?.id) return;
     writing.current = true;
     setBusy(true);
     try {
       const response = await authService.fetchWithAuth("/pos/sessions/" + closing.id + "/close", {
         method: "POST", signal: AbortSignal.timeout(30000),
-        body: JSON.stringify({ closingCash: cash, expectedTotalTx: closing.totalTx, expectedVersion: closing.shiftVersion }),
+        body: JSON.stringify({ closingCash: cash, closingReason, expectedTotalTx: closing.totalTx, expectedVersion: closing.shiftVersion }),
       });
       if (!response.ok) throw Error("Unconfirmed");
       const updated: Shift = (await response.json()).data;
       if (updated?.id !== closing.id || !updated.closedAt) throw Error("Unconfirmed");
-      setHistory(current => current && { ...current, data: current.data.map(row => row.id === updated.id ? updated : row) });
+      updateShift(updated);
       setClosed(updated.id);
     } catch {
       setFailed(true);
@@ -195,19 +215,30 @@ export function History({ view, cancel }: { view: (sale: Sale) => void; cancel: 
     }
   }
   useEffect(() => {
-    const controller = new AbortController();
-    authService.fetchWithAuth("/pos/sessions?page=" + page + "&limit=10", {
-      cache: "no-store", signal: controller.signal,
-    }).then(async res => {
-      if (!res.ok) throw Error("Unavailable");
-      const result = await res.json();
-      if (!controller.signal.aborted) {
-        setHistory(result);
-        setExpanded(result.data[0]?.id);
-      }
-    }).catch(() => { if (!controller.signal.aborted) setHistory(null); });
-    return () => controller.abort();
-  }, [page]);
+    let current: AbortController;
+    function load(event?: Event) {
+      const updatedId = (event as CustomEvent<string> | undefined)?.detail ?? refresh?.id;
+      current?.abort();
+      current = new AbortController();
+      const { signal } = current;
+      authService.fetchWithAuth("/pos/sessions?page=" + page + "&limit=10", {
+        cache: "no-store", signal,
+      }).then(async res => {
+        if (!res.ok) throw Error("Unavailable");
+        const result = await res.json();
+        if (!signal.aborted) {
+          setHistory(result);
+          setExpanded(result.data.find((row: Shift) => row.id === updatedId)?.id ?? result.data[0]?.id);
+        }
+      }).catch(() => { if (!signal.aborted) setHistory(null); });
+    }
+    load();
+    window.addEventListener("billku:drawer-updated", load);
+    return () => {
+      current.abort();
+      window.removeEventListener("billku:drawer-updated", load);
+    };
+  }, [page, refresh]);
   if (closing && other(closing)) return <CloseShift shift={closing} staff disabled={busy} close={closeStaff}
     cancel={() => setClosing(undefined)} />;
   return <Dialog open onOpenChange={open => { if (!open) cancel(); }}>
@@ -230,6 +261,9 @@ export function History({ view, cancel }: { view: (sale: Sale) => void; cancel: 
               aria-expanded={expanded === shift.id} onClick={() => setExpanded(expanded === shift.id ? null : shift.id)}>
               <span className="min-w-0 text-left">{shiftTime(shift.openedAt, locale)}{!shift.closedAt && t(" · Aktif", " · Active")}
                 {other(shift) && <span className="block text-xs">{shift.cashierName}</span>}
+                {role === "owner" && shift.needsReview && <span className="block text-xs font-semibold">
+                  {t("Periksa selisih", "Check difference")}
+                </span>}
               </span>
               <span>{shift.totalTx} {t("struk", "receipts")}</span>
             </button>
@@ -237,6 +271,8 @@ export function History({ view, cancel }: { view: (sale: Sale) => void; cancel: 
               {closed === shift.id && <p role="status" className="font-medium text-primary">{t("Sif staf ditutup.", "Staff shift closed.")}</p>}
               <Breakdown shift={shift} />
               {shift.drawerAccountId && <DrawerHistory shift={shift} />}
+              {role === "owner" && shift.closedAt && <ShiftReview key={shift.shiftVersion} shift={shift}
+                onSaved={updateShift} reload={() => setRefresh({ id: shift.id })} />}
               {!shift.closedAt && other(shift) && <Button variant="outline" disabled={failed} onClick={() => setClosing(shift)}>
                 {t("Tutup sif staf", "Close staff shift")}
               </Button>}

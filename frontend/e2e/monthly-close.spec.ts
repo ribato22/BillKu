@@ -51,6 +51,38 @@ async function loseReply(page: Page) {
   }, { times: 1 });
 }
 
+test("shift checks keep offsetting cash differences visible and send the owner to the register history",
+  async ({ page, context, baseURL }) => {
+    await context.addCookies([{ name: "NEXT_LOCALE", value: "id", url: baseURL! }]);
+    const { api } = await shop(page);
+    const open = () => api("pos/sessions/open", { cashierName: "Kasir Melati", openingCash: 100000 });
+    for (const amount of [98000, 102000]) {
+      const shift = await open();
+      await api("pos/sessions/" + shift.id + "/close", {
+        closingCash: amount, expectedVersion: shift.shiftVersion, expectedTotalTx: 0,
+        closingReason: amount < 100000 ? "Koin tertinggal" : "Koin ditemukan",
+      });
+    }
+    await open();
+    await page.goto("/dashboard/reports/profit-loss");
+    await page.getByRole("button", { name: "Tutup buku", exact: true }).click();
+    const dialog = page.getByRole("dialog");
+    const panel = dialog.getByRole("region", { name: "Sif kasir" });
+    await expect(panel).toHaveCount(0);
+    await dialog.getByLabel("Bulan laporan (WIB)").fill(monthAt(0));
+    await expect(panel).toContainText("1 sif masih terbuka");
+    await expect(panel).toContainText("2 sif dengan selisih belum diselesaikan");
+    await expect(panel).toContainText("Kasir Melati");
+    await expect(panel).toContainText(/Selisih akhir bersih\s*Rp\s?0/);
+    await expect(panel).toContainText(/Total selisih akhir absolut\s*Rp\s?4\.000/);
+    await panel.getByText(/Rincian sif/).click();
+    await expect(panel.getByText("Koin tertinggal", { exact: true })).toBeVisible();
+    await expect(panel.getByText("Koin ditemukan", { exact: true })).toBeVisible();
+    expect(await dialog.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+    await panel.getByRole("link", { name: "Buka riwayat sif" }).click();
+    await expect(page.getByRole("dialog", { name: "Riwayat sif" })).toBeVisible();
+  });
+
 test("mobile owner closes all currencies, checks a lost response without writing and retains an immutable archive after reopening",
   async ({ page, context, baseURL }) => {
     await context.addCookies([{ name: "NEXT_LOCALE", value: "id", url: baseURL! }]);

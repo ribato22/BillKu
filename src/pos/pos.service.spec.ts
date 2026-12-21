@@ -44,7 +44,7 @@ describe('POS stock movements', () => {
   it('keeps the original tax rate and finds a receipt by number after its shift closes', async () => {
     const receipt = await pos.createTransaction(businessId, sessionId, { ...sale(1), taxPercent: 7 });
     expect(receipt).toMatchObject({ taxPercent: 7, hasReturns: false, refundedTotal: 0 });
-    await pos.closeSession(businessId, sessionId);
+    await pos.closeSession(businessId, sessionId, 107);
     expect(await pos.searchReceipts(businessId, receipt.receiptNumber)).toEqual([receipt]);
     expect(await pos.searchReceipts((await business()).id, receipt.receiptNumber)).toEqual([]);
   });
@@ -97,10 +97,10 @@ describe('POS stock movements', () => {
     expect((await pos.getSessions(businessId)).data.find(row => row.id === opened.id)).toMatchObject(live);
     await expect(pos.closeSession(businessId, opened.id, 150, 1)).rejects.toMatchObject({ status: 409 });
     await expect(pos.closeSession(businessId, opened.id, 150, -1)).rejects.toMatchObject({ status: 400 });
-    const closed = await pos.closeSession(businessId, opened.id, 140, 2);
+    const closed = await pos.closeSession(businessId, opened.id, 140, 2, undefined, undefined, 'Salah kembalian');
     expect(closed).toMatchObject({ ...live, difference: -10, closingCash: 140 });
     expect((await pos.getSessions(businessId)).data.find(row => row.id === opened.id)).toMatchObject({ ...live, difference: -10 });
-    expect(await pos.closeSession(businessId, opened.id, 140, 2)).toEqual(closed);
+    expect(await pos.closeSession(businessId, opened.id, 140, 2, undefined, undefined, 'Salah kembalian')).toEqual(closed);
     await expect(pos.closeSession(businessId, opened.id, 150, 2)).rejects.toMatchObject({ status: 409 });
   });
 
@@ -109,7 +109,7 @@ describe('POS stock movements', () => {
     await expect(pos.getRequest(businessId, 'invalid')).rejects.toMatchObject({ status: 400 });
     expect(await pos.getRequest(businessId, body.requestId)).toEqual({ status: 'missing' });
     const saved = await pos.createTransaction(businessId, sessionId, body);
-    await pos.closeSession(businessId, sessionId);
+    await pos.closeSession(businessId, sessionId, 200);
     expect(await pos.getRequest(businessId, body.requestId.toUpperCase())).toEqual({ status: 'saved', sale: saved });
     expect(await pos.getRequest((await business()).id, body.requestId)).toEqual({ status: 'missing' });
     expect((await stock()).currentStock).toBe(1);
@@ -238,7 +238,7 @@ describe('POS stock movements', () => {
     await expect(pos.createTransaction(businessId, sessionId, revised)).rejects.toMatchObject({ status: 409 });
     await expect(pos.createTransaction(businessId, sessionId, payload)).resolves.toMatchObject({ id: saved.id, cashAccountId: next.id });
     expect((await stock()).currentStock).toBe(2);
-    await pos.closeSession(businessId, sessionId);
+    await pos.closeSession(businessId, sessionId, 0);
     await expect(pos.openSession(businessId, { cashierId, cashierName: 'Owner' })).resolves.toMatchObject({
       currencyCode: 'USD', currencyMinorUnit: 2,
     });

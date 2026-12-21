@@ -485,6 +485,7 @@
     "posSale": "POS sale",
     "posChange": "POS receipt change",
     "posDrawer": "Drawer movement",
+    "posDrawerChange": "Drawer correction",
     "title": "Needs review",
     "closeBooks": "Close books",
     "reopenBooks": "Reopen books",

@@ -11,6 +11,8 @@ import { getJwtSecret } from '../auth/session-token';
 import { jakartaDateKey } from '../common/jakarta-calendar';
 import { PrismaModule } from '../prisma/prisma.module';
 import { PrismaService } from '../prisma/prisma.service';
+import { PosService } from '../pos/pos.service';
+import { readShift } from '../pos/shift';
 import { ReceivablesService } from '../receivables/receivables.service';
 import { MonthlyCloseService, type CloseRequest } from './monthly-close.service';
 import { ReportsModule } from './reports.module';
@@ -108,6 +110,113 @@ describe('WIB monthly closing', () => {
       headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' } });
     return { status: res.status, cache: res.headers.get('cache-control'), data: (await res.json()).data };
   }
+
+  describe('register shifts', () => {
+    const start = new Date('2024-12-31T17:00:00Z');
+    const shift = () => ({ businessId: owner.businessId, cashierId: owner.userId, cashierName: 'Kasir',
+      currencyCode: 'IDR', currencyMinorUnit: 0, openingCash: 1000, openedAt: start });
+
+    it('blocks even an unlinked open drawer and rejects stale months without leaking the next count', async () => {
+      const before = await action();
+      await db.pOSSession.create({ data: { ...shift(), businessId: (await business()).businessId } });
+      await db.pOSSession.create({ data: { ...shift(), openedAt: next } });
+      expect((await preview()).version).toBe(before.expectedVersion);
+      const row = await db.pOSSession.create({ data: { ...shift(), openedAt: last } });
+      await expect(save(before)).rejects.toThrow(/berubah/i);
+      expect(await preview()).toMatchObject({ canClose: false, shifts: {
+        openCount: 1, carryoverCount: 0, closedCount: 0, unresolvedCount: 0, summaries: [],
+        exceptions: [{ status: 'open', sessionId: row.id, closedAt: null, difference: null }],
+      } });
+      await expect(save({ ...await action(), acknowledgeWarnings: true })).rejects.toThrow(/sif/i);
+      await db.pOSSession.update({ where: { id: row.id }, data: { closedAt: next, closingCash: 812 } });
+      const carryover = { openCount: 0, carryoverCount: 1, closedCount: 0, unresolvedCount: 0, summaries: [],
+        exceptions: [{ status: 'carryover', sessionId: row.id, closedAt: null, difference: null }] };
+      expect(await preview()).toMatchObject({ canClose: true, shifts: carryover });
+      const closed = await save(await action());
+      expect(await preview('2025-02')).toMatchObject({ canClose: false, shifts: {
+        openCount: 1, carryoverCount: 0, closedCount: 1, unresolvedCount: 1,
+        summaries: [{ cashierId: owner.userId, difference: -188, absoluteDifference: 188 }],
+      } });
+      await db.pOSSession.update({ where: { id: row.id }, data: { closingCash: 1000 } });
+      expect(await close.archive(owner, closed.id)).toMatchObject({ shifts: carryover });
+    });
+
+    it('archives the handover, count and approval independently and rechecks stale approvals inside the close', async () => {
+      const previous = await db.pOSSession.create({ data: { ...shift(), closedAt: start, closingCash: 1000 } });
+      const row = await db.pOSSession.create({ data: { ...shift(), openingCash: 950, closingCash: 980,
+        previousSessionId: previous.id, previousCash: 1000, openingReason: 'Hitung ulang', closingReason: 'Lebih', closedAt: last } });
+      const where = { id: row.id };
+      await expect(save({ ...await action(), acknowledgeWarnings: true })).rejects.toThrow(/sif/i);
+      const approve = async (reason: string) => new PosService(db).reviewSession(owner.businessId, row.id, owner.userId, {
+        requestId: randomUUID(), reason, expectedVersion: (await readShift(db, owner.businessId, row.id)).shiftVersion,
+      });
+      const shifts = (difference: number, reviewReason: string) => ({ closedCount: 2, unresolvedCount: 0,
+        summaries: [{ openingDifference: -50, absoluteOpeningDifference: 50, difference, absoluteDifference: difference }],
+        exceptions: [{ sessionId: row.id, status: 'approved', openingDifference: -50, openingReason: 'Hitung ulang',
+          difference, reason: 'Lebih', reviewer: owner.email, reviewReason, reviewedAt: expect.any(String) }] });
+      await approve('Sudah dicek');
+      expect(await preview()).toMatchObject({ canClose: true, shifts: shifts(30, 'Sudah dicek') });
+      const first = await action();
+      await db.pOSDrawerMovement.create({ data: { sessionId: row.id, businessId: owner.businessId,
+        kind: 'expense', actorId: owner.userId, actorName: 'Pemilik', amount: 100, reason: 'Belanja',
+        createdAt: last, payloadHash: 'test', requestId: randomUUID() } });
+      await expect(save(first)).rejects.toThrow(/berubah/i);
+      expect(await preview()).toMatchObject({ canClose: false, shifts: { unresolvedCount: 1,
+        exceptions: [{ status: 'unresolved', difference: 130 }] } });
+      await approve('Dicek kembali');
+      const lock = await save(await action());
+      await save(await action(month, true));
+      await db.pOSSession.update({ where, data: { reviewReason: 'Lain' } });
+      expect(await close.archive(owner, lock.id)).toMatchObject({ shifts: shifts(130, 'Dicek kembali') });
+    });
+
+    it('allows old uncounted shifts, preserves units and invalidates a changed count even when net totals match', async () => {
+      const old = { ...shift(), currencyCode: null, currencyMinorUnit: null, closedAt: last };
+      await db.pOSSession.createMany({ data: Array.from({ length: 200 }, () => old) });
+      const counted = await db.pOSSession.create({ data: { ...shift(), openedAt: last, closedAt: last, closingCash: 1000 } });
+      const first = await action();
+      expect(await preview()).toMatchObject({ canClose: true, shifts: { closedCount: 201, unresolvedCount: 0,
+        summaries: [{ currencyCode: null, currencyMinorUnit: null, closedCount: 200 },
+          { currencyCode: 'IDR', currencyMinorUnit: 0, closedCount: 1 }], exceptions: [] } });
+      await db.pOSSession.update({ where: { id: counted.id }, data: { openingCash: 1300, closingCash: 1300 } });
+      await expect(save(first)).rejects.toThrow(/berubah/i);
+      const locked = await save(await action());
+      await db.pOSSession.update({ where: { id: counted.id }, data: { closingCash: 900 } });
+      expect(await preview()).toMatchObject({ canReopen: true, shifts: { unresolvedCount: 1 } });
+      await save(await action(month, true));
+      expect(await close.archive(owner, locked.id)).toMatchObject({ shifts: { closedCount: 201, exceptions: [] } });
+    });
+
+    it('keeps opposing differences separate by cashier and currency including older unresolved counts', async () => {
+      const prior = new Date(start.valueOf() - 1);
+      await db.pOSSession.createMany({ data: [
+        { ...shift(), openedAt: prior, closedAt: prior, closingCash: 900 },
+        { ...shift(), closedAt: start, closingCash: 500 },
+        { ...shift(), closedAt: last, closingCash: 1500 },
+        { ...shift(), currencyCode: 'USD', currencyMinorUnit: 2, closedAt: last, closingCash: 1200 },
+        { ...shift(), cashierId: 'b', closedAt: last, closingCash: 1000 },
+      ] });
+      const result = await preview();
+      expect(result).toMatchObject({ canClose: false, shifts: { openCount: 0, closedCount: 4, unresolvedCount: 4,
+        summaries: expect.arrayContaining([
+          expect.objectContaining({ cashierId: owner.userId, currencyCode: 'IDR', closedCount: 2, unresolvedCount: 2,
+            difference: 0, absoluteDifference: 1000, openingDifference: 0, absoluteOpeningDifference: 0 }),
+          expect.objectContaining({ cashierId: owner.userId, currencyCode: 'USD', currencyMinorUnit: 2, difference: 200 }),
+          expect.objectContaining({ cashierId: 'b', currencyCode: 'IDR', closedCount: 1, unresolvedCount: 0 }),
+        ]), exceptions: expect.arrayContaining([
+          expect.objectContaining({ status: 'unresolved', difference: -100 }),
+        ]) } });
+      await expect(save({ ...await action(), acknowledgeWarnings: true })).rejects.toThrow(/sif/i);
+      await db.pOSSession.updateMany({ where: { businessId: owner.businessId, closedAt: { gte: start } },
+        data: { closingCash: 1000 } });
+      await expect(save({ ...await action(), acknowledgeWarnings: true })).rejects.toThrow(/sif/i);
+      expect(await db.monthlyClosure.count({ where: { businessId: owner.businessId } })).toBe(0);
+      await db.pOSSession.updateMany({ where: { businessId: owner.businessId }, data: { closingCash: 1000 } });
+      const lock = await save(await action());
+      expect(await close.archive(owner, lock.id)).toMatchObject({ shifts: { closedCount: 4, unresolvedCount: 0,
+        summaries: expect.arrayContaining([expect.objectContaining({ currencyCode: 'IDR', closedCount: 2 })]), exceptions: [] } });
+    });
+  });
 
   it('recovers lost close and reopen results after another close without changing the lock or either archive', async () => {
     const { businessId } = owner;

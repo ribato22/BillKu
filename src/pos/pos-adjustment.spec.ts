@@ -8,6 +8,7 @@ import { PrismaService } from '../prisma/prisma.service';
 import { PosAdjustmentService, type Adjustment } from './pos-adjustment.service';
 import { PosCostService } from './pos-cost.service';
 import { PosService } from './pos.service';
+import { DrawerService } from './drawer.service';
 
 describe('Register receipt adjustments', () => {
   let dir: string, db: PrismaService, pos: PosService, adjust: PosAdjustmentService;
@@ -81,7 +82,7 @@ describe('Register receipt adjustments', () => {
 
   it('rejects cross-shop, stale, matched, locked or invalid changes and replays an exact void', async () => {
     const { id } = await sale();
-    await pos.closeSession(businessId, sessionId, 0);
+    await pos.closeSession(businessId, sessionId, 219);
     const input = await confirm(id, { mode: 'void' });
     await expect(adjust.detail(await shop(), id)).rejects.toMatchObject({ status: 404 });
     await expect(adjust.preview({ ...user, role: 'staff' }, id, input)).rejects.toMatchObject({ status: 403 });
@@ -136,6 +137,125 @@ describe('Register receipt adjustments', () => {
     expect(refunds).toHaveLength(2);
     expect(refunds.reduce((sum, r) => sum + BigInt(r.costAmount), 0n)).toEqual(67n);
     expect(refunds.every(r => r.sessionId === sessionId)).toBe(true);
+  });
+
+  it('rejects an underfunded cross-shift cash refund, then spends a top-up only once', async () => {
+    const { id, items } = await pos.createTransaction(businessId, sessionId, {
+      requestId: randomUUID(), items: [{ productId, productName: 'Teh', unitPrice: 150000 }],
+    });
+    await pos.closeSession(businessId, sessionId, 150000);
+    const account = await drawer('Laci'), safe = await drawer('Brankas');
+    const next = await pos.openSession(businessId, {
+      cashierId: user.userId, cashierName: 'Pemilik', openingCash: 50000, drawerAccountId: account.id,
+    });
+    const input: Adjustment = { mode: 'return', items: [{ id: items[0].id, qty: 1, restock: true }] };
+    await expect(adjust.preview(user, id, input)).rejects.toMatchObject({ status: 409, response: {
+      code: 'INSUFFICIENT_CASH', available: 50000, required: 150000, shortage: 100000,
+      currencyCode: 'IDR', currencyMinorUnit: 0, canTopUp: true,
+    } });
+    expect(await stock()).toMatchObject({ currentStock: 2 });
+    expect(await db.pOSReturn.count({ where: { businessId } })).toBe(0);
+    expect(await adjust.preview(user, id, { ...input, paymentMethod: 'transfer' })).toMatchObject({ refund: 150000 });
+    await new DrawerService(db).save(user, next.id, { kind: 'in', amount: 100000, reason: 'Dana refund',
+      requestId: randomUUID(), expectedVersion: next.shiftVersion, counterAccountId: safe.id });
+    const saved = await confirm(id, input);
+    await adjust.save(user, id, saved);
+    expect(await pos.getActiveSession(businessId, user.userId)).toMatchObject({ expectedCash: 0, refundCash: 150000 });
+    await pos.closeSession(businessId, next.id, 0);
+    expect(await adjust.save(user, id, saved)).toMatchObject({ refund: 150000 });
+    expect(await db.pOSReturn.count({ where: { businessId } })).toBe(1);
+    expect(await stock()).toMatchObject({ currentStock: 3 });
+  });
+
+  it('rejects a stale cash preview even if a second sale increased the balance', async () => {
+    const { id, items } = await sale();
+    const attempt = await confirm(id, { mode: 'return', items: [{ id: items[0].id, qty: 2, restock: true }] });
+    await pos.createTransaction(businessId, sessionId, {
+      requestId: randomUUID(), items: [{ productName: 'Kopi', unitPrice: 100 }],
+    });
+    await expect(adjust.save(user, id, attempt)).rejects.toMatchObject({ status: 409 });
+    expect(await stock()).toMatchObject({ currentStock: 1 });
+    expect(await pos.getActiveSession(businessId, user.userId)).toMatchObject({ expectedCash: 319, refundCash: 0 });
+  });
+
+  it('serializes concurrent cash refunds on different tickets against the same float', async () => {
+    const receipts = [];
+    for (let i = 0; i < 2; i++) receipts.push(await pos.createTransaction(businessId, sessionId, {
+      requestId: randomUUID(), paymentMethod: 'qris', items: [{ productId, productName: 'Teh', unitPrice: 100 }],
+    }));
+    await pos.closeSession(businessId, sessionId, 0);
+    await pos.openSession(businessId, { cashierId: user.userId, cashierName: 'Pemilik', openingCash: 150 });
+    const attempts = await Promise.all(receipts.map(r => confirm(r.id, {
+      mode: 'return', paymentMethod: 'cash', items: [{ id: r.items[0].id, qty: 1, restock: true }],
+    })));
+    const results = await Promise.allSettled(receipts.map((r, i) => adjust.save(user, r.id, attempts[i])));
+    expect(results.filter(r => r.status === 'fulfilled')).toHaveLength(1);
+    expect(results.find(r => r.status === 'rejected')).toMatchObject({ reason: { status: 409, response: {
+      code: 'INSUFFICIENT_CASH', available: 50, required: 100, shortage: 50, canTopUp: false,
+    } } });
+    expect(await stock()).toMatchObject({ currentStock: 2 });
+    expect(await pos.getActiveSession(businessId, user.userId)).toMatchObject({ expectedCash: 50 });
+    expect(await db.pOSReturn.count({ where: { businessId } })).toBe(1);
+    expect(await db.auditLog.count({ where: { businessId, action: 'return' } })).toBe(1);
+  });
+
+  it('checks only the additional amount when increasing a refund in its original shift', async () => {
+    const { id, items } = await sale();
+    await pos.closeSession(businessId, sessionId, 219);
+    const shift = await pos.openSession(businessId, { cashierId: user.userId, cashierName: 'Pemilik', openingCash: 150 });
+    const line = { id: items[0].id, qty: 1, restock: true };
+    await adjust.save(user, id, await confirm(id, { mode: 'return', items: [line] }));
+    const returnId = (await adjust.detail(user, id)).latestReturn!.id;
+    const change: Adjustment = { mode: 'reviseReturn', returnId, items: [{ ...line, qty: 2 }] };
+    await expect(adjust.preview(user, id, change)).rejects.toMatchObject({ status: 409, response: {
+      code: 'INSUFFICIENT_CASH', available: 40, required: 109, shortage: 69,
+    } });
+    await pos.closeSession(businessId, shift.id, 40);
+    await pos.openSession(businessId, { cashierId: user.userId, cashierName: 'Pemilik', openingCash: 1000 });
+    await expect(adjust.preview(user, id, change)).rejects.toMatchObject({ status: 409, response: {
+      code: 'INSUFFICIENT_CASH', available: 40, required: 109, shortage: 69, canTopUp: false,
+    } });
+    expect((await adjust.detail(user, id)).latestReturn).toMatchObject({ id: returnId, total: 110 });
+  });
+
+  it('prevents reversing a cash sale used to fund another refund', async () => {
+    const { id, items } = await pos.createTransaction(businessId, sessionId, {
+      requestId: randomUUID(), paymentMethod: 'qris', items: [{ productId, productName: 'Teh', unitPrice: 100 }],
+    });
+    const cash = await sale();
+    await adjust.save(user, id, await confirm(id, { mode: 'return', paymentMethod: 'cash',
+      items: [{ id: items[0].id, qty: 1, restock: true }] }));
+    for (const input of [{ mode: 'void' }, { mode: 'correct', paymentMethod: 'qris' }] as const) {
+      await expect(adjust.preview(user, cash.id, input)).rejects.toMatchObject({ status: 409, response: {
+        code: 'INSUFFICIENT_CASH', available: 119, required: 219, shortage: 100,
+      } });
+    }
+    const supervisor = { ...await shop(), businessId, role: 'supervisor' as const };
+    await db.businessMember.create({ data: {
+      userId: supervisor.userId, businessId, role: 'supervisor', acceptedAt: new Date(),
+    } });
+    const denied = adjust.preview(supervisor, cash.id, { mode: 'void' });
+    await expect(denied).rejects.toMatchObject({ status: 409 });
+    await expect(denied).rejects.not.toHaveProperty('response.available');
+    await expect(denied).rejects.not.toHaveProperty('response.sessionId');
+  });
+
+  it('compares minor units without rounding a shortage past the safe integer limit', async () => {
+    await db.currency.create({ data: { code: 'EUR', name: 'Euro', symbol: '€', minorUnit: 2, symbolPosition: 'prefix' } });
+    await db.business.update({ where: { id: businessId }, data: { defaultCurrencyCode: 'EUR' } });
+    await db.product.update({ where: { id: productId }, data: { unitCostCurrencyCode: 'EUR' } });
+    await pos.closeSession(businessId, sessionId, 0);
+    const shift = await pos.openSession(businessId, {
+      cashierId: user.userId, cashierName: 'Pemilik', openingCash: Number.MAX_SAFE_INTEGER,
+    });
+    const { id, items } = await pos.createTransaction(businessId, shift.id, {
+      requestId: randomUUID(), paymentMethod: 'transfer',
+      items: [{ productId, productName: 'Teh', unitPrice: 3002399751580331, qty: 3 }],
+    });
+    await expect(adjust.preview(user, id, { mode: 'return', paymentMethod: 'cash',
+      items: [{ id: items[0].id, qty: 3, restock: true }] })).rejects.toMatchObject({ status: 409, response: {
+        currencyCode: 'EUR', currencyMinorUnit: 2, available: 9007199254740991, required: '9007199254740993', shortage: 2,
+      } });
   });
 
   it('refunds damaged goods in the current period without modifying a closed sale, cost, stock or old drawer', async () => {
@@ -317,7 +437,7 @@ describe('Register receipt adjustments', () => {
       requestId: randomUUID(), paymentMethod: 'qris', items: [{ productId, productName: 'Teh', qty: 2, unitPrice: 100 }],
     });
     await pos.closeSession(businessId, sessionId, 0);
-    const shift = await pos.openSession(businessId, { cashierId: user.userId, cashierName: 'Pemilik' });
+    const shift = await pos.openSession(businessId, { cashierId: user.userId, cashierName: 'Pemilik', openingCash: 200 });
     await db.pOSSession.update({ where: { id: shift.id }, data: { drawerAccountId: b.id } });
     expect(await adjust.detail(user, id)).toMatchObject({ saleDrawerAccountId: a.id, refundDrawerAccountId: b.id });
     const change = { mode: 'correct' as const, paymentMethod: 'cash', cashReceived: 200 };
@@ -358,7 +478,7 @@ describe('Register receipt adjustments', () => {
     await expect(adjust.preview(supervisor, id, account)).rejects.toMatchObject({ status: 403 });
     await expect(adjust.preview(supervisor, id, refund)).rejects.toMatchObject({ status: 409 });
     const shift = await db.pOSSession.create({ data: {
-      businessId, cashierId: supervisor.userId, cashierName: 'Supervisor', drawerAccountId: b.id,
+      businessId, cashierId: supervisor.userId, cashierName: 'Supervisor', drawerAccountId: b.id, openingCash: 110,
       currencyCode: 'IDR', currencyMinorUnit: 0,
     } });
     const preview = await adjust.preview(supervisor, id, refund);

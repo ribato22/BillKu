@@ -52,6 +52,8 @@ test("mobile cashier recovers one ticket and stock movement after losing the rep
   await button("Selesai").click();
   await button("Tutup sif").click();
   await page.getByLabel("Uang akhir").fill("69000");
+  await expect(button("Konfirmasi tutup sif")).toBeDisabled();
+  await page.getByLabel("Alasan selisih akhir").fill("Uang kecil kurang");
   await button("Konfirmasi tutup sif").click();
   await expect(page.getByText(/1\.000/).first()).toBeVisible();
   expect((await api("pos/sessions"))[0]).toMatchObject({ closingCash: 69000, totalSales: 20000, totalTx: 1 });
