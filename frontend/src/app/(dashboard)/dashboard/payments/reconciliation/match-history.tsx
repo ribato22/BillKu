@@ -12,7 +12,7 @@ interface MatchEvent {
   id: string;
   createdAt: string;
   actorEmail: string;
-  action: "match" | "move" | "relink" | "unlink" | "correct" | "allocate" | "reallocate" | "unallocate";
+  action: "match" | "move" | "relink" | "unlink" | "correct" | "allocate" | "reallocate" | "unallocate" | "linkReceipts" | "unlinkReceipts";
   lines?: AllocationEffect[];
   excess?: number;
   currencyMinorUnit?: number;

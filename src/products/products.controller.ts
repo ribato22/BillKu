@@ -19,16 +19,20 @@ import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { CurrentUser, CurrentUserData } from '../auth/decorators';
 import { AuditService } from '../audit/audit.service';
 
-function catalogView<T extends { unitCost: number | null; unitCostCurrencyCode: string | null; stockValue: string | null }>(user: CurrentUserData, product: T) {
+function catalogView<T extends { unitCost: number | null; unitCostCurrencyCode: string | null; stockValue: string | null;
+  costVersion: string; appliedCostVersion?: string | null }>(user: CurrentUserData, product: T) {
   if (user.role === 'owner') return product;
-  const { unitCost, unitCostCurrencyCode, stockValue, ...sellingDetails } = product;
+  const { unitCost, unitCostCurrencyCode, stockValue, costVersion, appliedCostVersion, ...sellingDetails } = product;
   return sellingDetails;
 }
 
 function checkCostEdit(user: CurrentUserData, dto: UpdateProductDto) {
-  if (user.role !== 'owner' && (dto.unitCost !== undefined || dto.unitCostCurrencyCode !== undefined)) {
+  const editing = dto.unitCost !== undefined || dto.unitCostCurrencyCode !== undefined ||
+    dto.expectedCostVersion !== undefined || dto.costRequestId !== undefined;
+  if (user.role !== 'owner' && editing) {
     throw new ForbiddenException('Hanya pemilik yang dapat mengubah harga perolehan.');
   }
+  return editing;
 }
 
 @Controller('products')
@@ -44,6 +48,7 @@ export class ProductsController {
    * List products with pagination
    */
   @Get()
+  @Header('Cache-Control', 'private, no-store')
   @Roles('admin', 'staff')
   async findAll(
     @CurrentUser() user: CurrentUserData,
@@ -79,6 +84,7 @@ export class ProductsController {
    * Get a single product
    */
   @Get(':id')
+  @Header('Cache-Control', 'private, no-store')
   @Roles('admin', 'staff')
   async findOne(
     @CurrentUser() user: CurrentUserData,
@@ -114,7 +120,12 @@ export class ProductsController {
     @Param('id') id: string,
     @Body() dto: UpdateProductDto,
   ) {
-    checkCostEdit(user, dto);
+    if (checkCostEdit(user, dto)) {
+      // Cost edits and their audit record commit together. A retry must not
+      // create a second audit entry, even after subsequent purchases.
+      const product = await this.productsService.update(user.businessId, id, dto, user.userId, 'review-cost');
+      return { data: catalogView(user, product) };
+    }
     const product = await this.productsService.update(user.businessId, id, dto, user.userId);
     await this.auditService.log({
       businessId: user.businessId,

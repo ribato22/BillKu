@@ -19,6 +19,7 @@ import MatchHistory from "./match-history";
 import RecordDialog from "./record-dialog";
 import ExpenseDialog from "./expense-dialog";
 import AllocationDialog from "./allocation-dialog";
+import ReceiptDialog from "./receipt-dialog";
 import { base, money, pageSize, Pagination, useLedgerPage, type BankEntry } from "./reconciliation";
 
 export default function ReconciliationPage() {
@@ -55,6 +56,7 @@ function BusinessLedger() {
   const [record, setRecord] = useState<BankEntry | null>(null);
   const [expense, setExpense] = useState<BankEntry | null>(null);
   const [allocation, setAllocation] = useState<BankEntry | null>(null);
+  const [receipts, setReceipts] = useState<BankEntry | null>(null);
   const [notice, setNotice] = useState("");
   const query = new URLSearchParams({ page: String(page), pageSize: String(pageSize), ...filters });
   if (onlyUnmatched) query.set("status", "unmatched");
@@ -103,6 +105,7 @@ function BusinessLedger() {
     setRecord(null);
     setExpense(null);
     setAllocation(null);
+    setReceipts(null);
     if (onlyUnmatched && result?.data.length === 1 && page > 1) setPage(page - 1);
     refresh();
   }
@@ -179,9 +182,13 @@ function BusinessLedger() {
               </span>
               {row.status === "unmatched" && row.direction !== "outgoing" && !row.allocations?.length &&
                 <Button id={"bank-action-" + row.id} type="button" variant="outline" className="min-h-11" onClick={() => { setNotice(""); setEntry(row); }}>{t("select")}</Button>}
-              {row.version && row.direction === "incoming" && (row.status === "unmatched" || !!row.allocations?.length) &&
+              {row.version && row.direction === "incoming" && row.recordKind !== "receipts" && (row.status === "unmatched" || !!row.allocations?.length) &&
                 <Button type="button" variant="outline" className="min-h-11" onClick={() => { setNotice(""); setAllocation(row); }}>
                   {split(row.allocations?.length ? "correct" : "start")}
+                </Button>}
+              {role === "owner" && row.version && row.direction === "incoming" && (row.status === "unmatched" || row.recordKind === "receipts") &&
+                <Button type="button" variant="outline" className="min-h-11" onClick={() => { setNotice(""); setReceipts(row); }}>
+                  {row.recordKind === "receipts" ? t2("Lepas tautan kuitansi", "Unlink receipts") : t2("Tautkan beberapa kuitansi", "Link multiple receipts")}
                 </Button>}
               {row.version && !row.allocations?.length && (row.status === "unmatched" || row.recordKind) &&
                 <Button type="button" variant="outline" className="min-h-11" onClick={() => { setNotice(""); setRecord(row); }}>
@@ -200,6 +207,7 @@ function BusinessLedger() {
       {result && <Pagination total={result.total} page={page} onPage={setPage} />}
     </section>
     {entry && <MatchDialog key={entry.id} entry={entry} onClose={() => setEntry(null)} onRefresh={refresh}
+      onMatch={() => { setEntry(null); setRecord(entry); }}
       onStale={() => { setNotice(t("changed")); setEntry(null); refresh(); }}
       onMatched={existing => matched(t(existing ? "linked" : "posted"))} />}
     {expense && role === "owner" && <ExpenseDialog entry={expense} onClose={() => setExpense(null)}
@@ -209,7 +217,11 @@ function BusinessLedger() {
     {record && <RecordDialog entry={record} onClose={() => setRecord(null)}
       onSaved={() => matched(records(record.recordKind ? "unlinked" : "linked"))}
       onReload={() => { setRecord(null); setNotice(correct("checkLedger")); refresh(); }} />}
+    {role === "owner" && receipts && <ReceiptDialog entry={receipts} onClose={() => setReceipts(null)}
+      onSaved={() => matched(receipts.recordKind === "receipts" ? t2("Tautan kuitansi dilepas.", "Receipts unlinked.") : t2("Kuitansi ditautkan.", "Receipts linked."))}
+      onReload={() => { setReceipts(null); setNotice(correct("checkLedger")); refresh(); }} />}
     {allocation && <AllocationDialog entry={allocation} onClose={() => setAllocation(null)}
+      onMatch={() => { setAllocation(null); setRecord(allocation); }}
       onSaved={cancelled => matched(split(cancelled ? "cancelled" : "saved"))}
       onReload={() => { setAllocation(null); setNotice(correct("checkLedger")); refresh(); }} />}
     {correction && <CorrectionDialog key={correction.id} entry={correction} onClose={() => setCorrection(null)}

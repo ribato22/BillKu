@@ -281,9 +281,11 @@ Use a generated `JWT_SECRET` unique to the installation and keep it stable acros
 
 The API includes a command for online SQLite snapshots, checksum verification and recovery into an empty volume. The operator guide covers Railway and Docker Compose. [Panduan cadangan dan pemulihan](docs/pemulihan-cadangan.md)
 
-To use the v2.29.0 API and web images, combine `docker-compose.yaml` with `compose.release.yaml`. Keep your volumes and environment. Verify a SQLite backup before updating the API, then the web service. The upgrade from v2.26.0 adds a nullable product archive date and a purchase return correction table. Reload open tabs. Keep browser storage until you resolve any pending transactions.
+To use the v2.32.0 API and web images, combine `docker-compose.yaml` with `compose.release.yaml`. Keep your volumes and environment. Verify a SQLite backup before updating the API, then the web service. The upgrade from v2.29.0 does not change the database schema. Reload open tabs. Keep browser storage until you resolve any pending transactions.
 
-In **Bank reconciliation**, check existing receipts and records up to three Jakarta calendar days either side of the bank date. Linking preserves the original posting date and receipt. If a similar payment or expense on a nearby date is a separate transaction, confirm this explicitly. A locked period stays protected against new postings.
+In **Bank reconciliation**, check existing receipts and records up to three Jakarta calendar days either side of the bank date. Review possible internal transfers and supplier refunds before confirming a separate customer payment. For a combined deposit, select 2–20 existing transfer receipts from different invoices for one customer. The amounts must add up exactly. Linking and unlinking preserve cash balances and receipts.
+
+In **Products**, review pending offline cost edits against the latest quantity and inventory value. Integrations that edit or clear costs need the [updated product API](docs/api-spec.md#products). In **Payments**, owners can correct a manual amount or move a payment to another invoice. Check both balances before confirming. Share the replacement receipt after the correction.
 
 For internal transfers, review the debit, credit and booking dates and any fee. Both bank entries and the booking must fall within three Jakarta calendar days of each other in open periods. Matching reuses a recorded transfer. A new transfer posts on the debit date. Month-end checks explain transfers crossing the cutoff without changing book or bank dates.
 

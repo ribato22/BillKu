@@ -5,6 +5,7 @@ import Link from "next/link";
 import { useLocale, useTranslations } from "next-intl";
 import { AlertCircle, Calendar, CreditCard, Download, Landmark, Loader2, MoreHorizontal, Plus, Search, Undo2, Wallet } from "lucide-react";
 import { PendingPaymentLinks } from "./payment-attempt";
+import { ManualCorrectionFlow } from "./manual-correction-flow";
 import { useAuth } from "@/components/auth-provider";
 import { CancelPaymentDialog } from "@/components/cancel-payment-dialog";
 import { CustomerDocumentLinks } from "@/components/customer-document-links";
@@ -28,7 +29,8 @@ export default function PaymentsPage() {
   const reconciliation = useTranslations("bankReconciliation");
   const balance = useTranslations("customerBalances");
   const locale = useLocale();
-  const owner = useAuth().role === "owner";
+  const { business, user, role } = useAuth();
+  const owner = role === "owner";
   const [rows, setRows] = useState<HistoryPayment[]>([]);
   const [pendingRevision, setPendingRevision] = useState(0);
   const [source, setSource] = useState<"loading" | "online" | "offline" | "error">("loading");
@@ -37,6 +39,8 @@ export default function PaymentsPage() {
   const [from, setFrom] = useState("");
   const [to, setTo] = useState("");
   const [cancelling, setCancelling] = useState<HistoryPayment | null>(null);
+  const [correcting, setCorrecting] = useState<HistoryPayment | null>(null);
+  const [correctionPending, setCorrectionPending] = useState(false);
   const activeRead = useRef<AbortController | null>(null);
   const serverRowsLoaded = useRef(false);
 
@@ -118,6 +122,8 @@ export default function PaymentsPage() {
       </div>}
     </header>
     {owner && <>
+      {business && user && <ManualCorrectionFlow key={business.id + ":" + user.id} scope={business.id + ":" + user.id}
+        payment={correcting} close={() => setCorrecting(null)} refresh={load} block={setCorrectionPending} />}
       <PendingPaymentLinks />
       <PendingGateway key={pendingRevision} onPosted={load} />
       <MidtransRecovery onPaid={pending => {
@@ -189,6 +195,9 @@ export default function PaymentsPage() {
                     <Badge variant="secondary">{t("cancelled")}</Badge>
                     {row.cancelledAt && <p className="break-words text-muted-foreground">{t("cancelledDetails", { actor: row.cancelledBy ?? "—", at: new Intl.DateTimeFormat(locale, { timeZone: "Asia/Jakarta", dateStyle: "medium", timeStyle: "short" }).format(new Date(row.cancelledAt)) })}</p>}
                     {row.cancellationReason && <p className="break-all">{row.cancellationReason}</p>}
+                    {row.correctedTo && <p className="wrap-anywhere">
+                      {locale === "id" ? "Pengganti" : "Replacement"} · {row.correctedTo.invoiceNumber} · {row.correctedTo.receiptNumber}
+                    </p>}
                   </div>}
                 </TableCell>
                 <TableCell className={cell + " order-3 text-xs text-muted-foreground md:text-sm"}>{receiptDate(row.date, locale)}</TableCell>
@@ -204,7 +213,11 @@ export default function PaymentsPage() {
                     <DropdownMenuTrigger asChild><Button type="button" variant="ghost" size="sm" aria-label={tc("actions") + " · " + row.invoiceNumber}>
                       <MoreHorizontal /> <span className="md:hidden">{tc("actions")}</span>
                     </Button></DropdownMenuTrigger>
-                    <DropdownMenuContent align="end"><DropdownMenuItem onSelect={() => setCancelling(row)} className="text-destructive">
+                    <DropdownMenuContent align="end">
+                    {row.canCorrect && <DropdownMenuItem className="min-h-11" disabled={correctionPending} onSelect={() => setCorrecting(row)}>
+                      {locale === "id" ? "Koreksi pembayaran" : "Correct payment"}
+                    </DropdownMenuItem>}
+                    <DropdownMenuItem disabled={correctionPending} onSelect={() => setCancelling(row)} className="min-h-11 text-destructive">
                       <Undo2 />{t("cancelPayment")}
                     </DropdownMenuItem></DropdownMenuContent>
                   </DropdownMenu>}

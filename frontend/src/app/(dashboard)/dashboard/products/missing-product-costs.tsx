@@ -13,6 +13,7 @@ import { getBusinessDb, type Product } from "@/lib/db";
 import { productService } from "@/lib/db/products";
 import { refreshProducts } from "@/lib/db/remote-cache";
 import { formatMoney, toMinorUnits } from "@/lib/money";
+import { CostReview } from "./cost-review";
 
 export function MissingProductCosts() {
   const t = useTranslations("products");
@@ -39,10 +40,12 @@ export function MissingProductCosts() {
     return () => { active = false; subscription?.unsubscribe(); };
   }, [isOnline, retry]);
 
-  const missing = (products ?? []).filter(product => product.trackStock && (product.currentStock ?? 0) > 0
-    && (product.unitCost == null || product.unitCostCurrencyCode !== currency?.code));
+  const needsCost = (product: Product) => product.trackStock && (product.currentStock ?? 0) > 0
+    && (product.unitCost == null || product.unitCostCurrencyCode !== currency?.code);
+  const review = (products ?? []).filter(product => product.costConflict || needsCost(product));
+  const missingCount = review.filter(needsCost).length;
   const query = search.trim().toLowerCase();
-  const visible = missing.filter(product => [product.name, product.sku, product.description]
+  const visible = review.filter(product => [product.name, product.sku, product.description]
     .some(field => field?.toLowerCase().includes(query)));
   const pending = products?.some(product => product.syncStatus !== "synced");
 
@@ -57,21 +60,22 @@ export function MissingProductCosts() {
       <Button variant="outline" onClick={() => setRetry(value => value + 1)}>{t("retryCosts")}</Button>
     </div> : products === null || !currency ? <Loader2 className="size-5 animate-spin" aria-label={t("loadingCosts")} /> : <>
       <p role="status" className="text-sm text-muted-foreground">
-        {t(!isOnline && !missing.length ? "noCachedMissingCosts" : "costReviewCount", { count: missing.length, currency: currency.code })}
+        {t(!isOnline && !missingCount ? "noCachedMissingCosts" : "costReviewCount", { count: missingCount, currency: currency.code })}
       </p>
-      {!isOnline && missing.length > 0 && <p className="text-sm">{t("costReviewOffline")}</p>}
+      {!isOnline && review.length > 0 && <p className="text-sm">{t("costReviewOffline")}</p>}
       {pending && <p className="text-sm">{t("costReviewPending")}</p>}
-      {missing.length > 0 && <>
+      {review.length > 0 && <>
         <Input type="search" aria-label={t("searchPlaceholder")} placeholder={t("searchPlaceholder")}
           value={search} onChange={event => setSearch(event.target.value)} />
         {visible.length ? <ul className="divide-y rounded-lg border bg-card">
           {visible.map(product => <li key={product.id} className="space-y-2 p-4">
             <p className="break-words font-medium">{product.name}{product.archivedAt && <span className="ml-2 text-xs text-muted-foreground">{t("archived")}</span>}</p>
             <p className="text-sm text-muted-foreground">{t("stockOnHand", { count: product.currentStock!, unit: product.unit })}</p>
-            {product.unitCost != null && product.unitCostCurrencyCode && <p className="text-sm text-muted-foreground">
+            {needsCost(product) && product.unitCost != null && product.unitCostCurrencyCode && <p className="text-sm text-muted-foreground">
               {t("oldUnitCost", { amount: formatMoney(product.unitCost, product.unitCostCurrencyCode), currency: currency.code })}
             </p>}
-            <CostEditor key={currency.code} product={product} currency={currency} />
+            {product.costConflict ? <CostReview key={product.costConflict.id} product={product} /> :
+              <CostEditor key={currency.code} product={product} currency={currency} />}
           </li>)}
         </ul> : <p>{t("noMatchingCosts")}</p>}
       </>}
@@ -83,6 +87,7 @@ function CostEditor({ product, currency }: { product: Product; currency: Invoice
   const t = useTranslations("products");
   const common = useTranslations("common");
   const [value, setValue] = useState("");
+  const [costVersion] = useState(product.costVersion);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
   const fieldId = "cost-" + product.id;
@@ -94,7 +99,7 @@ function CostEditor({ product, currency }: { product: Product; currency: Invoice
     if (!Number.isSafeInteger(amount)) { setError(t("invalidUnitCost", { currency: currency.code })); return; }
     setSaving(true);
     try {
-      const updated = await productService.update(product.id!, { unitCost: amount, unitCostCurrencyCode: currency.code });
+      const updated = await productService.update(product.id!, { unitCost: amount, unitCostCurrencyCode: currency.code }, costVersion);
       if (!updated) setError(t("saveError"));
     } catch { setError(t("saveError")); }
     finally { setSaving(false); }

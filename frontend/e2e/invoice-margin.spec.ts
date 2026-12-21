@@ -29,11 +29,18 @@ test("an owner sees the issued margin after a catalog price change and an instal
   await expect(issue).toBeVisible();
   await expect(margin).toHaveCount(0);
   // The cost in force on issue may differ from the cost when the draft was saved.
-  expect((await page.request.patch(productUrl, { headers, data: { unitCost: 70000 } })).ok()).toBe(true);
+  async function changeCost(unitCost: number) {
+    const current = (await (await page.request.get(productUrl, { headers })).json()).data;
+    const changed = await page.request.patch(productUrl, { headers, data: {
+      unitCost, expectedCostVersion: current.costVersion, costRequestId: randomUUID(),
+    } });
+    expect(changed.ok()).toBe(true);
+  }
+  await changeCost(70000);
   await issue.click();
   await expect(margin).toContainText(/30[.,]000/);
   await expect(margin).toContainText("30%");
-  expect((await page.request.patch(productUrl, { headers, data: { unitCost: 90000 } })).ok()).toBe(true);
+  await changeCost(90000);
   expect((await page.request.post(api + "/payments", { headers, data: {
     date: "2026-12-05", amount: 40000, method: "cash",
   } })).ok()).toBe(true);

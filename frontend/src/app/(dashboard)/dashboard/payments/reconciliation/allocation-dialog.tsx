@@ -9,17 +9,20 @@ import { Textarea } from "@/components/ui/textarea";
 import { authService } from "@/lib/auth";
 import { refreshReminderLedger } from "@/lib/db/remote-cache";
 import { AllocationEditor, checkedAmount, inputFor, type Choice, type Selected } from "./allocation-editor";
-import { base, money, pageSize, useLedgerPage, type AllocationEffect, type BankEntry } from "./reconciliation";
+import { base, money, pageSize, useLedgerPage, type AllocationEffect, type BankEntry, type SourceWarning } from "./reconciliation";
+import { SourceReview } from "./source-review";
 
 type Review = {
   reviewVersion: string;
+  sourceWarning?: SourceWarning;
   lines: (AllocationEffect & {
     invoiceId: string; customerName: string; remainingBefore: number | string; remainingAfter: number | string; currencyMinorUnit: number;
   })[];
 };
 type Problem = { text: string; reload?: boolean; uncertain?: boolean };
 
-export default function AllocationDialog({ entry, onClose, onSaved, onReload }: {
+export default function AllocationDialog({ entry, onClose, onMatch, onSaved, onReload }: {
+  onMatch: () => void;
   entry: BankEntry; onClose: () => void; onSaved: (cancelled: boolean) => void; onReload: () => void;
 }) {
   const t = useTranslations("bankAllocation"), bank = useTranslations("bankReconciliation");
@@ -34,6 +37,7 @@ export default function AllocationDialog({ entry, onClose, onSaved, onReload }: 
   const [cancel, setCancel] = useState(false);
   const [reason, setReason] = useState("");
   const [review, setReview] = useState<Review | null>(null);
+  const [sourceChecked, setSourceChecked] = useState(false);
   const [problem, setProblem] = useState<Problem | null>(null);
   const [busy, setBusy] = useState(false);
   const sending = useRef(false);
@@ -61,7 +65,8 @@ export default function AllocationDialog({ entry, onClose, onSaved, onReload }: 
     const excess = row.invoiceId === credit?.invoiceId ? Number(left) : 0;
     return !previous.some(line => line.invoiceId === row.invoiceId && line.amount === row.amount + excess && (line.excess ?? 0) === excess);
   });
-  const valid = !!initial && !initial.error && (!correcting || !!reason.trim()) && (cancel ? correcting :
+  const sourceReady = !review?.sourceWarning || (sourceChecked && !!review.sourceWarning.version);
+  const valid = sourceReady && !!initial && !initial.error && (!correcting || !!reason.trim()) && (cancel ? correcting :
     !unavailable.length && changed && rows.length >= 2 && rows.length <= 20 && !rows.some(row => row.error) && (left === BigInt(0) || !!credit));
   const reload = problem?.reload || initial?.error;
   const currency = (value: number | string) => money(value, entry, locale);
@@ -79,6 +84,7 @@ export default function AllocationDialog({ entry, onClose, onSaved, onReload }: 
     const allocations = cancel ? [] : rows.map(({ invoiceId, amount }) => ({ invoiceId, amount }));
     const body = { expectedVersion: entry.version, allocations, ...(!cancel && credit && { excessInvoiceId: credit.invoiceId }), ...(review && {
       reviewVersion: review.reviewVersion, ...(correcting && { reason: reason.trim() }),
+      ...(review.sourceWarning && { sourceVersion: review.sourceWarning.version }),
     }) };
     sending.current = true;
     setBusy(true);
@@ -98,6 +104,7 @@ export default function AllocationDialog({ entry, onClose, onSaved, onReload }: 
       const data = result?.data;
       if (!commit) {
         if (!data?.reviewVersion || !Array.isArray(data.lines) || !data.lines.length) throw new Error();
+        setSourceChecked(false);
         setReview(data);
       } else {
         if (data?.id !== entry.id || !Array.isArray(data.allocations) || data.allocations.length !== allocations.length) throw new Error();
@@ -123,6 +130,8 @@ export default function AllocationDialog({ entry, onClose, onSaved, onReload }: 
       <div ref={content} className="min-h-0 space-y-4 overflow-y-auto p-4 text-sm">
         {!initial ? <p role="status">{bank("loading")}</p> : initial.error ? <p role="alert">{bank("loadError")}</p> :
           review ? <>
+            {review.sourceWarning && <SourceReview entry={entry} warning={review.sourceWarning} checked={sourceChecked}
+              onChange={setSourceChecked} disabled={busy || !!problem} onMatch={correcting ? undefined : onMatch} />}
             {cancel && <p>{correct("unmatchedNext")}</p>}
             {correcting && <p className="break-words">{correct("reason")} · {reason.trim()}</p>}
             {review.lines.map(line => {

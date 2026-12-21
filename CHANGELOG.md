@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.32.0] - 2026-12-21
+
+- Review possible internal transfers and supplier refunds before posting a customer deposit. Link one deposit to 2–20 existing receipts from the same customer without counting the cash twice.
+- Protect inventory valuation when an offline cost edit meets a stock change. Owners can compare the latest valuation with their proposal and decide which cost to keep. API clients editing a product cost must now send `expectedCostVersion` and `costRequestId`.
+- Correct a manual payment amount or move it to another invoice. Review balances, replace the receipt once and recover the outcome after an interrupted connection.
+- No database schema change from v2.29.0. Update the API and web together and reload open tabs without clearing browser storage.
+
 ## [2.29.0] - 2026-12-20
 
 - Reconcile internal transfers across up to three Jakarta calendar days. Check both bank dates, reuse the original booking and fee, and review transfers crossing month-end in the closing archive.

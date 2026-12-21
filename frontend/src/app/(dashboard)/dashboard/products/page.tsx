@@ -5,12 +5,13 @@ import Link from "next/link";
 import { liveQuery } from "dexie";
 import { useSearchParams } from "next/navigation";
 import { MissingProductCosts } from "./missing-product-costs";
+import { CostReview } from "./cost-review";
 import { useAuth } from "@/components/auth-provider";
 import { useSync } from "@/components/sync-provider";
 import { useBusinessCurrency } from "@/components/use-business-currency";
 import { CatalogCsvImport } from "@/components/catalog-csv-import";
 import { formatMoney, toMinorUnits } from "@/lib/money";
-import { useTranslations } from "next-intl";
+import { useLocale, useTranslations } from "next-intl";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import {
@@ -64,6 +65,7 @@ function ProductsView() {
 function ProductCatalog() {
   const t = useTranslations("products");
   const tc = useTranslations("common");
+  const id = useLocale() === "id";
   const { role } = useAuth();
   const [currencyRevision, setCurrencyRevision] = useState(0);
   const currency = useBusinessCurrency(currencyRevision);
@@ -75,6 +77,7 @@ function ProductCatalog() {
   const [archiveFailed, setArchiveFailed] = useState(false);
   const archived = view === "archive";
   const products = catalog.filter(product => !!product.archivedAt === archived);
+  const hiddenConflict = catalog.some(product => !!product.archivedAt !== archived && product.costConflict);
   const archivedCount = catalog.filter(product => product.archivedAt).length;
   const canEdit = role === "owner" || role === "admin";
   const canAct = role === "owner" || (canEdit && !archived);
@@ -157,12 +160,15 @@ function ProductCatalog() {
     setIsDialogOpen(true);
   }
 
+  const costLocked = !!editingProduct && (!!editingProduct.costConflict ||
+    catalog.some(p => p.id === editingProduct.id && p.costConflict));
+
   async function handleSubmit() {
     if (!formData.name.trim()) {
       toast.error(t("nameRequired"));
       return;
     }
-    if (!currency) return;
+    if (!currency || (costEdited && costLocked)) return;
     const price = toMinorUnits(formData.price, currency.minorUnit);
     if (!Number.isSafeInteger(price)) {
       toast.error(t("priceRequired"));
@@ -184,8 +190,18 @@ function ProductCatalog() {
       };
 
       if (editingProduct) {
-        await productService.update(editingProduct.id!, productData);
-        toast.info(t("saveQueued"));
+        // A rejected cost edit can still sync other fields. Only submit what
+        // changed since this editor opened, preserving edits on other devices.
+        const edits: Partial<typeof productData> = { ...productData };
+        for (const key of ["name", "price", "unit", "trackStock", "lowStockAlert", "isActive"] as const) {
+          if (edits[key] === editingProduct[key]) delete edits[key];
+        }
+        if (edits.description === (editingProduct.description ?? "")) delete edits.description;
+        if (edits.sku === (editingProduct.sku ?? "")) delete edits.sku;
+        if (Object.keys(edits).length) {
+          await productService.update(editingProduct.id!, edits, editingProduct.costVersion);
+          toast.info(t("saveQueued"));
+        }
       } else {
         await productService.create({ ...productData, currentStock });
         setView("active");
@@ -200,7 +216,7 @@ function ProductCatalog() {
   }
 
   async function handleDelete(product: Product) {
-    if (!confirm(t("deleteConfirm", { name: product.name }))) return;
+    if (product.costConflict || !confirm(t("deleteConfirm", { name: product.name }))) return;
 
     try {
       await productService.hardDelete(product.id!);
@@ -211,8 +227,9 @@ function ProductCatalog() {
     }
   }
 
+  const archiveBlocked = !isOnline || archiving || catalog.some(p => p.id === selected?.id && p.costConflict);
   async function changeArchive() {
-    if (!selected?.id || archiving || !isOnline || role !== "owner") return;
+    if (!selected?.id || archiveBlocked || role !== "owner") return;
     setArchiving(true);
     setArchiveFailed(false);
     try {
@@ -348,7 +365,7 @@ function ProductCatalog() {
                   type="checkbox"
                   id="trackStock"
                   checked={formData.trackStock}
-                  disabled={trackingLocked}
+                  disabled={trackingLocked || costLocked}
                   aria-describedby={trackingLocked ? "trackingLocked" : undefined}
                   onChange={(e) =>
                     setFormData({ ...formData, trackStock: e.target.checked })
@@ -358,10 +375,14 @@ function ProductCatalog() {
                 <Label htmlFor="trackStock">{t("trackStock")}</Label>
               </div>
               {trackingLocked && <p id="trackingLocked" className="text-sm text-muted-foreground">{t("trackingLocked")}</p>}
+              {costLocked && <p role="status" className="text-sm text-amber-900 dark:text-amber-200">
+                {id ? "Tinjau harga perolehan di katalog sebelum mengubah harga perolehan atau pelacakan stok."
+                  : "Review the unit cost in the catalog before changing the cost or stock tracking."}
+              </p>}
               {role === "owner" && (formData.trackStock || editingProduct?.unitCost != null) &&
                   <div className="space-y-2">
                     <Label htmlFor="unitCost">{t("unitCost")} ({currency?.code ?? "…"})</Label>
-                    <Input id="unitCost" type="text" inputMode="decimal" disabled={!currency}
+                    <Input id="unitCost" type="text" inputMode="decimal" disabled={!currency || costLocked}
                       aria-describedby="unitCostHint" value={formData.unitCost}
                       onChange={e => {
                         setCostEdited(true);
@@ -421,7 +442,7 @@ function ProductCatalog() {
               <Button variant="outline" onClick={() => setIsDialogOpen(false)}>
                 {tc("cancel")}
               </Button>
-              <Button disabled={!currency} onClick={handleSubmit}>
+              <Button disabled={!currency || (costEdited && costLocked)} onClick={handleSubmit}>
                 {editingProduct ? tc("save") : tc("add")}
               </Button>
             </DialogFooter>
@@ -447,7 +468,7 @@ function ProductCatalog() {
           </p>}
           <DialogFooter>
             <Button variant="outline" disabled={archiving} onClick={() => setSelected(null)}>{tc("cancel")}</Button>
-            <Button className="min-h-11" disabled={!isOnline || archiving} onClick={changeArchive}>
+            <Button className="min-h-11" disabled={archiveBlocked} onClick={changeArchive}>
               {archiving && <Loader2 className="animate-spin" />}{t(selected.archivedAt ? "restore" : "archive")}
             </Button>
           </DialogFooter>
@@ -478,6 +499,11 @@ function ProductCatalog() {
         <TabsContent value={view}>
         <CardContent className="p-0">
           {role === "owner" && !isOnline && <p role="status" className="px-6 pb-3 text-sm text-muted-foreground">{t("archiveOffline")}</p>}
+          {role === "owner" && hiddenConflict && <Button variant="link" className="h-auto min-h-11 whitespace-normal text-left"
+            onClick={() => setView(archived ? "active" : "archive")}>
+            {archived ? (id ? "Periksa harga pada produk aktif" : "Check costs on active products")
+              : (id ? "Periksa harga pada produk arsip" : "Check costs on archived products")}
+          </Button>}
           {loading ? (
             <div className="flex items-center justify-center py-12">
               <Loader2 className="h-6 w-6 animate-spin text-muted-foreground" />
@@ -530,7 +556,12 @@ function ProductCatalog() {
                       </p>}
                     </TableCell>
                     <TableCell role="cell" className="max-lg:col-start-2 max-lg:row-start-2 max-lg:text-right max-lg:text-xs max-lg:text-muted-foreground">{product.unit}</TableCell>
-                    <TableCell role="cell" className="max-lg:col-span-2 max-lg:row-start-3 max-lg:self-center">{getSyncBadge(product.syncStatus)}</TableCell>
+                    <TableCell role="cell" className="max-lg:col-span-2 max-lg:row-start-3 max-lg:self-center">
+                      {role === "owner" && product.costConflict ? <div className="flex flex-wrap items-center gap-2">
+                        {getSyncBadge("conflict")}
+                        <CostReview key={product.costConflict.id} product={product} />
+                      </div> : getSyncBadge(product.syncStatus)}
+                    </TableCell>
                     {canAct && <TableCell role="cell" className="max-lg:col-span-2 max-lg:row-start-4">
                       <div className="flex items-center gap-2 max-lg:mt-1 max-lg:justify-end max-lg:[&>button]:min-h-11 max-lg:[&>button]:min-w-11">
                         {!archived && <Button
@@ -546,7 +577,7 @@ function ProductCatalog() {
                           variant="outline"
                           size="sm"
                           className="max-lg:grow"
-                          disabled={!isOnline || product.syncStatus !== "synced"}
+                          disabled={!isOnline || !!product.costConflict || product.syncStatus !== "synced"}
                           onClick={() => { setArchiveFailed(false); setSelected(product); }}
                         >
                           {archived ? <ArchiveRestore /> : <Archive />}{t(archived ? "restore" : "archive")}
@@ -554,7 +585,7 @@ function ProductCatalog() {
                         {role === "owner" && !archived && <Button
                           aria-label={tc("delete")}
                           title={productInUse(product) ? t("deleteLocked") : tc("delete")}
-                          disabled={productInUse(product) || product.syncStatus !== "synced"}
+                          disabled={!!product.costConflict || productInUse(product) || product.syncStatus !== "synced"}
                           variant="ghost"
                           size="icon"
                           className="text-destructive"

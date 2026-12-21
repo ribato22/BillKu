@@ -6,6 +6,7 @@ import { assertPeriodOpen } from '../common/period-lock';
 import { getInvoiceBalance } from '../invoices/invoice-balance';
 import { requireNoPendingPayment } from '../payment-gateway/pending-payment';
 import { matchAuditId } from './bank-correction';
+import { checkSource, depositSources, sourceWarning } from './bank-source';
 import { allocationExcess, bankDates, digest, EntryWithReceipt, entryVersion, inInvoiceUnits, Invoice, invoiceSelect, matchesManualTransfer, rowView, withReceipt } from './bank-match';
 import { documentAmount } from './payment-receipt';
 import type { PaymentsService } from './payments.service';
@@ -16,12 +17,14 @@ export type AllocationInput = {
   excessInvoiceId?: string;
   expectedVersion: string;
   reviewVersion?: string;
+  sourceVersion?: string;
   reason?: string;
 };
 
 const max = BigInt(Number.MAX_SAFE_INTEGER);
 const stale = () => new ConflictException('Data mutasi atau faktur berubah. Muat ulang dan periksa pembagian transfer.');
-const eligible = (row: EntryWithReceipt) => row.direction === 'incoming' && !row.invoiceId && !row.paymentId && !row.recordId;
+const eligible = (row: EntryWithReceipt) => row.direction === 'incoming' && !row.invoiceId && !row.paymentId && !row.recordId &&
+  row.recordKind !== 'receipts';
 
 function beforeAllocation(row: EntryWithReceipt, invoice: Invoice) {
   const previous = row.allocations.find(a => a.invoiceId === invoice.id);
@@ -154,7 +157,7 @@ export async function allocate(tx: Tx, payments: PaymentsService, row: EntryWith
   const { id, matchVersion } = row;
   const reason = input.reason?.trim();
   const signature = digest([input.expectedVersion, [...amounts].sort(([a], [b]) => a.localeCompare(b)), input.reviewVersion, reason,
-    ...(input.excessInvoiceId ? [input.excessInvoiceId] : [])]);
+    ...(input.excessInvoiceId ? [input.excessInvoiceId] : []), ...(input.sourceVersion ? [{ sourceVersion: input.sourceVersion }] : [])]);
   if (entryVersion(row) !== input.expectedVersion) {
     if (commit && Number(input.expectedVersion.split('.')[0]) + 1 === matchVersion) {
       const prior = await tx.auditLog.findFirst({ where: { id: matchAuditId(id, matchVersion), businessId, userId,
@@ -165,8 +168,10 @@ export async function allocate(tx: Tx, payments: PaymentsService, row: EntryWith
   }
   const lines = await review(tx, row, amounts, surplus, input.excessInvoiceId);
   const reviewVersion = digest([input.expectedVersion, lines]);
-  if (!commit) return { reviewVersion, lines };
+  const warning = amounts.size ? sourceWarning(await depositSources(tx, row), reviewVersion) : undefined;
+  if (!commit) return { reviewVersion, lines, ...(warning && { sourceWarning: warning }) };
   if (reviewVersion !== input.reviewVersion) throw stale();
+  checkSource(warning, input.sourceVersion);
   const correcting = row.allocations.length !== 0;
   if (correcting && !reason) throw new BadRequestException('Isi alasan koreksi pembagian transfer.');
   const claimed = await tx.bankStatementEntry.updateMany({ where: { id, businessId, matchVersion, invoiceId: null, recordId: null },
@@ -188,6 +193,7 @@ export async function allocate(tx: Tx, payments: PaymentsService, row: EntryWith
   }
   const mode = !correcting ? 'allocate' : amounts.size ? 'reallocate' : 'unallocate';
   const changes = { mode, reason, allocationSignature: signature,
+    ...(input.sourceVersion && { sourceVersion: input.sourceVersion }),
     lines: lines.map(({ invoiceNumber, previousAmount, amount, previousExcess, excess, receiptEffect }) =>
       ({ invoiceNumber, previousAmount, amount, previousExcess, excess, receiptEffect })) };
   await tx.auditLog.create({ data: { id: matchAuditId(id, matchVersion + 1), businessId, userId, action: correcting ? 'correct' : 'match',

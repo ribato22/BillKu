@@ -18,6 +18,8 @@ export type HistoryPayment = {
   gatewayLinkId?: string | null;
   fromCustomerBalance?: boolean;
   canCancel?: boolean;
+  canCorrect?: boolean;
+  correctedTo?: { invoiceNumber: string; receiptNumber: string };
   receiptPublicId?: string | null;
   status?: "active" | "cancelled";
   cancelledAt?: string | null;

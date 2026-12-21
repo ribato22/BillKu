@@ -13,6 +13,10 @@ export function entryVersion(row: BankStatementEntry) {
   return row.matchVersion + '.' + digest([row.id, row.invoiceId, row.paymentId, row.createdPayment]);
 }
 
+export function matchAuditId(entryId: string, version: number) {
+  return 'bank-match:' + entryId + ':' + version;
+}
+
 // Imports may predate registration of a bank. When registered, the account
 // must cover both the statement day and the original posting day in WIB.
 export async function bankDates(tx: Prisma.TransactionClient, row: BankStatementEntry) {

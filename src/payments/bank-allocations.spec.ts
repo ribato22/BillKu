@@ -113,6 +113,132 @@ describe('one incoming bank transfer split across invoices over HTTP', () => {
     return result.body.data;
   }
 
+  const manual = (inv: { id: string }, amount: number, date = startWib, cashAccountId?: string) =>
+    db.payment.create({ data: { invoiceId: inv.id, amount, date, method: 'transfer', currencyCode: 'IDR', cashAccountId } });
+  const receipts = (row: Row, data: object, commit = false, bearer = owner) =>
+    call(base + '/' + row.id + '/receipts' + (commit ? '' : '/preview'), 'POST', data, bearer);
+
+  it('links existing receipts to one statement across months, then detaches them without cancelling payments', async () => {
+    const bank = await openBank(issueDate);
+    const a = await invoice('KEEP-A', 200, { status: 'paid' });
+    const b = await invoice('KEEP-B', 600, { status: 'partial' });
+    const first = await manual(a, 200, new Date('2026-01-28T17:00:00Z'));
+    const second = await manual(b, 300, startWib, bank.id);
+    const before = await payments();
+    const row = await statement();
+    const other = await statement();
+    const path = base + '/' + row.id;
+    const options = (await call(path + '/receipt-candidates?q=keep-a')).body;
+    expect(options.meta).toMatchObject({ total: 1 });
+    expect(options.data).toMatchObject([{ paymentId: first.id, customerId, invoiceNumber: 'KEEP-A',
+      amount: 200, paymentDate: '2026-01-29', receiptNumber: expect.stringMatching(/^KWT-/) }]);
+    expect(options.data[0].receiptPublicId).toBeUndefined();
+    const paymentIds = [second.id, first.id];
+    const input = { expectedVersion: row.version, paymentIds };
+    const preview = (await receipts(row, input)).body.data;
+    expect(preview.lines).toHaveLength(2);
+    const competing = { ...input, expectedVersion: other.version };
+    const reviewed = (await receipts(other, competing)).body.data;
+    const submit = { ...input, reviewVersion: preview.reviewVersion };
+    const [saved, retry] = await Promise.all([receipts(row, submit, true), receipts(row, submit, true)]);
+    expect(saved.status).toBe(201);
+    expect(retry).toEqual(saved);
+    const linked = saved.body.data;
+    expect(linked).toMatchObject({ status: 'matched', recordKind: 'receipts', allocations: [
+      { amount: 200, receiptPublicId: first.receiptPublicId }, { amount: 300, receiptPublicId: second.receiptPublicId },
+    ] });
+    expect((await receipts(other, { ...competing, reviewVersion: reviewed.reviewVersion }, true)).status).toBe(409);
+    expect((await call(base + '/' + other.id + '/receipt-candidates')).body.data).toEqual([]);
+    expect((await post(linked, { expectedVersion: linked.version, allocations: [] }, true)).status).toBe(409);
+    expect((await candidates(linked)).body.data).toEqual([]);
+    expect(await payments()).toEqual(before);
+    expect(await balance(a)).toMatchObject({ status: 'paid', remaining: 0 });
+    expect(await balance(b)).toMatchObject({ status: 'partial', remaining: 300 });
+    const january = await cashBook(db, businessId,
+      { currencyCode: 'IDR', currencyMinorUnit: 0, catalogMinorUnit: 0, assets: { cash: 200 } }, startWib);
+    expect(january).toMatchObject({ difference: 0, accounts: [{ id: bank.id, statement: { count: 0 },
+      book: { balance: 200, entries: [{ id: first.id, linked: true }] } }] });
+    const unlink = { expectedVersion: linked.version, paymentIds: [] };
+    const check = (await receipts(linked, unlink)).body.data;
+    expect(check.lines).toEqual(preview.lines);
+    const detach = { ...unlink, reviewVersion: check.reviewVersion };
+    expect((await receipts(linked, detach, true)).status).toBe(400);
+    const undo = { ...detach, reason: 'Bukti rekening berbeda' };
+    const result = await receipts(linked, undo, true);
+    expect(result.body.data).toMatchObject({ status: 'unmatched', recordKind: null, allocations: [] });
+    expect(await receipts(linked, undo, true)).toEqual(result);
+    expect((await receipts(row, submit, true)).status).toBe(409);
+    expect(await payments()).toEqual(before);
+    expect((await call(path + '/history')).body.data).toMatchObject([
+      { action: 'unlinkReceipts', reason: undo.reason }, { action: 'linkReceipts', lines: [
+        { invoiceNumber: 'KEEP-A', amount: 200, receiptEffect: 'keep' },
+        { invoiceNumber: 'KEEP-B', amount: 300, receiptEffect: 'keep' },
+      ] },
+    ]);
+  });
+
+  it('requires an exact receipt group, same customer, compatible bank and current open dates', async () => {
+    const row = await statement();
+    const a = await invoice('FIRST', 1000, { status: 'partial' });
+    const b = await invoice('SECOND', 600, { status: 'partial' });
+    const other = await db.customer.create({ data: { businessId, name: 'Budi' } });
+    const c = await invoice('THIRD', 1000, { customerId: other.id, status: 'partial' });
+    const first = await manual(a, 200, new Date(startWib.getTime() - 1));
+    const second = await manual(b, 300);
+    const anotherBank = await db.openingBalance.create({ data: { businessId, account: 'Other', accountKey: 'other',
+      currencyCode: 'IDR', currencyMinorUnit: 0, kind: 'bank', amount: 0, date: issueDate } });
+    const wrongBank = await manual(b, 300, startWib, anotherBank.id);
+    const late = await manual(b, 300, new Date('2026-02-04T17:00:00Z'));
+    const wrongOwner = await shop();
+    const foreign = await manual(await invoice('FOREIGN', 500, { businessId: wrongOwner.businessId,
+      customerId: wrongOwner.customerId, status: 'partial' }), 300);
+    const input = { expectedVersion: row.version, paymentIds: [first.id, second.id] };
+    expect((await receipts(row, input, false, wrongOwner.owner)).status).toBe(404);
+    for (const id of [first.id, (await manual(a, 300)).id, (await manual(c, 300)).id, (await manual(b, 299)).id,
+      wrongBank.id, late.id, foreign.id, true]) {
+      expect([400, 409]).toContain((await receipts(row, { ...input, paymentIds: [first.id, id] })).status);
+    }
+    const candidates = (await call(base + '/' + row.id + '/receipt-candidates?q=SECOND')).body.data;
+    expect(candidates).toHaveLength(2);
+    const preview = (await receipts(row, input)).body.data;
+    const submit = { ...input, reviewVersion: preview.reviewVersion };
+    await db.payment.update({ where: { id: second.id }, data: { date: new Date('2026-02-02') } });
+    expect((await receipts(row, submit, true)).status).toBe(409);
+    const reviewed = (await receipts(row, input)).body.data;
+    await db.business.update({ where: { id: businessId }, data: { closedThrough: '2026-01' } });
+    const locked = await receipts(row, { ...input, reviewVersion: reviewed.reviewVersion }, true);
+    expect(locked.status).toBe(409);
+    expect(locked.body.message).toMatch(/2026-01 WIB sudah ditutup/);
+    await db.business.update({ where: { id: businessId }, data: { closedThrough: null } });
+    await openBank(startWib);
+    const early = await receipts(row, input);
+    expect(early.status).toBe(409);
+    expect(early.body.message).toMatch(/saldo awal/);
+    expect(await db.bankAllocation.count({ where: { entryId: row.id } })).toBe(0);
+  });
+
+  it('links receipts using statement precision and never treats a generated allocation as detachable', async () => {
+    const legacy = await invoice('OLD', 12, { status: 'paid', currencyCode: 'USD' });
+    const cents = await invoice('CENTS', 250, { status: 'paid', currencyCode: 'USD', currencyMinorUnit: 2 });
+    const usd = (invoiceId: string, amount: number, receiptExcessAmount?: number) =>
+      db.payment.create({ data: { invoiceId, amount, currencyCode: 'USD', method: 'transfer', date: startWib, receiptExcessAmount } });
+    const first = await usd(legacy.id, 13, 1), second = await usd(cents.id, 250);
+    const row = await statement('15.50', 'USD');
+    const link = { paymentIds: [first.id, second.id], expectedVersion: row.version };
+    const { reviewVersion } = (await receipts(row, link)).body.data;
+    const result = await receipts(row, { ...link, reviewVersion }, true);
+    expect(result.body.data.allocations).toMatchObject([
+      { invoiceNumber: 'CENTS', amount: 250 }, { invoiceNumber: 'OLD', amount: 1300, excess: 100 },
+    ]);
+    expect((await post(result.body.data, { expectedVersion: result.body.data.version, allocations: [] }, true)).status).toBe(409);
+    const split = await statement();
+    const a = await invoice('NEW-A'), b = await invoice('NEW-B');
+    const generated = await save(split, await review(split, [part(a, 300), part(b, 200)]));
+    const detach = { paymentIds: [], expectedVersion: generated.version };
+    expect((await receipts(generated, detach)).status).toBe(409);
+    expect(await db.bankAllocation.count({ where: { entryId: generated.id } })).toBe(2);
+  });
+
   it('replays one split, preserves unchanged receipts on correction and cancels the complete allocation atomically', async () => {
     const a = await invoice('INV-A', 200);
     const b = await invoice('INV-B', 450);
@@ -349,6 +475,134 @@ describe('one incoming bank transfer split across invoices over HTTP', () => {
     businessId: shop, account: 'Bank', accountKey: 'bank', kind: 'bank', date, amount: 0, currencyCode,
     currencyMinorUnit: currencyCode === 'IDR' ? 0 : 2,
   } });
+
+  async function sourceAccounts() {
+    const target = await openBank(issueDate);
+    const source = await db.openingBalance.create({ data: { businessId, currencyCode: 'IDR', currencyMinorUnit: 0,
+      account: 'Tabungan', accountKey: 'tabungan', kind: 'bank', amount: 0, date: issueDate } });
+    const transfer = (date = startWib, backwards = false) => db.internalTransfer.create({ data: {
+      businessId, date, currencyCode: 'IDR', amount: 500, fee: 10, requestId: randomUUID(), actorId: 'owner',
+      sourceId: backwards ? target.id : source.id, targetId: backwards ? source.id : target.id, payloadHash: 'fixture',
+    } });
+    return { transfer, source };
+  }
+
+  it('checks the source of a deposit again at posting and binds consent to one invoice and transfer revision', async () => {
+    const a = await invoice('AMB-A'), b = await invoice('AMB-B');
+    const { transfer } = await sourceAccounts();
+    const row = await statement(), path = base + '/' + row.id;
+    const read = async () => (await call(path + '/candidates?q=AMB-A')).body.data[0];
+    const confirm = (invoiceId: string, sourceVersion?: string) => call(path + '/confirm', 'POST', {
+      invoiceId, sourceVersion, expectedVersion: row.version,
+    });
+    await transfer(new Date('2026-01-28T16:59:59.999Z')); // four days back
+    await transfer(startWib, true);
+    const cancelled = await transfer();
+    await db.internalTransfer.update({ where: { id: cancelled.id }, data: { cancelledAt: startWib } });
+    const paired = await transfer();
+    await db.bankStatementEntry.update({ where: { id: (await statement()).id },
+      data: { recordKind: 'internalIn', recordId: paired.id } });
+    expect((await read()).sourceWarning).toBeUndefined();
+    const active = await transfer(new Date('2026-01-28T17:00:00Z'));
+    expect((await confirm(a.id)).status).toBe(409);
+    const warning = (await read()).sourceWarning;
+    expect(warning).toMatchObject({ records: [{ kind: 'internalIn', label: expect.stringContaining('Tabungan'), date: '2026-01-29' }] });
+    expect((await confirm(b.id, warning.version)).status).toBe(409);
+    await db.internalTransfer.update({ where: { id: active.id }, data: { revision: 1, fee: 20 } });
+    expect((await confirm(a.id, warning.version)).status).toBe(409);
+    expect(await payments()).toEqual([]);
+    const reviewed = (await read()).sourceWarning.version;
+    const saved = (await confirm(a.id, reviewed)).body.data;
+    expect(saved).toMatchObject({ status: 'matched', createdPayment: true });
+    expect((await confirm(a.id, reviewed)).body.data).toEqual(saved);
+    expect((await confirm(a.id, warning.version)).status).toBe(409);
+    expect(await payments()).toHaveLength(1);
+  });
+
+  it('checks the source of a deposit for splits, including unpaired debits at a different bank', async () => {
+    const a = await invoice('SPLIT-1'), b = await invoice('SPLIT-2');
+    const { source } = await sourceAccounts();
+    const row = await statement();
+    const input = await review(row, [part(a, 250), part(b, 250)]);
+    const debit = await db.bankStatementEntry.create({ data: { businessId, currencyCode: 'IDR', currencyMinorUnit: 2,
+      account: source.account, accountKey: source.accountKey, date: new Date('2026-02-04T16:59:59.999Z'),
+      amount: 50000, direction: 'outgoing', reference: 'OUT', description: 'Transfer' } });
+    expect((await post(row, input)).status).toBe(409);
+    const check = (await post(row, input, true)).body.data;
+    expect(check.sourceWarning.records).toMatchObject([{ kind: 'internalIn', date: '2026-02-04' }]);
+    const saveSplit = { ...input, reviewVersion: check.reviewVersion };
+    expect((await post(row, saveSplit)).status).toBe(409);
+    const approved = { ...saveSplit, sourceVersion: check.sourceWarning.version };
+    await db.bankStatementEntry.update({ where: { id: debit.id }, data: { amount: 50001 } });
+    expect((await post(row, approved)).status).toBe(409);
+    expect((await post(row, input, true)).body.data.sourceWarning).toBeUndefined();
+    await db.bankStatementEntry.update({ where: { id: debit.id }, data: { amount: 50000 } });
+    const matched = await save(row, approved);
+    expect(await save(row, approved)).toEqual(matched);
+    expect(await payments()).toHaveLength(2);
+    await save(matched, await review(matched, [], 'Kembalikan mutasi'));
+    expect(await payments()).toHaveLength(0);
+  });
+
+  it('warns about a possible bank fee on an unpaired debit and never books the difference', async () => {
+    const { source } = await sourceAccounts();
+    const inv = await invoice('NET', 1000000);
+    const row = await statement('1000000'), path = base + '/' + row.id;
+    const read = async () => (await call(path + '/candidates?q=NET')).body.data[0].sourceWarning;
+    const confirm = (sourceVersion?: string) => call(path + '/confirm', 'POST', {
+      invoiceId: inv.id, expectedVersion: row.version, sourceVersion,
+    });
+    const debit = await db.bankStatementEntry.create({ data: {
+      businessId, currencyCode: 'IDR', currencyMinorUnit: 2, account: source.account, accountKey: source.accountKey,
+      date: new Date('2026-01-29T03:00:00Z'), amount: 100250000, direction: 'outgoing', reference: 'NET-OUT',
+      description: 'Transfer',
+    } });
+    const change = (amount: number) => db.bankStatementEntry.update({ where: { id: debit.id }, data: { amount } });
+    const initial = await read();
+    expect(initial).toMatchObject({ records: [{ kind: 'internalIn', date: '2026-01-29',
+      possibleFee: { amount: 2500, debit: 1002500, currencyMinorUnit: 0 } }] });
+    expect((await confirm()).status).toBe(409);
+    await change(99999900); // smaller than the incoming amount
+    expect(await read()).toBeUndefined();
+    await change(110000100); // more than 10%
+    expect(await read()).toBeUndefined();
+    await change(110000000); // an exact 10% remains eligible
+    const next = await read();
+    expect(next.records[0].possibleFee.amount).toBe(100000);
+    expect((await confirm(initial.version)).status).toBe(409);
+    expect(await payments()).toEqual([]);
+    expect((await confirm(next.version)).body.data).toMatchObject({ status: 'matched', createdPayment: true });
+    expect(await payments()).toMatchObject([{ amount: 1000000n }]);
+    expect(await db.internalTransfer.count({ where: { businessId } })).toBe(0);
+    expect(await db.expense.count({ where: { businessId } })).toBe(0);
+    expect(await db.bankStatementEntry.findUnique({ where: { id: debit.id } })).toMatchObject({ recordId: null });
+  });
+
+  it('checks the source of a deposit on a move, leaving linked receipts and the original payment untouched until confirmed', async () => {
+    const from = await invoice('MOVE-1'), to = await invoice('MOVE-2');
+    const { transfer } = await sourceAccounts();
+    const row = await statement(), path = base + '/' + row.id;
+    const saved = (await call(path + '/confirm', 'POST', { invoiceId: from.id })).body.data;
+    await transfer();
+    const move = { mode: 'move', invoiceId: to.id, expectedVersion: saved.version };
+    const check = (await call(path + '/correction/preview', 'POST', move)).body.data;
+    const send = (sourceVersion?: string) => call(path + '/correction', 'POST', { ...move,
+      reviewVersion: check.reviewVersion, reason: 'Penerimaan terpisah', sourceVersion });
+    expect((await send()).status).toBe(409);
+    expect(await payments()).toMatchObject([{ invoiceId: from.id, receiptPublicId: saved.receiptPublicId }]);
+    expect((await send(check.sourceWarning.version)).status).toBe(201);
+    expect((await send(check.sourceWarning.version)).status).toBe(201);
+    expect(await payments()).toMatchObject([{ invoiceId: to.id }]);
+    const payment = await db.payment.create({ data: {
+      invoiceId: from.id, amount: 500, currencyCode: 'IDR', method: 'transfer', date: startWib,
+    } });
+    const other = base + '/' + (await statement()).id;
+    const existing = (await call(other + '/candidates')).body.data[0];
+    expect(existing.paymentId).toBe(payment.id);
+    expect(existing.sourceWarning).toBeUndefined();
+    expect((await call(other + '/confirm', 'POST', { invoiceId: from.id, paymentId: payment.id })).status).toBe(201);
+    expect(await payments()).toHaveLength(2);
+  });
 
   it('attributes a January payment linked in February without including February statement amounts or precision', async () => {
     const inv = await invoice('BOOK-JAN', 500, { status: 'paid' });

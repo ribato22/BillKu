@@ -1,14 +1,32 @@
 import { Injectable, NotFoundException, BadRequestException, ConflictException, GoneException } from '@nestjs/common';
 import { Prisma, Product } from '@prisma/client';
+import { createHash } from 'node:crypto';
 import { AuditService } from '../audit/audit.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { AdjustStockDto, CreateProductDto, StockCountDto, UpdateProductDto } from './dto';
 import { carryingValue, moveStock, recordOpening, recordTracking, trackingMarkers } from './stock-ledger';
 import { documentAmount } from '../payments/payment-receipt';
 
+function fingerprint(fields: unknown[]) {
+  return createHash('sha256').update(JSON.stringify(fields)).digest('hex');
+}
+
+// Match the exact carrying amount, not just the rounded average displayed
+// on a stock card. Renaming or repricing a product does not revalue it.
+function costVersion(product: Product) {
+  return fingerprint([product.businessId, product.id, product.currentStock, carryingValue(product)?.toString(),
+    product.unitCost?.toString(), product.unitCostCurrencyCode, product.trackStock, product.archivedAt]);
+}
+
+function costConflict(product: Product) {
+  return new ConflictException({ statusCode: 409, code: 'PRODUCT_COST_CHANGED',
+    message: 'Periksa stok dan harga perolehan terbaru sebelum mengubah nilai persediaan.', current: serializeProduct(product) });
+}
+
 function serializeProduct(product: Product) {
   return {
     ...product,
+    costVersion: costVersion(product),
     stockValue: carryingValue(product)?.toString() ?? null,
     price: Number(product.price),
     unitCost: product.unitCost === null ? null : Number(product.unitCost),
@@ -156,25 +174,52 @@ export class ProductsService {
         await recordOpening(tx, row, userId);
         // Retain the creation identity in the audit log even if the product is later deleted.
         await this.audit.log({ id, businessId, userId, action: 'create', resource: 'product',
-          resourceId: row.id, changes: { name: data.name, price: data.price, unitCost: data.unitCost, unitCostCurrencyCode: row.unitCostCurrencyCode } }, tx);
+          resourceId: row.id, changes: { name: data.name, price: data.price, unitCost: data.unitCost,
+            unitCostCurrencyCode: row.unitCostCurrencyCode, appliedCostVersion: costVersion(row) } }, tx);
         return row;
       });
-      return serializeProduct(product);
+      return { ...serializeProduct(product), appliedCostVersion: costVersion(product) };
     } catch (error) {
       if (!id || !(error instanceof Prisma.PrismaClientKnownRequestError) || error.code !== 'P2002') throw error;
       const existing = await this.prisma.product.findFirst({ where: { id, businessId } });
       if (!existing) throw new GoneException('Produk ini sudah dihapus.');
-      return serializeProduct(existing);
+      // A later offline edit is based on the original creation, not on a
+      // newer purchase returned by a retry of that creation.
+      const prior = await this.prisma.auditLog.findFirst({ where: { id, businessId, userId, action: 'create',
+        resource: 'product', resourceId: id }, select: { changes: true } });
+      const appliedCostVersion: string | null = prior?.changes ? JSON.parse(prior.changes).appliedCostVersion ?? null : null;
+      return { ...serializeProduct(existing), appliedCostVersion };
     }
   }
 
   /**
    * Update a product
    */
-  async update(businessId: string, id: string, data: UpdateProductDto, actorId?: string) {
-    const product = await this.prisma.$transaction(async tx => {
+  async update(businessId: string, id: string, data: UpdateProductDto, actorId?: string, mode?: 'review-cost') {
+    return this.prisma.$transaction(async tx => {
       const existing = await tx.product.findFirst({ where: { id, businessId } });
       if (!existing) throw new NotFoundException('Product not found');
+      let request: { id: string; payloadHash: string; userId: string } | undefined;
+      if (mode === 'review-cost' || data.expectedCostVersion !== undefined || data.costRequestId !== undefined) {
+        if (data.unitCost === undefined || !actorId) throw new BadRequestException('Sertakan harga perolehan dan pemilik.');
+        if (!data.expectedCostVersion || !data.costRequestId) throw costConflict(existing);
+        const auditId = 'product-cost:' + businessId + ':' + data.costRequestId.toLowerCase();
+        // A missing field keeps its value. An explicit null may clear it.
+        const payloadHash = fingerprint([id, data.expectedCostVersion, {
+          unitCost: data.unitCost, unitCostCurrencyCode: data.unitCostCurrencyCode,
+          name: data.name, price: data.price, unit: data.unit, trackStock: data.trackStock,
+          currentStock: data.currentStock, lowStockAlert: data.lowStockAlert,
+        }]);
+        const prior = await tx.auditLog.findUnique({ where: { id: auditId } });
+        if (prior) {
+          const saved = prior.changes && JSON.parse(prior.changes);
+          if (prior.businessId !== businessId || prior.userId !== actorId || prior.resourceId !== id ||
+              saved?.payloadHash !== payloadHash) throw costConflict(existing);
+          return { ...serializeProduct(existing), appliedCostVersion: saved.appliedCostVersion as string };
+        }
+        if (data.expectedCostVersion !== costVersion(existing)) throw costConflict(existing);
+        request = { id: auditId, payloadHash, userId: actorId };
+      }
       if (existing.trackStock && data.trackStock === false && !(await unusedIds(tx, businessId, [existing])).has(id)) {
         throw productInUse();
       }
@@ -202,9 +247,14 @@ export class ProductsService {
         },
       });
       if (updated.trackStock !== existing.trackStock) await recordTracking(tx, updated, updated.trackStock, actorId);
-      return updated;
+      const result = serializeProduct(updated);
+      if (!request) return result;
+      const appliedCostVersion = result.costVersion;
+      await this.audit.log({ id: request.id, businessId, userId: request.userId, resource: 'product', resourceId: id,
+        action: 'update', changes: { ...data, payloadHash: request.payloadHash, appliedCostVersion,
+          previousStockValue: carryingValue(existing)?.toString() ?? null, stockValue: result.stockValue } }, tx);
+      return { ...result, appliedCostVersion };
     });
-    return serializeProduct(product);
   }
 
   async setArchived(businessId: string, id: string, userId: string, archived: boolean) {

@@ -9,6 +9,7 @@ import { PrismaService } from '../prisma/prisma.service';
 import { type BankMapping, minorAmount, parseBankCsv } from './bank-csv';
 import { bankDates, choices, digest, entryVersion, invoiceSelect, inInvoiceUnits, rank, rowView, withReceipt } from './bank-match';
 import { correctBankEntry, CorrectionInput, matchAuditId } from './bank-correction';
+import { checkSource, depositSources, sourceWarning } from './bank-source';
 import type { CurrentUserData } from '../auth/decorators';
 import { PaymentsService } from './payments.service';
 import { bankHistory } from './bank-history';
@@ -16,6 +17,7 @@ import { allocate, allocationCandidates, type AllocationInput } from './bank-all
 import { findRecords, linkRecord, type RecordSelection } from './bank-records';
 import { statementPage, type BankFilters } from './bank-filters';
 import { expenseFromStatement, type BankExpenseInput, type ConfirmBankExpense } from './bank-expense';
+import { linkReceipts, receiptCandidates, type ReceiptLinks } from './bank-receipts';
 
 function pageOptions(page: number, pageSize: number) {
   if (!Number.isSafeInteger(page) || page < 1 || page > 1000000 || !Number.isInteger(pageSize) || pageSize < 1 || pageSize > 100) {
@@ -207,17 +209,26 @@ export class BankReconciliationService {
       (a.dayDistance ?? 0) - (b.dayDistance ?? 0) ||
       a.invoiceNumber.localeCompare(b.invoiceNumber) || (a.paymentId ?? '').localeCompare(b.paymentId ?? ''));
     const dates = await bankDates(this.prisma, entry);
-    const data = candidates.slice(skip, skip + take).map(c => dates.beforeOpening(c.paymentDate) ? { ...c, beforeOpening: true } : c);
+    const visible = candidates.slice(skip, skip + take);
+    const sources = !correction && visible.some(c => c.kind === 'invoice') ? await depositSources(this.prisma, entry) : undefined;
+    const data = visible.map(c => {
+      const warning = c.kind === 'invoice' && sourceWarning(sources, c);
+      return { ...c, ...(dates.beforeOpening(c.paymentDate) && { beforeOpening: true }), ...(warning && { sourceWarning: warning }) };
+    });
     return { data, meta: { total: candidates.length, page, pageSize } };
   }
 
   async confirm(businessId: string, userId: string, id: string, invoiceId: string, paymentId?: string, expectedVersion?: string,
-    { saveExcess, expectedRemaining, reviewVersion, nearbyVersion }: {
-      saveExcess?: boolean; expectedRemaining?: number; reviewVersion?: string; nearbyVersion?: string;
+    { saveExcess, expectedRemaining, reviewVersion, nearbyVersion, sourceVersion }: {
+      saveExcess?: boolean; expectedRemaining?: number; reviewVersion?: string; nearbyVersion?: string; sourceVersion?: string;
     } = {}) {
     if (!invoiceId || typeof invoiceId !== 'string' || invoiceId.length > 128 ||
         (paymentId !== undefined && (!paymentId || typeof paymentId !== 'string' || paymentId.length > 128))) {
       throw new BadRequestException('Pilih faktur atau pembayaran yang sah.');
+    }
+    if (sourceVersion !== undefined && (paymentId !== undefined || !expectedVersion ||
+        typeof sourceVersion !== 'string' || !/^[a-f0-9]{64}$/.test(sourceVersion))) {
+      throw new BadRequestException('Periksa sumber mutasi sebelum mencatat pembayaran baru.');
     }
     if (nearbyVersion !== undefined && (paymentId !== undefined || !expectedVersion ||
         typeof nearbyVersion !== 'string' || !/^[a-f0-9]{64}$/.test(nearbyVersion))) {
@@ -233,11 +244,11 @@ export class BankReconciliationService {
       if (row.direction !== 'incoming' || row.recordId || row.allocations.length) throw new ConflictException('Mutasi ini tidak bisa membayar faktur.');
       if (row.invoiceId) {
         if (row.paymentId && row.invoiceId === invoiceId && (paymentId ? paymentId === row.paymentId : row.createdPayment)) {
-          if (saveExcess || nearbyVersion) {
+          if (saveExcess || nearbyVersion || sourceVersion) {
             const audit = await tx.auditLog.findFirst({ where: { id: matchAuditId(id, row.matchVersion), businessId, userId, action: 'match' },
               select: { changes: true } });
             const saved = audit?.changes && JSON.parse(audit.changes);
-            if (!saved || saved.reviewVersion !== reviewVersion || saved.nearbyVersion !== nearbyVersion ||
+            if (!saved || saved.reviewVersion !== reviewVersion || saved.nearbyVersion !== nearbyVersion || saved.sourceVersion !== sourceVersion ||
                 saved.expectedVersion !== expectedVersion || saved.expectedRemaining !== expectedRemaining) {
               throw new ConflictException('Rincian pembayaran atau saldo pelanggan berubah.');
             }
@@ -260,6 +271,7 @@ export class BankReconciliationService {
         throw new ConflictException('Pilihan tidak lagi sesuai. Periksa saldo dan pembayaran transfer yang sudah tercatat.');
       }
       (await bankDates(tx, row)).requireValid(choice.paymentDate);
+      if (!paymentId) checkSource(sourceWarning(await depositSources(tx, row), choice), sourceVersion);
       // Only post new funds after rechecking eligible old transfers and the balance in this transaction.
       const matchedId = paymentId ?? (await this.payments.recordInTransaction(tx, businessId, invoiceId, {
         date: row.date.toISOString(), amount: Number(inInvoiceUnits(row, invoice)), method: 'transfer',
@@ -270,7 +282,7 @@ export class BankReconciliationService {
           matchVersion: { increment: 1 } }, include: withReceipt });
       await tx.auditLog.create({ data: { id: matchAuditId(id, updated.matchVersion), businessId, userId, action: 'match', resource: 'bank-reconciliation',
         resourceId: id, changes: JSON.stringify({ invoiceId, invoiceNumber: invoice.invoiceNumber, paymentId: matchedId, createdPayment: !paymentId,
-          ...((saveExcess || nearbyVersion) && { expectedVersion, nearbyVersion }),
+          ...((saveExcess || nearbyVersion || sourceVersion) && { expectedVersion, nearbyVersion, sourceVersion }),
           ...(saveExcess && { reviewVersion, expectedRemaining, excess: choice.excess, currencyMinorUnit: invoice.currencyMinorUnit }) }) } });
       return rowView(updated);
     });
@@ -278,6 +290,19 @@ export class BankReconciliationService {
 
   async correct(user: CurrentUserData, id: string, input: CorrectionInput, commit: boolean) {
     return this.prisma.$transaction(async tx => correctBankEntry(tx, this.payments, await this.entry(tx, user.businessId, id), user, input, commit));
+  }
+
+  async receiptCandidates(user: CurrentUserData, id: string, query: string, page: number, pageSize: number) {
+    const { skip, take } = pageOptions(page, pageSize);
+    return this.prisma.$transaction(async tx => {
+      const options = await receiptCandidates(tx, await this.entry(tx, user.businessId, id), user, query);
+      return { data: options.slice(skip, skip + take), meta: { total: options.length, page, pageSize } };
+    });
+  }
+
+  async linkReceipts(user: CurrentUserData, id: string, input: ReceiptLinks, commit: boolean) {
+    return this.prisma.$transaction(async tx =>
+      linkReceipts(tx, await this.entry(tx, user.businessId, id), user, input, commit));
   }
 
   async allocationCandidates(businessId: string, id: string, query: string, page: number, pageSize: number) {

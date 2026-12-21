@@ -34,7 +34,7 @@ test("a mobile owner completes historical invoice costs in steps with a partial 
     { description: "Bungkus", qty: 1, unitPrice: 2000 },
   ]);
   await api(path + "/payments", { date: "2026-01-12", amount: 11000, method: "cash" });
-  await api("products/" + product.id, { unitCost: 8000 }, "PATCH");
+  await api("products/" + product.id, { unitCost: 8000, expectedCostVersion: product.costVersion, costRequestId: randomUUID() }, "PATCH");
   const unpaid = await issue([{ description: "Susu", qty: 1, unitPrice: 14000 }]);
   const usd = await issue([{ description: "Kopi", qty: 1, unitPrice: 850 }], "USD");
   await page.goto("/dashboard/reports/profit-loss");
