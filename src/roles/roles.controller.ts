@@ -24,7 +24,7 @@ class InviteMemberDto {
   email!: string;
 
   @IsOptional()
-  @IsIn(['staff', 'admin'])
+  @IsIn(['staff', 'admin', 'cashier', 'supervisor'])
   role?: UserRole;
 }
 
@@ -116,8 +116,8 @@ export class RolesController {
       throw new ForbiddenException('Hanya owner yang bisa mengubah role');
     }
 
-    if (!body.role || !['admin', 'staff'].includes(body.role)) {
-      throw new BadRequestException('Role harus admin atau staff');
+    if (!body.role || !['admin', 'staff', 'cashier', 'supervisor'].includes(body.role)) {
+      throw new BadRequestException('Peran anggota tidak valid');
     }
 
     const member = await this.rolesService.updateMemberRole(

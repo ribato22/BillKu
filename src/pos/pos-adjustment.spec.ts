@@ -22,6 +22,10 @@ describe('Register receipt adjustments', () => {
     items: [{ productId, productName: 'Teh', qty: 2, unitPrice: 100 }],
   });
   const stock = () => db.product.findUniqueOrThrow({ where: { id: productId } });
+  const drawer = (name: string) => db.openingBalance.create({ data: {
+    businessId, account: name, accountKey: name, kind: 'cash', date: new Date('2024-01-01'),
+    currencyCode: 'IDR', currencyMinorUnit: 0, amount: 0,
+  } });
   const confirm = async (id: string, dto: Adjustment) => ({
     ...dto, reason: 'Salah input', requestId: randomUUID(), reviewVersion: (await adjust.preview(user, id, dto)).reviewVersion,
   });
@@ -153,6 +157,107 @@ describe('Register receipt adjustments', () => {
     }]);
   });
 
+  it('keeps the active refund and prior lines available for review without exposing private stock costs', async () => {
+    const { id, items } = await sale();
+    const line = { id: items[0].id, qty: 2, restock: true };
+    await adjust.save(user, id, await confirm(id, { mode: 'return', items: [line] }));
+    const refund = await db.pOSReturn.findFirstOrThrow({ where: { businessId } });
+    const detail = await adjust.detail(user, id);
+    expect(detail).toMatchObject({ latestReturn: {
+      id: refund.id, createdAt: refund.createdAt, paymentMethod: 'cash', closed: false, total: 219,
+      items: [{ ...line, productName: 'Teh', amount: 219 }],
+    } });
+    expect(JSON.stringify(detail)).not.toContain('costAmount');
+  });
+
+  it('revises and then cancels a refund exactly once in its original drawer with rounded stock and cost', async () => {
+    const { id, items } = await sale();
+    const line = { id: items[0].id, qty: 2, restock: true };
+    const account = await drawer('Laci A');
+    await adjust.save(user, id, await confirm(id, { mode: 'return', items: [line], cashAccountId: account.id }));
+    const first = await db.pOSReturn.findFirstOrThrow({ where: { businessId } });
+    await pos.closeSession(businessId, sessionId, 0);
+    await pos.openSession(businessId, { cashierId: user.userId, cashierName: 'Pemilik' });
+    const revision = { mode: 'reviseReturn' as const, returnId: first.id, items: [{ ...line, qty: 1 }] };
+    const input = await confirm(id, revision);
+    const [saved, replay] = await Promise.all([adjust.save(user, id, input), adjust.save(user, id, input)]);
+    expect(saved).toEqual(replay);
+    expect(saved).toMatchObject({ beforeTotal: 0, afterTotal: 109, refund: 110, beforeRefund: 219,
+      returnId: first.id, beforeItems: [line], items: revision.items, cashAccountId: account.id });
+    expect(await stock()).toMatchObject({ currentStock: 2, stockValue: '67' });
+    const replacement = await db.pOSReturn.findFirstOrThrow({ where: { businessId, cancelledAt: null } });
+    expect(replacement).toMatchObject({ replacesId: first.id, createdAt: first.createdAt, sessionId,
+      cashAccountId: account.id, costAmount: '34', total: 110n, revisedAt: expect.any(Date) });
+    expect(await db.pOSReturn.findUnique({ where: { id: first.id } })).toMatchObject({
+      cancelledAt: replacement.revisedAt, total: 219n, costAmount: '67',
+    });
+    await expect(adjust.save(user, id, { ...input, returnId: replacement.id })).rejects.toMatchObject({ status: 409 });
+    await expect(adjust.preview(user, id, revision)).rejects.toMatchObject({ status: 409 });
+    const cancel = await confirm(id, { mode: 'cancelReturn', returnId: replacement.id });
+    const result = await adjust.save(user, id, cancel);
+    expect(result).toMatchObject({ beforeTotal: 109, afterTotal: 219, refund: 0, beforeRefund: 110, items: [] });
+    expect(await adjust.save(user, id, cancel)).toEqual(result);
+    expect(await adjust.detail(user, id)).toMatchObject({ latestReturn: null, returned: [], sale: { hasReturns: false },
+      history: [{ mode: 'cancelReturn' }, { mode: 'reviseReturn' }, { mode: 'return' }] });
+    expect(await stock()).toMatchObject({ currentStock: 1, stockValue: '33' });
+    expect(await db.stockMovement.count({ where: { businessId, kind: 'pos_return_correction' } })).toBe(2);
+    await adjust.save(user, id, await confirm(id, { mode: 'void' }));
+    expect(await stock()).toMatchObject({ currentStock: 3, stockValue: '100' });
+  });
+
+  it('requires the latest active return, its original payment route, a real change and an open period', async () => {
+    const { id, items } = await sale();
+    const line = { id: items[0].id, qty: 1, restock: true };
+    const add = async () => adjust.save(user, id, await confirm(id, { mode: 'return', items: [line] }));
+    await add();
+    const first = (await adjust.detail(user, id)).latestReturn!;
+    await add();
+    const latest = (await adjust.detail(user, id)).latestReturn!;
+    const revision = { mode: 'reviseReturn' as const, returnId: latest.id, items: [{ ...line, restock: false }] };
+    const cancel = { mode: 'cancelReturn' as const, returnId: latest.id };
+    for (const bad of [{ ...revision, cashAccountId: null }, { ...revision, paymentMethod: 'transfer' },
+      { ...revision, items: [{ ...line, qty: 2 }] }, { ...cancel, items: [line] }, { ...cancel, returnId: '' }]) {
+      await expect(adjust.preview(user, id, bad)).rejects.toMatchObject({ status: 400 });
+    }
+    await expect(adjust.preview(user, id, { ...cancel, returnId: first.id })).rejects.toMatchObject({ status: 409 });
+    await expect(adjust.preview(user, id, { ...revision, items: [line] })).rejects.toMatchObject({ status: 409 });
+    await expect(adjust.preview({ ...user, role: 'staff' }, id, cancel)).rejects.toMatchObject({ status: 403 });
+    await expect(adjust.preview(await shop(), id, cancel)).rejects.toMatchObject({ status: 404 });
+    expect(await adjust.save(user, id, await confirm(id, revision))).toMatchObject({ beforeRefund: 109, refund: 109 });
+    expect(await stock()).toMatchObject({ currentStock: 2, stockValue: '67' });
+    const replacement = (await adjust.detail(user, id)).latestReturn!;
+    await adjust.save(user, id, await confirm(id, { ...cancel, returnId: replacement.id }));
+    expect(await stock()).toMatchObject({ currentStock: 2, stockValue: '67' });
+    await db.pOSReturn.update({ where: { id: first.id }, data: { createdAt: new Date('2024-10-01') } });
+    await db.business.update({ where: { id: businessId }, data: { closedThrough: '2024-12' } });
+    expect((await adjust.detail(user, id)).latestReturn).toMatchObject({ id: first.id, closed: true });
+    await expect(adjust.preview(user, id, { ...cancel, returnId: first.id })).rejects.toMatchObject({ status: 409 });
+  });
+
+  it('rolls back a cancellation if the returned units are no longer available', async () => {
+    const { id, items } = await sale();
+    await adjust.save(user, id, await confirm(id, { mode: 'return', items: [{ id: items[0].id, qty: 2, restock: true }] }));
+    const latest = (await adjust.detail(user, id)).latestReturn!;
+    const input = await confirm(id, { mode: 'cancelReturn', returnId: latest.id });
+    await sale();
+    await expect(adjust.save(user, id, input)).rejects.toMatchObject({ status: 409 });
+    expect((await adjust.detail(user, id)).latestReturn).toEqual(latest);
+    expect(await stock()).toMatchObject({ currentStock: 1, stockValue: '33' });
+    expect(await db.auditLog.count({ where: { businessId, action: 'cancelReturn' } })).toBe(0);
+  });
+
+  it('rejects a historical refund whose totals no longer match the returned quantities', async () => {
+    const { id, items } = await sale();
+    const line = { id: items[0].id, qty: 1, restock: true };
+    await adjust.save(user, id, await confirm(id, { mode: 'return', items: [line] }));
+    const returnId = (await adjust.detail(user, id)).latestReturn!.id;
+    await db.pOSReturn.update({ where: { id: returnId }, data: { costAmount: '33' } });
+    await expect(adjust.preview(user, id, { mode: 'cancelReturn', returnId })).rejects.toMatchObject({ status: 409 });
+    await expect(adjust.preview(user, id, { mode: 'reviseReturn', returnId,
+      items: [{ ...line, qty: 2 }] })).rejects.toMatchObject({ status: 409 });
+    expect(await stock()).toMatchObject({ currentStock: 2, stockValue: '67' });
+  });
+
   it('handles free returns with no cash and blocks incomplete costs', async () => {
     const free = await pos.createTransaction(businessId, sessionId, {
       requestId: randomUUID(), discount: 200, items: [{ productId, productName: 'Teh', qty: 2, unitPrice: 100 }],
@@ -205,12 +310,83 @@ describe('Register receipt adjustments', () => {
     expect(await db.pOSReturn.findFirst({ where: { businessId } })).toMatchObject({ currencyCode: 'IDR', costAmount: '150' });
   });
 
-  it('previews tender-only and account-only corrections and preserves the original private names after renaming', async () => {
-    const account = (name: string) => db.openingBalance.create({ data: {
-      businessId, account: name, accountKey: name, kind: 'cash', date: new Date('2024-01-01'),
-      currencyCode: 'IDR', currencyMinorUnit: 0, amount: 0,
+  it('uses the sale shift for correcting cash and the active shift for refunds, without allowing a different drawer', async () => {
+    const a = await drawer('Laci A'), b = await drawer('Laci B');
+    await db.pOSSession.update({ where: { id: sessionId }, data: { drawerAccountId: a.id } });
+    const { id, items } = await pos.createTransaction(businessId, sessionId, {
+      requestId: randomUUID(), paymentMethod: 'qris', items: [{ productId, productName: 'Teh', qty: 2, unitPrice: 100 }],
+    });
+    await pos.closeSession(businessId, sessionId, 0);
+    const shift = await pos.openSession(businessId, { cashierId: user.userId, cashierName: 'Pemilik' });
+    await db.pOSSession.update({ where: { id: shift.id }, data: { drawerAccountId: b.id } });
+    expect(await adjust.detail(user, id)).toMatchObject({ saleDrawerAccountId: a.id, refundDrawerAccountId: b.id });
+    const change = { mode: 'correct' as const, paymentMethod: 'cash', cashReceived: 200 };
+    await expect(adjust.preview(user, id, { ...change, cashAccountId: b.id })).rejects.toMatchObject({ status: 409 });
+    expect(await adjust.save(user, id, await confirm(id, change))).toMatchObject({ cashAccountId: a.id });
+    const lines = [{ id: items[0].id, qty: 1, restock: true }];
+    const refund = { mode: 'return' as const, items: lines };
+    await expect(adjust.preview(user, id, { ...refund, cashAccountId: a.id })).rejects.toMatchObject({ status: 409 });
+    await expect(adjust.preview(user, id, { ...refund, paymentMethod: 'transfer', cashAccountId: b.id }))
+      .rejects.toMatchObject({ status: 409 });
+    await expect(adjust.preview(user, id, { mode: 'correct', paymentMethod: 'qris', cashAccountId: b.id }))
+      .rejects.toMatchObject({ status: 409 });
+    expect(await adjust.save(user, id, await confirm(id, refund))).toMatchObject({ cashAccountId: b.id });
+    const original = await db.pOSReturn.findFirstOrThrow({ where: { businessId, cancelledAt: null } });
+    expect(original).toMatchObject({ sessionId: shift.id, cashAccountId: b.id, total: 100n });
+    const revision = { mode: 'reviseReturn' as const, returnId: original.id, items: [{ ...lines[0], qty: 2 }] };
+    await adjust.save(user, id, await confirm(id, revision));
+    expect(await db.pOSReturn.findFirst({ where: { businessId, cancelledAt: null } })).toMatchObject({
+      sessionId: shift.id, cashAccountId: b.id, total: 200n,
+    });
+  });
+
+  it('allows an active supervisor to void or refund peers without reading account IDs or other actors’ adjustments', async () => {
+    const { id, items } = await sale();
+    const supervisor = { ...await shop(), businessId, role: 'supervisor' as const };
+    const a = await drawer('Pribadi'), b = await drawer('Sif supervisor');
+    const account = await confirm(id, { mode: 'correct', paymentMethod: 'cash', cashAccountId: a.id });
+    await adjust.save(user, id, account);
+    await expect(adjust.detail(supervisor, id)).rejects.toMatchObject({ status: 403 });
+    const member = await db.businessMember.create({ data: {
+      userId: supervisor.userId, businessId, role: 'supervisor', acceptedAt: new Date(),
     } });
-    const first = await account('Laci A'), second = await account('Laci B');
+    const detail = await adjust.detail(supervisor, id);
+    expect(detail).toMatchObject({ sale: { cashAccountId: null }, history: [], latestReturn: null });
+    expect(JSON.stringify(detail)).not.toContain(a.id);
+    const refund = { mode: 'return' as const, items: [{ id: items[0].id, qty: 1, restock: true }] };
+    await expect(adjust.preview(supervisor, id, { ...refund, cashAccountId: a.id })).rejects.toMatchObject({ status: 403 });
+    await expect(adjust.preview(supervisor, id, account)).rejects.toMatchObject({ status: 403 });
+    await expect(adjust.preview(supervisor, id, refund)).rejects.toMatchObject({ status: 409 });
+    const shift = await db.pOSSession.create({ data: {
+      businessId, cashierId: supervisor.userId, cashierName: 'Supervisor', drawerAccountId: b.id,
+      currencyCode: 'IDR', currencyMinorUnit: 0,
+    } });
+    const preview = await adjust.preview(supervisor, id, refund);
+    const save = { ...refund, requestId: randomUUID(), reviewVersion: preview.reviewVersion, reason: 'Rusak' };
+    expect(preview.cashAccountId).toBeNull();
+    expect(await adjust.save(supervisor, id, save)).toEqual(preview);
+    expect(await adjust.save(supervisor, id, save)).toEqual(preview);
+    const active = await db.pOSReturn.findFirstOrThrow({ where: { businessId, cancelledAt: null } });
+    expect(active).toMatchObject({ cashAccountId: b.id, sessionId: shift.id });
+    const record = await adjust.detail(supervisor, id);
+    expect(record).toMatchObject({ latestReturn: null, history: [{ mode: 'return', cashAccountId: null }] });
+    expect(JSON.stringify(record)).not.toContain(b.id);
+    expect((await adjust.detail(user, id)).history).toHaveLength(2);
+    for (const mode of ['reviseReturn', 'cancelReturn'] as const) {
+      await expect(adjust.preview(supervisor, id, { mode, returnId: active.id })).rejects.toMatchObject({ status: 403 });
+    }
+    const another = await sale();
+    const voidPreview = await adjust.preview(supervisor, another.id, { mode: 'void' });
+    await adjust.save(supervisor, another.id, { mode: 'void', requestId: randomUUID(),
+      reviewVersion: voidPreview.reviewVersion, reason: 'Duplikat' });
+    expect((await adjust.detail(user, another.id)).sale.voidedAt).toBeInstanceOf(Date);
+    await db.businessMember.update({ where: { id: member.id }, data: { role: 'cashier' } });
+    await expect(adjust.save(supervisor, id, save)).rejects.toMatchObject({ status: 403 });
+    await expect(adjust.detail({ ...supervisor, role: 'cashier' }, id)).rejects.toMatchObject({ status: 403 });
+  });
+
+  it('previews tender-only and account-only corrections and preserves the original private names after renaming', async () => {
+    const first = await drawer('Laci A'), second = await drawer('Laci B');
     const { id } = await pos.createTransaction(businessId, sessionId, {
       requestId: randomUUID(), cashReceived: 300, cashAccountId: first.id,
       items: [{ productId, productName: 'Teh', qty: 2, unitPrice: 100 }],

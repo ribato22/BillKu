@@ -14,7 +14,15 @@ export interface Business {
   defaultCurrencyCode?: string;
 }
 
-export type BusinessRole = "owner" | "admin" | "staff";
+export type BusinessRole = "owner" | "admin" | "staff" | "cashier" | "supervisor";
+
+export function isRegisterRole(role?: BusinessRole | null) {
+  return role === "cashier" || role === "supervisor";
+}
+
+export function dashboardHome(role?: BusinessRole | null) {
+  return role === "owner" ? "/dashboard" : isRegisterRole(role) ? "/dashboard/pos" : "/dashboard/invoices";
+}
 export interface Membership extends Business { role: BusinessRole }
 export interface SessionIdentity {
   user: User;

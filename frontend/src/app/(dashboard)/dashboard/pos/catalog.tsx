@@ -7,6 +7,7 @@ import { Plus, Search, X } from "lucide-react";
 import { authService } from "@/lib/auth";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { useAuth } from "@/components/auth-provider";
 import { BarcodeScanner, ProductBarcode } from "./barcode";
 import { money, type Product, type Register, type CartLine } from "./types";
 
@@ -22,6 +23,7 @@ export function Catalog({ shift, add, lines, hidden }: {
   shift: Register; add: (product: Product) => void; lines: CartLine[]; hidden: boolean;
 }) {
   const locale = useLocale();
+  const { role } = useAuth();
   const t = (id: string, en: string) => locale === "id" ? id : en;
   const [term, setTerm] = useState("");
   const [revision, setRevision] = useState(0);
@@ -91,6 +93,7 @@ export function Catalog({ shift, add, lines, hidden }: {
       <BarcodeScanner onScan={scan} />
     </div>
     {scanStatus && <p role="status" className="text-sm">{scanStatus === "missing" ?
+      role !== "owner" ? t("Barcode belum terdaftar. Pilih produk.", "Unassigned barcode. Choose a product.") :
       t("Barcode belum terdaftar. Pilih produk atau atur barcode pada kartu produk.", "Unassigned barcode. Choose a product or set its barcode.") :
       scanStatus === "failed" ? t("Gagal membaca produk. Coba lagi.", "Unable to load this product. Try again.") :
       t("Memeriksa barcode…", "Checking barcode…")}</p>}
@@ -124,7 +127,7 @@ export function Catalog({ shift, add, lines, hidden }: {
                   {empty ? t("Stok habis", "Sold out") : product.trackStock ?
                     t("Sisa ", "Left ") + left + " " + (product.unit || "") : product.unit || t("Tanpa stok", "Untracked")}
                 </span>
-                <ProductBarcode product={product} onSaved={() => setRevision(v => v + 1)} />
+                {role === "owner" && <ProductBarcode product={product} onSaved={() => setRevision(v => v + 1)} />}
               </div>
             </article>;
           })}

@@ -14,7 +14,7 @@ export function legacyPosScope(businessId: string, createdAt?: Prisma.DateTimeFi
 // A valid return keeps the precision of its source. Filter the date of the
 // refund only, so a return after month end never changes the issued receipt.
 export function posReturnScope(businessId: string, currencyCode: string, createdAt?: Prisma.DateTimeFilter): Prisma.POSReturnWhereInput {
-  return { businessId, currencyCode, createdAt, transaction: posScope(businessId, currencyCode) };
+  return { businessId, currencyCode, createdAt, cancelledAt: null, transaction: posScope(businessId, currencyCode) };
 }
 
 export async function catalogCurrency(db: Prisma.TransactionClient, businessId: string, requested?: string) {

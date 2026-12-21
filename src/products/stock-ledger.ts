@@ -22,7 +22,7 @@ type Change = {
   kind: 'purchase' | 'purchase_correction' | 'purchase_return' | 'purchase_return_correction' |
     'purchase_replacement' | 'purchase_replacement_correction' |
     'delivery' | 'delivery_correction' | 'return' | 'return_correction' | 'adjustment' | 'count' | 'sale' |
-    'pos_void' | 'pos_return' | 'edit' | 'cost';
+    'pos_void' | 'pos_return' | 'pos_return_correction' | 'edit' | 'cost';
   delta: number;
   actorId?: string;
   sourceId?: string;
@@ -136,7 +136,7 @@ export async function moveStock(tx: Tx, change: Change) {
       value = await restoreReturnValue(tx, change, previousValue, value);
     } else if (previousValue !== null && change.reverseSource && currentStock > 0) {
       const undoPurchase = kind === 'purchase_correction' || kind === 'purchase_return';
-      const originKind = kind === 'pos_void' || kind === 'pos_return' ? 'sale'
+      const originKind = kind === 'pos_void' || kind === 'pos_return' || kind === 'pos_return_correction' ? 'sale'
         : kind === 'purchase_return' && change.reverseReplacement
         ? 'purchase_replacement'
         : undoPurchase ? 'purchase' : replacement ? 'purchase_return' : 'delivery';

@@ -21,7 +21,7 @@ export class RolesService {
   }
 
   async inviteMember(businessId: string, email: string, role: UserRole, invitedBy: string) {
-    if (role !== 'admin' && role !== 'staff') throw new BadRequestException('Peran undangan tidak valid');
+    if (!['admin', 'staff', 'cashier', 'supervisor'].includes(role)) throw new BadRequestException('Peran undangan tidak valid');
     const secret = randomBytes(32).toString('hex');
     const inviteTokenHash = createHash('sha256').update(secret).digest('hex');
     const inviteExpiresAt = new Date(Date.now() + 3 * 24 * 60 * 60 * 1000);
@@ -50,7 +50,7 @@ export class RolesService {
   }
 
   async updateMemberRole(memberId: string, businessId: string, role: UserRole) {
-    if (role !== 'admin' && role !== 'staff') throw new BadRequestException('Peran anggota tidak valid');
+    if (!['admin', 'staff', 'cashier', 'supervisor'].includes(role)) throw new BadRequestException('Peran anggota tidak valid');
     return this.prisma.$transaction(async tx => {
       await this.requireEditable(tx, memberId, businessId);
       return tx.businessMember.update({ where: { id: memberId }, data: { role }, select: memberFields });
@@ -76,7 +76,7 @@ export class RolesService {
     const business = await this.prisma.business.findUnique({ where: { id: businessId }, select: { userId: true } });
     if (business?.userId === userId) return 'owner';
     const member = await this.prisma.businessMember.findFirst({
-      where: { businessId, userId, acceptedAt: { not: null }, role: { in: ['admin', 'staff'] } }, select: { role: true },
+      where: { businessId, userId, acceptedAt: { not: null }, role: { in: ['admin', 'staff', 'cashier', 'supervisor'] } }, select: { role: true },
     });
     return member?.role ?? null;
   }

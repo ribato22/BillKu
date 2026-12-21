@@ -286,11 +286,13 @@ Under **Settings → Payment gateway**, enter the Server Key for API access and 
 
 ## POS
 
-These operations require the business owner. Transfer and QRIS are manual payment records. Check that funds have arrived before recording the sale.
+Owners can use all register operations. A business owner may invite or assign a `cashier` or `supervisor` via the team endpoints. Both roles can open and close their own shift, sell catalog items at the current price without discounts, recover their own requests and retrieve their own receipts. Supervisors can also search across shifts, void sales and record returns. Owners alone can edit barcodes, sale amounts, prior returns and costs, and can close a staff shift. Admin and staff permissions remain unchanged. Transfer and QRIS are manual payment records. Check that funds have arrived before recording the sale.
 
-Open a register with `POST /pos/sessions/open`. The session captures the business currency and precision. Close pre-upgrade sessions with `POST /pos/sessions/:id/close` and open a new session before making new sales.
+Open a register with `POST /pos/sessions/open`. The session captures the business currency and precision. Optionally pass a cash `drawerAccountId` from `GET /pos/drawer-accounts?currencyCode=IDR`. Only one active shift may use the account. Linked shifts route cash sales and cash refunds to their own drawer. Close pre-upgrade sessions with `POST /pos/sessions/:id/close` and open a new session before making new sales.
 
-Read `GET /pos/sessions/active` for receipts and live totals by method. `expectedCash` includes opening cash and net cash sales after change. Close with `closingCash` and the reviewed `expectedTotalTx` to detect a subsequent sale. The result includes the signed `difference`. Browse shifts at `GET /pos/sessions?page=1&limit=20` and retrieve tickets at `GET /pos/sessions/:sessionId/transactions`.
+Read `GET /pos/sessions/active` for receipts and live totals by method. `expectedCash` equals opening cash plus net cash sales after change and `cashIn`, less `refundCash`, `cashOut`, `cashExpense` and `cashDeposit`. Opening cash does not create a posting. Close with `closingCash` and the reviewed `expectedTotalTx` to detect a subsequent sale. The result includes the signed `difference`. Browse shifts at `GET /pos/sessions?page=1&limit=20` and retrieve tickets at `GET /pos/sessions/:sessionId/transactions`.
+
+Use `GET /pos/sessions/:sessionId/drawer` to inspect movements. Owners and supervisors can submit `POST` on the same path for their own linked shift. Include a UUID v4 `requestId`, `expectedVersion` from the shift, a positive integer `amount` in minor units, a `reason` of up to 500 characters and a `kind`. Use `in` from cash or bank, `out` to cash, or `deposit` to a bank with a `counterAccountId`. These create one internal transfer. Use `expense` without a counter account for a single operating expense. An exact retry returns the original result even after closing. Verify a lost response using the movement list before resubmitting.
 
 Use `GET /pos/products/search?q=...` for active products. An exact barcode match comes first. `POST /pos/products/:id/barcode` accepts `barcode` and `expectedBarcode` as strings or null. Preserve leading zeros. Use null to clear a code. Codes must be unique within a business, including archived products.
 
@@ -302,13 +304,15 @@ If the connection drops, query `GET /pos/requests/:requestId` before sending the
 
 ### Corrections, voids and refunds
 
-Read `GET /pos/transactions/search?q=RCP-` to find up to 50 receipts across shifts. Read `GET /pos/transactions/:id/adjustments` for the receipt, saleVersion, quantities already returned, history and locks. These routes are for the business owner.
+Read `GET /pos/transactions/search?q=RCP-` to find up to 50 receipts across shifts. Read `GET /pos/transactions/:id/adjustments` for the receipt, saleVersion, quantities already returned, history and locks. Supervisors can see receipt details and their own adjustment events. Cashiers can only search their own receipts.
 
 Preview with `POST /pos/transactions/:id/adjustments/preview`. Include the current `saleVersion` and select one mode.
 
 - `correct` accepts a payment method, cash account, cash received, tax percent, cart discount or item prices. Use `items: [{id,unitPrice}]` in minor units. Quantities and product identities stay fixed. Unlink a matched bank payout first.
 - `void` reverses an erroneous receipt and restores stock. Use this before reissuing a sale with different products or quantities. Neither correction nor void is allowed after a return or after the sale period closes.
 - `return` accepts `items: [{id,qty,restock}]`, `paymentMethod` and an optional `cashAccountId`. Complete missing costs first. A positive cash refund requires an active shift in the same currency. The original sale and linked payout stay on their original dates. The refund is a separate posting today and never instructs a payment provider. Damaged items retain their cost and do not increase stock.
+
+- `reviseReturn` accepts the latest active `returnId` and replacement `items` in the same format as a return. `cancelReturn` takes the same ID without items. Both preserve the original refund date, method, account and shift. Only the stock difference is posted. Closed periods, missing stock or stale previews block changes. Confirm any real cash difference separately.
 
 Repeat the body at `POST /pos/transactions/:id/adjustments` with a private `reason`, the preview's `reviewVersion` and a UUID v4 `requestId`. Preserve the full body and ID on retry. Do not pay a customer a second time on a lost response. When closing a shift send its latest `shiftVersion` as `expectedVersion` alongside `expectedTotalTx`. The expected drawer balance deducts cash refunds from the active shift, even when the original sale was in a previous shift.
 

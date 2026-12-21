@@ -4,7 +4,7 @@ import { moveStock } from '../products/stock-ledger';
 
 type Restoration = {
   businessId: string; actorId: string; itemId: string; qty: number; previousQty: number;
-  sourceId: string; reference: string; reason: string; createdAt: Date;
+  sourceId: string; reference: string; reason: string; createdAt: Date; correction?: boolean;
 };
 
 // Restore only products that actually left stock at checkout. A later change
@@ -16,12 +16,12 @@ export async function restoreStock(tx: Prisma.TransactionClient, args: Restorati
     select: { productId: true, delta: true, currencyCode: true },
   });
   if (!origin) return;
-  if (previousQty < 0 || qty <= 0 || previousQty + qty > -origin.delta) {
+  if (previousQty < 0 || !qty || qty < 0 && !args.correction || previousQty + Math.abs(qty) > -origin.delta) {
     throw new ConflictException('Jumlah melebihi barang yang keluar dari stok.');
   }
   const product = await moveStock(tx, {
     businessId, productId: origin.productId, actorId, sourceId, reference, reason, createdAt,
-    kind: sourceId === itemId ? 'pos_void' : 'pos_return', delta: qty,
+    kind: args.correction ? 'pos_return_correction' : sourceId === itemId ? 'pos_void' : 'pos_return', delta: qty,
     reverseSource: itemId, previouslyReversed: previousQty,
   });
   if (origin.currencyCode && product.unitCostCurrencyCode && origin.currencyCode !== product.unitCostCurrencyCode) {

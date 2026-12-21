@@ -3,7 +3,7 @@
 import { createContext, useContext, useEffect, useState, useCallback, type ReactNode } from "react";
 import { useRouter, usePathname } from "next/navigation";
 import { useTranslations } from "next-intl";
-import { authService, SESSION_CHANGE_KEY, type User, type Business, type Membership, type SessionIdentity } from "@/lib/auth";
+import { dashboardHome, authService, SESSION_CHANGE_KEY, type User, type Business, type Membership, type SessionIdentity } from "@/lib/auth";
 
 interface AuthContextType {
   isAuthenticated: boolean;
@@ -90,13 +90,13 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       router.push("/login");
     } else if (isAuthenticated && (pathname === "/login" || pathname === "/register")) {
       // Redirect to dashboard if authenticated and on auth pages
-      router.replace(identity?.role === "owner" ? "/dashboard" : "/dashboard/invoices");
+      router.replace(dashboardHome(identity?.role));
     }
   }, [isAuthenticated, isLoading, isPublicRoute, pathname, router, identity?.role]);
 
   const login = useCallback(async (email: string, password: string) => {
     const result = await authService.login({ email, password });
-    window.location.replace(result.role === "owner" ? "/dashboard" : "/dashboard/invoices");
+    window.location.replace(dashboardHome(result.role));
   }, []);
 
   const register = useCallback(async (email: string, password: string, businessName: string) => {
@@ -106,7 +106,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   const switchBusiness = useCallback(async (businessId: string) => {
     const result = await authService.switchBusiness(businessId);
-    window.location.replace(result.role === "owner" ? "/dashboard" : "/dashboard/invoices");
+    window.location.replace(dashboardHome(result.role));
   }, []);
 
   const logout = useCallback(async () => {

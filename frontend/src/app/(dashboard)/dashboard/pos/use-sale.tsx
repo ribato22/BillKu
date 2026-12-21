@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useLocale } from "next-intl";
 import { Button } from "@/components/ui/button";
+import { isCurrentPosScope } from "./pos-scope";
 import { authService } from "@/lib/auth";
 import { clearSubmission, readSubmission, retainSubmission } from "@/lib/submission-recovery";
 import { checkSale, confirmed, readSale, saleAttempt, saleKey, type Attempt } from "./sale-attempt";
@@ -13,7 +14,6 @@ type Action = "new" | "resume" | "check" | "discard";
 
 export function useSale(scope: string, onSaved: (sale: Sale, ownCart: boolean) => void, refresh: () => void) {
   const key = saleKey(scope);
-  const business = scope.split(":")[0];
   const [pending, setPending] = useState<Pending | null>(null);
   const [error, setError] = useState("");
   const busy = useRef(false);
@@ -21,13 +21,13 @@ export function useSale(scope: string, onSaved: (sale: Sale, ownCart: boolean) =
   const locale = useLocale();
 
   const run = useCallback(async (item: Attempt, action: Action) => {
-    if (busy.current || authService.getCacheScope() !== business) return;
+    if (busy.current || !isCurrentPosScope(scope)) return;
     busy.current = true;
     const write = action === "new" || action === "resume";
     setPending({ item, status: write ? "saving" : "checking" });
     setError("");
     const work = async () => {
-      if (authService.getCacheScope() !== business) return;
+      if (!isCurrentPosScope(scope)) return;
       if (write && !retainSubmission(key, item, action)) {
         const other = readSale(key);
         setPending(other && { item: other, status: "uncertain" });
@@ -58,7 +58,7 @@ export function useSale(scope: string, onSaved: (sale: Sale, ownCart: boolean) =
       } else {
         result = await checkSale(item);
       }
-      if (authService.getCacheScope() !== business) return;
+      if (!isCurrentPosScope(scope)) return;
       if (result.status === "saved") {
         clearSubmission(key, item);
         setPending(null);
@@ -78,11 +78,11 @@ export function useSale(scope: string, onSaved: (sale: Sale, ownCart: boolean) =
     } catch {
       setPending({ item, status: "uncertain" });
     } finally { busy.current = false; }
-  }, [business, key, locale, onSaved, refresh]);
+  }, [scope, key, locale, onSaved, refresh]);
 
   useEffect(() => {
     const resume = () => {
-      if (busy.current || authService.getCacheScope() !== business) return;
+      if (busy.current || !isCurrentPosScope(scope)) return;
       try {
         const item = readSale(key);
         if (item) void run(item, "check");
@@ -114,7 +114,7 @@ export function useSale(scope: string, onSaved: (sale: Sale, ownCart: boolean) =
       window.removeEventListener("storage", changed);
       window.removeEventListener("online", resume);
     };
-  }, [key, run, refresh, locale, business]);
+  }, [key, run, refresh, locale, scope]);
 
   return {
     pending, error, run,

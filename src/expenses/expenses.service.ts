@@ -6,7 +6,7 @@ import { PrismaService } from '../prisma/prisma.service';
 import { CreateExpenseDto, UpdateExpenseDto } from './dto';
 import { documentAmount } from '../payments/payment-receipt';
 import { requireUnmatched } from '../payments/bank-record-lock';
-import { assertCashAccount } from '../payments/cash-account';
+import { assertCashAccount, assertOutsideDrawer } from '../payments/cash-account';
 import { catalogCurrency } from '../reports/report-currency';
 import { reportDateRange } from '../reports/report-period';
 
@@ -14,6 +14,9 @@ type Filters = { currencyCode?: string; categoryType?: string; from?: string; to
 
 async function assertEditable(tx: Prisma.TransactionClient, businessId: string, id: string) {
   await requireUnmatched(tx, businessId, 'expense', id);
+  if (await tx.pOSDrawerMovement.findFirst({ where: { businessId, expenseId: id }, select: { id: true } })) {
+    throw new ConflictException('Pengeluaran dari laci kasir tidak dapat diubah atau dihapus secara terpisah.');
+  }
   if (await tx.posBankMatch.findFirst({ where: { feeExpenseId: id, entry: { businessId } }, select: { entryId: true } })) {
     throw new ConflictException('Lepas tautan struk di Rekonsiliasi bank sebelum mengubah biaya pencairan kasir.');
   }
@@ -48,6 +51,7 @@ export class ExpensesService {
     const [expenses, total] = await Promise.all([
       this.prisma.expense.findMany({
         where,
+        include: { drawerMovement: { select: { id: true } } },
         orderBy: [{ date: 'desc' }, { id: 'desc' }],
         skip,
         take: limit,
@@ -56,7 +60,7 @@ export class ExpensesService {
     ]);
 
     return {
-      data: expenses,
+      data: expenses.map(({ drawerMovement, ...expense }) => ({ ...expense, ...(drawerMovement && { drawerLinked: true }) })),
       pagination: { page, limit, total, totalPages: Math.ceil(total / limit) },
     };
   }
@@ -158,6 +162,7 @@ export class ExpensesService {
       const expense = await this.findOne(businessId, id, tx);
       await assertPeriodOpen(tx, businessId, expense.date);
       await assertEditable(tx, businessId, id);
+      await assertOutsideDrawer(tx, businessId, expense.cashAccountId);
       return tx.expense.delete({ where: { id } });
     });
   }

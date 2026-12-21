@@ -3,6 +3,7 @@
 import { useState, useRef } from "react";
 import { useLocale } from "next-intl";
 import { ArrowLeft, ArrowRight, Banknote, Check, Landmark, Minus, Plus, QrCode, ShoppingBag, Trash2 } from "lucide-react";
+import { useAuth } from "@/components/auth-provider";
 import { CashAccountPicker } from "@/components/cash-account-picker";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -25,6 +26,7 @@ export function Checkout({ shift, lines, adjust, submit, review, setReview, disa
   submit: (item: Attempt) => void; review: boolean; setReview: (value: boolean) => void; disabled: boolean;
 }) {
   const locale = useLocale();
+  const { role } = useAuth();
   const t = (id: string, en: string) => locale === "id" ? id : en;
   const [tender, setTender] = useState("");
   const [discount, setDiscount] = useState("");
@@ -110,10 +112,10 @@ export function Checkout({ shift, lines, adjust, submit, review, setReview, disa
         <div className="bk-perforation space-y-2 px-4 py-3">
           <div className="flex justify-between gap-3"><span>Subtotal</span><span className="bk-amount">{money(shift, subtotal)}</span></div>
           <div className="grid grid-cols-[3fr_2fr] gap-3">
-            <label className="min-w-0 space-y-1 font-medium">{t("Diskon transaksi", "Sale discount")}
+            {role === "owner" && <label className="min-w-0 space-y-1 font-medium">{t("Diskon transaksi", "Sale discount")}
               <Input inputMode={inputMode} aria-invalid={!validDiscount} maxLength={24} value={discount}
                 placeholder={currencyCode} onChange={event => setDiscount(event.target.value)} />
-            </label>
+            </label>}
             <label className="min-w-0 space-y-1 font-medium">{t("Pajak (%)", "Tax (%)")}
               <Input inputMode="numeric" aria-invalid={!validRate} maxLength={3} value={tax}
                 placeholder="0" onChange={event => setTax(event.target.value)} />
@@ -153,8 +155,10 @@ export function Checkout({ shift, lines, adjust, submit, review, setReview, disa
             </> : <p className="text-xs leading-relaxed text-muted-foreground">{t(
               "Pencatatan manual. Pastikan dana sudah masuk sebelum menekan Bayar.",
               "Manual entry. Confirm receipt of funds before selecting Pay.")}</p>}
-            <CashAccountPicker direction="incoming" currencyCode={currencyCode} date={jakartaDay.format(new Date())}
-              value={account} onChange={setAccount} disabled={disabled} />
+            {cash && shift.drawerAccountId ? <p className="text-xs text-muted-foreground">
+              {t("Tunai masuk ke akun kas laci sif ini.", "Cash goes to this shift’s drawer account.")}
+            </p> : role === "owner" && <CashAccountPicker direction="incoming" currencyCode={currencyCode} date={jakartaDay.format(new Date())}
+              value={account} onChange={setAccount} disabled={disabled} />}
           </>}
         </div>
         <div className="sticky bottom-0 border-t bg-card p-3 pb-[max(0.75rem,env(safe-area-inset-bottom))]">

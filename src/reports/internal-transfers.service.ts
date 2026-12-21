@@ -8,6 +8,7 @@ import { bankWindowDays, jakartaDateKey, jakartaDay } from '../common/jakarta-ca
 import { assertPeriodOpen } from '../common/period-lock';
 import { digest, inInvoiceUnits } from '../payments/bank-match';
 import { matchAuditId } from '../payments/bank-correction';
+import { assertOutsideDrawer } from '../payments/cash-account';
 import { PrismaService } from '../prisma/prisma.service';
 import { documentAmount } from '../payments/payment-receipt';
 import { assertOwner, OpeningBalancesService, ReviewConfirmation } from './opening-balances.service';
@@ -76,7 +77,8 @@ async function options(tx: Tx, businessId: string, code: string) {
     tx.bankStatementEntry.findMany({ where: { ...where, OR: [
       { recordKind: { in: pairKinds } }, { recordId: null, invoiceId: null, paymentId: null, allocations: { none: {} } },
     ] }, orderBy: [{ date: 'desc' }, { id: 'asc' }] }),
-    tx.internalTransfer.findMany({ where, orderBy: [{ date: 'desc' }, { createdAt: 'desc' }] }),
+    tx.internalTransfer.findMany({ where, include: { drawerMovement: { select: { id: true } } },
+      orderBy: [{ date: 'desc' }, { createdAt: 'desc' }] }),
     tx.business.findUniqueOrThrow({ where: { id: businessId }, select: { closedThrough: true, closingRevision: true } }),
   ]);
   const paired = new Map<string, { outgoingDate?: string; incomingDate?: string }>();
@@ -95,6 +97,7 @@ async function options(tx: Tx, businessId: string, code: string) {
     action: { in: ['correct', 'cancel'] }, resourceId: { in: transfers.map(t => t.id) } },
     select: { resourceId: true, createdAt: true, action: true, changes: true }, orderBy: { createdAt: 'desc' } });
   const history = transfers.map(t => ({ sourceId: t.sourceId, targetId: t.targetId, id: t.id,
+    ...(t.drawerMovement && { drawerLinked: true }),
     amount: Number(t.amount), fee: Number(t.fee), date: jakartaDateKey(t.date), paired: paired.has(t.id), ...paired.get(t.id),
     revision: t.revision, cancelled: !!t.cancelledAt, cancelledAt: t.cancelledAt, feeLinked: separateFees.has(t.id),
     changes: events.filter(e => e.resourceId === t.id).map(event => {
@@ -223,11 +226,14 @@ export class InternalTransfersService {
           return { id };
         }
       }
-      const transfer = await tx.internalTransfer.findFirst({ where: { businessId, id }, include: { feeExpense: true } });
+      const transfer = await tx.internalTransfer.findFirst({ where: { businessId, id },
+        include: { feeExpense: true, drawerMovement: { select: { id: true } } } });
       if (!transfer) throw new NotFoundException('Transfer tidak ditemukan.');
+      if (transfer.drawerMovement) throw new ConflictException('Mutasi laci kasir tidak dapat dikoreksi atau dibatalkan secara terpisah.');
       if (transfer.cancelledAt || transfer.revision !== revision) throw new ConflictException('Transfer dibatalkan atau sudah berubah.');
       const { sourceId, targetId, feeExpense, feeExpenseId, date, currencyCode } = transfer;
       await assertPeriodOpen(tx, businessId, date);
+      await assertOutsideDrawer(tx, businessId, sourceId, targetId, after?.sourceId, after?.targetId);
       const linked = await tx.bankStatementEntry.findFirst({ where: { businessId, OR: [
         { recordKind: { in: pairKinds }, recordId: id },
         ...(feeExpenseId ? [{ recordKind: 'expense', recordId: feeExpenseId }] : []),
@@ -315,6 +321,7 @@ export class InternalTransfersService {
       const accounts = await tx.openingBalance.findMany({ where: { businessId, id: { in: [sourceId, targetId] } } });
       const from = accounts.find(a => a.id === sourceId), to = accounts.find(a => a.id === targetId);
       if (!from || !to) throw new NotFoundException('Rekening tidak ditemukan.');
+      await assertOutsideDrawer(tx, businessId, sourceId, targetId);
       if (from.currencyCode !== to.currencyCode || accounts.some(a => jakartaDay(a.date) > jakartaDay(date))) {
         throw new BadRequestException('Mata uang harus sama dan tanggal tidak boleh sebelum saldo awal.');
       }

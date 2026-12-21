@@ -6,9 +6,12 @@ import { PosCostService } from './pos-cost.service';
 import { PosAdjustmentController } from './pos-adjustment.controller';
 import { PosAdjustmentService } from './pos-adjustment.service';
 
+import { DrawerController } from './drawer.controller';
+import { DrawerService } from './drawer.service';
+
 @Module({
-  controllers: [PosController, PosCostController, PosAdjustmentController],
-  providers: [PosService, PosCostService, PosAdjustmentService],
+  controllers: [PosController, DrawerController, PosCostController, PosAdjustmentController],
+  providers: [PosService, DrawerService, PosCostService, PosAdjustmentService],
   exports: [PosService],
 })
 export class PosModule {}

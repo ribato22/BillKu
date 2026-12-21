@@ -11,7 +11,7 @@ import {
   Users, UsersRound, Wallet, X, type LucideIcon,
 } from "lucide-react";
 import { SidebarContent, SidebarInput, SidebarMenu, SidebarMenuButton, SidebarMenuItem, useSidebar } from "@/components/ui/sidebar";
-import type { BusinessRole } from "@/lib/auth";
+import { isRegisterRole, type BusinessRole } from "@/lib/auth";
 import { cn } from "@/lib/utils";
 
 type Destination = { label: string; href: string; icon: LucideIcon };
@@ -65,6 +65,7 @@ const allLinks = [...shortcuts, ...sections.flatMap(section => section.links)];
 export function canOpen(role: BusinessRole | null, path: string): boolean {
   if (role === "owner") return true;
   if (!role) return false;
+  if (isRegisterRole(role)) return path === "/dashboard/pos";
   if (path === "/dashboard/team") return role === "admin";
   return ["/dashboard/customers", "/dashboard/products", "/dashboard/invoices"].includes(path)
     || /^\/dashboard\/invoices\/(?!new(?:\/|$))[^/]+$/.test(path);

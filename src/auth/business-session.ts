@@ -7,7 +7,7 @@ const businessFields = { id: true, name: true, defaultCurrencyCode: true } as co
 export const sessionFields = {
   id: true, email: true, sessionVersion: true,
   business: { select: businessFields },
-  memberships: { where: { acceptedAt: { not: null }, role: { in: [UserRole.admin, UserRole.staff] } },
+  memberships: { where: { acceptedAt: { not: null }, role: { in: [UserRole.admin, UserRole.staff, UserRole.cashier, UserRole.supervisor] } },
     orderBy: { createdAt: 'asc' as const }, select: { id: true, role: true, business: { select: businessFields } } },
 };
 
@@ -30,7 +30,7 @@ export async function validateBusinessSession(prisma: PrismaService, payload: Jw
   const user = await prisma.user.findUnique({
     where: { id: payload.sub },
     select: { id: true, email: true, sessionVersion: true, business: { select: { id: true } },
-      memberships: { where: { businessId: payload.businessId, acceptedAt: { not: null }, role: { in: ['admin','staff'] } },
+      memberships: { where: { businessId: payload.businessId, acceptedAt: { not: null }, role: { in: ['admin', 'staff', 'cashier', 'supervisor'] } },
         select: { id: true, role: true, businessId: true } } },
   });
   const owned = user?.business?.id === payload.businessId;

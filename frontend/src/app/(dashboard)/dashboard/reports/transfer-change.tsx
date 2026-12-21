@@ -13,6 +13,7 @@ type Action = "correct" | "cancel";
 type Difference = { before: TransferValues; after: TransferValues | null };
 type Change = Difference & { action: Action; actorName: string; reason: string; createdAt: string };
 export type RecordedTransfer = Transfer & StatementDates & {
+  drawerLinked?: boolean;
   id: string; revision: number; paired: boolean; feeLinked: boolean; cancelled: boolean; cancelledAt: string | null; changes: Change[];
 };
 export type ChangeSelection = { row: RecordedTransfer; action: Action };
@@ -47,11 +48,14 @@ export function TransferHistory({ book, rows, disabled, change }: {
   return <ol className="divide-y">{rows.map(row => <li key={row.id} className="space-y-2 py-3">
     <div className="flex flex-wrap items-center justify-between gap-1 text-xs text-muted-foreground">
       <p>{row.id.slice(-8)}</p>
-      <p className="font-medium">{row.cancelled ? t("Dibatalkan", "Cancelled") : row.paired ? t("Mutasi cocok", "Matched") : t("Manual", "Manual")}</p>
+      <p className="font-medium">{row.cancelled ? t("Dibatalkan", "Cancelled") : row.paired ? t("Mutasi cocok", "Matched") :
+        row.drawerLinked ? t("Laci kasir", "Cash drawer") : t("Manual", "Manual")}</p>
     </div>
     <Summary book={book} value={row} />
     <TransferDates date={row.date} outgoingDate={row.outgoingDate} incomingDate={row.incomingDate} />
-    {row.cancelled ? <p className="text-muted-foreground">{t("Transfer dan biayanya sudah dikeluarkan dari saldo.",
+    {row.drawerLinked ? <p className="text-muted-foreground">{t("Transfer ini tercatat di sif kasir dan tidak bisa diubah terpisah.",
+      "This transfer belongs to a register shift and cannot be changed separately.")}</p> :
+    row.cancelled ? <p className="text-muted-foreground">{t("Transfer dan biayanya sudah dikeluarkan dari saldo.",
       "The transfer and its fee no longer count toward balances.")}</p> : row.paired || row.feeLinked ? <div className="text-muted-foreground">
       {row.paired && <p>{t("Lepas pasangan mutasi transfer sebelum mengubah catatan.", "Unlink the matched transfer before making changes.")}</p>}
       {row.feeLinked && <p>{t("Lepas juga pencocokan mutasi biaya administrasi.", "Unlink the bank fee from its statement entry.")}</p>}

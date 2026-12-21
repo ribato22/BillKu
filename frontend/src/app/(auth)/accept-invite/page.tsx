@@ -6,7 +6,7 @@ import { useTranslations } from "next-intl";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { authService } from "@/lib/auth";
+import { dashboardHome, authService } from "@/lib/auth";
 
 export default function AcceptInvitationPage() {
   const t = useTranslations("team");
@@ -31,7 +31,7 @@ export default function AcceptInvitationPage() {
     setFailed(false);
     try {
       const session = await authService.acceptInvite(token, String(values.get("email")).trim(), String(values.get("password")));
-      window.location.replace(session.role === "owner" ? "/dashboard" : "/dashboard/invoices");
+      window.location.replace(dashboardHome(session.role));
     } catch {
       setFailed(true);
       setBusy(false);

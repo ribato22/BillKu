@@ -8,6 +8,7 @@ import type { CurrentUserData } from '../auth/decorators';
 import { jakartaDateKey, jakartaDateRange, jakartaDay } from '../common/jakarta-calendar';
 import { assertPeriodOpen } from '../common/period-lock';
 import { digest } from '../payments/bank-match';
+import { assertOutsideDrawer } from '../payments/cash-account';
 import { documentAmount } from '../payments/payment-receipt';
 import { accountKinds, type AccountKind, cashBook } from './cash-book';
 import { PrismaService } from '../prisma/prisma.service';
@@ -111,9 +112,10 @@ export class OpeningBalancesService {
       const data = { account, accountKey, kind, amount, date };
       let recordId: string;
       if (original) {
+        await assertOutsideDrawer(tx, businessId, original.id);
         if (original.kind !== kind || original.accountKey !== accountKey || jakartaDay(date) > jakartaDay(original.date)) {
           const attached = await tx.openingBalance.count({ where: { id: original.id, OR: [
-            { posTransactions: { some: {} } }, { posReturns: { some: {} } },
+            { drawerSessions: { some: {} } }, { posTransactions: { some: {} } }, { posReturns: { some: {} } },
             { supplierPayments: { some: {} } }, { salesReturns: { some: {} } }, { customerRefunds: { some: {} } },
             { legacyPurchases: { some: {} } }, { payments: { some: {} } }, { expenses: { some: {} } }, { sent: { some: {} } }, { received: { some: {} } },
           ] } });
@@ -167,6 +169,7 @@ export class OpeningBalancesService {
       }
       const account = await tx.openingBalance.findFirst({ where: { businessId, id: cashAccountId } });
       if (!account) throw new NotFoundException('Rekening tidak ditemukan.');
+      await assertOutsideDrawer(tx, businessId, cashAccountId);
       const book = await this.books(tx, businessId, account.currencyCode);
       const row = book.unassigned.entries.find(r => r.kind === kind && r.id === id && r.assignable);
       if (!row || row.date < jakartaDateKey(account.date)) {
@@ -203,6 +206,7 @@ export class OpeningBalancesService {
       }
       const account = await tx.openingBalance.findFirst({ where: { businessId, id: sourceId } });
       if (!account) throw new NotFoundException('Rekening asal tidak ditemukan.');
+      await assertOutsideDrawer(tx, businessId, sourceId, cashAccountId);
       const { accounts, currencyCode, currencyMinorUnit } = await this.books(tx, businessId, account.currencyCode);
       const from = accounts.find(a => a.id === sourceId), to = accounts.find(a => a.id === cashAccountId);
       if (!from || !to) throw new NotFoundException('Pilih rekening usaha dengan mata uang yang sama.');

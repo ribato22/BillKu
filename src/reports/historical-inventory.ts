@@ -41,7 +41,13 @@ export async function historicalInventory(db: Prisma.TransactionClient, business
       FROM stock_movements v JOIN stock_movements s ON s.business_id = v.business_id
         AND s.product_id = v.product_id AND s.source_id = v.source_id AND s.kind = 'sale'
       WHERE v.business_id = ${businessId} AND v.kind = 'pos_void'
-        AND s.created_at < ${BigInt(end.getTime())} AND v.created_at >= ${BigInt(end.getTime())} ORDER BY v.id`,
+        AND s.created_at < ${BigInt(end.getTime())} AND v.created_at >= ${BigInt(end.getTime())}
+      UNION ALL
+      SELECT v.product_id, v.delta, v.stock_value, v.previous_value, v.currency_code, 0
+      FROM stock_movements v JOIN pos_returns r ON r.business_id = v.business_id
+        AND r.id = substr(v.source_id, 1, instr(v.source_id, ':') - 1)
+      WHERE v.business_id = ${businessId} AND v.kind = 'pos_return_correction'
+        AND r.created_at < ${BigInt(end.getTime())} AND v.created_at >= ${BigInt(end.getTime())}`,
   ]);
   const latest = new Map(rows.map(row => [row.productId, row]));
   for (const sale of voids) {

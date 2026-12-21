@@ -5,6 +5,7 @@ import { redirect, usePathname } from "next/navigation";
 import { useState } from "react";
 import { DashboardNavigation, canOpen } from "@/components/dashboard-navigation";
 import Image from "next/image";
+import { dashboardHome, isRegisterRole } from "@/lib/auth";
 import { useTranslations } from "next-intl";
 import { useTheme } from "next-themes";
 import { PWAInstallPrompt } from "@/components/pwa-install-prompt";
@@ -73,7 +74,7 @@ function AppSidebar() {
   return (
     <Sidebar mobileTitle={t("main")}>
       <SidebarHeader className="mb-3 min-h-15 shrink-0 flex-row items-center justify-between border-b border-sidebar-border px-4 py-2">
-        <Link href={role === "owner" ? "/dashboard" : "/dashboard/invoices"} onNavigate={() => setOpenMobile(false)} className="flex min-h-11 items-center gap-2.5 rounded-md focus-visible:outline-2">
+        <Link href={dashboardHome(role)} onNavigate={() => setOpenMobile(false)} className="flex min-h-11 items-center gap-2.5 rounded-md focus-visible:outline-2">
           <Image
             src="/icons/icon-192x192.png"
             alt=""
@@ -147,7 +148,7 @@ export default function DashboardLayout({
   const pathname = usePathname();
   const t = useTranslations("team");
   const nav = useTranslations("nav");
-  if (role && role !== "owner" && pathname === "/dashboard") redirect("/dashboard/invoices");
+  if (role && role !== "owner" && pathname === "/dashboard") redirect(dashboardHome(role));
   return (
     <>
       <SidebarProvider>
@@ -161,7 +162,7 @@ export default function DashboardLayout({
           </header>
           <div className="bk-workspace min-w-0 flex-1 p-3 sm:p-6 print:p-0">{canOpen(role, pathname) ? children :
             <div className="bk-paper space-y-3 p-5"><p role="alert">{t("restricted")}</p>
-              <Link className="text-primary underline" href="/dashboard/invoices">{t("returnArchive")}</Link></div>}</div>
+              <Link className="text-primary underline" href={dashboardHome(role)}>{isRegisterRole(role) ? nav("pos") : t("returnArchive")}</Link></div>}</div>
         </SidebarInset>
       </SidebarProvider>
       {pathname !== "/dashboard/pos" && <PWAInstallPrompt />}

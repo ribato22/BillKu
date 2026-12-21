@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.44.0] - 2026-12-21
+
+- Owners can revise or cancel the last active register return. A preview and recorded reason keep the original refund date, drawer, tax, cost, stock and reports traceable.
+- Link a cash account when opening a shift. Record cash in, cash out, bank deposits and expenses once. Recover interrupted movements and compare the expected cash with the closing count.
+- Invite a cashier for catalog sales and receipt reprints, or a supervisor for voids, returns and drawer movements. Owners can close another cashier's shift after revocation. Neither new role grants access to costs, reports or business settings.
+- Back up SQLite first. Apply both additive migrations from v2.41.0 with the API, then upgrade the web client. Preserve pending transactions in browser storage. Reopen older shifts to link a drawer.
+
 ## [2.41.0] - 2026-12-21
 
 - Search register history by receipt number across shifts. Correct a price, payment method, account, tax or discount with a preview and a private reason. Voiding a mistake restores tracked stock and removes that sale from reports. Closed periods and linked settlements protect the original.

@@ -31,6 +31,7 @@ import { generateId } from "@/lib/id";
 
 interface Expense {
   id: string;
+  drawerLinked?: boolean;
   categoryType: string;
   description: string;
   amount: MinorAmount;
@@ -446,11 +447,12 @@ function ExpenseLedger({ storageKey }: { storageKey: string }) {
                       {money(e.amount)}
                     </TableCell>
                     <TableCell role="cell" className="text-right max-lg:col-start-2 max-lg:row-start-3">
+                      {e.drawerLinked ? <span className="text-xs text-muted-foreground">{t("fromDrawer")}</span> :
                       <Button variant="ghost" size="icon" className="text-destructive max-lg:size-11"
                         aria-label={tc("delete") + " · " + e.description}
                         onClick={() => handleDelete(e)}>
                         <Trash2 className="h-4 w-4" />
-                      </Button>
+                      </Button>}
                     </TableCell>
                   </TableRow>
                 ))}
