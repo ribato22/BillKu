@@ -22,6 +22,7 @@ const handover = z.object({
   expectedOpeningCash: z.union([z.number().int(), z.string().regex(/^-?\d+$/)]).optional(),
   handoverEntries: z.array(z.object({
     kind: z.enum(["in", "out", "expense"]),
+    interDrawer: z.boolean().optional(),
     amount: nonnegative,
     date: z.iso.date(),
   })).optional(),
@@ -46,13 +47,16 @@ export function IntershiftEntries({ entries, expected, code, digits }: {
   const date = new Intl.DateTimeFormat(locale, { day: "numeric", month: "short", year: "numeric", timeZone: "UTC" });
   const labels = { in: t("Transfer masuk", "Incoming transfer"), out: t("Transfer keluar", "Outgoing transfer"),
     expense: t("Pengeluaran", "Expense") };
+  const drawerLabels = { in: t("Dari laci lain", "From another drawer"), out: t("Ke laci lain", "To another drawer") };
   return <section aria-label={t("Mutasi antarsif", "Between-shift movements")} className="grid min-w-0 gap-2 rounded-md bg-muted p-3">
     <h3 className="font-semibold">{t("Mutasi antarsif", "Between-shift movements")}</h3>
     <ul className="max-h-44 divide-y overflow-auto">
       {entries.map((entry, index) => <li key={index} className="flex flex-wrap items-center justify-between gap-x-2 py-1">
-        <span>{labels[entry.kind]}<time dateTime={entry.date} className="block text-xs text-muted-foreground">
-          {date.format(new Date(entry.date))}
-        </time></span>
+        <span>{entry.interDrawer && entry.kind !== "expense" ? drawerLabels[entry.kind] : labels[entry.kind]}
+          <time dateTime={entry.date} className="block text-xs text-muted-foreground">
+            {date.format(new Date(entry.date))}
+          </time>
+        </span>
         <span className="bk-amount">{entry.kind === "in" ? "+" : "−"}{formatMoney(entry.amount, code, digits)}</span>
       </li>)}
     </ul>

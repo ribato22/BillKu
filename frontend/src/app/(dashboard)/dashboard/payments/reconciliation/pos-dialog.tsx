@@ -13,7 +13,7 @@ import { toMinorUnits, type MinorAmount } from "@/lib/money";
 import { methodLabel } from "../../pos/types";
 import { BankDate, base, money, pageSize, Pagination, type BankEntry } from "./reconciliation";
 
-type Receipt = { id: string; receiptNumber: string; date: string; paymentMethod: string; amount: MinorAmount };
+type Receipt = { id: string; receiptNumber: string; date: string; paymentMethod: string; amount: MinorAmount; archived?: boolean };
 type Review = {
   receipts: Receipt[]; refunds?: Receipt[]; refunded?: MinorAmount; gross: MinorAmount;
   fee: MinorAmount; net: MinorAmount; reviewVersion: string; closed?: boolean;
@@ -25,7 +25,7 @@ type Choice = { selected: Receipt[]; toggle: (item: Receipt) => void; batch: boo
 function matches(items: Receipt[], approved: Receipt[]) {
   return Array.isArray(items) && items.length === approved.length && approved.every(selected =>
     items.some(row => row.id === selected.id && row.receiptNumber === selected.receiptNumber &&
-      row.date === selected.date && String(row.amount) === String(selected.amount)));
+      row.date === selected.date && !!row.archived === !!selected.archived && String(row.amount) === String(selected.amount)));
 }
 
 function feeInput(amount: bigint, digits: number) {
@@ -43,6 +43,7 @@ function ReceiptLine({ item, entry, choice, refund }: { item: Receipt; entry: Ba
       <span className="bk-amount">{money(item.amount, entry, locale)}</span>
     </span>
     {refund && <span className="bk-code text-xs">Refund · #{item.id.slice(-8)}</span>}
+    {item.archived && <span className="block text-xs font-medium text-primary">{locale === "id" ? "Diarsipkan" : "Archived"}</span>}
     <span className="block text-xs text-muted-foreground">
       {methodLabel(item.paymentMethod, (id, en) => locale === "id" ? id : en)}
       <BankDate date={item.date} statementDate={entry.date} />
@@ -89,11 +90,11 @@ function Candidates({ path, entry, choice, returns, replace, clear, setHasRefund
         const res = await authService.fetchWithAuth(url, { cache: "no-store", signal: controller.signal });
         if (!res.ok) throw Error();
         const { data } = await res.json();
-        if (!Array.isArray(data?.receipts) || (batch && (!Array.isArray(data.refunds) ||
-            typeof data.hasEligibleRefunds !== "boolean" || !Number.isInteger(data.refundTotal)))) throw Error();
+        if (!Array.isArray(data?.receipts) || typeof data.hasEligibleRefunds !== "boolean" ||
+            (batch && (!Array.isArray(data.refunds) || !Number.isInteger(data.refundTotal)))) throw Error();
         if (!controller.signal.aborted) {
           setResult({ url, receipts: data.receipts, total: data.total, refunds: data.refunds ?? [], refundTotal: data.refundTotal ?? 0 });
-          if (batch) setHasRefunds(data.hasEligibleRefunds);
+          setHasRefunds(data.hasEligibleRefunds);
         }
       } catch {
         if (!controller.signal.aborted) setResult(null);
@@ -229,6 +230,7 @@ export default function PosDialog({ entry, onClose, onReload, onSaved }: {
 
   function toggle(item: Receipt, refund = false) {
     if (batch) setFee("");
+    else setReviewedRefunds(false);
     const update = refund ? setRefunds : setSelected;
     update(items => items.some(row => row.id === item.id) ? items.filter(row => row.id !== item.id) :
       items.length < limit ? [...items, item] : items);
@@ -240,10 +242,25 @@ export default function PosDialog({ entry, onClose, onReload, onSaved }: {
   const withheld = gross - refunded - BigInt(entry.amount);
   const fee = toMinorUnits(feeText.trim().replace(",", ".") || "0", entry.currencyMinorUnit);
   const difference = Number.isSafeInteger(fee) ? withheld - BigInt(fee) : null;
-  const checkRefunds = batch && hasRefunds && fee > 0;
+  const qris = selected.filter(item => item.paymentMethod === "qris");
+  const checkRefunds = qris.length > 0 && hasRefunds && fee > 0;
+  const requireBatch = !batch && checkRefunds && qris.length === selected.length;
+  const laterReceipt = qris.some(item => item.date > entry.date);
   const valid = unlink ? !!review && !review.closed && !!reason.trim() :
-    !!selected.length && difference === BigInt(0) && (!batch || hasRefunds !== undefined) && (!checkRefunds || reviewedRefunds);
+    !!selected.length && difference === BigInt(0) && hasRefunds !== undefined &&
+    !requireBatch && (!checkRefunds || reviewedRefunds);
   const fmt = (value: MinorAmount) => money(value, entry, locale);
+
+  function switchMode(mode: boolean) {
+    if (mode === batch) return;
+    setBatch(mode);
+    setHasRefunds(undefined);
+    setReviewedRefunds(false);
+    // Regular matching also accepts receipts up to three days after the deposit.
+    if (mode && qris.length) setSelected(qris.filter(item => item.date <= entry.date));
+    else clear();
+    resetScroll();
+  }
 
   async function confirm() {
     if (running.current || !valid || !isOnline || !navigator.onLine) return;
@@ -317,7 +334,10 @@ export default function PosDialog({ entry, onClose, onReload, onSaved }: {
               <div className="flex justify-between gap-2"><dt>{t("Biaya pencairan", "Settlement fee")}</dt><dd className="bk-amount">{fmt(review.fee)}</dd></div>
               <div className="bk-total flex justify-between gap-2 pt-2"><dt>{t("Masuk bank", "Net deposit")}</dt><dd className="bk-amount">{fmt(review.net)}</dd></div>
             </dl>
-            {batch && !unlink && BigInt(review.fee) > 0 && <p className="rounded-md border p-3">
+            {!unlink && [...review.receipts, ...(review.refunds ?? [])].some(item => item.archived) &&
+              <p className="rounded-md border p-3">{t("Pencairan ini tidak mengubah transaksi atau laporan yang diarsipkan. Biaya dicatat pada tanggal pencairan.",
+                "Archived transactions and reports stay unchanged. The fee is recorded on the deposit date.")}</p>}
+            {(batch || checkRefunds) && !unlink && BigInt(review.fee) > 0 && <p className="rounded-md border p-3">
               {t("Cocokkan biaya dengan rincian penyedia QRIS. Pisahkan refund dan potongan lain dari biaya pencairan.",
                 "Verify the fee against the QRIS provider’s statement. Exclude refunds and other deductions.")}
             </p>}
@@ -354,11 +374,11 @@ export default function PosDialog({ entry, onClose, onReload, onSaved }: {
               <div className="grid grid-cols-2 gap-1 rounded-lg bg-secondary p-1">
                 {[false, true].map(mode => <Button key={String(mode)} type="button"
                   variant={mode === batch ? "default" : "ghost"} aria-pressed={mode === batch}
-                  onClick={() => { if (mode !== batch) { setBatch(mode); setHasRefunds(undefined); clear(); } }}>
+                  onClick={() => switchMode(mode)}>
                   {mode ? t("QRIS massal", "Bulk QRIS") : t("Reguler", "Standard")}
                 </Button>)}
               </div>
-              {!batch && selected.some(item => item.paymentMethod === "qris") && <p className="rounded-lg border p-3">
+              {!batch && qris.length > 0 && !requireBatch && <p className="rounded-lg border p-3">
                 {t("Ada refund dalam pencairan ini? Pilih QRIS massal untuk memisahkan refund dari biaya.",
                   "Does this payout include a refund? Choose Bulk QRIS to separate refunds from fees.")}
               </p>}
@@ -381,11 +401,23 @@ export default function PosDialog({ entry, onClose, onReload, onSaved }: {
             <span>{refunds.length ? t("Sisa selisih", "Remaining difference") : t("Selisih setelah biaya", "Difference after fee")}</span>
             <span className="bk-amount font-medium">{difference === null ? "—" : fmt(String(difference))}</span>
           </div>
-          {checkRefunds && difference === BigInt(0) && <label className="flex min-h-11 cursor-pointer items-center gap-3 rounded-lg border p-2">
+          {requireBatch && <div className="space-y-2 rounded-lg border border-amber-500 p-2">
+            <p>{laterReceipt
+              ? t("Periksa tanggal struk. Pencairan QRIS dengan potongan hanya menerima struk sampai tanggal mutasi.",
+                "Check receipt dates. QRIS settlements with deductions only accept receipts dated on or before the deposit.")
+              : t("Ada refund QRIS yang belum cocok. Periksa di QRIS massal agar refund tidak dihitung sebagai biaya.",
+                "Unmatched QRIS refunds found. Check Bulk QRIS to keep refunds out of the fee.")}</p>
+            {!laterReceipt && <Button type="button" variant="outline" className="w-full" disabled={busy} onClick={() => switchMode(true)}>
+              {t("Periksa refund QRIS", "Review QRIS refunds")}
+            </Button>}
+          </div>}
+          {checkRefunds && !requireBatch && difference === BigInt(0) && <label className="flex min-h-11 cursor-pointer items-center gap-3 rounded-lg border p-2">
             <input type="checkbox" className="size-5 shrink-0 accent-primary" checked={reviewedRefunds}
               disabled={busy} onChange={event => setReviewedRefunds(event.target.checked)} />
-            {t("Saya sudah memeriksa potongan refund dan biaya pada rincian QRIS.",
-              "I verified refunds and fees against the QRIS statement.")}
+            {batch ? t("Saya sudah memeriksa potongan refund dan biaya pada rincian QRIS.",
+              "I verified refunds and fees against the QRIS statement.") :
+              t("Saya sudah memeriksa rincian pencairan campuran ini. Biaya tidak mencakup refund QRIS.",
+                "I verified this mixed settlement. The fee excludes QRIS refunds.")}
           </label>}
           {batch && hasRefunds === false && !refunds.length && withheld > BigInt(0) && withheld <= BigInt(Number.MAX_SAFE_INTEGER) && fee === 0 &&
             <Button className="h-auto w-full whitespace-normal" type="button" variant="outline" disabled={busy}

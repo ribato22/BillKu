@@ -12,7 +12,8 @@ type Posting = { id: string; kind: string; date: Date; amount: bigint; label: st
   assignable: boolean; correctable: boolean; group: string; linked: boolean };
 
 // The statement attributes existing postings to accounts. It must never create a second cash movement.
-export async function cashBook(tx: Prisma.TransactionClient, businessId: string, sheet: Scope, end: Date) {
+export async function cashBook(tx: Prisma.TransactionClient, businessId: string, sheet: Scope, end: Date,
+  frozenQris?: ReadonlyMap<string, unknown> | null) {
   const { currencyCode, catalogMinorUnit } = sheet;
   const where = { businessId, currencyCode };
   const date = { lt: end };
@@ -74,8 +75,13 @@ export async function cashBook(tx: Prisma.TransactionClient, businessId: string,
     for (const part of entry.allocations) links.set('payment:' + part.paymentId, id);
     if (entry.recordKind === 'pos' && entry.posMatch) {
       // Attribute each existing receipt separately, keeping its original WIB date.
-      for (const part of entry.posMatch.allocations) links.set('pos:' + part.transactionId, id);
-      for (const refund of entry.posRefunds) links.set('posRefund:' + refund.returnId, id);
+      // A link created after closing cannot reassign an unassigned receipt in that frozen book.
+      for (const part of entry.posMatch.allocations) {
+        if (!frozenQris?.has('sale:' + part.transactionId)) links.set('pos:' + part.transactionId, id);
+      }
+      for (const refund of entry.posRefunds) {
+        if (!frozenQris?.has('refund:' + refund.returnId)) links.set('posRefund:' + refund.returnId, id);
+      }
       if (entry.posMatch.feeExpenseId) links.set('expense:' + entry.posMatch.feeExpenseId, id);
     } else if (entry.recordId) links.set(entry.recordKind + ':' + entry.recordId, id);
     if (entry.recordId && (entry.recordKind === 'internalIn' || entry.recordKind === 'internalOut' || entry.recordKind === 'expense')) {

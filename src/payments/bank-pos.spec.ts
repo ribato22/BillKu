@@ -66,6 +66,73 @@ describe('Bank deposits from register sales', () => {
       currencyCode: 'IDR', currencyMinorUnit: 0, paymentMethod: 'qris', items: '[]', reason: 'Retur', createdAt: date, ...extra } });
   const range = { from: '2025-01-04', to: '2025-02-04' };
 
+  it('scopes the owner queue, keeps currency precision across pages and excludes released or claimed items', async () => {
+    const one = await sale(90000, { cashAccountId: accountId });
+    const two = await sale(1000001, { currencyMinorUnit: 2 });
+    await sale(500, { currencyCode: 'USD', currencyMinorUnit: 2 });
+    await refund(one.id, 10000);
+    await refund(two.id, 1, { cancelledAt: date });
+    await sale(10000, { paymentMethod: 'transfer' });
+    await sale(5000, { voidedAt: date });
+    await sale(200, { currencyCode: null });
+    const other = await shop();
+    await sale(10, { businessId: other.businessId });
+    await expect(bank.pending({ ...other, businessId })).rejects.toMatchObject({ status: 403 });
+    await expect(bank.pending(user, 0)).rejects.toMatchObject({ status: 400 });
+    const page = await bank.pending(user, 2, 1);
+    expect(page.total).toBe(4);
+    expect(page.rows).toHaveLength(1);
+    expect(page.totals).toEqual(expect.arrayContaining([
+      { currencyCode: 'IDR', currencyMinorUnit: 2, gross: 10000001, refunded: 1000000, net: 9000001 },
+      { currencyCode: 'USD', currencyMinorUnit: 2, gross: 500, refunded: 0, net: 500 },
+    ]));
+    const row = await deposit(90000);
+    await bank.match(user, row.id, await confirmation(row, [one.id]));
+    expect((await bank.pending(user)).total).toBe(3);
+  });
+
+  it('never uses an unarchived closed receipt or refund even when bulk QRIS is requested', async () => {
+    const old = new Date('2025-01-31T16:59:59.999Z');
+    const ticket = await sale(100000, { createdAt: old });
+    const returned = await refund(ticket.id, 20000, { createdAt: old });
+    const row = await deposit(79300);
+    await db.business.update({ where: { id: businessId }, data: { closedThrough: '2025-01' } });
+    expect(await bank.candidates(user, row.id, '', 1, 20, range)).toMatchObject({ total: 0, refundTotal: 0 });
+    await expect(bank.preview(user, row.id, { ...choice(row, [ticket.id], 700), qrisBatch: true,
+      reviewedRefunds: true, refundIds: [returned.id] })).rejects.toMatchObject({ status: 409 });
+  });
+
+  it('requires a QRIS review even in regular mode when a refund appears before saving', async () => {
+    const row = await deposit(79300);
+    const ticket = await sale();
+    const input = choice(row, [ticket.id], 20700);
+    const saved = await confirmation(row, input.transactionIds, input.fee);
+    await refund(ticket.id, 20000);
+    await expect(bank.match(user, row.id, saved)).rejects.toMatchObject({ status: 400 });
+    await expect(bank.preview(user, row.id, input)).rejects.toMatchObject({ status: 400 });
+    await expect(bank.preview(user, row.id, { ...input, reviewedRefunds: true })).rejects.toMatchObject({ status: 400 });
+    expect(await bank.candidates(user, row.id, 'hidden')).toMatchObject({ hasEligibleRefunds: true });
+    expect(await expenses()).toHaveLength(0);
+    expect(await db.posBankMatch.count({ where: { entryId: row.id } })).toBe(0);
+  });
+
+  it('requires explicit review for mixed tenders and rechecks the available refunds on save', async () => {
+    const ticket = await sale(80000);
+    const other = await sale(20000, { paymentMethod: 'transfer' });
+    const row = await deposit(99300);
+    await refund(ticket.id, 10000);
+    const input = choice(row, [ticket.id, other.id], 700);
+    await expect(bank.preview(user, row.id, input)).rejects.toMatchObject({ status: 400 });
+    const checked = { ...input, reviewedRefunds: true };
+    const preview = await bank.preview(user, row.id, checked);
+    await refund(ticket.id, 9000);
+    await expect(bank.match(user, row.id, { ...checked, reviewVersion: preview.reviewVersion, requestId: randomUUID() }))
+      .rejects.toMatchObject({ status: 409 });
+    expect((await bank.preview(user, row.id, checked)).fee).toBe(700);
+    const nonQris = await deposit(19500);
+    expect((await bank.preview(user, nonQris.id, choice(nonQris, [other.id], 500))).fee).toBe(500);
+  });
+
   it('takes two QRIS refunds out of the net settlement, keeping one real fee and releasing the original refunds on unlink', async () => {
     const row = await deposit(79300);
     const receipt = await sale();

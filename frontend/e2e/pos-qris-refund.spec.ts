@@ -1,7 +1,63 @@
+import { randomUUID } from "node:crypto";
 import { expect, test } from "@playwright/test";
 import { registerRefund } from "./pos-bank-refund-fixture";
 
 test.use({ viewport: { width: 360, height: 720 }, timezoneId: "America/Los_Angeles" });
+
+test("regular QRIS stops a refund disguised as a fee and moves the receipt to bulk review", async ({ page, baseURL }) => {
+  const { sale, refund, upload, dialog, button, api } = await registerRefund(page, baseURL!, "qris");
+  const returned = await refund(2);
+  const { row } = await upload("QRIS-GUARD", 79300);
+  await row.getByRole("button", { name: "Tautkan struk kasir" }).click();
+  const receipt = dialog.getByRole("checkbox", { name: new RegExp(sale.receiptNumber) });
+  await receipt.check();
+  const fee = dialog.getByLabel("Biaya pencairan", { exact: true });
+  await fee.fill("20700");
+  const preview = button("Tinjau pencairan");
+  await expect(preview).toBeDisabled();
+  await button("Periksa refund QRIS").click();
+  await expect(button("QRIS massal")).toHaveAttribute("aria-pressed", "true");
+  await expect(fee).toHaveValue("20700");
+  await expect(dialog.getByRole("checkbox", { name: new RegExp(returned.id.slice(-8), "i") })).toBeVisible();
+  await expect(receipt.last()).toBeChecked();
+  await dialog.getByRole("checkbox", { name: new RegExp(returned.id.slice(-8), "i") }).check();
+  await expect(fee).toHaveValue("");
+  await fee.fill("700");
+  await dialog.getByRole("checkbox", { name: /Saya sudah memeriksa/ }).check();
+  await preview.click();
+  await expect(dialog.locator("dl")).toContainText("20.000");
+  await button("Konfirmasi pencairan").click();
+  await expect(row.getByRole("button", { name: "Lepas pencairan" })).toBeVisible();
+  expect(await api("expenses")).toMatchObject([{ amount: "700" }]);
+});
+
+test("a mixed payout requires an explicit fee check which expires when the selection changes", async ({ page, baseURL }) => {
+  const { sale, refund, upload, dialog, button, api } = await registerRefund(page, baseURL!, "qris", "en");
+  await refund(2);
+  const shift = await api("pos/sessions/active");
+  const card = await api("pos/sessions/" + shift.id + "/transactions", {
+    requestId: randomUUID(), paymentMethod: "debit_card", items: [{ productName: "Kopi", unitPrice: 50000 }],
+  });
+  const { row } = await upload("QRIS-MIXED", 149300);
+  await row.getByRole("button", { name: "Link POS receipts" }).click();
+  const cardBox = dialog.getByRole("checkbox", { name: new RegExp(card.receiptNumber) });
+  await cardBox.check();
+  await dialog.getByRole("checkbox", { name: new RegExp(sale.receiptNumber) }).check();
+  await dialog.getByLabel("Settlement fee", { exact: true }).fill("700");
+  const preview = button("Review settlement");
+  const consent = dialog.getByRole("checkbox", { name: /I verified/ });
+  await expect(preview).toBeDisabled();
+  await consent.check();
+  await expect(preview).toBeEnabled();
+  await cardBox.uncheck();
+  await cardBox.check();
+  await expect(consent).not.toBeChecked();
+  await consent.check();
+  await preview.click();
+  await button("Confirm settlement").click();
+  await expect(row.getByRole("button", { name: "Unlink settlement" })).toBeVisible();
+  expect(await api("expenses")).toMatchObject([{ amount: "700" }]);
+});
 
 test("bulk QRIS separates two refunds from the fee, replays a lost confirmation and releases the refunds", async ({ page, baseURL }) => {
   const { api, refund, upload, book, stock, dialog, button } = await registerRefund(page, baseURL!, "qris");

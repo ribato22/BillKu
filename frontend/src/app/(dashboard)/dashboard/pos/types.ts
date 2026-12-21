@@ -39,7 +39,7 @@ export interface Sale extends Currency {
   }[];
 }
 
-export type HandoverEntry = { kind: "in" | "out" | "expense"; amount: MinorAmount; date: string };
+export type HandoverEntry = { kind: "in" | "out" | "expense"; amount: MinorAmount; date: string; interDrawer?: boolean };
 
 export interface Shift extends Currency {
   id: string;
