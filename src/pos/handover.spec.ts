@@ -75,6 +75,28 @@ describe('cash posted between drawer counts', () => {
     expect(await preview()).not.toHaveProperty('handoverVersion');
   });
 
+  it('does not fund a second withdrawal by moving a counted payment into the handover window', async () => {
+    const original = randomUUID();
+    const earlier = new Date(date.getTime() - 86400000);
+    await db.cancelledPayment.create({ data: { id: original, invoiceId, currencyCode: 'IDR', date: earlier,
+      createdAt: earlier, receiptPublicId: randomUUID(), amount: 10000, method: 'cash', receiptInvoiceNumber: 'old',
+      receiptBusinessName: 'Private', receiptCustomerName: 'Private', cancelledBy: 'Owner', cancelledByUserId: cashierId } });
+    const next = await db.payment.create({ data: {
+      invoiceId, currencyCode: 'IDR', date, cashAccountId: drawer, amount: 10000, method: 'cash',
+    } });
+    const audit = { businessId, userId: cashierId, resource: 'payment', resourceId: original };
+    await db.auditLog.createMany({ data: [
+      { ...audit, action: 'cancel', changes: JSON.stringify({ currencyCode: 'IDR', cashAccountId: drawer }) },
+      { ...audit, action: 'correct', changes: JSON.stringify({ currencyCode: 'IDR', replacementPaymentId: next.id }) },
+    ] });
+    expect(await preview()).not.toHaveProperty('expectedOpeningCash');
+    await expect(counterCash(db, businessId, { code: 'IDR', minorUnit: 0 }, 'in', null,
+      { amount: 10001, counterAccountId: drawer }, true)).rejects.toMatchObject({ status: 409 });
+    await db.payment.update({ where: { id: next.id }, data: { amount: 9000 } });
+    expect(await preview()).toMatchObject({ expectedOpeningCash: 9000,
+      handoverEntries: [{ kind: 'out', source: 'payment', amount: 1000 }] });
+  });
+
   it('nets same-day replacements of receipts and credit refunds already in the count', async () => {
     const original = randomUUID();
     await db.cancelledPayment.create({ data: { id: original, invoiceId, currencyCode: 'IDR', date,

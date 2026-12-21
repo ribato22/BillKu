@@ -35,6 +35,9 @@ export async function netReplacements(tx: Prisma.TransactionClient, businessId: 
     let id = old.id;
     for (let i = 0; i < links.size && links.has(id); i++) id = links.get(id)!;
     const next = result.get(id);
+    // Moving the date of an already counted payment into this window
+    // brings in only the difference. Ignore unrelated backdated reversals.
+    if (old.date >= date.lt || (old.date < date.gte && !next)) return;
     const digits = Math.max(old.digits, next?.digits ?? 0);
     const amount = (next ? next.amount * currencyScale(next.digits, digits) : 0n) -
       old.amount * currencyScale(old.digits, digits);
@@ -42,7 +45,7 @@ export async function netReplacements(tx: Prisma.TransactionClient, businessId: 
   }
   if (payments.length) {
     const prior = await tx.cancelledPayment.findMany({
-      where: { invoice, currencyCode, date, id: { in: payments }, createdAt: { lte: start }, cancelledAt: createdAt },
+      where: { invoice, currencyCode, id: { in: payments }, createdAt: { lte: start }, cancelledAt: createdAt },
       select: { id: true, date: true, amount: true, invoice: { select: { currencyMinorUnit: true } } },
     });
     for (const p of prior) reverse({ source: 'payment', id: p.id, date: p.date, amount: p.amount, digits: p.invoice.currencyMinorUnit });
@@ -63,7 +66,7 @@ export async function netReplacements(tx: Prisma.TransactionClient, businessId: 
       if (!counted.has(row.id)) continue;
       const proof = JSON.parse(row.originalProof);
       const when = new Date(proof.date + 'T00:00:00+07:00');
-      if (proof.kind === 'refund' && when >= date.gte && when < date.lt) {
+      if (proof.kind === 'refund' && Number.isFinite(when.getTime())) {
         reverse({ source: 'balanceRefund', id: row.id, date: when, amount: -BigInt(proof.amount),
           digits: row.sourceInvoice.currencyMinorUnit });
       }
