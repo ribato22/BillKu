@@ -5,12 +5,12 @@ import type { CurrentUserData } from '../auth/decorators';
 import { jakartaDateKey, jakartaDateRange, jakartaDay } from '../common/jakarta-calendar';
 import { assertPeriodOpen } from '../common/period-lock';
 import { digest } from '../payments/bank-match';
-import { assertRegisterAccount, assertOutsideDrawer } from '../payments/cash-account';
 import { documentAmount } from '../payments/payment-receipt';
 import { PrismaService } from '../prisma/prisma.service';
 import { catalogCurrency } from '../reports/report-currency';
 import { assertPosActor } from './pos-actor';
-import { shiftView, tenderFields } from './shift';
+import { changeDrawer, ConfirmDrawerChange, drawerAccounts, DrawerChange, drawerHistory } from './drawer-change';
+import { shiftView, shiftInclude } from './shift';
 
 export type DrawerInput = {
   requestId: string;
@@ -39,7 +39,7 @@ function validate(body: DrawerInput) {
 function movementView(row: POSDrawerMovement) {
   const { id, sessionId, actorName, requestId, kind, reason, counterAccountId, counterName, transferId, expenseId, createdAt } = row;
   return { id, sessionId, actorName, requestId, kind, amount: documentAmount(row.amount), reason,
-    counterAccountId, counterName, transferId, expenseId, createdAt };
+    counterAccountId, counterName, transferId, expenseId, createdAt, revision: row.revision, cancelledAt: row.cancelledAt };
 }
 
 @Injectable()
@@ -72,7 +72,12 @@ export class DrawerService {
         select: { movements: { where: { businessId }, orderBy: [{ createdAt: 'asc' }, { id: 'asc' }] } },
       });
       if (!session) throw new NotFoundException('Sif tidak ditemukan.');
-      return session.movements.map(movementView);
+      const changes = await drawerHistory(tx, businessId, session.movements);
+      return session.movements.map(row => {
+        const history = changes.get(row.id);
+        return { ...movementView(row), ...(history && { original: history[history.length - 1].before }),
+          ...(history && role === 'owner' && { history }) };
+      });
     });
   }
 
@@ -83,18 +88,23 @@ export class DrawerService {
       await assertPosActor(tx, businessId, userId, ['supervisor']);
       const session = await tx.pOSSession.findFirst({
         where: { id: sessionId, businessId, cashierId: userId },
-        include: {
-          transactions: { where: { businessId }, select: tenderFields },
-          refunds: { where: { businessId, paymentMethod: 'cash', cancelledAt: null }, select: { total: true } },
-          movements: { where: { businessId }, select: { id: true, kind: true, amount: true } },
-        },
+        include: shiftInclude(businessId),
       });
       if (!session) throw new NotFoundException('Sif tidak ditemukan.');
       // A retry may arrive after counting the drawer or closing the period.
       const prior = await tx.pOSDrawerMovement.findUnique({ where: { businessId_requestId: { businessId, requestId } } });
       if (prior) {
         if (prior.payloadHash !== payloadHash) throw new ConflictException('Referensi ini sudah dipakai untuk mutasi laci lain.');
-        return movementView(prior);
+        if (!prior.revision) return movementView(prior);
+        // The original request describes the posting before the owner's
+        // corrections, even if the linked expense was subsequently removed.
+        const created = await tx.auditLog.findFirst({ where: { businessId, userId,
+          resource: 'pos-drawer', action: 'create', resourceId: prior.id }, select: { changes: true } });
+        if (!created?.changes) throw new ConflictException('Periksa riwayat mutasi laci.');
+        const original = JSON.parse(created.changes);
+        return movementView({ ...prior, amount: BigInt(original.amount), reason: original.reason,
+          counterAccountId: original.counterAccountId, counterName: original.counterName, expenseId: original.expenseId,
+          revision: 0, cancelledAt: null });
       }
       const { currencyCode, currencyMinorUnit, drawerAccountId } = session;
       if (session.closedAt || !drawerAccountId) throw new ConflictException('Buka sif dengan akun kas laci terlebih dahulu.');
@@ -110,14 +120,7 @@ export class DrawerService {
 
       const date = new Date();
       await assertPeriodOpen(tx, businessId, date);
-      const drawer = await assertRegisterAccount(tx, businessId, currencyCode, date, drawerAccountId);
-      if (drawer?.kind !== 'cash') throw new BadRequestException('Gunakan akun kas untuk laci.');
-      const other = await assertRegisterAccount(tx, businessId, currencyCode, date, counterAccountId);
-      if (other && (other.id === drawerAccountId || !['cash', 'bank'].includes(other.kind) ||
-          (kind === 'deposit' && other.kind !== 'bank') || (kind === 'out' && other.kind !== 'cash'))) {
-        throw new BadRequestException('Pilih kas lain untuk uang keluar atau rekening bank untuk setoran.');
-      }
-      await assertOutsideDrawer(tx, businessId, other?.id);
+      const other = await drawerAccounts(tx, businessId, currencyCode, date, drawerAccountId, kind, counterAccountId);
 
       // The opening count never creates a posting. Each subsequent movement has
       // exactly one source in the books, committed together with its drawer row.
@@ -142,5 +145,13 @@ export class DrawerService {
       } });
       return result;
     });
+  }
+
+  preview(user: CurrentUserData, sessionId: string, id: string, body: DrawerChange) {
+    return this.db.$transaction(tx => changeDrawer(tx, user, sessionId, id, body));
+  }
+
+  change(user: CurrentUserData, sessionId: string, id: string, body: ConfirmDrawerChange) {
+    return this.db.$transaction(tx => changeDrawer(tx, user, sessionId, id, body, body));
   }
 }

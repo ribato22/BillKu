@@ -22,7 +22,7 @@ type ReviewStatus = "saved" | "changed" | "missing" | "deleted";
 export type ReviewEntry = {
   id: string;
   kind: "payment" | "transfer" | "balance" | "expense" | "purchase" | "credit" | "delivery" | "return" |
-    "stockCount" | "stockAdjustment" | "closeBooks" | "reopenBooks" | "paymentCorrection" | "posSale" | "posChange" | "posDrawer";
+    "stockCount" | "stockAdjustment" | "closeBooks" | "reopenBooks" | "paymentCorrection" | "posSale" | "posChange" | "posDrawer" | "posDrawerChange";
   href: string;
   date?: string;
   label?: string;
@@ -80,6 +80,24 @@ const receiptChange = z.object({
 });
 
 function entryFor(key: string, scope: string, paymentScope: string): ReviewEntry | undefined {
+  if (key === "pos-drawer-change:" + scope) {
+    const raw = readSubmission(key);
+    if (!raw) return;
+    const id = z.string().regex(/^[a-z0-9_-]{1,128}$/i);
+    const { sessionId, movementId, body } = z.object({
+      sessionId: id, movementId: id, body: z.object({ requestId: z.uuidv4() }),
+    }).parse(JSON.parse(raw));
+    return {
+      id: key + ":" + body.requestId, kind: "posDrawerChange", href: "/dashboard/pos",
+      check: async () => {
+        const rows = await get("/pos/sessions/" + sessionId + "/drawer");
+        if (!Array.isArray(rows)) throw new Error("Unexpected drawer history");
+        const row = rows.find(item => item.sessionId === sessionId && item.id === movementId);
+        if (!row) throw new Error("Movement unavailable");
+        return row.history?.some((item: { requestId: string }) => item.requestId === body.requestId) ? "saved" : "missing";
+      },
+    };
+  }
   if (key === "pos-drawer:" + scope) {
     const raw = readSubmission(key);
     if (!raw) return;

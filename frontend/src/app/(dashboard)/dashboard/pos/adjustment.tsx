@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { useLocale } from "next-intl";
 import { z } from "zod";
 import { useAuth } from "@/components/auth-provider";
@@ -10,7 +10,7 @@ import { authService } from "@/lib/auth";
 import { generateId } from "@/lib/id";
 import type { MinorAmount } from "@/lib/money";
 import { clearSubmission, readSubmission, retainSubmission } from "@/lib/submission-recovery";
-import { methodLabel, money, shiftTime, type Sale, type Translate } from "./types";
+import { methodLabel, money, shiftTime, type Sale, type Shift, type Translate } from "./types";
 import { AdjustmentForm, type Draft } from "./adjustment-form";
 import { isCurrentPosScope } from "./pos-scope";
 
@@ -134,9 +134,50 @@ function rejection(message: unknown, t: Translate) {
     "Change rejected. Review the latest receipt, shift, account, and amounts.");
 }
 
-export function AdjustmentDialog({ saleId, recovery, close, refresh }: {
+const amount = z.union([z.int(), z.string().regex(/^-?\d+$/)]);
+const cashShortage = z.object({
+  code: z.literal("INSUFFICIENT_CASH"), available: amount, required: amount, shortage: amount,
+  currencyCode: z.string().regex(/^[A-Z]{3}$/), currencyMinorUnit: z.int().min(0).max(9),
+  canTopUp: z.boolean(), sessionId: id, shiftVersion: z.string(),
+});
+type Shortage = z.infer<typeof cashShortage>;
+
+function InsufficientCash({ info, shift, drawerControl, chooseMethod, t }: {
+  info: Shortage; shift?: Shift | null; drawerControl: ReactNode; chooseMethod?: () => void; t: Translate;
+}) {
+  const own = shift?.id === info.sessionId;
+  const changed = own && shift.shiftVersion !== info.shiftVersion;
+  const topUp = own && info.canTopUp && !!drawerControl;
+  return <section className="bk-paper space-y-3 p-3">
+    {changed ? <p role="status">{t("Saldo laci berubah. Tinjau kembali sebelum melanjutkan.",
+      "The drawer balance changed. Review the change again.")}</p> : <div role="alert" className="space-y-1">
+      <p className="flex flex-wrap justify-between gap-1 font-semibold text-destructive">
+        {t("Tunai kurang", "Cash shortfall")}<span className="bk-amount">{money(info, info.shortage)}</span>
+      </p>
+      <p className="flex flex-wrap justify-between gap-1">
+        {t("Tersedia di laci", "Available in drawer")}<span className="bk-amount">{money(info, info.available)}</span>
+      </p>
+      <p className="flex flex-wrap justify-between gap-1">
+        {t("Dibutuhkan", "Cash required")}<span className="bk-amount">{money(info, info.required)}</span>
+      </p>
+    </div>}
+    {!changed && topUp && <p>{t("Setelah memindahkan uang ke laci, catat sebagai Uang masuk lalu tinjau kembali.",
+      "After moving funds into the drawer, record Cash in and review again.")}</p>}
+    {!changed && chooseMethod && <p>{t("Pilih metode lain hanya jika refund dilakukan dengan cara itu.",
+      "Choose another method only if that is how you refunded the customer.")}</p>}
+    {!changed && !chooseMethod && !topUp && <p>{t("Periksa saldo dan transaksi sif yang bersangkutan.",
+      "Check the affected shift’s balance and transactions.")}</p>}
+    {topUp && drawerControl}
+    {!changed && chooseMethod && <Button variant="outline" onClick={chooseMethod}>
+      {t("Ganti metode refund", "Change refund method")}
+    </Button>}
+  </section>;
+}
+
+export function AdjustmentDialog({ saleId, recovery, close, refresh, drawerControl, shift }: {
   saleId: string; recovery: ReturnType<typeof useAdjustmentRecovery>;
   close: (item?: Sale) => void; refresh: () => void;
+  drawerControl?: ReactNode; shift?: Shift | null;
 }) {
   const locale = useLocale();
   const { role } = useAuth();
@@ -150,6 +191,8 @@ export function AdjustmentDialog({ saleId, recovery, close, refresh }: {
   const [reason, setReason] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const [shortage, setShortage] = useState<Shortage>();
+  const method = useRef<HTMLSelectElement>(null);
   const [message, setMessage] = useState("");
   const [missing, setMissing] = useState("");
   const lock = useRef(false);
@@ -158,6 +201,7 @@ export function AdjustmentDialog({ saleId, recovery, close, refresh }: {
   const content = useRef<HTMLDivElement>(null);
   const stage = preview ? "review" : mode ?? "details";
   useEffect(() => { content.current?.scrollTo(0, 0); }, [stage, error, pending?.body.requestId]);
+  useEffect(() => { if (shortage) content.current?.scrollTo(0, 0); }, [shortage]);
   useEffect(() => {
     const controller = new AbortController();
     void loadDetail(path, controller.signal).then(result => {
@@ -167,6 +211,7 @@ export function AdjustmentDialog({ saleId, recovery, close, refresh }: {
   }, [path]);
 
   function edit(next?: Mode) {
+    setShortage(undefined);
     setMode(next);
     setPreview(undefined);
     setReason("");
@@ -177,6 +222,7 @@ export function AdjustmentDialog({ saleId, recovery, close, refresh }: {
   async function review(input: Draft) {
     if (lock.current || pending || !detail || !permitted(input.mode) || !isCurrentPosScope(scope)) return;
     const draft = { ...input, saleVersion: detail.saleVersion };
+    setShortage(undefined);
     lock.current = true;
     setBusy(true);
     setError("");
@@ -185,7 +231,9 @@ export function AdjustmentDialog({ saleId, recovery, close, refresh }: {
         method: "POST", body: JSON.stringify(draft), signal: AbortSignal.timeout(30000),
       });
       const result = await response.json();
-      if (!response.ok || !result.data?.reviewVersion) setError(rejection(result.message, t));
+      const issue = response.status === 409 && cashShortage.safeParse(result).data;
+      if (issue) { setShortage(issue); refresh(); }
+      else if (!response.ok || !result.data?.reviewVersion) setError(rejection(result.message, t));
       else setPreview({ draft, review: result.data });
     } catch { setError(t("Pratinjau gagal. Silakan coba lagi.", "Preview unavailable. Try again.")); }
     finally { lock.current = false; setBusy(false); }
@@ -200,6 +248,7 @@ export function AdjustmentDialog({ saleId, recovery, close, refresh }: {
     setMessage("");
     try {
       let declined = "";
+      let issue: Shortage | undefined;
       if (action !== "check") {
         if (!retainSubmission(key, item, action)) {
           setError(t("Periksa tab lain atau izin penyimpanan peramban.", "Check other tabs and browser storage permissions."));
@@ -209,7 +258,9 @@ export function AdjustmentDialog({ saleId, recovery, close, refresh }: {
           method: "POST", body: JSON.stringify(item.body), signal: AbortSignal.timeout(30000),
         });
         if ([400, 403, 404, 409, 422].includes(response.status)) {
-          declined = rejection((await response.json().catch(() => null))?.message, t);
+          const body = await response.json().catch(() => null);
+          if (response.status === 409) issue = cashShortage.safeParse(body).data;
+          declined = rejection(body?.message, t);
         } else if (!response.ok) throw Error("Unconfirmed");
       }
       const result = await loadDetail(path, AbortSignal.timeout(20000));
@@ -219,6 +270,7 @@ export function AdjustmentDialog({ saleId, recovery, close, refresh }: {
         clearSubmission(key, item);
         edit();
         if (saved) setMessage(t("Perubahan tersimpan.", "Change saved."));
+        else if (issue) setShortage(issue);
         else setError(declined);
         refresh();
       } else if (action === "check") setMissing(item.body.requestId);
@@ -248,6 +300,11 @@ export function AdjustmentDialog({ saleId, recovery, close, refresh }: {
         <DialogDescription className="bk-code">{sale ? sale.receiptNumber + " · " + shiftTime(sale.createdAt, locale) : "…"}</DialogDescription>
       </div>
       {error && <p role="alert" className="text-destructive">{error}</p>}
+      {shortage && !pending && <InsufficientCash info={shortage} shift={shift} drawerControl={drawerControl} t={t}
+        chooseMethod={mode === "return" ? () => {
+          method.current?.focus();
+          method.current?.scrollIntoView({ block: "center" });
+        } : undefined} />}
       {message && <p role="status" className="font-medium text-primary">{message}</p>}
       {pending && busy ? <p role="status">{t("Memeriksa perubahan…", "Checking change…")}</p> :
         pending ? !permitted(pending.body.mode) ? <p>{t("Hubungi pemilik untuk memeriksa perubahan.", "Ask the owner to review this change.")}</p> :
@@ -263,8 +320,9 @@ export function AdjustmentDialog({ saleId, recovery, close, refresh }: {
         !detail ? <p>{detail === null ? t("Tutup dan buka ulang untuk mencoba lagi.", "Close and reopen to retry.") : t("Memuat…", "Loading…")}</p> :
         !mode ? <Overview detail={detail} edit={edit} locale={locale} t={t} owner={owner} /> :
         <>
-          <div hidden={!!preview}>
-            <AdjustmentForm detail={detail} mode={mode} busy={busy} t={t} review={review} cancel={() => edit()} owner={owner} />
+          <div hidden={!!preview} onChange={() => setShortage(undefined)}>
+            <AdjustmentForm detail={detail} mode={mode} busy={busy} t={t} review={review} cancel={() => edit()} owner={owner}
+              methodRef={method} onSelectAll={() => setShortage(undefined)} />
           </div>
           {preview && <ReviewChange sale={detail.sale} review={preview.review} mode={mode} t={t}
             reason={reason} setReason={setReason} confirm={confirm} back={() => setPreview(undefined)} busy={busy} />}

@@ -1,6 +1,7 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useSearchParams } from "next/navigation";
+import { Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { useLocale } from "next-intl";
 import { History as HistoryIcon, LockKeyhole, RefreshCcw } from "lucide-react";
 import { useAuth } from "@/components/auth-provider";
@@ -23,7 +24,7 @@ export default function CashierPage() {
   const { business, user, role } = useAuth();
   if (!business || !user || (role !== "owner" && !isRegisterRole(role))) return null;
   const scope = business.id + ":" + user.id;
-  return <Cashier key={scope} scope={scope} name={business.name} />;
+  return <Suspense><Cashier key={scope} scope={scope} name={business.name} /></Suspense>;
 }
 
 function Cashier({ scope, name }: { scope: string; name: string }) {
@@ -38,7 +39,8 @@ function Cashier({ scope, name }: { scope: string; name: string }) {
   const drawer = useDrawerRecovery(scope);
   const { role } = useAuth();
   const canManage = role === "owner" || role === "supervisor";
-  const [panel, setPanel] = useState<"close" | "history" | null>(null);
+  const review = useSearchParams().get("review") === "shifts";
+  const [panel, setPanel] = useState<"close" | "history" | null>(review ? "history" : null);
   const [failed, setFailed] = useState(false);
   const [busy, setBusy] = useState(false);
   const [revision, setRevision] = useState(0);
@@ -74,18 +76,27 @@ function Cashier({ scope, name }: { scope: string; name: string }) {
     }
     void load().catch(() => { if (!controller.signal.aborted) setFailed(true); });
     const update = () => { if (!writing.current) refresh(); };
+    const movementChanged = (event: Event) => {
+      const id = (event as CustomEvent<string>).detail;
+      setClosed(item => item?.id === id ? null : item);
+      update();
+    };
+    window.addEventListener("billku:drawer-updated", movementChanged);
     window.addEventListener("online", update);
     window.addEventListener("focus", update);
     return () => {
       controller.abort();
+      window.removeEventListener("billku:drawer-updated", movementChanged);
       window.removeEventListener("online", update);
       window.removeEventListener("focus", update);
     };
   }, [revision, refresh]);
 
-  async function changeShift(cash?: number, drawerAccountId?: string) {
+  async function changeShift(cash?: number, drawerAccountId?: string, previousSessionId?: string,
+    openingReason?: string, closingReason?: string) {
     if (writing.current || !isOnline || sale.pending || shift === undefined ||
-        readSubmission(saleKey(scope)) || (canManage && readSubmission(recovery.key)) || readSubmission(drawer.key) || !isCurrentPosScope(scope)) return;
+        readSubmission(saleKey(scope)) || (canManage && readSubmission(recovery.key)) || readSubmission(drawer.key) ||
+        readSubmission(drawer.changeKey) || !isCurrentPosScope(scope)) return;
     writing.current = true;
     current.current?.abort();
     setBusy(true);
@@ -93,7 +104,8 @@ function Cashier({ scope, name }: { scope: string; name: string }) {
     try {
       const res = await authService.fetchWithAuth(shift ? "/pos/sessions/" + shift.id + "/close" : "/pos/sessions/open", {
         method: "POST", signal: AbortSignal.timeout(30000),
-        body: JSON.stringify(shift ? { closingCash: cash, expectedTotalTx: shift.totalTx, expectedVersion: shift.shiftVersion } : { openingCash: cash, drawerAccountId }),
+        body: JSON.stringify(shift ? { closingCash: cash, closingReason, expectedTotalTx: shift.totalTx, expectedVersion: shift.shiftVersion }
+          : { openingCash: cash, drawerAccountId, previousSessionId, openingReason }),
       });
       if (!res.ok) throw Error("Unconfirmed");
       const { data } = await res.json();
@@ -112,7 +124,8 @@ function Cashier({ scope, name }: { scope: string; name: string }) {
     }
   }
 
-  const disabled = !isOnline || busy || !!sale.pending || (canManage && !!recovery.pending) || !!drawer.pending || drawer.corrupt || failed;
+  const disabled = !isOnline || busy || !!sale.pending || (canManage && !!recovery.pending) || !!drawer.pending || !!drawer.change || drawer.corrupt || failed;
+  const drawerControl = <DrawerControls scope={scope} shift={shift} disabled={disabled} recovery={drawer} refresh={refresh} />;
   return <div className="mx-auto max-w-7xl space-y-4">
     <div className="flex flex-wrap items-center justify-between gap-2">
       <h1>{t("Kasir", "Register")}</h1>
@@ -137,14 +150,14 @@ function Cashier({ scope, name }: { scope: string; name: string }) {
       </Button>
     </section>}
     {canManage && recovery.corrupt && <p role="alert">{t("Referensi perubahan rusak. Periksa riwayat.", "Invalid saved change. Check receipt history.")}</p>}
-    <DrawerControls scope={scope} shift={shift} disabled={disabled} recovery={drawer} refresh={refresh} />
+    {!(canManage && manage) && drawerControl}
     {failed && <Button variant="outline" onClick={refresh}>{t("Muat ulang sif", "Reload shift")}</Button>}
     {shift === undefined ? !failed && <p role="status">{t("Memeriksa sif…", "Checking shift…")}</p> : !shift ? <>
         {closed && <section aria-live="polite" className="bk-paper mx-auto max-w-md space-y-3 p-5">
           <h2 className="font-semibold text-primary">{t("Sif ditutup", "Shift closed")}</h2>
           <Breakdown shift={closed} />
         </section>}
-        {!sale.pending && <OpenShift disabled={disabled} start={changeShift} />}
+        {!sale.pending && <OpenShift disabled={disabled} revision={revision} start={changeShift} />}
       </> : <>
         <div className="bk-paper flex items-center justify-between gap-2 px-3 py-2 text-xs sm:text-sm">
           <div className="flex min-w-0 flex-1 flex-wrap items-center justify-between gap-x-4 gap-y-1">
@@ -160,12 +173,12 @@ function Cashier({ scope, name }: { scope: string; name: string }) {
               disabled={disabled} submit={sale.submit} mark={setInCart} />
           </div> : <Breakdown shift={shift} />}
       </>}
-    {panel === "close" && shift && <CloseShift key={shift.id + ":" + shift.shiftVersion} shift={shift} close={changeShift}
+    {panel === "close" && shift && <CloseShift key={shift.id + ":" + shift.shiftVersion} shift={shift} close={(cash, reason) => changeShift(cash, undefined, undefined, undefined, reason)}
       cancel={() => setPanel(null)} disabled={disabled} />}
     {panel === "history" && <History cancel={() => setPanel(null)} view={item => { setPanel(null); setReceipt(item); }} />}
     {receipt && <PosReceipt sale={receipt} businessName={name} onClose={() => setReceipt(null)}
       onManage={canManage ? () => { setReceipt(null); setManage(receipt.id); } : undefined} />}
-    {canManage && manage && <AdjustmentDialog key={manage} saleId={manage} recovery={recovery} refresh={() => { setClosed(null); refresh(); }}
+    {canManage && manage && <AdjustmentDialog key={manage} shift={shift} drawerControl={drawerControl} saleId={manage} recovery={recovery} refresh={() => { setClosed(null); refresh(); }}
       close={item => { setManage(null); if (item) setReceipt(item); }} />}
   </div>;
 }

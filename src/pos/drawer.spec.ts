@@ -14,6 +14,8 @@ import { PrismaService } from '../prisma/prisma.service';
 import { ReportsModule } from '../reports/reports.module';
 import { assertCashAccount } from '../payments/cash-account';
 import { PosModule } from './pos.module';
+import { DrawerService } from './drawer.service';
+import type { DrawerChange } from './drawer-change';
 
 describe('cash drawer and linked books over HTTP', () => {
   const jwt = new JwtService({ secret: getJwtSecret() });
@@ -62,11 +64,16 @@ describe('cash drawer and linked books over HTTP', () => {
   }
   const current = async () => (await call('/pos/sessions/active')).data;
   const close = (expectedVersion: string, closingCash = 10000, expectedTotalTx = 0) =>
-    call('/pos/sessions/' + sessionId + '/close', { expectedVersion, closingCash, expectedTotalTx });
+    call('/pos/sessions/' + sessionId + '/close', { expectedVersion, closingCash, expectedTotalTx, closingReason: 'Hitung fisik' });
   const move = async (kind: string, amount: number, counterAccountId?: string) => ({
     requestId: randomUUID(), expectedVersion: (await current()).shiftVersion, kind, amount, counterAccountId,
     reason: 'Keterangan ' + kind,
   });
+  const change = async (path: string, body: DrawerChange) => {
+    const preview = await call(path + '/preview', body);
+    expect(preview.status).toBe(201);
+    return { ...body, reason: 'Salah input', requestId: randomUUID(), reviewVersion: preview.data.reviewVersion };
+  };
   beforeEach(async () => {
     ({ shopId, owner } = await shop());
     drawer = await account('Laci', 10000);
@@ -76,6 +83,63 @@ describe('cash drawer and linked books over HTTP', () => {
     expect(result.status).toBe(201);
     sessionId = result.data.id;
     url = '/pos/sessions/' + sessionId + '/drawer';
+  });
+
+  it('requires the preceding count from this drawer and reasons for both handover and closing gaps', async () => {
+    const open = '/pos/sessions/open';
+    const prior = (await current()).shiftVersion;
+    const closePath = '/pos/sessions/' + sessionId + '/close';
+    expect((await call(closePath, { expectedVersion: prior })).status).toBe(400);
+    expect((await call(closePath, { closingCash: 9500, closingReason: '    ' })).status).toBe(400);
+    const closed = await call(closePath, { closingCash: 9500, expectedVersion: prior, expectedTotalTx: 0, closingReason: 'Salah kembalian' });
+    expect(closed.data).toMatchObject({ difference: -500, needsReview: true, closingReason: 'Salah kembalian' });
+    const previous = (await call('/pos/sessions/handover?drawerAccountId=' + drawer)).data;
+    expect(previous).toEqual({ id: sessionId, closingCash: 9500, closedAt: expect.any(String) });
+    expect((await call('/pos/sessions/handover?drawerAccountId=' + safe)).data).toBeNull();
+    const input = { openingCash: 9300, drawerAccountId: drawer };
+    expect((await call(open, input)).status).toBe(409);
+    expect((await call(open, { ...input, previousSessionId: sessionId })).status).toBe(400);
+    const next = (await call(open, { ...input, previousSessionId: sessionId, openingReason: 'Hitung ulang' })).data;
+    expect(next).toMatchObject({ openingDifference: -200, previousCash: 9500, openingReason: 'Hitung ulang', expectedCash: 9300 });
+    const count = { closingCash: 9300, expectedTotalTx: 0, expectedVersion: next.shiftVersion };
+    expect((await call('/pos/sessions/' + next.id + '/close', count)).data).toMatchObject({ difference: 0, needsReview: true });
+    expect((await call(open, { ...input, previousSessionId: sessionId, openingReason: 'Basi' })).status).toBe(409);
+    expect((await call(open, { ...input, previousSessionId: next.id })).data).toMatchObject({ openingDifference: 0 });
+    expect(await db.internalTransfer.count({ where: { businessId: shopId } })).toBe(0);
+    expect(await db.expense.count({ where: { businessId: shopId } })).toBe(0);
+  });
+
+  it('binds owner review to the counted session and invalidates it on a subsequent drawer correction', async () => {
+    const staff = await db.businessMember.create({ data: {
+      business: { connect: { id: shopId } }, role: 'supervisor', acceptedAt: new Date(),
+      user: { create: { email: randomUUID() + '@example.test', passwordHash: 'test' } },
+    } });
+    const token = jwt.sign({ sub: staff.userId, businessId: shopId, membershipId: staff.id, sessionVersion: 0, type: 'access' });
+    const row = (await call(url, await move('expense', 1500))).data;
+    const path = url + '/' + row.id + '/change';
+    const review = '/pos/sessions/' + sessionId + '/review';
+    const recorded = { closingCash: 8400, closingReason: 'Koin jatuh', expectedVersion: (await current()).shiftVersion, expectedTotalTx: 0 };
+    const note = { reason: 'Selisih diperiksa pemilik', requestId: randomUUID(), expectedVersion: recorded.expectedVersion };
+    expect((await call(review, note)).status).toBe(409);
+    const closed = await call('/pos/sessions/' + sessionId + '/close', recorded);
+    expect(closed.data).toMatchObject({ difference: -100, needsReview: true });
+    expect((await call(review, note, token)).status).toBe(403);
+    expect((await call(review, note, (await shop()).owner)).status).toBe(404);
+    expect((await call(review, { ...note, reason: ' ' })).status).toBe(400);
+    const reviewed = (await call(review, note)).data;
+    expect(reviewed).toMatchObject({ review: { reason: note.reason, actorName: expect.any(String) }, needsReview: false });
+    expect((await call(review, note)).data.review).toEqual(reviewed.review);
+    expect((await call(review, { ...note, reason: 'Ganti' })).status).toBe(409);
+    expect((await call(review, { ...note, requestId: randomUUID() })).status).toBe(409);
+    const edit = await change(path, { action: 'correct', amount: 1000, revision: 0, description: 'Biaya' });
+    expect((await call(path, edit)).status).toBe(201);
+    const updated = (await call('/pos/sessions')).data[0];
+    expect(updated).toMatchObject({ openingCash: 10000, closingCash: 8400, difference: -600, review: null, needsReview: true });
+    expect((await call(review, { ...note, requestId: randomUUID() })).status).toBe(409);
+    expect((await call(review, note)).data.needsReview).toBe(true);
+    expect((await call(review, { ...note, expectedVersion: updated.shiftVersion, requestId: randomUUID() })).data.needsReview).toBe(false);
+    expect(await db.auditLog.count({ where: { businessId: shopId, resource: 'pos-shift-review' } })).toBe(2);
+    expect(await db.expense.count({ where: { businessId: shopId } })).toBe(1);
   });
 
   it('posts only transfers and operational costs, reconciles the drawer and never books opening float as revenue', async () => {
@@ -251,5 +315,162 @@ describe('cash drawer and linked books over HTTP', () => {
     expect((await call(url, await move('deposit', 16001, bank))).status).toBe(409);
     expect((await call(url, await move('deposit', 16000, bank))).status).toBe(201);
     expect(await current()).toMatchObject({ expectedCash: 0, cashSales: 12000, refundCash: 6000, totalTx: 2 });
+  });
+
+  it('corrects and cancels one drawer expense without changing the counted cash or duplicating its original request', async () => {
+    const input = await move('expense', 9000);
+    const initial = await call(url, input);
+    const { id, expenseId } = initial.data;
+    const path = url + '/' + id + '/change';
+    const body: DrawerChange = { action: 'correct', revision: 0, amount: 900, description: 'Parkir' };
+    const draft = await change(path, body);
+    expect((await call(path, { ...draft, reason: ' ' })).status).toBe(400);
+    expect((await close((await current()).shiftVersion, 9100)).status).toBe(201);
+    expect((await call(path, draft)).status).toBe(409);
+    const edit = await change(path, body);
+    const [first, retry] = await Promise.all([call(path, edit), call(path, edit)]);
+    expect(first).toMatchObject({ status: 201, data: {
+      before: { amount: 9000 }, after: { amount: 900, description: 'Parkir' },
+      expectedBefore: 1000, expectedAfter: 9100, differenceBefore: 8100, differenceAfter: 0,
+    } });
+    expect(retry).toEqual(first);
+    expect((await call(path, { ...edit, amount: 100 })).status).toBe(409);
+    expect((await call(path, { ...edit, requestId: randomUUID() })).status).toBe(409);
+    expect((await call('/pos/sessions')).data[0]).toMatchObject({ cashExpense: 900, closingCash: 9100, difference: 0 });
+    expect(await db.expense.findMany({ where: { businessId: shopId } })).toMatchObject([
+      { id: expenseId, description: 'Parkir', amount: 900n, cashAccountId: drawer },
+    ]);
+    const profit = async () => (await call('/reports/profit-loss?currencyCode=IDR')).data;
+    expect(await profit()).toMatchObject({ totalExpenses: 900, netProfit: -900 });
+    const cancel = await change(path, { action: 'cancel', revision: 1 });
+    const cancelled = await call(path, cancel);
+    expect(cancelled).toMatchObject({ status: 201, data: { after: null, expectedAfter: 10000, differenceAfter: -900 } });
+    expect((await call('/pos/sessions')).data[0]).toMatchObject({ cashExpense: 0, closingCash: 9100, difference: -900 });
+    expect(await db.expense.count({ where: { businessId: shopId } })).toBe(0);
+    expect(await profit()).toMatchObject({ totalExpenses: 0, netProfit: 0 });
+    expect((await call(url)).data).toMatchObject([{
+      id, revision: 2, cancelledAt: expect.any(String), original: { amount: 9000, description: input.reason },
+      history: [{ action: 'cancel', requestId: cancel.requestId, reason: cancel.reason, actorName: expect.any(String) },
+        { action: 'correct', requestId: edit.requestId, before: { amount: 9000 }, after: { amount: 900 } }],
+    }]);
+    expect((await call(path + '/preview', { action: 'cancel', revision: 2 })).status).toBe(409);
+    await db.business.update({ where: { id: shopId }, data: { closedThrough: '2999-01' } });
+    expect(await call(url, input)).toEqual(initial);
+    expect(await call(path, edit)).toEqual(first);
+    expect(await call(path, cancel)).toEqual(cancelled);
+  });
+
+  it('corrects both transfer legs in place, rejects stale drawer totals and preserves linked bank records', async () => {
+    const target = await account('Bank 2', 0, 'bank');
+    const initial = (await call(url, await move('deposit', 3000, bank))).data;
+    const path = url + '/' + initial.id + '/change';
+    const body: DrawerChange = { action: 'correct', revision: 0, amount: 2500, description: 'Setoran kedua', counterAccountId: target };
+    const stale = await change(path, body);
+    expect((await call(url, await move('out', 1000, safe))).status).toBe(201);
+    expect((await call(path, stale)).status).toBe(409);
+    const before = await current();
+    const edit = await change(path, body);
+    const match = await db.bankStatementEntry.create({ data: {
+      businessId: shopId, currencyCode: 'IDR', currencyMinorUnit: 0, amount: 3000, account: 'Bank', accountKey: 'bank',
+      reference: 'BANK-1', description: 'Setoran', date: new Date(), recordKind: 'internalIn', recordId: initial.transferId,
+    } });
+    expect((await call(path, edit)).status).toBe(409);
+    expect((await call(path + '/preview', { action: 'cancel', revision: 0 })).status).toBe(409);
+    await db.bankStatementEntry.update({ where: { id: match.id }, data: { recordId: null, recordKind: null } });
+    expect((await call(path, await change(path, body))).data).toMatchObject({ before: { counterAccountId: bank },
+      after: { counterAccountId: target, counterName: 'Bank 2' }, expectedBefore: 6000, expectedAfter: 6500 });
+    expect((await close(before.shiftVersion)).status).toBe(409);
+    const transfer = () => db.internalTransfer.findUniqueOrThrow({ where: { id: initial.transferId } });
+    expect(await transfer()).toMatchObject({ sourceId: drawer, targetId: target, amount: 2500n, revision: 1 });
+    const balances = async () => (await call('/reports/opening-balances?currencyCode=IDR')).data;
+    const changed = await balances();
+    expect(changed).toMatchObject({ cash: 90000, difference: 0 });
+    for (const [key, balance] of [[drawer, 6500], [bank, 0], [target, 2500], [safe, 81000]]) {
+      expect(changed.accounts.find((a: { id: string }) => a.id === key).book.balance).toBe(balance);
+    }
+    const cancel = await change(path, { action: 'cancel', revision: 1 });
+    expect((await call(path, cancel)).status).toBe(201);
+    expect(await transfer()).toMatchObject({ cancelledAt: expect.any(Date), revision: 2 });
+    expect(await current()).toMatchObject({ cashDeposit: 0, cashOut: 1000, expectedCash: 9000 });
+    expect((await balances()).accounts.find((a: { id: string }) => a.id === target).book.balance).toBe(0);
+  });
+
+  it('protects a reviewed shift from same-amount edits and disallows conflicting and cross-business changes', async () => {
+    const incoming = (await call(url, await move('in', 5000, safe))).data;
+    const path = url + '/' + incoming.id + '/change';
+    const other = await shop();
+    const foreign = await account('Brankas lain', 1000, 'cash', 'IDR', other.shopId);
+    const body: DrawerChange = { action: 'correct', revision: 0, amount: 5000, description: 'Dana pagi', counterAccountId: safe };
+    expect((await call(path + '/preview', body, other.owner)).status).toBe(404);
+    for (const patch of [{ counterAccountId: foreign }, { counterAccountId: drawer }, { description: '' },
+      { amount: 0 }, { amount: 0.5 }, { action: 'cancel' }, { action: 'bad' }, { revision: '0' }, { kind: 'expense' }]) {
+      expect((await call(path + '/preview', { ...body, ...patch })).status).toBe(400);
+    }
+    const first = await current();
+    expect((await call(path, await change(path, body))).status).toBe(201);
+    expect((await close(first.shiftVersion)).status).toBe(409);
+    expect((await call(url, await move('expense', 12500))).status).toBe(201);
+    expect((await call(path + '/preview', { action: 'cancel', revision: 1 })).status).toBe(409);
+    expect((await call(path + '/preview', { ...body, amount: 1000, revision: 1 })).status).toBe(409);
+    const draft = await change(path, { ...body, amount: 4000, revision: 1 });
+    await db.business.update({ where: { id: shopId }, data: { closedThrough: '2999-01' } });
+    expect((await call(path, draft)).status).toBe(409);
+    expect(await current()).toMatchObject({ cashIn: 5000, expectedCash: 2500 });
+  });
+
+  it('lets only the owner correct a supervisor posting and keeps the private audit history out of staff responses', async () => {
+    const member = await db.businessMember.create({ data: {
+      business: { connect: { id: shopId } }, role: 'supervisor', acceptedAt: new Date(),
+      user: { create: { email: randomUUID() + '@example.test', passwordHash: 'test' } },
+    } });
+    const token = jwt.sign({ sub: member.userId, businessId: shopId, membershipId: member.id, sessionVersion: 0, type: 'access' });
+    const shift = (await call('/pos/sessions/open', { drawerAccountId: safe, openingCash: 80000 }, token)).data;
+    const list = '/pos/sessions/' + shift.id + '/drawer';
+    const item = (await call(list, { ...await move('deposit', 1000, bank), expectedVersion: shift.shiftVersion }, token)).data;
+    const path = list + '/' + item.id + '/change';
+    const action: DrawerChange = { action: 'cancel', revision: 0 };
+    expect((await call(path + '/preview', action, token)).status).toBe(403);
+    const cancel = await change(path, action);
+    expect((await call(path, cancel, token)).status).toBe(403);
+    expect((await call(path, cancel)).status).toBe(201);
+    const staff = (await call(list, undefined, token)).data[0];
+    expect(staff).toMatchObject({ revision: 1, cancelledAt: expect.any(String) });
+    expect(staff).not.toHaveProperty('history');
+    expect(JSON.stringify(staff)).not.toContain(cancel.reason);
+    expect((await call(path, cancel, token)).status).toBe(403);
+  });
+
+  it('does not silently amend a different active drawer or an expense that changed outside POS', async () => {
+    const initial = (await call(url, await move('expense', 7000))).data;
+    const path = url + '/' + initial.id + '/change';
+    expect((await close((await current()).shiftVersion, 3000)).status).toBe(201);
+    const draft = await change(path, { action: 'cancel', revision: 0 });
+    const next = await db.pOSSession.create({ data: { businessId: shopId, cashierId: 'second', cashierName: 'Dua',
+      drawerAccountId: drawer, currencyCode: 'IDR', currencyMinorUnit: 0, openingCash: 3000 } });
+    expect((await call(path, draft)).status).toBe(409);
+    await db.pOSSession.update({ where: { id: next.id }, data: { closingCash: 3000, closedAt: new Date() } });
+    await db.expense.update({ where: { id: initial.expenseId }, data: { amount: 5000 } });
+    expect((await call(path, draft)).status).toBe(409);
+    expect((await call(url)).data).toEqual([initial]);
+    expect(await db.expense.findUnique({ where: { id: initial.expenseId } })).toMatchObject({ amount: 5000n });
+  });
+
+  it('rolls back the drawer and transfer when the audit history cannot be saved, then retries exactly once', async () => {
+    const { id, transferId } = (await call(url, await move('out', 1000, safe))).data;
+    const path = url + '/' + id + '/change';
+    const edit = await change(path, { action: 'correct', revision: 0, amount: 3000, counterAccountId: safe, description: 'Arsip' });
+    const service = app.get(DrawerService);
+    const user = { businessId: shopId, userId: jwt.verify(owner).sub, email: 'test@example.test' };
+    await db.$executeRawUnsafe("CREATE TRIGGER fail_register_change BEFORE INSERT ON audit_logs WHEN NEW.resource='pos-drawer' AND NEW.action='correct' BEGIN SELECT RAISE(ABORT, 'test'); END");
+    try {
+      await expect(service.change(user, sessionId, id, edit)).rejects.toThrow();
+    } finally {
+      await db.$executeRawUnsafe('DROP TRIGGER fail_register_change');
+    }
+    expect(await db.internalTransfer.findUnique({ where: { id: transferId } })).toMatchObject({ amount: 1000n, revision: 0 });
+    expect(await current()).toMatchObject({ cashOut: 1000, expectedCash: 9000 });
+    expect((await call(path, edit)).status).toBe(201);
+    expect(await current()).toMatchObject({ cashOut: 3000, expectedCash: 7000 });
+    expect(await db.auditLog.count({ where: { businessId: shopId, resource: 'internal-transfer', action: 'correct' } })).toBe(1);
   });
 });

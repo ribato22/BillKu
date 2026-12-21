@@ -1779,6 +1779,8 @@ model CustomerTag {
 // ==========================================
 
 model POSDrawerMovement {
+  revision Int @default(0)
+  cancelledAt DateTime? @map("cancelled_at")
   id String @id @default(cuid())
   businessId String @map("business_id")
   sessionId String @map("session_id")
@@ -1804,6 +1806,14 @@ model POSDrawerMovement {
 }
 
 model POSSession {
+  previousSessionId String? @map("previous_session_id")
+  previousCash      BigInt? @map("previous_cash")
+  openingReason     String? @map("opening_reason")
+  closingReason     String? @map("closing_reason")
+  reviewVersion     String? @map("review_version")
+  reviewReason      String? @map("review_reason")
+  reviewedAt        DateTime? @map("reviewed_at")
+  reviewerName      String? @map("reviewer_name")
   drawerAccountId String? @map("drawer_account_id")
   drawerAccount OpeningBalance? @relation(fields: [drawerAccountId], references: [id], onDelete: Restrict)
   movements POSDrawerMovement[]
@@ -1824,6 +1834,7 @@ model POSSession {
   transactions POSTransaction[]
   refunds      POSReturn[]
 
+  @@index([businessId, drawerAccountId, closedAt])
   @@map("pos_sessions")
 }
 

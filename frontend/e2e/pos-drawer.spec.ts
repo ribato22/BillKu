@@ -122,12 +122,14 @@ test("owner can count a revoked cashier’s drawer without closing the owner's s
   const confirm = dialog.getByRole("button", { name: "Konfirmasi tutup sif staf" });
   await expect(confirm).toBeDisabled();
   await dialog.getByLabel("Uang akhir").fill("11500");
+  await expect(confirm).toBeDisabled();
+  await dialog.getByLabel("Alasan selisih akhir").fill("Kurang lima ratus saat dihitung");
   await confirm.click();
   await expect(dialog).toContainText("Sif staf ditutup");
   await expect(close).toHaveCount(0);
   const sessions = await page.request.get("/api/v1/pos/sessions", { headers });
   expect((await sessions.json()).data).toEqual(expect.arrayContaining([
-    expect.objectContaining({ id: staffId, closingCash: 11500, difference: -500 }),
+    expect.objectContaining({ id: staffId, closingCash: 11500, difference: -500, closingReason: "Kurang lima ratus saat dihitung" }),
     expect.objectContaining({ id: (await ownerShift.json()).data.id, closedAt: null }),
   ]));
 });

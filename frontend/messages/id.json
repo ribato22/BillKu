@@ -485,6 +485,7 @@
     "posSale": "Penjualan kasir",
     "posChange": "Perubahan struk kasir",
     "posDrawer": "Mutasi laci kasir",
+    "posDrawerChange": "Koreksi mutasi laci",
     "title": "Perlu diperiksa",
     "closeBooks": "Tutup buku",
     "reopenBooks": "Buka ulang buku",

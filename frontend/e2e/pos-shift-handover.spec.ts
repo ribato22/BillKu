@@ -1,0 +1,188 @@
+import { randomUUID } from "node:crypto";
+import { expect, test, type Page } from "@playwright/test";
+
+test.use({ viewport: { width: 360, height: 740 } });
+
+async function fixture(page: Page, baseURL: string) {
+  await page.context().addCookies([{ name: "NEXT_LOCALE", value: "id", url: baseURL }]);
+  const password = "Tes-Kasir-26";
+  const registration = await page.request.post("/api/v1/auth/register", { data: {
+    email: randomUUID() + "@example.test", businessName: "Kedai", password,
+  } });
+  expect(registration.ok()).toBe(true);
+  const headers = { Authorization: "Bearer " + (await registration.json()).data.accessToken };
+  async function api(path: string, data?: object) {
+    const response = await page.request.fetch("/api/v1/" + path, { headers, data, method: data ? "POST" : "GET" });
+    expect(response.ok(), path + " " + response.status()).toBe(true);
+    return (await response.json()).data;
+  }
+  const account = (account: string) => api("reports/opening-balances", {
+    requestId: randomUUID(), account, kind: "cash", currencyCode: "IDR", amount: 100000,
+    date: new Date(Date.now() - 86400000).toISOString().slice(0, 10),
+  });
+  const drawer = await account("Laci meja depan");
+  const spare = await account("Laci meja belakang");
+  const prior = await api("pos/sessions/open", { openingCash: 100000, drawerAccountId: drawer.id });
+  await api("pos/sessions/" + prior.id + "/close", {
+    closingCash: 98000, closingReason: "Koin tertinggal", expectedVersion: prior.shiftVersion, expectedTotalTx: 0,
+  });
+  const button = (name: string) => page.getByRole("button", { name, exact: true });
+  const picker = page.getByLabel("Akun kas laci");
+  return { api, button, picker, prior, drawer, spare };
+}
+
+test("handover compares counted cash, records both differences and recovers a lost owner review without postings",
+  async ({ page, baseURL }) => {
+    const { api, button, picker, prior, drawer } = await fixture(page, baseURL!);
+    await page.goto("/dashboard/pos");
+    await page.getByLabel("Uang awal").fill("98000");
+    await picker.selectOption(drawer.id);
+    await expect(page.getByText(/Uang akhir sif sebelumnya/)).toBeVisible();
+    const open = button("Buka sif");
+    await expect(open).toBeEnabled();
+    const openingReason = page.getByLabel("Alasan selisih awal");
+    await expect(openingReason).toHaveCount(0);
+    await page.getByLabel("Uang awal").fill("95000");
+    await expect(open).toBeDisabled();
+    await openingReason.fill("   ");
+    await expect(open).toBeDisabled();
+    await openingReason.fill("Hitung ulang uang kecil");
+    await open.click();
+    await expect(button("Tutup sif")).toBeVisible();
+    const current = await api("pos/sessions/active");
+    expect(current).toMatchObject({
+      previousSessionId: prior.id, previousCash: 98000, openingDifference: -3000, openingReason: "Hitung ulang uang kecil",
+    });
+    await button("Tutup sif").click();
+    await page.getByLabel("Uang akhir").fill("96000");
+    await expect(button("Konfirmasi tutup sif")).toBeDisabled();
+    await page.getByLabel("Alasan selisih akhir").fill("Koin ditemukan");
+    await button("Konfirmasi tutup sif").click();
+    await expect(open).toBeVisible();
+    let posts = 0;
+    await page.route("**/pos/sessions/" + current.id + "/review", async route => {
+      if (route.request().method() !== "POST") return route.continue();
+      posts++;
+      const result = await route.fetch();
+      expect(result.ok()).toBe(true);
+      await route.abort("failed");
+    });
+    await button("Riwayat").click();
+    const dialog = page.getByRole("dialog");
+    await expect(dialog).toContainText("Hitung ulang uang kecil");
+    await expect(dialog).toContainText("Koin ditemukan");
+    const resolve = button("Selesaikan selisih");
+    await expect(resolve).toBeDisabled();
+    await dialog.getByLabel("Catatan penyelesaian").fill("Sudah diperiksa bersama kasir");
+    await resolve.click();
+    await expect(dialog).toContainText("Sudah diperiksa bersama kasir");
+    await expect(resolve).toHaveCount(0);
+    expect(posts).toBe(1);
+    const sessions = await api("pos/sessions");
+    expect(sessions[0]).toMatchObject({
+      id: current.id, closingCash: 96000, difference: 1000, closingReason: "Koin ditemukan",
+      needsReview: false, review: { reason: "Sudah diperiksa bersama kasir" },
+    });
+    expect((await api("reports/opening-balances?currencyCode=IDR")).cash).toBe(200000);
+    expect(await api("pos/sessions/" + current.id + "/drawer")).toEqual([]);
+    expect(await dialog.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+  });
+
+test("failed handover lookup blocks linked opening and switching drawers discards the old reason",
+  async ({ page, baseURL }) => {
+    const { api, button, picker, drawer, spare } = await fixture(page, baseURL!);
+    await page.goto("/dashboard/pos");
+    const open = button("Buka sif");
+    await page.getByLabel("Uang awal").fill("95000");
+    const route = "**/pos/sessions/handover?drawerAccountId=*";
+    await page.route(route, handler => handler.abort("failed"));
+    await picker.selectOption(drawer.id);
+    await expect(page.getByRole("alert").filter({ hasText: "Serah terima gagal dimuat" })).toBeVisible();
+    await page.unroute(route);
+    await expect(open).toBeDisabled();
+    await button("Periksa lagi").click();
+    const reason = page.getByLabel("Alasan selisih awal");
+    await reason.fill("Alasan laci depan");
+    await picker.selectOption(spare.id);
+    await expect(reason).toHaveCount(0);
+    await expect(open).toBeEnabled();
+    await open.click();
+    await expect(button("Tutup sif")).toBeVisible();
+    expect(await api("pos/sessions/active")).toMatchObject({ drawerAccountId: spare.id, previousSessionId: null, openingReason: null });
+  });
+
+test("a newer drawer count invalidates the first handover and its reason", async ({ page, baseURL }) => {
+  const { api, button, picker, prior, drawer } = await fixture(page, baseURL!);
+  await page.goto("/dashboard/pos");
+  await page.getByLabel("Uang awal").fill("95000");
+  await picker.selectOption(drawer.id);
+  const reason = page.getByLabel("Alasan selisih awal");
+  await reason.fill("Alasan untuk sif lama");
+  const next = await api("pos/sessions/open", { openingCash: 98000, drawerAccountId: drawer.id, previousSessionId: prior.id });
+  await api("pos/sessions/" + next.id + "/close", {
+    closingCash: 97000, closingReason: "Uang rusak", expectedVersion: next.shiftVersion, expectedTotalTx: 0,
+  });
+  const open = button("Buka sif");
+  const rejected = page.waitForResponse(res => res.url().endsWith("/pos/sessions/open") && res.status() === 409);
+  await open.click();
+  await rejected;
+  await expect(page.getByText(/97\.000/)).toBeVisible();
+  await expect(reason).toHaveValue("");
+  await expect(open).toBeDisabled();
+  await reason.fill("Alasan baru");
+  await open.click();
+  await expect(button("Tutup sif")).toBeVisible();
+  expect(await api("pos/sessions/active")).toMatchObject({ previousSessionId: next.id, openingDifference: -2000, openingReason: "Alasan baru" });
+});
+
+test("a supervisor can explain a cash difference but cannot resolve it or see the owner's note",
+  async ({ page, browser, baseURL }) => {
+    const { api, spare } = await fixture(page, baseURL!);
+    const email = randomUUID() + "@example.test";
+    const invite = await api("team/invite", { email, role: "supervisor" });
+    const token = new URLSearchParams(invite.invitePath.split("#")[1]).get("token");
+    const supervisor = await browser.newPage({ baseURL, viewport: { width: 360, height: 740 } });
+    try {
+      await supervisor.context().addCookies([{ name: "NEXT_LOCALE", value: "id", url: baseURL! }]);
+      const member = await supervisor.request.post("/api/v1/auth/accept-invite", { data: { email, token, password: "Tes-Kasir-26" } });
+      expect(member.ok()).toBe(true);
+      const headers = { Authorization: "Bearer " + (await member.json()).data.accessToken };
+      const button = (name: string) => supervisor.getByRole("button", { name, exact: true });
+      await supervisor.goto("/dashboard/pos");
+      await supervisor.getByLabel("Uang awal").fill("12000");
+      const picker = supervisor.getByLabel("Akun kas laci");
+      await expect(picker).toContainText("Laci meja belakang");
+      const active = await api("pos/sessions/open", { openingCash: 12000, drawerAccountId: spare.id });
+      await picker.selectOption(spare.id);
+      await expect(supervisor.getByRole("alert").filter({ hasText: "Laci masih dipakai" })).toBeVisible();
+      await expect(button("Buka sif")).toBeDisabled();
+      await api("pos/sessions/" + active.id + "/close", {
+        closingCash: 12000, expectedVersion: active.shiftVersion, expectedTotalTx: 0,
+      });
+      await button("Periksa lagi").click();
+      await expect(supervisor.getByText("Uang akhir sif sebelumnya")).toBeVisible();
+      await button("Buka sif").click();
+      await button("Tutup sif").click();
+      await supervisor.getByLabel("Uang akhir").fill("11500");
+      await supervisor.getByLabel("Alasan selisih akhir").fill("Kurang satu koin");
+      await button("Konfirmasi tutup sif").click();
+      await expect(button("Buka sif")).toBeVisible();
+      await button("Riwayat").click();
+      await expect(supervisor.getByRole("dialog")).toContainText("Kurang satu koin");
+      await expect(button("Selesaikan selisih")).toHaveCount(0);
+      const [shift] = await api("pos/sessions");
+      expect(shift).toMatchObject({ previousSessionId: active.id, openingDifference: 0, needsReview: true, difference: -500 });
+      const path = "pos/sessions/" + shift.id + "/review";
+      const data = { requestId: randomUUID(), reason: "Catatan rahasia pemilik", expectedVersion: shift.shiftVersion };
+      expect((await supervisor.request.post("/api/v1/" + path, { headers, data })).status()).toBe(403);
+      expect(await api(path, data)).toMatchObject({ needsReview: false, review: { reason: data.reason } });
+      const sessions = await supervisor.request.get("/api/v1/pos/sessions", { headers });
+      expect(sessions.ok()).toBe(true);
+      const rows = (await sessions.json()).data;
+      expect(rows[0].id).toBe(shift.id);
+      expect(rows[0].review ?? null).toBeNull();
+      expect(JSON.stringify(rows)).not.toContain(data.reason);
+    } finally {
+      await supervisor.close();
+    }
+  });

@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.47.0] - 2026-12-21
+
+- Cash refunds check available cash at preview and confirmation. An increased refund only needs the extra amount. The register shows any shortage.
+- Owners can preview, correct or cancel a drawer movement with a reason. The linked transfer or expense changes atomically. An interrupted confirmation can be checked without submitting it again.
+- A linked drawer compares the next opening count with the previous physical closing count. Cash differences need an explanation and owner review. Monthly close blocks open shifts and unresolved differences and archives signed and absolute totals per cashier and currency.
+
 ## [2.44.0] - 2026-12-21
 
 - Owners can revise or cancel the last active register return. A preview and recorded reason keep the original refund date, drawer, tax, cost, stock and reports traceable.
