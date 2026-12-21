@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.53.0] - 2026-12-21
+
+- Regular matching now checks for possible QRIS refund deductions before accepting a fee. Review QRIS receipts in bulk, or confirm the provider breakdown for a mixed payout. Owners can inspect previous fees that may include an unmatched refund.
+- Opening a drawer now includes money transferred to or from a second register while the first drawer was closed. Correcting or cancelling the transfer invalidates an outdated handover preview.
+- Review outstanding QRIS receipts and refunds by date, account and currency in bank reconciliation and at monthly close. A later deposit in an open period can settle items listed in the closing archive within 31 Jakarta calendar days. The original archive stays intact and the fee posts on the deposit date.
+- Back up SQLite and update the API before the web client. No schema changes from v2.50.0. Existing closed periods without a pending QRIS list stay locked. Review possible historical fee errors before making corrections.
+
 ## [2.50.0] - 2026-12-21
 
 - Compare opening cash with the previous physical count adjusted for verified transfers, transfer fees and expenses between shifts. Review the entries first. A change before opening requires another review.

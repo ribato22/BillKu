@@ -8,6 +8,7 @@ import { ExpensesService } from '../expenses/expenses.service';
 import { entryVersion, withReceipt } from '../payments/bank-match';
 import { linkRecord, matchingRecords } from '../payments/bank-records';
 import { bankHistory } from '../payments/bank-history';
+import { BankPosService } from '../payments/bank-pos.service';
 import { depositSources } from '../payments/bank-source';
 import { PrismaService } from '../prisma/prisma.service';
 import { ReceivablesService } from '../receivables/receivables.service';
@@ -221,6 +222,57 @@ describe('POS in cash books, historical balances and month-end', () => {
     expect(await reports.getProfitLoss(businessId, usd)).toMatchObject({
       revenue: 100, posRefunds: 1100, posCostOfGoodsSold: 440, taxCollected: 10, netProfit: -340,
     });
+  });
+
+  it.each([true, false])('archives open QRIS, allows a later settlement, and leaves January unchanged (assigned %s)', async assigned => {
+    const { businessId } = user;
+    const bank = new BankPosService(db);
+    const account = await books.save(user, { requestId: randomUUID(), account: 'Bank Rona', date: '2025-01-01',
+      kind: 'bank', currencyCode: 'IDR', amount: 0 });
+    const { accountKey } = await db.openingBalance.findUniqueOrThrow({ where: { id: account.id } });
+    const cashAccountId = assigned ? account.id : undefined;
+    const ticket = await sale({ cashAccountId, total: 100000, taxAmount: 0 });
+    await db.pOSTransaction.update({ where: { id: ticket.id }, data: { paymentMethod: 'qris' } });
+    const refund = await db.pOSReturn.create({ data: { businessId, transactionId: ticket.id, currencyCode: 'IDR',
+      currencyMinorUnit: 0, paymentMethod: 'qris', total: 20000, taxAmount: 0, costAmount: '0', createdAt: last,
+      cashAccountId, items: '[]', reason: 'Refund' } });
+    const preview = await close.preview(user, month);
+    expect(preview).toMatchObject({ reviewRequired: true, pendingQris: expect.arrayContaining([
+      expect.objectContaining({ kind: 'sale', id: ticket.id, amount: 100000, date: '2025-01-31', ageDays: 0 }),
+      expect.objectContaining({ kind: 'refund', id: refund.id, amount: 20000 }),
+    ]) });
+    const request = { requestId: randomUUID(), action: 'close' as const, month, expectedVersion: preview.version,
+      bankBalances: [{ accountId: account.id, amount: assigned ? '80000' : '0' }] };
+    await expect(close.save(user, request)).rejects.toMatchObject({ status: 409 });
+    const closure = await close.save(user, { ...request, acknowledgeWarnings: true });
+    const archive = await close.archive(user, closure.id);
+    expect(archive.pendingQris).toHaveLength(2);
+    const row = await db.bankStatementEntry.create({ data: {
+      businessId, account: 'Bank Rona', accountKey, date: next, direction: 'incoming', amount: 79300,
+      reference: 'QRIS', description: 'Payout', currencyCode: 'IDR', currencyMinorUnit: 0 }, include: withReceipt });
+    const range = { from: '2025-01-31', to: '2025-02-01' };
+    expect(await bank.candidates(user, row.id)).toMatchObject({ total: 0 });
+    expect(await bank.candidates(user, row.id, '', 1, 20, range)).toMatchObject({
+      receipts: [{ id: ticket.id, archived: true }], refunds: [{ id: refund.id, archived: true }],
+    });
+    const selection = { expectedVersion: entryVersion(row), qrisBatch: true, transactionIds: [ticket.id],
+      refundIds: [refund.id], reviewedRefunds: true, fee: 700 };
+    const review = await bank.preview(user, row.id, selection);
+    expect(review).toMatchObject({ closed: false, net: 79300, fee: 700, refunded: 20000 });
+    const input = { ...selection, requestId: randomUUID(), reviewVersion: review.reviewVersion };
+    const matched = await bank.match(user, row.id, input);
+    expect(await bank.match(user, row.id, input)).toEqual(matched);
+    expect(await db.expense.findMany({ where: { businessId } })).toMatchObject([{ amount: 700n, date: next }]);
+    expect(await close.archive(user, closure.id)).toEqual(archive);
+    expect((await close.preview(user, month)).checks).toEqual(preview.checks);
+    expect(await books.list(user)).toMatchObject({ difference: 0, cash: 79300, accounts: [{ book: { balance: 79300 } }] });
+    const detail = await bank.detail(user, row.id);
+    expect(detail.closed).toBe(false);
+    await bank.unlink(user, row.id, { requestId: randomUUID(), expectedVersion: matched.version,
+      reviewVersion: detail.reviewVersion, reason: 'Cek pencairan' });
+    expect(await db.expense.count({ where: { businessId } })).toBe(0);
+    expect(await close.archive(user, closure.id)).toEqual(archive);
+    expect((await bank.candidates(user, row.id, '', 1, 20, range)).total).toBe(1);
   });
 
   it('links a prior-month refund to a later QRIS payout without backdating the deposit or posting the refund twice', async () => {

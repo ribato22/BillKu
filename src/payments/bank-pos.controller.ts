@@ -9,6 +9,12 @@ import { BankPosService } from './bank-pos.service';
 export class BankPosController {
   constructor(private readonly bank: BankPosService) {}
 
+  @Get('qris-pending')
+  @Header('Cache-Control', 'private, no-store')
+  async pending(@CurrentUser() user: CurrentUserData, @Query('page') page = '1', @Query('pageSize') size = '20') {
+    return { data: await this.bank.pending(user, Number(page), Number(size)) };
+  }
+
   @Get(':id/pos-candidates')
   @Header('Cache-Control', 'private, no-store')
   async candidates(@CurrentUser() user: CurrentUserData, @Param('id') id: string, @Query('q') q = '',

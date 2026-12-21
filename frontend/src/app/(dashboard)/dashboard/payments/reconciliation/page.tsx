@@ -21,6 +21,8 @@ import ExpenseDialog from "./expense-dialog";
 import AllocationDialog from "./allocation-dialog";
 import ReceiptDialog from "./receipt-dialog";
 import PosDialog from "./pos-dialog";
+import { PosFeeReview } from "./pos-fee-review";
+import { QrisPending } from "./qris-pending";
 import { base, money, pageSize, Pagination, useLedgerPage, type BankEntry } from "./reconciliation";
 
 export default function ReconciliationPage() {
@@ -123,6 +125,16 @@ function BusinessLedger() {
     {bankError && <p role="alert" className="text-sm text-destructive">{t("loadError")} <Button size="sm" variant="outline"
       onClick={refresh}>{common("refresh")}</Button></p>}
     <ImportForm banks={banks} accounts={[...new Set(result?.data.map(row => row.account))]} onImport={resetLedger} />
+    {role === "owner" && <QrisPending revision={revision} initialOpen={params.get("review") === "qris"} find={next => {
+      setOnlyUnmatched(true);
+      applyFilters(next);
+      document.getElementById("bank-ledger-title")?.focus();
+    }} />}
+    {role === "owner" && <PosFeeReview revision={revision} openEntry={next => {
+      setOnlyUnmatched(false);
+      applyFilters(next);
+      document.getElementById("bank-ledger-title")?.focus();
+    }} />}
     <ImportHistory accounts={banks ?? []} revision={revision} onChange={resetLedger} />
     <section className="space-y-3" aria-labelledby="bank-ledger-title">
       <div className="flex flex-wrap items-center justify-between gap-2">

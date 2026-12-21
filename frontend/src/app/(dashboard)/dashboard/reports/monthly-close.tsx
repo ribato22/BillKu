@@ -22,6 +22,7 @@ import { checkClosing, closingEndpoint as endpoint, readClosing, type ClosingRef
 import { throughMonth, useReview } from "../transaction-review/use-review";
 import { MonthFigures, type CurrencyReport } from "./monthly-figures";
 import { LegacyReceipts } from "./pos-summary";
+import { ClosingQris, type QrisSnapshot } from "../payments/reconciliation/qris-pending";
 import { ClosingChecks, reviewCash, type CashCount, type ClosingCheck } from "./closing-checks";
 
 type Action = ClosingReference["action"];
@@ -50,13 +51,13 @@ function shiftsBlockClose(shifts?: ShiftChecks) {
   return !!shifts && (shifts.openCount > 0 || shifts.unresolvedCount > 0);
 }
 
-interface Snapshot {
+interface Snapshot extends QrisSnapshot {
   shifts?: ShiftChecks;
   legacyPosCount?: number;
   month: string; reports: CurrencyReport[]; createdAt: string; actorName: string;
   checks?: ClosingCheck[]; acknowledged?: boolean; missingCostCount?: number; draftCount?: number; unmatchedCount?: number;
 }
-interface Preview {
+interface Preview extends QrisSnapshot {
   shifts?: ShiftChecks;
   legacyPosCount?: number;
   month: string; reports: CurrencyReport[]; version: string; closedThrough: string | null;
@@ -320,6 +321,7 @@ function Review({ data, current, saving, select, archive, save, close }: {
         <Button asChild className="min-h-11"><Link href="/dashboard/payments">{gateway("review")}</Link></Button>
       </div>}
       <LegacyReceipts count={data.legacyPosCount} />
+      <ClosingQris data={data} close={close} />
       {data.shifts && <ShiftReport shifts={data.shifts} close={close} />}
       <ClosingChecks month={month} checks={data.checks} inputs={cashInputs} unmatched={data.unmatchedCount} saving={saving} close={close}
         change={canClose && !blocked ? (id, value) => {
@@ -331,7 +333,9 @@ function Review({ data, current, saving, select, archive, save, close }: {
         <h3 className="font-semibold">{t("warning")}</h3>
         <ul className="list-disc pl-4">
           {warnings.map(key => <li key={key}>{t(key, { count: data[key] })}</li>)}
-          {data.reviewRequired && !warnings.length && <li>{locale === "id"
+          {!!data.pendingQris?.length && <li>{data.pendingQris.length} {locale === "id"
+            ? "transaksi QRIS belum dicocokkan." : "QRIS entries await reconciliation."}</li>}
+          {data.reviewRequired && !warnings.length && !data.pendingQris?.length && <li>{locale === "id"
             ? "Periksa catatan rekening dan persediaan di atas." : "Review the account and inventory checks above."}</li>}
           {cash.different && <li>{locale === "id" ? "Kas fisik berbeda dari saldo buku." : "Cash on hand differs from the book balance."}</li>}
           {cash.bankMissing && <li>{locale === "id" ? "Ada saldo bank yang belum diverifikasi." : "Some bank balances are unverified."}</li>}
@@ -392,6 +396,7 @@ function Archive({ snapshot, id, back }: { snapshot: Snapshot; id: string; back:
     <div className="min-h-0 space-y-3 overflow-y-auto p-5 text-sm">
       <p className="font-semibold">{snapshot.month} WIB</p>
       <LegacyReceipts count={snapshot.legacyPosCount} />
+      <ClosingQris data={snapshot} />
       {snapshot.shifts && <ShiftReport shifts={snapshot.shifts} />}
       <p className="break-words">{dates.format(new Date(snapshot.createdAt))} WIB · {snapshot.actorName}</p>
       {warningKeys.map(key => (snapshot[key] ?? 0) > 0 && <p key={key}>{t(key, { count: snapshot[key]! })}</p>)}

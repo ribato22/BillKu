@@ -12,6 +12,7 @@ import { currencyScale } from './report-currency';
 import { documentAmount } from '../payments/payment-receipt';
 import type { StockIssue } from './historical-inventory';
 import { monthlyShifts } from './monthly-shifts';
+import { archivedQris, pendingQris, qrisTotals } from '../payments/qris-pending';
 
 type Tx = Prisma.TransactionClient;
 export interface CloseRequest {
@@ -77,7 +78,10 @@ export class MonthlyCloseService {
     for (const { currencyCode } of [...stock, ...sales]) if (currencyCode) currencies.add(currencyCode);
     const reports = [];
     const checks = [];
-    let reviewRequired = false;
+    const locked = closedThrough && month <= closedThrough ? await archivedQris(tx, businessId, month) : null;
+    const pending = locked ? [...locked.values()] : await pendingQris(tx, businessId,
+      new Date(to > today ? today : to), closedThrough);
+    let reviewRequired = pending.length > 0;
     let missingCostCount = 0;
     for (const currencyCode of [...currencies].sort()) {
       const options = { from, to, currencyCode };
@@ -91,7 +95,7 @@ export class MonthlyCloseService {
       const asOf = to > today ? today : to;
       const stockIssues: StockIssue[] = [];
       const balanceSheet = await this.reports.getBalanceSheet(businessId, currencyCode, asOf, tx, stockIssues);
-      const book = await cashBook(tx, businessId, balanceSheet, reportEndExclusive(reportDateRange(undefined, asOf))!);
+      const book = await cashBook(tx, businessId, balanceSheet, reportEndExclusive(reportDateRange(undefined, asOf))!, locked);
       // Opening balances effective this month are not operating cash movements.
       // Compare in the book's units, which may include extra statement precision.
       let cashReconciliation;
@@ -128,6 +132,7 @@ export class MonthlyCloseService {
     if (legacyPosCount) reviewRequired = true;
     const { shifts, version: shiftVersion } = await monthlyShifts(tx, businessId, from, to);
     const snapshot = { month, reports, missingCostCount, draftCount, unmatchedCount, pendingGatewayCount, checks, reviewRequired, shifts,
+      ...(pending.length && { pendingQris: pending, pendingQrisTotals: qrisTotals(pending) }),
       ...(legacyPosCount && { legacyPosCount }) };
     const inconsistent = checks.some(c => BigInt(c.cashReconciliation?.difference ?? 0) !== 0n);
     return { ...snapshot, closedThrough,
@@ -252,7 +257,8 @@ export class MonthlyCloseService {
         businessId, requestId, payloadHash, revision, action, month, reason, closedThrough, previousMonth: business.closedThrough,
         actorId: userId, actorName: business.user.email,
         snapshot: closing ? JSON.stringify({ month, timeZone: 'Asia/Jakarta', reports: reviewed.reports,
-          checks, shifts: reviewed.shifts, reviewRequired, acknowledged: acknowledgeWarnings === true,
+          checks, shifts: reviewed.shifts, pendingQris: reviewed.pendingQris, pendingQrisTotals: reviewed.pendingQrisTotals,
+          reviewRequired, acknowledged: acknowledgeWarnings === true,
           missingCostCount, unmatchedCount, draftCount, legacyPosCount }) : null,
       }, select: { id: true, closedThrough: true } });
       await tx.auditLog.create({ data: { businessId, userId, action, resource: 'monthly-close', resourceId: event.id,

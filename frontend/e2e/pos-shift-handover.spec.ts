@@ -51,6 +51,35 @@ async function depositBetweenShifts(page: Page, baseURL: string) {
     confirm: page.getByRole("checkbox", { name: /Saya sudah memeriksa mutasi/ }) };
 }
 
+test("money sent by another drawer explains the next opening and stays in shift history",
+  async ({ page, baseURL }) => {
+    const { api, button, picker, drawer, spare } = await fixture(page, baseURL!, 100000, 100000);
+    const sender = await api("pos/sessions/open", { drawerAccountId: spare.id, openingCash: 100000 });
+    await api("pos/sessions/" + sender.id + "/drawer", {
+      requestId: randomUUID(), expectedVersion: sender.shiftVersion, kind: "out", amount: 50000,
+      counterAccountId: drawer.id, reason: "Catatan pribadi kasir pengirim",
+    });
+    await api("pos/sessions/" + sender.id + "/close", { closingCash: 50000 });
+    await page.goto("/dashboard/pos");
+    await page.getByLabel("Uang awal").fill("150000");
+    await picker.selectOption(drawer.id);
+    const details = page.getByRole("region", { name: "Mutasi antarsif" });
+    await expect(details).toContainText(/Dari laci lain.*50\.000/);
+    await expect(details).not.toContainText("Catatan pribadi");
+    await expect(details).toContainText(/Uang awal seharusnya\s*Rp\s?150\.000/);
+    await expect(page.getByLabel("Alasan selisih awal")).toHaveCount(0);
+    await page.getByRole("checkbox", { name: /Saya sudah memeriksa mutasi/ }).check();
+    await button("Buka sif").click();
+    await expect(button("Tutup sif")).toBeVisible();
+    expect(await api("pos/sessions/active")).toMatchObject({ expectedCash: 150000, openingDifference: 0 });
+    await button("Tutup sif").click();
+    await page.getByLabel("Uang akhir").fill("150000");
+    await button("Konfirmasi tutup sif").click();
+    await expect(button("Buka sif")).toBeVisible();
+    await button("Riwayat").click();
+    await expect(page.getByRole("dialog")).toContainText(/Dari laci lain.*50\.000/);
+  });
+
 test("a confirmed deposit between shifts explains the new count without creating a second movement",
   async ({ page, baseURL }) => {
     const { api, button, open, confirm, drawer } = await depositBetweenShifts(page, baseURL!);

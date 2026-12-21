@@ -6,6 +6,7 @@ import { bankDateRange, bankDayDistance, jakartaDateKey, jakartaDateRange, jakar
 import { isPeriodClosed } from '../common/period-lock';
 import { type EntryWithReceipt, inInvoiceUnits } from './bank-match';
 import { documentAmount } from './payment-receipt';
+import { archivedQris, type PendingQris } from './qris-pending';
 
 type Tx = Prisma.TransactionClient;
 
@@ -30,7 +31,7 @@ function qrisRange(date: Date, dates?: QrisDates) {
   const valid = (value: string) => typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value);
   if (valid(dates.from) && valid(dates.to)) {
     const range = reportDateRange(dates.from, dates.to);
-    if ('lt' in range && range.gte && range.lt && range.gte >= min && range.lt <= max) return range;
+    if ('lt' in range && range.gte && range.lt && range.gte >= min && range.lt <= max) return { gte: range.gte, lt: range.lt };
   }
   throw new BadRequestException('Pilih tanggal QRIS dari 31 hari sebelum pencairan hingga hari pencairan.');
 }
@@ -38,7 +39,25 @@ function qrisRange(date: Date, dates?: QrisDates) {
 type Search = {
   qrisBatch?: boolean; dates?: QrisDates;
   ids?: string[]; linked?: boolean; exact?: boolean; q?: string; closedThrough?: string | null;
+  carry?: ReadonlyMap<string, PendingQris>;
 };
+
+export async function qrisCarry(tx: Tx, row: EntryWithReceipt, closedThrough: string | null) {
+  if (!closedThrough || isPeriodClosed(closedThrough, row.date) ||
+      !isPeriodClosed(closedThrough, qrisRange(row.date).gte)) return undefined;
+  return archivedQris(tx, row.businessId, closedThrough);
+}
+
+function inArchive(search: Search, kind: PendingQris['kind'], item: {
+  id: string; createdAt: Date; currencyMinorUnit: number | null; total: bigint; cashAccountId: string | null;
+  paymentMethod: string;
+}, receiptNumber: string, currency: string) {
+  const prior = search.carry?.get(kind + ':' + item.id);
+  return !!prior && item.paymentMethod === 'qris' && prior.receiptNumber === receiptNumber &&
+    prior.date === jakartaDateKey(item.createdAt) && prior.currencyCode === currency &&
+    prior.currencyMinorUnit === item.currencyMinorUnit && prior.accountId === item.cashAccountId &&
+    BigInt(prior.amount) === item.total;
+}
 
 // Let the database filter the warning query by exact receipt totals, even
 // when a currency has changed precision since the sale.
@@ -72,12 +91,13 @@ export async function posReceipts(tx: Tx, row: EntryWithReceipt, bank: Bank, sea
   });
   return sales.flatMap(sale => {
     const date = jakartaDateKey(sale.createdAt);
-    if (date < jakartaDateKey(bank.date) || isPeriodClosed(search.closedThrough ?? null, sale.createdAt)) return [];
+    const archived = (search.linked || search.qrisBatch) && inArchive(search, 'sale', sale, sale.receiptNumber, currencyCode);
+    if (date < jakartaDateKey(bank.date) || (!search.linked && !archived && isPeriodClosed(search.closedThrough ?? null, sale.createdAt))) return [];
     const amount = inInvoiceUnits({ ...row, amount: sale.total, currencyMinorUnit: sale.currencyMinorUnit! }, row);
     if (!amount) return [];
     return [{
       cashAccountId: sale.cashAccountId, digits: sale.currencyMinorUnit, createdAt: sale.createdAt,
-      line: { id: sale.id, receiptNumber: sale.receiptNumber, date, paymentMethod: sale.paymentMethod,
+      line: { id: sale.id, receiptNumber: sale.receiptNumber, date, paymentMethod: sale.paymentMethod, ...(archived && { archived: true }),
         amount: documentAmount(amount), currencyCode, currencyMinorUnit, dayDistance: bankDayDistance(sale.createdAt, row.date) },
     }];
   });
@@ -85,8 +105,7 @@ export async function posReceipts(tx: Tx, row: EntryWithReceipt, bank: Bank, sea
 
 // A provider can deduct a refund for a receipt settled in an earlier batch.
 // Use the refund's own date and bank, independent of the original sale date.
-export async function qrisRefunds(tx: Tx, row: EntryWithReceipt, bank: Bank,
-  search: { linked?: boolean; closedThrough?: string | null } = {}) {
+export async function qrisRefunds(tx: Tx, row: EntryWithReceipt, bank: Bank, search: Search = {}) {
   const { businessId, currencyCode, currencyMinorUnit } = row;
   const returns = await tx.pOSReturn.findMany({
     where: {
@@ -100,11 +119,12 @@ export async function qrisRefunds(tx: Tx, row: EntryWithReceipt, bank: Bank,
   });
   return returns.flatMap(refund => {
     const date = jakartaDateKey(refund.createdAt);
-    if (date < jakartaDateKey(bank.date) || isPeriodClosed(search.closedThrough ?? null, refund.createdAt)) return [];
+    const archived = inArchive(search, 'refund', refund, refund.transaction.receiptNumber, currencyCode);
+    if (date < jakartaDateKey(bank.date) || (!search.linked && !archived && isPeriodClosed(search.closedThrough ?? null, refund.createdAt))) return [];
     const amount = inInvoiceUnits({ ...row, amount: refund.total, currencyMinorUnit: refund.currencyMinorUnit }, row);
     if (!amount) return [];
     return [{ createdAt: refund.createdAt, cashAccountId: refund.cashAccountId, digits: refund.currencyMinorUnit,
-      line: { id: refund.id, receiptNumber: refund.transaction.receiptNumber, date, paymentMethod: refund.paymentMethod,
+      line: { id: refund.id, receiptNumber: refund.transaction.receiptNumber, date, paymentMethod: refund.paymentMethod, ...(archived && { archived: true }),
         amount: documentAmount(amount), currencyCode, currencyMinorUnit, dayDistance: bankDayDistance(refund.createdAt, row.date) } }];
   });
 }

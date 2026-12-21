@@ -37,31 +37,37 @@ export async function previousShift(tx: Prisma.TransactionClient, businessId: st
   // Date-only ledger entries can predate their recording. Require both the
   // recording time and the WIB business day to fall in this handover window.
   const now = new Date();
-  const scope = { businessId, currencyCode: code, drawerMovement: null,
+  const scope = { businessId, currencyCode: code,
     date: { gte: jakartaDateRange(jakartaDay(prior.closedAt)).gte, lt: jakartaDateRange(jakartaDay(now)).lt },
     createdAt: { gt: prior.closedAt, lte: now } };
   const [transfers, expenses] = await Promise.all([
     tx.internalTransfer.findMany({
-      where: { ...scope, cancelledAt: null, OR: [{ sourceId: drawerAccountId }, { targetId: drawerAccountId }] },
-      select: { id: true, date: true, createdAt: true, sourceId: true, targetId: true, amount: true, fee: true, revision: true },
+      // The active drawer already counted its own movement. Only the opposite
+      // drawer needs the linked transfer when it opens again.
+      where: { ...scope, cancelledAt: null, OR: [{ sourceId: drawerAccountId }, { targetId: drawerAccountId }],
+        AND: { OR: [{ drawerMovement: null }, { drawerMovement: {
+          businessId, counterAccountId: drawerAccountId, cancelledAt: null,
+        } }] } },
+      select: { id: true, date: true, sourceId: true, targetId: true, amount: true, fee: true, revision: true,
+        drawerMovement: { select: { id: true } } },
       orderBy: { id: 'asc' },
     }),
     tx.expense.findMany({
-      where: { ...scope, cashAccountId: drawerAccountId, transferFee: null, posFee: null },
+      where: { ...scope, drawerMovement: null, cashAccountId: drawerAccountId, transferFee: null, posFee: null },
       select: { id: true, date: true, createdAt: true, updatedAt: true, amount: true }, orderBy: { id: 'asc' },
     }),
   ]);
   const base = { ...prior, closingCash: documentAmount(prior.closingCash) };
   if (!transfers.length && !expenses.length) return { base, snapshot: null };
   let expected = prior.closingCash;
-  const entries: { kind: 'in' | 'out' | 'expense'; amount: number | string; date: string }[] = [];
-  function add(kind: 'in' | 'out' | 'expense', amount: bigint, date: Date) {
+  const entries: { kind: 'in' | 'out' | 'expense'; amount: number | string; date: string; interDrawer?: boolean }[] = [];
+  function add(kind: 'in' | 'out' | 'expense', amount: bigint, date: Date, interDrawer = false) {
     expected += kind === 'in' ? amount : -amount;
-    entries.push({ kind, amount: documentAmount(amount), date: jakartaDateKey(date) });
+    entries.push({ kind, amount: documentAmount(amount), date: jakartaDateKey(date), ...(interDrawer && { interDrawer }) });
   }
   for (const row of transfers) {
     const debit = row.sourceId === drawerAccountId;
-    add(debit ? 'out' : 'in', row.amount, row.date);
+    add(debit ? 'out' : 'in', row.amount, row.date, !!row.drawerMovement);
     if (debit && row.fee) add('expense', row.fee, row.date);
   }
   for (const row of expenses) add('expense', row.amount, row.date);

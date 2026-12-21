@@ -144,6 +144,49 @@ describe('cash drawer and linked books over HTTP', () => {
     expect((await start(last.handoverVersion)).data).toMatchObject({ openingDifference: -100, expectedOpeningCash: 8400 });
   });
 
+  it('counts the other drawer’s incoming and outgoing legs once, including corrections and cancellations', async () => {
+    expect((await close((await current()).shiftVersion)).status).toBe(201);
+    const other = (await call('/pos/sessions/open', { drawerAccountId: safe, openingCash: 80000 })).data;
+    const moves = '/pos/sessions/' + other.id + '/drawer';
+    const preview = async (id = drawer) => (await call('/pos/sessions/handover?drawerAccountId=' + id)).data;
+    const deposit = await move('out', 5000, drawer);
+    const sent = await call(moves, deposit);
+    expect(sent.status).toBe(201);
+    expect((await call(moves, deposit)).data.id).toBe(sent.data.id);
+    const first = await preview();
+    expect(first).toMatchObject({ closingCash: 10000, expectedOpeningCash: 15000,
+      handoverEntries: [{ kind: 'in', amount: 5000, interDrawer: true }] });
+    expect(JSON.stringify(first)).not.toMatch(/Keterangan|Brankas/);
+    const sentPath = moves + '/' + sent.data.id + '/change';
+    expect((await call(sentPath, await change(sentPath, {
+      action: 'correct', revision: 0, amount: 4000, counterAccountId: drawer, description: 'Rincian pribadi',
+    }))).status).toBe(201);
+    const corrected = await preview();
+    expect(corrected.expectedOpeningCash).toBe(14000);
+    const received = await call(moves, await move('in', 3000, drawer));
+    expect(received.status).toBe(201);
+    const both = await preview();
+    expect(both.expectedOpeningCash).toBe(11000);
+    expect(both.handoverEntries).toHaveLength(2);
+    expect(both.handoverEntries).toContainEqual(expect.objectContaining({ kind: 'out', amount: 3000, interDrawer: true }));
+    const receivedPath = moves + '/' + received.data.id + '/change';
+    expect((await call(receivedPath, await change(receivedPath, { action: 'cancel', revision: 0 }))).status).toBe(201);
+    expect(await current()).toMatchObject({ expectedCash: 76000 });
+    expect((await call('/pos/sessions/' + other.id + '/close', { closingCash: 76000 })).status).toBe(201);
+    expect(await preview(safe)).toEqual({ id: other.id, closingCash: 76000, closedAt: expect.any(String) });
+    const start = (handoverVersion: string) => call('/pos/sessions/open', {
+      drawerAccountId: drawer, openingCash: 14000, previousSessionId: sessionId, handoverVersion,
+    });
+    for (const outdated of [first, both]) expect((await start(outdated.handoverVersion)).status).toBe(409);
+    const final = await preview();
+    expect(final).toEqual(corrected);
+    const next = (await start(final.handoverVersion)).data;
+    expect(next).toMatchObject({ expectedCash: 14000, openingDifference: 0, cashIn: 0, cashOut: 0,
+      handoverEntries: [{ kind: 'in', amount: 4000, interDrawer: true }] });
+    expect(JSON.stringify(next)).not.toContain('Rincian pribadi');
+    expect(await db.internalTransfer.count({ where: { businessId: shopId, cancelledAt: null } })).toBe(1);
+  });
+
   it('requires the preceding count from this drawer and reasons for both handover and closing gaps', async () => {
     const open = '/pos/sessions/open';
     const prior = (await current()).shiftVersion;
