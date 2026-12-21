@@ -239,6 +239,8 @@
     "loadError": "Riwayat pencocokan belum dapat dimuat.",
     "retry": "Coba lagi",
     "action": {
+      "linkReceipts": "Kuitansi ditautkan",
+      "unlinkReceipts": "Tautan kuitansi dilepas",
       "allocate": "Transfer dibagi",
       "reallocate": "Pembagian dikoreksi",
       "unallocate": "Pembagian dibatalkan",
@@ -257,6 +259,7 @@
     }
   },
   "bankRecords": {
+    "receipts": "Kuitansi yang sudah terbit",
     "select": "Cocokkan catatan",
     "search": "Cari catatan",
     "outgoingHint": "Pilih pengeluaran, pembayaran pemasok, atau pengembalian dana pelanggan yang sudah tercatat.",
@@ -477,6 +480,7 @@
     "missingHint": "Periksa tautan atau minta tautan baru kepada penerbit faktur."
   },
   "transactionReview": {
+    "paymentCorrection": "Koreksi pembayaran",
     "title": "Perlu diperiksa",
     "closeBooks": "Tutup buku",
     "reopenBooks": "Buka ulang buku",

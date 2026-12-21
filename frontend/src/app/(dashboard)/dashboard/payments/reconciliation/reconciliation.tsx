@@ -47,7 +47,7 @@ export interface BankEntry extends Currency {
   invoiceId: string | null;
   invoiceNumber: string | null;
   receiptPublicId: string | null;
-  recordKind: BankRecord["kind"] | null;
+  recordKind: BankRecord["kind"] | "receipts" | null;
   recordId: string | null;
   recordLabel: string | null;
   allocations?: BankAllocation[];
@@ -62,6 +62,14 @@ export interface BankRecord extends Currency {
   amount: number | string;
 }
 
+export interface SourceWarning {
+  version: string;
+  records: {
+    kind: "internalIn" | "supplierRefund"; date: string; label: string;
+    possibleFee?: { amount: number; debit: number; currencyMinorUnit: number };
+  }[];
+}
+
 export interface Candidate extends Currency {
   beforeOpening?: boolean;
   kind: "invoice" | "payment";
@@ -69,6 +77,7 @@ export interface Candidate extends Currency {
   paymentId: string | null;
   paymentDate?: string;
   nearbyVersion?: string;
+  sourceWarning?: SourceWarning;
   receiptNumber?: string | null;
   invoiceNumber: string;
   customerName: string;

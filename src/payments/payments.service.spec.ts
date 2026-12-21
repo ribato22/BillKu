@@ -73,6 +73,228 @@ describe('invoice payments', () => {
     return app;
   }
 
+  async function correction(source = 700000, originalAmount = 300000) {
+    const app = await paymentApp();
+    const first = await draft(source), second = await draft(500000);
+    await invoices.updateStatus(businessId, first, 'sent');
+    await invoices.updateStatus(businessId, second, 'sent');
+    const original = await payments.create(businessId, first, { date, amount: originalAmount, method: 'transfer',
+      note: 'Catatan internal', idempotencyKey: randomUUID() }, actor.userId);
+    await app.listen(0, '127.0.0.1');
+    const url = (await app.getUrl()) + '/invoices/' + first + '/payments/' + original.id + '/correction';
+    const jwt = new JwtService({ secret: getJwtSecret() });
+    const token = (sub = actor.userId, shop = businessId, membershipId?: string) =>
+      jwt.sign({ sub, businessId: shop, membershipId, sessionVersion: 0, type: 'access' });
+    async function request(path: string, data?: object, bearer = token()) {
+      const response = await fetch(url + path, {
+        method: data ? 'POST' : 'GET', body: data && JSON.stringify(data),
+        headers: { 'Content-Type': 'application/json', ...(bearer && { Authorization: 'Bearer ' + bearer }) },
+      });
+      return { status: response.status, ok: response.ok, body: (await response.json()).data, cache: response.headers.get('cache-control') };
+    }
+    const change = { targetInvoiceId: second, amount: 250000 };
+    const confirm = { requestId: randomUUID(), reason: 'Bukti salah faktur' };
+    return { app, first, second, original, request, token, change, confirm };
+  }
+
+  it('corrects a manual payment atomically and looks up the saved result without creating a second receipt', async () => {
+    const { app, first, second, original, request, change, confirm } = await correction();
+    try {
+      const path = '/requests/' + confirm.requestId;
+      expect((await request(path)).body).toEqual({ status: 'missing' });
+      const list = await request('/candidates');
+      expect(list.body).toContainEqual(expect.objectContaining({ id: second, remaining: 500000 }));
+      const review = await request('/preview', change);
+      expect(review.body).toMatchObject({ originalAmount: 300000, amount: 250000,
+        source: { id: first, before: 400000, after: 700000 }, target: { id: second, before: 500000, after: 250000 } });
+      expect(await payments.getSummary(businessId, first)).toMatchObject({ paymentCount: 1, remaining: 400000 });
+      const input = { ...change, ...confirm, reviewVersion: review.body.reviewVersion };
+      const saved = await request('', input);
+      expect(saved.body).toMatchObject({ status: 'saved', invoiceId: second });
+      expect(saved.body.receiptPublicId).not.toBe(original.receiptPublicId);
+      expect((await request('', input)).body).toEqual(saved.body);
+      expect((await request('', { ...input, amount: 190000 })).ok).toBe(false);
+      expect((await request('', { ...input, requestId: randomUUID() })).ok).toBe(false);
+      const status = await request(path);
+      expect(status.cache).toContain('no-store');
+      expect(status.body).toEqual(saved.body);
+      expect(await payments.getSummary(businessId, first)).toMatchObject({ paymentCount: 0, remaining: 700000 });
+      expect(await payments.getSummary(businessId, second)).toMatchObject({ paymentCount: 1, remaining: 250000 });
+      expect(await payments.findPublicReceipt(original.receiptPublicId)).toMatchObject({ status: 'cancelled' });
+      const active = await payments.findPublicReceipt(saved.body.receiptPublicId);
+      expect(active).toMatchObject({ amount: 250000, method: 'transfer', currentRemaining: 250000 });
+      expect(JSON.stringify(active)).not.toContain(confirm.reason);
+      expect(await payments.findAll(businessId, true)).toContainEqual(expect.objectContaining({
+        id: original.id, status: 'cancelled', cancellationReason: confirm.reason,
+        correctedTo: expect.objectContaining({ invoiceNumber: saved.body.invoiceNumber, receiptNumber: saved.body.receiptNumber }),
+      }));
+      await payments.cancel(businessId, second, saved.body.paymentId, actor, { reason: 'Dikembalikan' });
+      expect((await request(path)).body.status).toBe('deleted');
+      expect((await request('', input)).body?.status).not.toBe('saved');
+      expect(await payments.getSummary(businessId, second)).toMatchObject({ paymentCount: 0 });
+    } finally { await app.close(); }
+  });
+
+  it('rechecks the target and source balances before replacing the original payment', async () => {
+    const { app, first, second, original, request, change, confirm } = await correction();
+    try {
+      for (const id of [second, first]) {
+        const review = await request('/preview', change);
+        expect(review.ok).toBe(true);
+        await transfer(id, 10000);
+        expect((await request('', { ...change, ...confirm, reviewVersion: review.body.reviewVersion })).status).toBe(409);
+        expect(await payments.findPublicReceipt(original.receiptPublicId)).toMatchObject({ amount: 300000 });
+      }
+      expect(await payments.getSummary(businessId, first)).toMatchObject({ paymentCount: 2, remaining: 390000 });
+      expect(await payments.getSummary(businessId, second)).toMatchObject({ paymentCount: 1, remaining: 490000 });
+    } finally { await app.close(); }
+  });
+
+  describe('manual correction', () => {
+    it('keeps concurrent correction retries separate from an existing payment with the same request key', async () => {
+      const { app, second, original, request, change, confirm } = await correction();
+      try {
+        const existing = await payments.create(businessId, second, {
+          date, amount: change.amount, method: 'transfer', note: 'Catatan internal', idempotencyKey: confirm.requestId,
+        }, actor.userId);
+        const review = await request('/preview', change);
+        const input = { ...change, ...confirm, reviewVersion: review.body.reviewVersion };
+        const [first, retry] = await Promise.all([request('', input), request('', input)]);
+        expect(first.body).toMatchObject({ status: 'saved', invoiceId: second });
+        expect(first.body.paymentId).not.toBe(existing.id);
+        expect(retry.body).toEqual(first.body);
+        expect(await payments.getSummary(businessId, second)).toMatchObject({ paymentCount: 2, remaining: 0 });
+        expect(await db.auditLog.count({ where: { resource: 'payment', resourceId: original.id, action: 'correct' } })).toBe(1);
+      } finally { await app.close(); }
+    });
+
+    it('reopens a paid invoice for a smaller amount and replaces the public receipt exactly once', async () => {
+      const { app, first, original, request, confirm } = await correction(300000);
+      try {
+        const change = { targetInvoiceId: first, amount: 220000 };
+        const review = await request('/preview', change);
+        expect(review.body).toMatchObject({ source: { id: first, before: 0, after: 80000 }, target: null });
+        const saved = await request('', { ...confirm, ...change, reviewVersion: review.body.reviewVersion });
+        expect(saved.body).toMatchObject({ status: 'saved', invoiceId: first });
+        const invoice = await invoices.findOne(businessId, first);
+        expect(invoice.status).toBe('partial');
+        const guest = await invoices.findByPublicId(invoice.publicId);
+        expect(guest).toMatchObject({ totalPaid: 220000, remaining: 80000, receipts: [{ publicId: saved.body.receiptPublicId }] });
+        expect(await payments.findPublicReceipt(original.receiptPublicId)).toMatchObject({ status: 'cancelled', currentRemaining: 80000 });
+        const receipt = await payments.findPublicReceipt(saved.body.receiptPublicId);
+        expect(receipt).toMatchObject({ amount: 220000, date: new Date(date), method: 'transfer', remainingAfter: 80000 });
+        expect(JSON.stringify(receipt)).not.toContain('Catatan internal');
+        expect(await db.payment.findUniqueOrThrow({ where: { id: saved.body.paymentId } })).toMatchObject({ note: 'Catatan internal' });
+      } finally { await app.close(); }
+    });
+
+    it('rejects no-op, malformed, excessive and cross-currency changes without issuing a receipt', async () => {
+      const { app, first, second, request, change, confirm } = await correction();
+      try {
+        for (const amount of [0, -1, 0.5, true, '100', 500001]) {
+          expect((await request('/preview', { ...change, amount })).status).toBe(400);
+        }
+        for (const amount of [300000, 700001]) {
+          expect((await request('/preview', { targetInvoiceId: first, amount })).status).toBe(400);
+        }
+        const review = await request('/preview', change);
+        const input = { ...change, ...confirm, reviewVersion: review.body.reviewVersion };
+        expect((await request('', { ...input, reason: '   ' })).status).toBe(400);
+        expect((await request('', { ...input, amount: 230000 })).status).toBe(409);
+        await db.currency.create({ data: { code: 'EUR', name: 'Euro', minorUnit: 2, symbol: '€', symbolPosition: 'prefix' } });
+        await db.invoice.update({ where: { id: second }, data: { currencyCode: 'EUR', currencyMinorUnit: 2 } });
+        expect((await request('/preview', change)).status).toBe(404);
+        expect((await request('', input)).status).toBe(409);
+        expect(await payments.getSummary(businessId, first)).toMatchObject({ paymentCount: 1, remaining: 400000 });
+        expect(await payments.getSummary(businessId, second)).toMatchObject({ paymentCount: 0 });
+      } finally { await app.close(); }
+    });
+
+    it('isolates candidate, preview, confirmation and recovery from another business and non-owner staff', async () => {
+      const { app, request, token, change, confirm } = await correction();
+      try {
+        const other = await db.business.create({ data: {
+          name: 'Other', user: { create: { email: randomUUID() + '@example.test', passwordHash: 'fixture' } },
+        } });
+        const member = await db.businessMember.create({ data: { businessId, userId: other.userId, role: 'admin', acceptedAt: new Date() } });
+        const customer = await db.customer.create({ data: { businessId: other.id, name: 'Pelanggan luar' } });
+        const foreign = await invoices.create(other.id, { customerId: customer.id, issueDate: date, dueDate: date,
+          items: [{ qty: 1, unitPrice: 500000, description: 'Jasa' }] });
+        await invoices.updateStatus(other.id, foreign.id, 'sent');
+        expect((await request('/candidates?q=Pelanggan%20luar')).body).toEqual([]);
+        expect((await request('/preview', { ...change, targetInvoiceId: foreign.id })).status).toBe(404);
+        const review = await request('/preview', change);
+        const input = { ...change, ...confirm, reviewVersion: review.body.reviewVersion };
+        const denied = [['', 401], [token(other.userId, businessId, member.id), 403], [token(other.userId, other.id), 404]] as const;
+        for (const [bearer, status] of denied) {
+          expect((await request('/candidates', undefined, bearer)).status).toBe(status);
+          expect((await request('/preview', change, bearer)).status).toBe(status);
+          expect((await request('', input, bearer)).status).toBe(status);
+        }
+        expect((await request('', input)).body.status).toBe('saved');
+        for (const [bearer, status] of denied) {
+          expect((await request('/requests/' + confirm.requestId, undefined, bearer)).status).toBe(status);
+        }
+      } finally { await app.close(); }
+    });
+
+    it('rechecks a period close or bank match made after preview and keeps the original payment', async () => {
+      const { app, first, original, request, change, confirm } = await correction();
+      try {
+        const review = await request('/preview', change);
+        const input = { ...change, ...confirm, reviewVersion: review.body.reviewVersion };
+        await db.business.update({ where: { id: businessId }, data: { closedThrough: '2026-12' } });
+        try {
+          expect((await request('', input)).status).toBe(409);
+        } finally {
+          await db.business.update({ where: { id: businessId }, data: { closedThrough: null } });
+        }
+        await db.bankStatementEntry.create({ data: { businessId, account: 'Bank', accountKey: 'bank', date: new Date(date),
+          reference: randomUUID(), amount: 300000, currencyCode: 'IDR', currencyMinorUnit: 0, description: 'Pelanggan',
+          invoiceId: first, paymentId: original.id } });
+        expect((await request('/preview', change)).status).toBe(409);
+        expect((await request('', input)).status).toBe(409);
+        expect((await request('/requests/' + confirm.requestId)).body.status).toBe('missing');
+        expect(await payments.findPublicReceipt(original.receiptPublicId)).toMatchObject({ amount: 300000, currentRemaining: 400000 });
+      } finally { await app.close(); }
+    });
+
+    it('keeps revoked receipts private through replacement and recovery', async () => {
+      const { app, original, request, change, confirm } = await correction();
+      try {
+        await db.payment.update({ where: { id: original.id }, data: { accessRevokedAt: new Date() } });
+        const review = await request('/preview', change);
+        const saved = await request('', { ...change, ...confirm, reviewVersion: review.body.reviewVersion });
+        expect(saved.body).toMatchObject({ status: 'saved', receiptPublicId: null });
+        const replacement = await db.payment.findUniqueOrThrow({ where: { id: saved.body.paymentId } });
+        await expect(payments.findPublicReceipt(original.receiptPublicId)).rejects.toMatchObject({ status: 404 });
+        await expect(payments.findPublicReceipt(replacement.receiptPublicId)).rejects.toMatchObject({ status: 404 });
+        expect((await request('/requests/' + confirm.requestId)).body).toEqual(saved.body);
+        const audit = await db.auditLog.findFirstOrThrow({ where: { resourceId: original.id, action: 'correct' } });
+        expect(audit.changes).not.toContain(original.receiptPublicId);
+        expect(audit.changes).not.toContain(replacement.receiptPublicId);
+      } finally { await app.close(); }
+    });
+
+    it('rolls back cancellation if recording fails and accepts the same request on retry', async () => {
+      const { app, first, second, original, request, change, confirm } = await correction();
+      try {
+        const review = await request('/preview', change);
+        const input = { ...change, ...confirm, reviewVersion: review.body.reviewVersion };
+        const record = jest.spyOn(payments, 'recordInTransaction').mockRejectedValueOnce(new BadRequestException('interrupted'));
+        try {
+          expect((await request('', input)).status).toBe(400);
+          expect(record).toHaveBeenCalledTimes(1);
+        } finally { record.mockRestore(); }
+        expect((await request('/requests/' + confirm.requestId)).body.status).toBe('missing');
+        expect(await db.cancelledPayment.count({ where: { id: original.id } })).toBe(0);
+        expect(await payments.getSummary(businessId, first)).toMatchObject({ paymentCount: 1, remaining: 400000 });
+        expect(await payments.getSummary(businessId, second)).toMatchObject({ paymentCount: 0, remaining: 500000 });
+        expect((await request('', input)).body.status).toBe('saved');
+      } finally { await app.close(); }
+    });
+  });
+
   it('lets only the invoice owner check a missing, recorded or cancelled attempt without posting it again', async () => {
     const app = await paymentApp();
     try {

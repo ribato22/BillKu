@@ -8,6 +8,7 @@ import { checkDelivery, readDelivery } from "../delivery-notes/delivery-attempt"
 import { readAttempt as readExpense } from "../expenses/expense-attempt";
 import { checkBalance, readBalanceAttempt } from "../payments/customer-balances/balance-attempt";
 import { attemptKey, readAttempt as readPayment } from "../payments/payment-attempt";
+import { checkCorrection, correctionKey, readCorrection } from "../payments/manual-correction-attempt";
 import { orderPath, orderRequestPath, type OrderAction } from "../purchase-orders/order";
 import { readAttempt as readPurchase } from "../purchase-orders/order-attempt";
 import { readTransfer, transferEndpoint } from "../reports/transfer-attempt";
@@ -19,7 +20,7 @@ type ReviewStatus = "saved" | "changed" | "missing" | "deleted";
 export type ReviewEntry = {
   id: string;
   kind: "payment" | "transfer" | "balance" | "expense" | "purchase" | "credit" | "delivery" | "return" |
-    "stockCount" | "stockAdjustment" | "closeBooks" | "reopenBooks";
+    "stockCount" | "stockAdjustment" | "closeBooks" | "reopenBooks" | "paymentCorrection";
   href: string;
   date?: string;
   label?: string;
@@ -70,6 +71,15 @@ async function checkPurchase(action: OrderAction): Promise<ReviewStatus> {
 }
 
 function entryFor(key: string, scope: string, paymentScope: string): ReviewEntry | undefined {
+  if (key === correctionKey(scope)) {
+    const attempt = readCorrection(key);
+    if (!attempt) return;
+    return {
+      id: key + ":" + attempt.body.requestId, kind: "paymentCorrection", href: "/dashboard/payments",
+      date: day(attempt.date), label: numberLabel(attempt.sourceInvoiceNumber),
+      check: async () => (await checkCorrection(attempt)).status,
+    };
+  }
   if (key === "monthly-close:" + scope) {
     const ref = readClosing(key);
     if (!ref) return;

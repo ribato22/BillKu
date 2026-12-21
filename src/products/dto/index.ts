@@ -61,6 +61,14 @@ export class CreateProductDto extends ProductCostDto {
 
 export class UpdateProductDto extends ProductCostDto {
   @IsOptional()
+  @Matches(/^[a-f0-9]{64}$/)
+  expectedCostVersion?: string;
+
+  @IsOptional()
+  @IsUUID('4')
+  costRequestId?: string;
+
+  @IsOptional()
   @IsString()
   @MaxLength(100)
   name?: string;

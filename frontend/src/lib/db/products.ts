@@ -1,9 +1,27 @@
 import { authService } from "../auth";
-import { getBusinessDb, generateId, withBusinessLock, type Product } from "./index";
+import { getBusinessDb, generateId, pendingCostVersion, withBusinessLock, type Product } from "./index";
 import { refreshProducts, type ServerProduct } from "./remote-cache";
 
 export function productInUse(product: Product) {
-  return !!product.deletionBlocked || !!product.currentStock || !!product.archivedAt;
+  return !!product.deletionBlocked || !!product.currentStock || !!product.archivedAt || !!product.costConflict;
+}
+
+type ProductEdit = Partial<Omit<Product, "id" | "createdAt" | "syncStatus" | "costConflict" | "costVersion" | "stockValue">>;
+
+// Called in one Dexie transaction together with the product/decision check.
+async function enqueueEdit(db: ReturnType<typeof getBusinessDb>, id: string, data: ProductEdit, expectedCostVersion?: string) {
+  const now = new Date();
+  const costRequestId = data.unitCost !== undefined ? generateId() : undefined;
+  await db.products.update(id, {
+    ...data,
+    ...(costRequestId && { costVersion: pendingCostVersion(costRequestId), stockValue: undefined }),
+    updatedAt: now,
+    syncStatus: "pending",
+  });
+  await db.syncQueue.add({
+    entityType: "product", entityId: id, operation: "update", createdAt: now, attempts: 0,
+    data: { ...data, ...(costRequestId && { costRequestId, expectedCostVersion }) },
+  });
 }
 
 export const productService = {
@@ -54,9 +72,11 @@ export const productService = {
     const db = getBusinessDb();
     return db.transaction("rw", db.products, db.syncQueue, async () => {
       const now = new Date();
+      const id = generateId();
       const product: Product = {
         ...data,
-        id: generateId(),
+        id,
+        ...(db.ownerCatalog && { costVersion: pendingCostVersion(id) }),
         createdAt: now,
         updatedAt: now,
         syncStatus: "pending",
@@ -81,31 +101,34 @@ export const productService = {
   // Update product
   async update(
     id: string,
-    data: Partial<Omit<Product, "id" | "createdAt" | "syncStatus">>
+    data: ProductEdit,
+    expectedCostVersion?: string,
   ): Promise<Product | undefined> {
     const db = getBusinessDb();
     return db.transaction("rw", db.products, db.syncQueue, async () => {
-      const now = new Date();
-      const updateData = {
-        ...data,
-        updatedAt: now,
-        syncStatus: "pending" as const,
-      };
-
-      await db.products.update(id, updateData);
-
-      // Add to sync queue
-      await db.syncQueue.add({
-        entityType: "product",
-        entityId: id,
-        operation: "update",
-        data: updateData,
-        createdAt: now,
-        attempts: 0,
-      });
-
+      const product = await db.products.get(id);
+      if (!product || authService.getCacheScope() !== db.cacheScope) throw new Error("Product unavailable");
+      if (data.unitCost !== undefined && (!db.ownerCatalog || product.costConflict)) throw new Error("Review product cost");
+      // Use the version seen when the form was opened, even if another tab
+      // refreshed this product while the owner was editing.
+      await enqueueEdit(db, id, data, expectedCostVersion);
       return db.products.get(id);
     });
+  },
+
+  async resolveCost(id: string, conflictId: string, expectedCostVersion: string, apply: boolean) {
+    const db = getBusinessDb();
+    return withBusinessLock(db.cacheScope, () => db.transaction("rw", db.products, db.syncQueue, async () => {
+      const product = await db.products.get(id);
+      const proposal = product?.costConflict;
+      if (!db.ownerCatalog || authService.getCacheScope() !== db.cacheScope || !navigator.onLine ||
+          !product || product.syncStatus !== "synced" || !proposal || proposal.id !== conflictId ||
+          !expectedCostVersion || product.costVersion !== expectedCostVersion) throw new Error("Cost review expired");
+      await db.products.update(id, { costConflict: undefined });
+      if (apply) await enqueueEdit(db, id, {
+        unitCost: proposal.unitCost, unitCostCurrencyCode: proposal.unitCostCurrencyCode,
+      }, expectedCostVersion);
+    }));
   },
 
   // Archive decisions require the server identity. Never put them in the offline queue.
@@ -118,7 +141,7 @@ export const productService = {
         db.syncQueue.where("entityId").equals(id).count(),
       ]);
       if (!db.ownerCatalog || authService.getCacheScope() !== db.cacheScope || !navigator.onLine ||
-          !mapping || !product || queued || product.syncStatus !== "synced") throw new Error("Product not ready");
+          !mapping || !product || product.costConflict || queued || product.syncStatus !== "synced") throw new Error("Product not ready");
       if (Boolean(product.archivedAt) === archived) return;
       const path = "/products/" + encodeURIComponent(mapping.backendId);
       const read = async (response: Response) => {

@@ -123,6 +123,8 @@ The public response contains `data.businessName`, `data.customerName` and `data.
 - Request: `name`, `price`, `unit`
 - Response: product
 
+From v2.32.0, owners setting or clearing `unitCost` on an existing product must include the product's latest `costVersion` as `expectedCostVersion` and a new UUID v4 as `costRequestId`. Retry an interrupted save using the identical body and ID. Compare `appliedCostVersion` with the current version before a subsequent edit. Missing or stale cost context returns HTTP 409 with `code: "PRODUCT_COST_CHANGED"` and `current`. Keep the proposal locally and review the current quantity and valuation before submitting a new request. Omit cost fields for ordinary catalog edits.
+
 On create or update, `unitCost` is the optional acquisition cost per unit, expressed as a nonnegative integer in the currency's minor unit. Zero records a known zero cost. Send `null` to clear the cost or omit it on update to keep the stored value. Send `unitCostCurrencyCode` with the amount when saving offline. The server keeps that currency even if the business changes its default before synchronization. An amount sent without a currency uses the current business default.
 
 `GET /reports/balance-sheet` values positive tracked stock using the stored unit cost in the business's default currency. The response includes `inventoryValuation` with `basis: "unitCost"`, `applicable` and `missingCostCount`. When the count is positive, inventory, total assets and equity are subtotals for the known amounts. A report in another currency omits inventory and sets `applicable` to false.
@@ -180,6 +182,14 @@ When individual records fail validation, preview and confirmation return their o
 
 ## Payments
 
+Owner-only manual corrections use `/invoices/:invoiceId/payments/:id/correction` as their base path.
+
+- `GET /candidates?q=&page=1&pageSize=20` lists eligible destination invoices. For an amount change, keep the original invoice ID.
+- `POST /preview` accepts `targetInvoiceId` and a positive integer `amount` in minor units. Confirm by posting to the base path with the same fields, the returned `reviewVersion`, a private `reason` (1–500 characters) and a fresh UUID v4 `requestId`.
+- `GET /requests/:requestId` checks the outcome without posting a payment. A saved replacement returns `saved`, an absent request returns `missing` and a subsequently removed replacement returns `deleted`. Keep the request ID on retries.
+
+The replacement retains the original payment date, account and method. Review both balances again if the preview expires. Closed periods, bank matches, gateway payments and dependent balances or returns have separate safeguards.
+
 `POST /invoices/:id/payments`
 
 - Supply `date`, a positive integer `amount` in the invoice currency's minor units, `method` and optional `note`. The amount must fit within the remaining balance.
@@ -228,8 +238,13 @@ date,reference,description,amount,currency
 | `GET /bank-reconciliation/:id/history` | Owners can read the entry's matching and correction events, newest first, including after unlinking. Pass `page` and `pageSize` for pagination. Returns `data` and `meta` containing the page, page size and total event count. |
 | `POST /bank-reconciliation/:id/confirm` | Send `{invoiceId}` to record the incoming transfer on the selected invoice, or `{invoiceId, paymentId}` to link a transfer that was already posted. |
 | `GET /bank-reconciliation/:id/candidates?correction=move` | Find a different eligible invoice or a matching payment for a correction. Use `correction=relink` to see existing payments only. |
+| `GET /bank-reconciliation/:id/receipt-candidates?q=&page=1&pageSize=20` | List eligible existing transfer receipts for a combined deposit. |
+| `POST /bank-reconciliation/:id/receipts/preview` | Supply `expectedVersion` and `paymentIds` for 2–20 distinct invoices of one customer, or an empty array to unlink the whole set. The account, currency and exact sum must match within three Jakarta calendar days of the deposit. |
+| `POST /bank-reconciliation/:id/receipts` | Repeat the selection with `reviewVersion` from the preview. Unlinking requires a private `reason` (1–500 characters). Linking and unlinking leave the payments intact. |
 | `POST /bank-reconciliation/:id/correction/preview` | Send the listed entry's `expectedVersion`, the `mode`, and target identifiers when required. Returns the before/after balances, receipt effects and a `reviewVersion`. |
 | `POST /bank-reconciliation/:id/correction` | Send the same selection with the returned `reviewVersion` and a private `reason` of up to 500 characters. Returns the updated bank entry. |
+
+Before recording a new customer payment from a bank entry, check `sourceWarning` for possible internal transfers or supplier refunds. Only after confirming a separate payment, include its `version` as `sourceVersion` for that selection. This also applies to splits and corrections that create payments. Refresh the selection on HTTP 409. A possible fee never posts automatically.
 
 Each history event includes the recorded action and time, actor email, available source and destination invoice numbers, receipt effects and the private correction reason. Fields that are unavailable for older records are null. An entry with no recorded matches has an empty history.
 

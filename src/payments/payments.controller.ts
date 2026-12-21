@@ -13,6 +13,7 @@ import {
   UseGuards,
 } from '@nestjs/common';
 import { PaymentsService } from './payments.service';
+import { ConfirmPaymentCorrection, ReviewPaymentCorrection } from './payment-correction';
 import { CancelPaymentDto, CreatePaymentDto } from './dto';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { CurrentUser, CurrentUserData } from '../auth/decorators';
@@ -107,6 +108,50 @@ export class PaymentsController {
   ) {
     const payment = await this.paymentsService.create(user.businessId, invoiceId, dto, user.userId);
     return { data: payment };
+  }
+
+  @Get(':id/correction/candidates')
+  @Header('Cache-Control', 'private, no-store')
+  correctionCandidates(
+    @CurrentUser() user: CurrentUserData,
+    @Param('invoiceId') invoiceId: string,
+    @Param('id') id: string,
+    @Query('q') q = '',
+    @Query('page') page = '1',
+    @Query('pageSize') pageSize = '20',
+  ) {
+    return this.paymentsService.correctionCandidates(user, invoiceId, id, q, Number(page), Number(pageSize));
+  }
+
+  @Get(':id/correction/requests/:requestId')
+  @Header('Cache-Control', 'private, no-store')
+  async correctionResult(
+    @CurrentUser() user: CurrentUserData,
+    @Param('invoiceId') invoiceId: string,
+    @Param('id') id: string,
+    @Param('requestId', new ParseUUIDPipe({ version: '4' })) requestId: string,
+  ) {
+    return { data: await this.paymentsService.correctionResult(user, invoiceId, id, requestId) };
+  }
+
+  @Post(':id/correction/preview')
+  async previewCorrection(
+    @CurrentUser() user: CurrentUserData,
+    @Param('invoiceId') invoiceId: string,
+    @Param('id') id: string,
+    @Body() dto: ReviewPaymentCorrection,
+  ) {
+    return { data: await this.paymentsService.previewCorrection(user, invoiceId, id, dto) };
+  }
+
+  @Post(':id/correction')
+  async correctPayment(
+    @CurrentUser() user: CurrentUserData,
+    @Param('invoiceId') invoiceId: string,
+    @Param('id') id: string,
+    @Body() dto: ConfirmPaymentCorrection,
+  ) {
+    return { data: await this.paymentsService.correctPayment(user, invoiceId, id, dto) };
   }
 
   @Post(':id/cancel')

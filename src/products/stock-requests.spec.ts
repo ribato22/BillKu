@@ -12,6 +12,7 @@ import { PrismaModule } from '../prisma/prisma.module';
 import { PrismaService } from '../prisma/prisma.service';
 import { ProductsModule } from './products.module';
 import { ProductsService } from './products.service';
+import { moveStock } from './stock-ledger';
 
 describe('stock request recovery over HTTP', () => {
   const jwt = new JwtService({ secret: getJwtSecret() });
@@ -53,7 +54,7 @@ describe('stock request recovery over HTTP', () => {
       'Content-Type': 'application/json', ...(token && { Authorization: 'Bearer ' + token }),
     }, body: data && JSON.stringify(data) });
     const body = await res.json();
-    return { status: res.status, cache: res.headers.get('cache-control'), data: body.data,
+    return { status: res.status, cache: res.headers.get('cache-control'), data: body.data, ...(body.current && { current: body.current }),
       ...(body.code && { code: body.code }), ...(body.meta && { meta: body.meta }) };
   }
   async function product() {
@@ -62,6 +63,85 @@ describe('stock request recovery over HTTP', () => {
     return result.data.id as string;
   }
   const path = (id: string, key: string) => '/' + id + '/stock-requests/' + key;
+
+  it('keeps a newer purchase valuation until the owner reviews it, even after a lost cost or creation response', async () => {
+    const create = { offlineId: randomUUID(), name: 'Tas', price: 30000, trackStock: true, currentStock: 10, unitCost: 10000 };
+    const original = (await call('', 'POST', create)).data;
+    const { id } = original;
+    const patch = (body: object) => call('/' + id, 'PATCH', body);
+    const receive = () => db.$transaction(tx => moveStock(tx, {
+      businessId, productId: id, kind: 'purchase', sourceId: randomUUID(), price: 20000n, currencyCode: 'IDR', delta: 10,
+    }));
+    await receive();
+    const proposal = { unitCost: 11000, unitCostCurrencyCode: 'IDR' };
+    const current = { id, currentStock: 20, unitCost: 15000, unitCostCurrencyCode: 'IDR', stockValue: '300000' };
+    const stale = { status: 409, code: 'PRODUCT_COST_CHANGED', current };
+    expect(await patch(proposal)).toMatchObject(stale);
+    expect(original.costVersion).toMatch(/^[a-f0-9]{64}$/);
+    expect(original.appliedCostVersion).toBe(original.costVersion);
+    const replay = (await call('', 'POST', create)).data;
+    expect(replay).toMatchObject({ ...current, appliedCostVersion: original.costVersion });
+    expect(replay.costVersion).not.toBe(original.costVersion);
+    const action = { ...proposal, costRequestId: randomUUID() };
+    expect(await patch(action)).toMatchObject(stale);
+    expect(await patch({ ...action, expectedCostVersion: original.costVersion })).toMatchObject(stale);
+    expect((await patch({ name: 'Tas baru', price: 32000 })).data.costVersion).toBe(replay.costVersion);
+    expect((await call('?search=Tas')).data).toMatchObject([{ ...current, costVersion: replay.costVersion }]);
+    const reviewed = { ...action, expectedCostVersion: replay.costVersion };
+    const applied = (await patch(reviewed)).data;
+    expect(applied).toMatchObject({ unitCost: 11000, stockValue: '220000', name: 'Tas baru', price: 32000 });
+    expect(applied.appliedCostVersion).toBe(applied.costVersion);
+    expect(applied.costVersion).not.toBe(replay.costVersion);
+    await receive();
+    const retry = (await patch({ ...reviewed, costRequestId: action.costRequestId.toUpperCase() })).data;
+    expect(retry).toMatchObject({ currentStock: 30, stockValue: '420000', unitCost: 14000, appliedCostVersion: applied.costVersion });
+    expect(retry.costVersion).toBe((await call('/' + id)).data.costVersion);
+    expect(retry.costVersion).not.toBe(applied.costVersion);
+    expect((await patch({ ...reviewed, unitCost: 10500, expectedCostVersion: retry.costVersion })).status).toBe(409);
+    expect(await db.stockMovement.count({ where: { productId: id, kind: 'cost' } })).toBe(1);
+    expect(await db.auditLog.count({ where: { businessId, resource: 'product', resourceId: id, action: 'update' } })).toBe(2);
+  });
+
+  it('checks the exact stock value, archive and product identity before clearing a cost and protects tracking', async () => {
+    const id = await product(), url = '/' + id;
+    const before = (await call(url)).data;
+    const clear = { unitCost: null, unitCostCurrencyCode: 'IDR', expectedCostVersion: before.costVersion, costRequestId: randomUUID() };
+    const stale = { status: 409, code: 'PRODUCT_COST_CHANGED' };
+    const other = await product();
+    expect(await call('/' + other, 'PATCH', clear)).toMatchObject(stale);
+    expect((await call(url, 'PATCH', clear, otherOwner)).status).toBe(404);
+    await db.product.update({ where: { id }, data: { stockValue: '15001' } });
+    expect(await call(url, 'PATCH', clear)).toMatchObject(stale); // still rounds to 1500
+    const current = (await call(url)).data;
+    const next = { ...clear, expectedCostVersion: current.costVersion };
+    expect(await call(url, 'PATCH', { ...next, trackStock: false })).toMatchObject({ status: 409, code: 'PRODUCT_IN_USE' });
+    const archived = (await call(url + '/archive', 'PATCH', { archived: true })).data;
+    expect(archived.costVersion).not.toBe(current.costVersion);
+    expect(await call(url, 'PATCH', next)).toMatchObject(stale);
+    expect((await call(url)).data).toMatchObject({ stockValue: '15001', trackStock: true });
+    const restored = (await call(url + '/archive', 'PATCH', { archived: false })).data;
+    const approved = { ...next, expectedCostVersion: restored.costVersion };
+    const saved = await call(url, 'PATCH', approved);
+    expect(saved).toMatchObject({ status: 200, data: { unitCost: null, stockValue: null, unitCostCurrencyCode: null } });
+    expect(await call(url, 'PATCH', approved)).toEqual(saved);
+    expect((await call(url, 'PATCH', { ...approved, costRequestId: randomUUID() })).code).toBe('PRODUCT_COST_CHANGED');
+  });
+
+  it('commits cost and audit together and rejects a reused reference with a different catalog change', async () => {
+    const id = await product(), url = '/' + id;
+    const { userId } = await db.business.findUniqueOrThrow({ where: { id: businessId } });
+    const input = { expectedCostVersion: (await call(url)).data.costVersion, costRequestId: randomUUID(), unitCost: 0 };
+    const audit = new AuditService(db);
+    jest.spyOn(audit, 'log').mockRejectedValueOnce(new Error('Audit failed'));
+    await expect(new ProductsService(db, audit).update(businessId, id, input, userId)).rejects.toThrow('Audit failed');
+    expect((await call(url)).data).toMatchObject({ unitCost: 1500, stockValue: '15000' });
+    expect(await db.stockMovement.count({ where: { productId: id, kind: 'cost' } })).toBe(0);
+    const [one, two] = await Promise.all([call(url, 'PATCH', input), call(url, 'PATCH', input)]);
+    expect(one).toMatchObject({ status: 200, data: { unitCost: 0, stockValue: '0' } });
+    expect(two).toEqual(one);
+    expect((await call(url, 'PATCH', { ...input, lowStockAlert: null })).status).toBe(409);
+    expect(await db.stockMovement.count({ where: { productId: id, kind: 'cost' } })).toBe(1);
+  });
 
   it('reads the original adjustment and zero-delta count after later changes without altering stock, cost or history', async () => {
     const id = await product();
@@ -190,6 +270,13 @@ describe('stock request recovery over HTTP', () => {
     expect(row).toMatchObject({ id, archivedAt: expect.any(String) });
     expect(row).not.toHaveProperty('unitCost');
     expect(row).not.toHaveProperty('stockValue');
+    expect(row).not.toHaveProperty('costVersion');
+    const edit = { expectedCostVersion: (await call('/' + id)).data.costVersion, costRequestId: randomUUID() };
+    expect((await call('/' + id, 'PATCH', edit, token)).status).toBe(403);
+    expect((await call('/' + id, 'PATCH', { ...edit, unitCost: null }, token)).status).toBe(403);
+    const created = (await call('', 'POST', { name: 'Tanpa HPP', price: 100 }, token)).data;
+    expect(created).not.toHaveProperty('costVersion');
+    expect(created).not.toHaveProperty('appliedCostVersion');
   });
 
   it('scopes status to a product, business, owner and actor, and requires a v4 UUID', async () => {

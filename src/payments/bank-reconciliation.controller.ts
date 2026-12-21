@@ -7,6 +7,7 @@ import { ImportChange, ConfirmImportChange } from './bank-imports';
 import { BankReconciliationService } from './bank-reconciliation.service';
 import type { BankFilters } from './bank-filters';
 import { BankExpenseInput, ConfirmBankExpense } from './bank-expense';
+import { ReceiptLinks } from './bank-receipts';
 import type { CorrectionInput, CorrectionMode } from './bank-correction';
 import { type BankMapping, inspectBankCsv } from './bank-csv';
 
@@ -32,6 +33,7 @@ class ImportBankCsvDto extends BankFileDto {
 }
 
 class ConfirmBankMatchDto {
+  @IsOptional() @Matches(/^[a-f0-9]{64}$/) sourceVersion?: string;
   @IsOptional() @Matches(/^[a-f0-9]{64}$/) nearbyVersion?: string;
   @IsString() @IsNotEmpty() @MaxLength(128)
   invoiceId!: string;
@@ -48,6 +50,7 @@ class ConfirmBankMatchDto {
 }
 
 class CorrectionDto implements CorrectionInput {
+  @IsOptional() @Matches(/^[a-f0-9]{64}$/) sourceVersion?: string;
   @IsOptional() @Matches(/^[a-f0-9]{64}$/) nearbyVersion?: string;
   @Transform(({ obj }) => obj.saveExcess) @IsOptional() @IsBoolean() saveExcess?: boolean;
   @Transform(({ obj }) => obj.expectedRemaining) @IsOptional() @IsInt() @Min(1) expectedRemaining?: number;
@@ -66,6 +69,7 @@ class AllocationLineDto {
 }
 
 class AllocationDto {
+  @IsOptional() @Matches(/^[a-f0-9]{64}$/) sourceVersion?: string;
   @Transform(({ obj }) => obj.excessInvoiceId) @IsOptional() @IsString() @IsNotEmpty() @MaxLength(128) excessInvoiceId?: string;
   @IsArray() @ArrayMaxSize(20) @ValidateNested({ each: true }) @Type(() => AllocationLineDto)
   allocations!: AllocationLineDto[];
@@ -140,6 +144,23 @@ export class BankReconciliationController {
     @Query('page') page = '1', @Query('pageSize') size = '20', @Query('correction') correction?: string,
     @Query('includeExcess') includeExcess?: string) {
     return this.bank.candidates(user.businessId, id, q, Number(page), Number(size), correction, includeExcess === 'true');
+  }
+
+  @Get(':id/receipt-candidates')
+  @Header('Cache-Control', 'private, no-store')
+  receiptCandidates(@CurrentUser() user: CurrentUserData, @Param('id') id: string, @Query('q') q = '',
+    @Query('page') page = '1', @Query('pageSize') size = '20') {
+    return this.bank.receiptCandidates(user, id, q, Number(page), Number(size));
+  }
+
+  @Post(':id/receipts/preview')
+  async previewReceipts(@CurrentUser() user: CurrentUserData, @Param('id') id: string, @Body() dto: ReceiptLinks) {
+    return { data: await this.bank.linkReceipts(user, id, dto, false) };
+  }
+
+  @Post(':id/receipts')
+  async linkReceipts(@CurrentUser() user: CurrentUserData, @Param('id') id: string, @Body() dto: ReceiptLinks) {
+    return { data: await this.bank.linkReceipts(user, id, dto, true) };
   }
 
   @Get(':id/allocation-candidates')

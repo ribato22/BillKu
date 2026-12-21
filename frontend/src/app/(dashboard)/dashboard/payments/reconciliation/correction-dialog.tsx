@@ -11,7 +11,8 @@ import { Textarea } from "@/components/ui/textarea";
 import { authService } from "@/lib/auth";
 import { refreshReminderLedger } from "@/lib/db/remote-cache";
 import CandidatePicker, { SeparatePayment } from "./candidate-picker";
-import { BankDate, base, money, type BankEntry, type Candidate } from "./reconciliation";
+import { BankDate, base, money, type BankEntry, type Candidate, type SourceWarning } from "./reconciliation";
+import { SourceReview } from "./source-review";
 
 type Mode = "unlink" | "relink" | "move";
 type Impact = {
@@ -20,7 +21,7 @@ type Impact = {
   excessBefore?: number | string; excessAfter?: number | string; customerName?: string;
   receiptPublicId: string | null; receiptEffect: "keep" | "cancel" | "cancelled" | "create";
 };
-type Review = { source: Impact; target: Impact | null; reviewVersion: string };
+type Review = { source: Impact; target: Impact | null; reviewVersion: string; sourceWarning?: SourceWarning };
 type Problem = "stale" | "denied" | "previewFailed" | "uncertain";
 
 function InvoiceImpact({ side, target, saved, receiptId }: {
@@ -59,6 +60,7 @@ export default function CorrectionDialog({ entry, onClose, onReload, onSaved }: 
   const [chosen, setChosen] = useState<Candidate | null>(null);
   const [saveExcess, setSaveExcess] = useState(false);
   const [separate, setSeparate] = useState(false);
+  const [sourceChecked, setSourceChecked] = useState(false);
   const [reason, setReason] = useState("");
   const [review, setReview] = useState<Review | null>(null);
   const [saved, setSaved] = useState<BankEntry | null>(null);
@@ -71,7 +73,7 @@ export default function CorrectionDialog({ entry, onClose, onReload, onSaved }: 
   const creditHeading = useRef<HTMLHeadingElement>(null);
   const blocked = problem === "stale" || problem === "denied";
   const canReview = mode && (mode === "unlink" || chosen) && reason.trim() && (!chosen?.excess || saveExcess) &&
-    (!chosen?.nearbyVersion || separate);
+    (!chosen?.nearbyVersion || separate) && (!review?.sourceWarning || (sourceChecked && !!review.sourceWarning.version));
 
   function select(item: Candidate | null) {
     setChosen(item);
@@ -97,6 +99,7 @@ export default function CorrectionDialog({ entry, onClose, onReload, onSaved }: 
         ...(separate && chosen?.nearbyVersion && { nearbyVersion: chosen.nearbyVersion }),
         ...(chosen?.excess && { saveExcess: true, expectedRemaining: chosen.remaining }),
         ...(review && { reviewVersion: review.reviewVersion }),
+        ...(review?.sourceWarning && { sourceVersion: review.sourceWarning.version }),
       };
       const response = await authService.fetchWithAuth(path + (review ? "/correction" : "/correction/preview"), {
         method: "POST", body: JSON.stringify(body),
@@ -112,6 +115,7 @@ export default function CorrectionDialog({ entry, onClose, onReload, onSaved }: 
         onSaved();
       } else {
         if (!data?.source || !data.reviewVersion) throw new Error();
+        setSourceChecked(false);
         setReview(data);
       }
     } catch {
@@ -198,6 +202,8 @@ export default function CorrectionDialog({ entry, onClose, onReload, onSaved }: 
               {saved && <CheckCircle2 aria-hidden="true" className="size-5 shrink-0 text-primary" />}
               {t(saved ? "saved" : "reviewHeading")}
             </h2>
+            {!saved && review.sourceWarning && <SourceReview entry={entry} warning={review.sourceWarning}
+              checked={sourceChecked} onChange={setSourceChecked} disabled={busy || !!problem} />}
             <div className="space-y-1 text-sm">
               {mode && <p className="font-medium">{t(mode)}</p>}
               {chosen?.paymentDate && <BankDate date={chosen.paymentDate} statementDate={entry.date} payment />}

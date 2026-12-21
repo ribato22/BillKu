@@ -2,7 +2,7 @@
 
 import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from "react";
 import { liveQuery } from "dexie";
-import { useTranslations } from "next-intl";
+import { useLocale, useTranslations } from "next-intl";
 import { toast } from "sonner";
 import { authService } from "@/lib/auth";
 import { getBusinessDb } from "@/lib/db";
@@ -21,6 +21,7 @@ const SyncContext = createContext<SyncContextType | undefined>(undefined);
 
 export function SyncProvider({ children }: { children: React.ReactNode }) {
   const t = useTranslations("products");
+  const locale = useLocale();
   const [pendingCount, setPendingCount] = useState(0);
   const [isSyncing, setIsSyncing] = useState(false);
   const [isOnline, setIsOnline] = useState(true);
@@ -54,8 +55,13 @@ export function SyncProvider({ children }: { children: React.ReactNode }) {
             for (const name of result.blockedTracking) {
               toast.warning(t("trackingBlocked", { name: name || t("title") }));
             }
+            for (const name of result.blockedCosts) {
+              toast.warning(locale === "id"
+                ? `Nilai stok ${name} berubah. Tinjau harga perolehan di Produk.`
+                : `The inventory value for ${name} changed. Review the cost in Products.`);
+            }
             // Refresh stock and recover products queued by older versions without a snapshot.
-            if (result.blockedProducts.length || result.blockedTracking.length) await refreshProducts();
+            if (result.blockedProducts.length || result.blockedTracking.length || result.blockedCosts.length) await refreshProducts();
           }
         } while (requested && canSync());
       } catch (error) {
@@ -97,7 +103,7 @@ export function SyncProvider({ children }: { children: React.ReactNode }) {
       window.removeEventListener("online", updateNetwork);
       window.removeEventListener("offline", updateNetwork);
     };
-  }, [t]);
+  }, [t, locale]);
 
   return (
     <SyncContext.Provider value={{ pendingCount, isSyncing, isOnline, lastSyncResult, sync }}>

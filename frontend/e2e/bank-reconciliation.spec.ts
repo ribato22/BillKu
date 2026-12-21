@@ -291,6 +291,54 @@ async function business(page: Page) {
   return { api, invoice };
 }
 
+test("one deposit links and unlinks two existing receipts without posting or cancelling payments", async ({ page, context, baseURL }) => {
+  await page.setViewportSize({ width: 360, height: 720 });
+  await context.addCookies([{ name: "NEXT_LOCALE", value: "id", url: baseURL! }]);
+  const { api, invoice } = await business(page);
+  const first = await invoice(600000), second = await invoice(500000);
+  const paid = async (id: string, amount: number, date: string) => api("POST", "/invoices/" + id + "/payments",
+    { date, method: "transfer", amount, idempotencyKey: randomUUID() });
+  const a = await paid(first.id, 600000, "2026-12-02");
+  const b = await paid(second.id, 400000, "2026-12-03");
+  await api("POST", base + "/import", { account: "Bank Usaha",
+    csv: "date,reference,description,amount,currency\n2026-12-04,GABUNG-2,Transfer,1000000,IDR" });
+  await page.goto("/dashboard/payments/reconciliation");
+  const row = page.getByRole("region", { name: "GABUNG-2" });
+  const linkReceipts = row.getByRole("button", { name: "Tautkan beberapa kuitansi" });
+  await expect(linkReceipts).toBeVisible();
+  await linkReceipts.click();
+  const dialog = page.getByRole("dialog");
+  const review = dialog.getByRole("button", { name: "Tinjau tautan" });
+  await dialog.getByRole("checkbox", { name: new RegExp(first.invoiceNumber) }).check();
+  await expect(review).toBeDisabled();
+  await dialog.getByRole("checkbox", { name: new RegExp(second.invoiceNumber) }).check();
+  await review.click();
+  await expect(dialog).toContainText(first.invoiceNumber);
+  await expect(dialog).toContainText(second.invoiceNumber);
+  expect(await dialog.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+  await dialog.getByRole("button", { name: "Konfirmasi tautan" }).click();
+  await expect(row.getByRole("link", { name: openReceipt })).toHaveCount(2);
+  await expect(row.getByRole("button", { name: /Koreksi pembagian/ })).toHaveCount(0);
+  async function unchanged() {
+    for (const [inv, original, due] of [[first, a, 0], [second, b, 100000]] as const) {
+      expect(await api("GET", "/invoices/" + inv.id + "/payments")).toEqual([expect.objectContaining({ id: original.id })]);
+      const document = await api("GET", "/invoices/public/" + inv.publicId);
+      expect(document.remaining).toBe(due);
+      expect(document.receipts).toEqual([expect.objectContaining({ publicId: original.receiptPublicId })]);
+    }
+  }
+  await unchanged();
+  await row.getByRole("button", { name: "Lepas tautan kuitansi" }).click();
+  await dialog.getByRole("textbox", { name: /Alasan/ }).fill("Mutasi milik pesanan lain");
+  await dialog.getByRole("button", { name: "Tinjau pelepasan" }).click();
+  await dialog.getByRole("button", { name: "Konfirmasi pelepasan" }).click();
+  await expect(row.getByRole("button", { name: "Tautkan beberapa kuitansi" })).toBeVisible();
+  await unchanged();
+  await row.getByRole("button", { name: "Lihat riwayat" }).click();
+  await expect(dialog).toContainText("Tautan kuitansi dilepas");
+  await expect(dialog).toContainText("Kuitansi ditautkan");
+});
+
 for (const separate of [false, true]) {
   test("cross-date installment " + (separate ? "allows a distinct transfer only by explicit consent" : "links the original receipt across months"),
     async ({ page, context, baseURL }) => {

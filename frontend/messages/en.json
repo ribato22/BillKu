@@ -239,6 +239,8 @@
     "loadError": "Matching history could not be loaded.",
     "retry": "Try again",
     "action": {
+      "linkReceipts": "Receipts linked",
+      "unlinkReceipts": "Receipts unlinked",
       "allocate": "Transfer split",
       "reallocate": "Split corrected",
       "unallocate": "Split cancelled",
@@ -257,6 +259,7 @@
     }
   },
   "bankRecords": {
+    "receipts": "Existing receipts",
     "select": "Match record",
     "search": "Search records",
     "outgoingHint": "Choose an existing expense, supplier payment or customer refund.",
@@ -477,6 +480,7 @@
     "missingHint": "Check the link or request a new one from the invoice issuer."
   },
   "transactionReview": {
+    "paymentCorrection": "Payment correction",
     "title": "Needs review",
     "closeBooks": "Close books",
     "reopenBooks": "Reopen books",

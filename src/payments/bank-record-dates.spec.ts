@@ -7,6 +7,8 @@ import { PurchaseOrdersService } from '../purchase-orders/purchase-orders.servic
 import { expenseFromStatement } from './bank-expense';
 import { entryVersion, withReceipt, type EntryWithReceipt } from './bank-match';
 import { findRecords, linkRecord } from './bank-records';
+import { BankReconciliationService } from './bank-reconciliation.service';
+import { PaymentsService } from './payments.service';
 
 describe('matching existing bank records across posting dates', () => {
   let db: PrismaService, directory: string, businessId: string, userId: string, bank: string, other: string;
@@ -168,8 +170,24 @@ describe('matching existing bank records across posting dates', () => {
     expect(await findRecords(db, await statement(13000))).toMatchObject([
       { kind: 'supplierPayment', date: '2026-01-29', amount: 13000 },
     ]);
-    expect(await findRecords(db, await statement(6500, 'incoming'))).toMatchObject([
+    const entry = await statement(6500, 'incoming');
+    const records = await findRecords(db, entry);
+    expect(records).toMatchObject([
       { kind: 'supplierRefund', date: '2026-02-04', amount: 6500 },
     ]);
+    const customer = await db.customer.create({ data: { businessId, name: 'Pelanggan' } });
+    const invoice = await db.invoice.create({ data: { businessId, customerId: customer.id, invoiceNumber: 'REFUND',
+      publicId: randomUUID(), issueDate: first, dueDate: first, currencyCode, currencyMinorUnit, subtotal: 6500, total: 6500, status: 'sent' } });
+    const service = new BankReconciliationService(db, new PaymentsService(db));
+    const another = await statement(6500, 'incoming');
+    const read = async () => (await service.candidates(businessId, another.id, '', 1, 10)).data[0];
+    await expect(service.confirm(businessId, userId, another.id, invoice.id)).rejects.toMatchObject({ status: 409 });
+    expect(await read()).toMatchObject({ sourceWarning: { records: [
+      { kind: 'supplierRefund', date: '2026-02-04', label: expect.stringContaining('Pemasok') },
+    ] } });
+    await db.$transaction(tx => linkRecord(tx, entry, userId,
+      { id: records[0].id, kind: 'supplierRefund', expectedVersion: entryVersion(entry) }));
+    expect(await read()).not.toHaveProperty('sourceWarning');
+    await expect(service.confirm(businessId, userId, another.id, invoice.id)).resolves.toMatchObject({ status: 'matched' });
   });
 });

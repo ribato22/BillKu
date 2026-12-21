@@ -2,8 +2,7 @@ import { BadRequestException, ConflictException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { bankDateRange, bankDayDistance, jakartaDateKey } from '../common/jakarta-calendar';
 import { refundPortions } from '../invoices/refund-portions';
-import { bankDates, digest, EntryWithReceipt, entryVersion, inInvoiceUnits, rowView, withReceipt } from './bank-match';
-import { matchAuditId } from './bank-correction';
+import { bankDates, digest, EntryWithReceipt, entryVersion, inInvoiceUnits, matchAuditId, rowView, withReceipt } from './bank-match';
 import { documentAmount } from './payment-receipt';
 import { assertPeriodOpen } from '../common/period-lock';
 
@@ -14,10 +13,15 @@ export type RecordSelection = { expectedVersion: string } & ({ kind: string; id:
 // A bank can post before or after the book date. Keep the original date and
 // effective amount, including signed corrections, without posting cash again.
 export async function findRecords(tx: Tx, entry: EntryWithReceipt) {
+  if (entry.invoiceId || entry.recordId || entry.allocations.length) return [];
+  return matchingRecords(tx, entry);
+}
+
+// A correction must also check possible refund sources for an already assigned entry.
+export async function matchingRecords(tx: Tx, entry: EntryWithReceipt) {
   const { businessId, currencyCode, direction } = entry;
   const results: { kind: Kind; id: string; label: string; date: string; dayDistance: number; amount: string | number;
     currencyCode: string; currencyMinorUnit: number }[] = [];
-  if (entry.invoiceId || entry.recordId || entry.allocations.length) return results;
   const outgoing = direction === 'outgoing';
   const date = bankDateRange(entry.date);
   const account = { OR: [{ cashAccountId: null }, { cashAccount: { kind: 'bank', accountKey: entry.accountKey, businessId, currencyCode } }] };

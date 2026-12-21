@@ -15,6 +15,10 @@ import { captureIssuedCosts } from '../invoices/invoice-margin';
 import { assertPeriodOpen } from '../common/period-lock';
 import { pendingCount, requireNoPendingPayment } from '../payment-gateway/pending-payment';
 import { assertCashAccount } from './cash-account';
+import {
+  canCorrect, correctionChecks, correctionCandidates, correctionResult, previewCorrection,
+  correctPayment, ConfirmPaymentCorrection, ReviewPaymentCorrection,
+} from './payment-correction';
 
 const historyInvoiceSelect = {
   id: true, invoiceNumber: true, status: true, total: true, currencyCode: true, currencyMinorUnit: true,
@@ -24,6 +28,22 @@ const historyInvoiceSelect = {
 @Injectable()
 export class PaymentsService {
   constructor(private prisma: PrismaService) {}
+
+  correctionCandidates(user: CurrentUserData, invoiceId: string, id: string, q: string, page: number, pageSize: number) {
+    return this.prisma.$transaction(tx => correctionCandidates(tx, user, invoiceId, id, q, page, pageSize));
+  }
+
+  correctionResult(user: CurrentUserData, invoiceId: string, id: string, requestId: string) {
+    return this.prisma.$transaction(tx => correctionResult(tx, user, invoiceId, id, requestId));
+  }
+
+  previewCorrection(user: CurrentUserData, invoiceId: string, id: string, input: ReviewPaymentCorrection) {
+    return this.prisma.$transaction(tx => previewCorrection(tx, user, invoiceId, id, input));
+  }
+
+  correctPayment(user: CurrentUserData, invoiceId: string, id: string, input: ConfirmPaymentCorrection) {
+    return this.prisma.$transaction(tx => correctPayment(tx, this, user, invoiceId, id, input));
+  }
 
   async findPublicReceipt(publicId: string | null) {
     const missing = () => new NotFoundException('Kuitansi tidak tersedia.');
@@ -75,24 +95,38 @@ export class PaymentsService {
     const where = { invoice: { businessId, customer: { businessId } } };
     const invoice = { select: historyInvoiceSelect };
     const activeQuery = this.prisma.payment.findMany({
-      where, select: { ...paymentViewSelect, invoice: { select: { ...historyInvoiceSelect, _count: { select: { balanceUses: true } } } } },
+      where, select: { ...paymentViewSelect, bankEntry: { select: { id: true } },
+        invoice: { select: { ...historyInvoiceSelect, ...correctionChecks } } },
       orderBy: [{ date: 'desc' }, { createdAt: 'desc' }, { id: 'desc' }],
     });
-    const [payments, cancellations] = includeCancelled ? await this.prisma.$transaction([
+    const [payments, cancellations, corrections] = includeCancelled ? await this.prisma.$transaction([
       activeQuery,
       this.prisma.cancelledPayment.findMany({ where, select: {
         id: true, invoiceId: true, amount: true, currencyCode: true, method: true, date: true, note: true, createdAt: true,
         ...receiptAccessSelect, cancelledAt: true, cancelledBy: true, cancellationReason: true, invoice,
       } }),
-    ]) : [await activeQuery, []];
+      this.prisma.auditLog.findMany({
+        where: { businessId, resource: 'payment', action: 'correct', id: { startsWith: 'payment-correction:' } },
+        select: { resourceId: true, changes: true },
+      }),
+    ]) : [await activeQuery, [], []];
     const active = payments.map(p => {
-      const { _count, ...details } = p.invoice;
-      return { ...paymentView(p), status: 'active', amount: Number(p.amount), invoice: { ...details, total: Number(details.total) },
+      const { bankEntry, invoice, ...summary } = p;
+      const { _count, business, customer, ...details } = invoice;
+      return { ...paymentView(summary), status: 'active', canCorrect: canCorrect(p), amount: Number(p.amount),
+        invoice: { ...details, customer: { name: customer.name }, total: Number(details.total) },
         ...(_count.balanceUses ? { canCancel: false } : {}) };
     });
     if (!cancellations.length) return active;
+    const corrected = new Map<string, { invoiceNumber: string; receiptNumber: string }>();
+    for (const row of corrections) {
+      if (!row.changes) continue;
+      const { invoiceNumber, receiptNumber } = JSON.parse(row.changes).correctedTo;
+      corrected.set(row.resourceId, { invoiceNumber, receiptNumber });
+    }
     const cancelled = cancellations.map(p => ({
       ...paymentView(p), status: 'cancelled', gatewayLinkId: null, amount: Number(p.amount), invoice: { ...p.invoice, total: Number(p.invoice.total) },
+      canCorrect: false, ...(corrected.has(p.id) && { correctedTo: corrected.get(p.id) }),
     }));
     return [...active, ...cancelled].sort((a, b) =>
       b.date.getTime() - a.date.getTime() || b.createdAt.getTime() - a.createdAt.getTime() || b.id.localeCompare(a.id));

@@ -1,12 +1,62 @@
 import { authService } from "../auth";
 import { localInvoiceTax } from "../invoice-tax";
-import { getBusinessDb, withBusinessLock, type Product, type SyncQueue } from "./index";
+import { generateId, getBusinessDb, pendingCostVersion, withBusinessLock, type Product, type SyncQueue } from "./index";
+import { productCost, type ServerProduct } from "./remote-cache";
 
 type BusinessDatabase = ReturnType<typeof getBusinessDb>;
+type SyncResult = { backendId?: string; product?: ServerProduct };
 const entityTables = { customer: "customers", product: "products", invoice: "invoices", payment: "payments" } as const;
 
 class ProductDeletionBlocked extends Error {}
 class TrackingChangeBlocked extends Error {}
+class CostChangeBlocked extends Error {
+  constructor(readonly current: ServerProduct) { super("Product cost changed"); }
+}
+
+type CostEdit = Pick<Product, "unitCost" | "unitCostCurrencyCode"> & {
+  expectedCostVersion?: string;
+  costRequestId?: string;
+};
+
+const costEdits = (db: BusinessDatabase, id: string) =>
+  db.syncQueue.where("entityId").equals(id).filter(row => row.entityType === "product" &&
+    row.operation === "update" && (row.data as CostEdit).unitCost !== undefined).toArray();
+
+// This runs in the same transaction as the queue acknowledgement. On a
+// replay, server.costVersion may already include a later purchase or sale.
+async function acknowledgeProduct(db: BusinessDatabase, item: SyncQueue, server: ServerProduct) {
+  if (!db.ownerCatalog || !server.costVersion) return;
+  const edits = await costEdits(db, item.entityId);
+  const requestId = item.operation === "create" ? item.entityId : (item.data as CostEdit).costRequestId;
+  if (requestId) for (const edit of edits) {
+    const data = edit.data as CostEdit;
+    if (data.expectedCostVersion === pendingCostVersion(requestId)) {
+      await db.syncQueue.update(edit.id!, { data: { ...data, expectedCostVersion: server.appliedCostVersion ?? undefined } });
+    }
+  }
+  if (!edits.length) {
+    await db.products.update(item.entityId, { ...productCost(db, server), currentStock: server.currentStock });
+  }
+}
+
+// Retain the owner's last proposal outside the retry queue. A later edit
+// based on a rejected price is unsafe too. Keep every unrelated field.
+async function holdCost(db: BusinessDatabase, id: string, server: ServerProduct) {
+  const edits = await costEdits(db, id);
+  const proposal = edits.at(-1)?.data as CostEdit | undefined;
+  if (!proposal) throw new Error("Cost edit unavailable");
+  const costConflict = { id: generateId(), unitCost: proposal.unitCost ?? null,
+    unitCostCurrencyCode: proposal.unitCostCurrencyCode ?? null };
+  for (const edit of edits) {
+    const data = { ...edit.data as CostEdit };
+    delete data.unitCost;
+    delete data.unitCostCurrencyCode;
+    delete data.expectedCostVersion;
+    delete data.costRequestId;
+    await db.syncQueue.update(edit.id!, { data });
+  }
+  await db.products.update(id, { ...productCost(db, server), currentStock: server.currentStock, costConflict });
+}
 
 export const syncService = {
   async processQueue() {
@@ -19,38 +69,52 @@ export const syncService = {
       let deletedProducts = 0;
       const blockedProducts: string[] = [];
       const blockedTracking: string[] = [];
+      const blockedCosts: string[] = [];
       const failedEntities = new Set<string>();
       for (const item of items) {
         if (authService.getCacheScope() !== db.cacheScope) break;
         if (failedEntities.has(item.entityId)) continue;
         try {
-          let backendId: string | undefined;
-          try {
-            backendId = await this.processSingleItem(item, db);
-          } catch (error) {
-            if (!(error instanceof TrackingChangeBlocked)) throw error;
-            // A receipt may have arrived while the device was offline. Keep the
-            // rejected change out of all retries without discarding other edits.
-            const data = { ...item.data as Record<string, unknown> };
-            delete data.trackStock;
-            await db.transaction("rw", db.syncQueue, db.products, async () => {
-              const product = await db.products.get(item.entityId);
-              blockedTracking.push(product?.name ?? "");
-              await db.products.update(item.entityId, { trackStock: true, deletionBlocked: true });
-              await db.syncQueue.update(item.id!, { data });
-            });
-            if (Object.keys(this.sanitizePayload("product", data)).length) {
-              await this.processSingleItem({ ...item, data }, db);
+          let result: SyncResult | undefined;
+          while (true) {
+            // A preceding item may have bound this edit to its committed
+            // version or removed stale cost fields from the same product.
+            if (item.entityType === "product" && item.operation === "update") {
+              const queued = await db.syncQueue.get(item.id!);
+              if (!queued) break;
+              item.data = queued.data;
+            }
+            try {
+              result = await this.processSingleItem(item, db);
+              break;
+            } catch (error) {
+              if (!(error instanceof TrackingChangeBlocked || error instanceof CostChangeBlocked)) throw error;
+              await db.transaction("rw", db.syncQueue, db.products, async () => {
+                const product = await db.products.get(item.entityId);
+                if (!product) throw new Error("Product unavailable");
+                if (error instanceof CostChangeBlocked) {
+                  await holdCost(db, item.entityId, error.current);
+                  blockedCosts.push(product.name);
+                } else {
+                  const data = { ...item.data as Record<string, unknown> };
+                  delete data.trackStock;
+                  await db.products.update(item.entityId, { trackStock: true, deletionBlocked: true });
+                  await db.syncQueue.update(item.id!, { data });
+                  blockedTracking.push(product.name);
+                }
+              });
             }
           }
           const entities = db.table(entityTables[item.entityType]);
           await db.transaction("rw", entities, db.syncQueue, db.idMappings, async () => {
+            const backendId = result?.backendId;
             if (backendId) {
               await db.idMappings.add({
                 entityType: item.entityType, localId: item.entityId, backendId, createdAt: new Date(),
               });
             }
             await db.syncQueue.delete(item.id!);
+            if (result?.product) await acknowledgeProduct(db, item, result.product);
             if (!(await db.syncQueue.where("entityId").equals(item.entityId).count())) {
               await entities.update(item.entityId, { syncStatus: "synced" });
             }
@@ -79,7 +143,7 @@ export const syncService = {
           failedEntities.add(item.entityId);
         }
       }
-      return { success, failed, deletedProducts, blockedProducts, blockedTracking };
+      return { success, failed, deletedProducts, blockedProducts, blockedTracking, blockedCosts };
     });
   },
 
@@ -171,7 +235,7 @@ export const syncService = {
   /**
    * Process a single sync queue item
    */
-  async processSingleItem(item: SyncQueue, db: BusinessDatabase): Promise<string | undefined> {
+  async processSingleItem(item: SyncQueue, db: BusinessDatabase): Promise<SyncResult | undefined> {
 
     // Resolve backend ID for this entity
     const resolvedBackendId = await this.resolveBackendId(db, item.entityType, item.entityId);
@@ -195,6 +259,22 @@ export const syncService = {
 
     if (item.entityType === 'product' && operation === 'create' && sanitizedData) {
       sanitizedData.offlineId = item.entityId;
+    }
+    if (item.entityType === 'product' && operation === 'update' && sanitizedData) {
+      if (!Object.keys(sanitizedData).length) return;
+      if (sanitizedData.unitCost !== undefined) {
+        const data = item.data as CostEdit;
+        if (!data.costRequestId) {
+          // Older queues have no reviewed version. Never substitute today's
+          // catalog version for what the owner actually saw.
+          data.costRequestId = generateId();
+          await db.syncQueue.update(item.id!, { data });
+        }
+        sanitizedData.costRequestId = data.costRequestId;
+        if (data.expectedCostVersion && !data.expectedCostVersion.startsWith("pending:")) {
+          sanitizedData.expectedCostVersion = data.expectedCostVersion;
+        }
+      }
     }
     
     if (item.entityType === 'invoice' && sanitizedData) {
@@ -252,18 +332,28 @@ export const syncService = {
       if (response.status === 409) throw new ProductDeletionBlocked();
       if (response.status === 404) return; // A previous delete may have lost its response.
     }
-    if (operation === 'update' && item.entityType === 'product' && sanitizedData?.trackStock === false &&
-        response.status === 409 && (await response.clone().json().catch(() => null))?.code === 'PRODUCT_IN_USE') {
-      throw new TrackingChangeBlocked();
+    if (operation === 'update' && item.entityType === 'product' && response.status === 409) {
+      const error = await response.clone().json().catch(() => null);
+      if (sanitizedData?.trackStock === false && error?.code === 'PRODUCT_IN_USE') throw new TrackingChangeBlocked();
+      if (sanitizedData?.unitCost !== undefined && error?.code === 'PRODUCT_COST_CHANGED' && db.ownerCatalog &&
+          error.current?.businessId === db.businessId && error.current.id === resolvedBackendId && error.current.costVersion) {
+        throw new CostChangeBlocked(error.current);
+      }
     }
     if (!response.ok) {
       const errorText = await response.text();
       throw new Error(`API error ${response.status}: ${errorText}`);
     }
 
+    if (item.entityType === "product" && operation !== "delete") {
+      const product: ServerProduct = (await response.json()).data;
+      if (!product?.id || product.businessId !== db.businessId ||
+          (operation === "update" && product.id !== resolvedBackendId)) throw new Error("Product not confirmed");
+      return { product, backendId: operation === "create" ? product.id : undefined };
+    }
     if (operation === "create") {
       const result = await response.json();
-      return result.data?.id ?? result.id;
+      return { backendId: result.data?.id ?? result.id };
     }
   },
 

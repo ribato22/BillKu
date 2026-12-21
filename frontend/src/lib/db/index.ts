@@ -23,6 +23,9 @@ export interface Product {
   price: number;
   unitCost?: number | null;
   unitCostCurrencyCode?: string | null;
+  stockValue?: string | null;
+  costVersion?: string;
+  costConflict?: { id: string; unitCost: number | null; unitCostCurrencyCode: string | null };
   trackStock?: boolean;
   currentStock?: number;
   archivedAt?: string | null;
@@ -100,6 +103,12 @@ export interface SyncQueue {
   createdAt: Date;
   attempts: number;
   lastError?: string;
+}
+
+// A later offline edit may depend on a local create or cost change. Replace
+// this marker only with the version that particular write actually committed.
+export function pendingCostVersion(requestId: string) {
+  return "pending:" + requestId;
 }
 
 // ID mapping for local→backend ID resolution

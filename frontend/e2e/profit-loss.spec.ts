@@ -22,7 +22,7 @@ test("mobile profit uses issued costs per installment, isolates provisional USD 
     items: [{ productId: product.id, description: "Teh", qty: 1, unitPrice: 100000 }] });
   const idr = "invoices/" + invoice.id;
   await save(idr + "/status", { status: "sent" }, "PATCH");
-  await save("products/" + product.id, { unitCost: 90000 }, "PATCH");
+  await save("products/" + product.id, { unitCost: 90000, expectedCostVersion: product.costVersion, costRequestId: randomUUID() }, "PATCH");
   await save(idr + "/payments", { date: "2026-01-10", amount: 44000, method: "cash" });
   await save(idr + "/payments", { date: "2026-02-10", amount: 66000, method: "cash" });
   const usdInvoice = await save("invoices", { ...common, currencyCode: "USD", taxEnabled: false,

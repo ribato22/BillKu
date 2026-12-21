@@ -3,13 +3,14 @@ import { Prisma } from '@prisma/client';
 import { CurrentUserData } from '../auth/decorators';
 import { jakartaDay } from '../common/jakarta-calendar';
 import { getInvoiceBalance } from '../invoices/invoice-balance';
-import { bankDates, choices, digest, EntryWithReceipt, entryVersion, Invoice, invoiceSelect, inInvoiceUnits, rowView, withReceipt } from './bank-match';
+import { bankDates, choices, digest, EntryWithReceipt, entryVersion, Invoice, invoiceSelect, inInvoiceUnits, matchAuditId, rowView, withReceipt } from './bank-match';
+import { checkSource, depositSources, sourceWarning } from './bank-source';
 import { PaymentsService } from './payments.service';
 import { documentAmount, receiptAccessSelect, visibleReceiptId } from './payment-receipt';
 
 export type CorrectionMode = 'unlink' | 'relink' | 'move';
 export interface CorrectionInput {
-  saveExcess?: boolean; expectedRemaining?: number; nearbyVersion?: string;
+  saveExcess?: boolean; expectedRemaining?: number; nearbyVersion?: string; sourceVersion?: string;
   expectedVersion: string; mode: CorrectionMode; invoiceId?: string; paymentId?: string; reason?: string; reviewVersion?: string;
 }
 type Effect = 'keep' | 'cancel' | 'cancelled' | 'create';
@@ -48,9 +49,7 @@ function validate(input: CorrectionInput, commit: boolean) {
   }
 }
 
-export function matchAuditId(entryId: string, version: number) {
-  return 'bank-match:' + entryId + ':' + version;
-}
+export { matchAuditId };
 
 async function invoiceFor(tx: Tx, businessId: string, id: string) {
   const invoice = await tx.invoice.findFirst({ where: { id, businessId, customer: { businessId } }, select: invoiceSelect });
@@ -124,7 +123,8 @@ export async function correctBankEntry(tx: Tx, payments: PaymentsService, row: E
   validate(input, commit);
   const { businessId, userId } = user;
   const signature = digest([input.expectedVersion, input.mode, input.invoiceId, input.paymentId, input.reviewVersion, input.reason?.trim(),
-    ...(input.saveExcess ? [true, input.expectedRemaining] : []), ...(input.nearbyVersion ? [input.nearbyVersion] : [])]);
+    ...(input.saveExcess ? [true, input.expectedRemaining] : []), ...(input.nearbyVersion ? [input.nearbyVersion] : []),
+    ...(input.sourceVersion ? [{ sourceVersion: input.sourceVersion }] : [])]);
   const nextRevision = Number(input.expectedVersion.split('.')[0]) + 1;
   const auditId = matchAuditId(row.id, nextRevision);
   if (entryVersion(row) !== input.expectedVersion) {
@@ -139,8 +139,11 @@ export async function correctBankEntry(tx: Tx, payments: PaymentsService, row: E
   const reviewed = await preview(tx, row, input);
   const reviewVersion = digest([input.expectedVersion, input.mode, input.invoiceId, input.paymentId, reviewed,
     ...(input.nearbyVersion ? [input.nearbyVersion] : [])]);
-  if (!commit) return { ...reviewed, reviewVersion };
+  const warning = reviewed.target?.receiptEffect === 'create'
+    ? sourceWarning(await depositSources(tx, row), reviewVersion) : undefined;
+  if (!commit) return { ...reviewed, reviewVersion, ...(warning && { sourceWarning: warning }) };
   if (input.reviewVersion !== reviewVersion) throw stale();
+  checkSource(warning, input.sourceVersion);
   // Claim the reviewed generation before any accounting change; every write rolls back if the target fails.
   const claimed = await tx.bankStatementEntry.updateMany({ where: { id: row.id, businessId, matchVersion: row.matchVersion,
     paymentId: row.paymentId, invoiceId: row.invoiceId }, data: { matchVersion: { increment: 1 } } });
@@ -164,6 +167,7 @@ export async function correctBankEntry(tx: Tx, payments: PaymentsService, row: E
       sourceInvoiceNumber: reviewed.source.invoiceNumber, invoiceId: updated.invoiceId, invoiceNumber: updated.invoiceNumber,
       paymentId, createdPayment: updated.createdPayment, revision: updated.matchVersion,
       ...(input.nearbyVersion && { nearbyVersion: input.nearbyVersion }),
+      ...(input.sourceVersion && { sourceVersion: input.sourceVersion }),
       ...(reviewed.target?.excessAfter && { excess: reviewed.target.excessAfter, currencyMinorUnit: reviewed.target.currencyMinorUnit }),
       sourceReceiptEffect: reviewed.source.receiptEffect, targetReceiptEffect: reviewed.target?.receiptEffect ?? null,
       signature, resultVersion: entryVersion(updated) }) } });

@@ -10,6 +10,7 @@ interface ServerRow { id: string; createdAt: string }
 interface BusinessRow extends ServerRow { businessId: string; updatedAt: string }
 export interface ServerProduct extends BusinessRow {
   name: string; price: number; unitCost?: number | null; unitCostCurrencyCode?: string | null;
+  costVersion?: string; stockValue?: string | null; appliedCostVersion?: string | null;
   unit: string; trackStock: boolean; currentStock: number; lowStockAlert: number | null;
   archivedAt?: string | null; deletionBlocked?: boolean;
   isLowStock: boolean; sku?: string;
@@ -143,14 +144,23 @@ export function refreshProducts(requireFresh = false) {
       await mergeRows<ServerProduct, Product>(db, context, "product", products, (row, local) => ({
         name: row.name, price: row.price,
         archivedAt: row.archivedAt ?? null, deletionBlocked: row.deletionBlocked,
-        unitCost: db.ownerCatalog ? row.unitCost : undefined,
-        unitCostCurrencyCode: db.ownerCatalog ? row.unitCostCurrencyCode : undefined,
+        ...productCost(db, row),
+        costConflict: db.ownerCatalog ? local?.costConflict : undefined,
         unit: row.unit, isActive: local?.isActive ?? true,
         trackStock: row.trackStock, currentStock: row.currentStock, lowStockAlert: row.lowStockAlert,
         createdAt: new Date(row.createdAt), updatedAt: new Date(row.updatedAt), syncStatus: "synced",
       }));
     });
   }, requireFresh);
+}
+
+export function productCost(db: Database, row: ServerProduct) {
+  return {
+    unitCost: db.ownerCatalog ? row.unitCost : undefined,
+    unitCostCurrencyCode: db.ownerCatalog ? row.unitCostCurrencyCode : undefined,
+    costVersion: db.ownerCatalog ? row.costVersion : undefined,
+    stockValue: db.ownerCatalog ? row.stockValue : undefined,
+  };
 }
 
 export function getServerCustomers() {
