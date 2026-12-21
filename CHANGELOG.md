@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.56.0] - 2026-12-22
+
+- Check available cash before a register draws from another cash account. Recheck inside the write transaction, including the net effect of corrections and cancellations. Owners see the balance impact. Supervisors can check availability without receiving private balances.
+- Reconcile the last physical count with attributed invoice payments, supplier payments and refunds, sales refunds and customer balance refunds between shifts. Keep the handover breakdown with the opening count.
+- Recover interrupted register settlement matches and unlinks, including bulk QRIS, from bank reconciliation or the dashboard. A read-only status check verifies the original request before a manual retry. Changes to the statement or review block obsolete retries.
+- Back up SQLite and update the API before the web client. No schema changes from v2.53.0. Resolve pending requests on the same device and browser before clearing site data.
+
 ## [2.53.0] - 2026-12-21
 
 - Regular matching now checks for possible QRIS refund deductions before accepting a fee. Review QRIS receipts in bulk, or confirm the provider breakdown for a mixed payout. Owners can inspect previous fees that may include an unmatched refund.

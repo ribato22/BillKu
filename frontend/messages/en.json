@@ -489,6 +489,8 @@
     "posChange": "POS receipt change",
     "posDrawer": "Drawer movement",
     "posDrawerChange": "Drawer correction",
+    "posSettlement": "POS settlement",
+    "posUnlink": "Unlink POS settlement",
     "title": "Needs review",
     "closeBooks": "Close books",
     "reopenBooks": "Reopen books",

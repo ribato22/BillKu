@@ -10,6 +10,7 @@ import { readAttempt as readExpense } from "../expenses/expense-attempt";
 import { checkBalance, readBalanceAttempt } from "../payments/customer-balances/balance-attempt";
 import { attemptKey, readAttempt as readPayment } from "../payments/payment-attempt";
 import { checkCorrection, correctionKey, readCorrection } from "../payments/manual-correction-attempt";
+import { checkSettlement, readSettlement, settlementKey } from "../payments/reconciliation/pos-attempt";
 import { checkSale, readSale, saleKey } from "../pos/sale-attempt";
 import { orderPath, orderRequestPath, type OrderAction } from "../purchase-orders/order";
 import { readAttempt as readPurchase } from "../purchase-orders/order-attempt";
@@ -22,7 +23,8 @@ type ReviewStatus = "saved" | "changed" | "missing" | "deleted";
 export type ReviewEntry = {
   id: string;
   kind: "payment" | "transfer" | "balance" | "expense" | "purchase" | "credit" | "delivery" | "return" |
-    "stockCount" | "stockAdjustment" | "closeBooks" | "reopenBooks" | "paymentCorrection" | "posSale" | "posChange" | "posDrawer" | "posDrawerChange";
+    "stockCount" | "stockAdjustment" | "closeBooks" | "reopenBooks" | "paymentCorrection" | "posSale" | "posChange" | "posDrawer" | "posDrawerChange" |
+    "posSettlement" | "posUnlink";
   href: string;
   date?: string;
   label?: string;
@@ -80,6 +82,23 @@ const receiptChange = z.object({
 });
 
 function entryFor(key: string, scope: string, paymentScope: string): ReviewEntry | undefined {
+  if (key === settlementKey(scope)) {
+    const raw = readSubmission(key);
+    if (raw === null) return;
+    const item = readSettlement(raw);
+    // A single payout can include earlier receipts and refunds. Keep it in
+    // the month-end review even when the bank entry is dated next month.
+    return {
+      id: key + ":" + (item?.body.requestId ?? "damaged"),
+      kind: item && "reason" in item.body ? "posUnlink" : "posSettlement",
+      href: "/dashboard/payments/reconciliation",
+      label: item ? formatMoney(item.amount, item.currencyCode, item.currencyMinorUnit) : undefined,
+      check: async () => {
+        if (!item) throw Error("Invalid settlement reference");
+        return checkSettlement(key, item);
+      },
+    };
+  }
   if (key === "pos-drawer-change:" + scope) {
     const raw = readSubmission(key);
     if (!raw) return;

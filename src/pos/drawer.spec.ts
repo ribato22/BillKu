@@ -85,6 +85,95 @@ describe('cash drawer and linked books over HTTP', () => {
     url = '/pos/sessions/' + sessionId + '/drawer';
   });
 
+  it('checks the source count, independent spending, stale review and exact retry inside the posting', async () => {
+    await db.pOSSession.create({ data: { businessId: shopId, cashierId: 'second', cashierName: 'Dua',
+      drawerAccountId: safe, currencyCode: 'IDR', currencyMinorUnit: 0, openingCash: 80000,
+      closingCash: 10000, closedAt: new Date(Date.now() - 60000) } });
+    const body = await move('in', 6000, safe);
+    expect((await call(url, { ...body, amount: 15000 })).status).toBe(409);
+    const review = (await call(url + '/preview', body)).data;
+    expect(review).toMatchObject({ sourceVersion: expect.any(String),
+      counterBalances: [{ id: safe, account: 'Brankas', before: 10000, after: 4000 }] });
+    await db.expense.create({ data: { businessId: shopId, cashAccountId: safe, date: new Date(),
+      currencyCode: 'IDR', amount: 4000, description: 'Bensin', categoryType: 'operational' } });
+    expect((await call(url, { ...body, sourceVersion: review.sourceVersion })).status).toBe(409);
+    expect((await call(url)).data).toEqual([]);
+    const latest = (await call(url + '/preview', body)).data;
+    const command = { ...body, sourceVersion: latest.sourceVersion };
+    const saved = await call(url, command);
+    expect(saved.status).toBe(201);
+    expect(await call(url, command)).toEqual(saved);
+    expect((await call(url, await move('in', 1, safe))).status).toBe(409);
+    const path = url + '/' + saved.data.id + '/change/preview';
+    const edit = { action: 'correct', revision: 0, description: 'Baru', counterAccountId: safe, amount: 6001 };
+    expect((await call(path, edit)).status).toBe(409);
+    expect((await call(path, { ...edit, amount: 5900 })).data.counterBalances[0]).toMatchObject({ before: 0, after: 100 });
+    expect((await call(path, { ...edit, counterAccountId: await account('Kecil', 500) })).status).toBe(409);
+  });
+
+  it('shares the same invoice payment balance for a transfer and the following handover', async () => {
+    await db.pOSSession.create({ data: { businessId: shopId, cashierId: 'other', cashierName: 'Pagi',
+      drawerAccountId: safe, currencyCode: 'IDR', currencyMinorUnit: 0, openingCash: 80000,
+      closingCash: 10000, closedAt: new Date(Date.now() - 60000) } });
+    const before = await move('in', 10000, safe);
+    const review = (await call(url + '/preview', before)).data;
+    const date = new Date();
+    const buyer = await db.customer.create({ data: { businessId: shopId, name: 'Pembeli' } });
+    const invoice = await db.invoice.create({ data: { businessId: shopId, publicId: randomUUID(), invoiceNumber: 'INV-01',
+      customerId: buyer.id, issueDate: date, dueDate: date,
+      status: 'paid', currencyCode: 'IDR', currencyMinorUnit: 0, total: 7000 } });
+    await db.payment.create({ data: { invoiceId: invoice.id, method: 'cash', cashAccountId: safe, date,
+      currencyCode: 'IDR', amount: 7000 } });
+    expect((await call(url, { ...before, sourceVersion: review.sourceVersion })).status).toBe(409);
+    const handover = async () => (await call('/pos/sessions/handover?drawerAccountId=' + safe)).data;
+    expect((await handover()).expectedOpeningCash).toBe(17000);
+    const incoming = await move('in', 17000, safe);
+    expect((await call(url, incoming)).status).toBe(201);
+    expect((await handover()).expectedOpeningCash).toBe(0);
+    expect((await call(url, await move('in', 1, safe))).status).toBe(409);
+  });
+
+  it('prevents two active shifts from spending the same cash and counts the transfer fee once', async () => {
+    const member = await db.businessMember.create({ data: {
+      business: { connect: { id: shopId } }, role: 'supervisor', acceptedAt: new Date(),
+      user: { create: { email: randomUUID() + '@example.test', passwordHash: 'test' } },
+    } });
+    const token = jwt.sign({ sub: member.userId, businessId: shopId, membershipId: member.id, sessionVersion: 0, type: 'access' });
+    const shift = (await call('/pos/sessions/open', { drawerAccountId: await account('Laci B', 0), openingCash: 0 }, token)).data;
+    const otherUrl = '/pos/sessions/' + shift.id + '/drawer';
+    const fee = await db.expense.create({ data: { businessId: shopId, date: new Date(), amount: 200,
+      categoryType: 'operational', description: 'Biaya', currencyCode: 'IDR', cashAccountId: safe } });
+    await db.internalTransfer.create({ data: { businessId: shopId, requestId: randomUUID(), payloadHash: 'test',
+      actorId: 'owner', sourceId: safe, targetId: bank, amount: 10000, fee: 200, feeExpenseId: fee.id,
+      currencyCode: 'IDR', date: new Date() } });
+    const body = await move('in', 69800, safe);
+    const other = { ...body, expectedVersion: shift.shiftVersion, requestId: randomUUID() };
+    const first = (await call(url + '/preview', body)).data;
+    const second = (await call(otherUrl + '/preview', other, token)).data;
+    expect(first.counterBalances[0]).toMatchObject({ before: 69800, after: 0 });
+    expect(second).toEqual({ sourceVersion: expect.any(String) });
+    const attempts = await Promise.all([call(url, { ...body, sourceVersion: first.sourceVersion }),
+      call(otherUrl, { ...other, sourceVersion: second.sourceVersion }, token)]);
+    expect(attempts.map(a => a.status).sort()).toEqual([201, 409]);
+    expect(await db.pOSDrawerMovement.count({ where: { businessId: shopId } })).toBe(1);
+    const books = (await call('/reports/opening-balances?currencyCode=IDR')).data;
+    expect(books.accounts.find((a: { id: string }) => a.id === safe).book.balance).toBe(0);
+  });
+
+  it('uses ledger funds before the first count and protects spent proceeds from a cancellation', async () => {
+    const cash = await account('Kas kecil', 0);
+    expect((await call(url, await move('in', 1, cash))).status).toBe(409);
+    const row = (await call(url, await move('out', 3000, cash))).data;
+    const path = url + '/' + row.id + '/change';
+    const cancel = await change(path, { action: 'cancel', revision: 0 });
+    await db.expense.create({ data: { businessId: shopId, cashAccountId: cash, date: new Date(),
+      currencyCode: 'IDR', amount: 1, description: 'Biaya', categoryType: 'operational' } });
+    expect((await call(path, cancel)).status).toBe(409);
+    expect((await call(path + '/preview', { action: 'cancel', revision: 0 })).status).toBe(409);
+    expect((await call(url, await move('in', 2999, cash))).status).toBe(201);
+    expect((await call(url, await move('in', 1, cash))).status).toBe(409);
+  });
+
   it('reconciles a bank deposit between shifts once and preserves both counts and the verified breakdown', async () => {
     await db.pOSSession.update({ where: { id: sessionId }, data: { openingCash: 500000 } });
     expect((await close((await current()).shiftVersion, 500000)).status).toBe(201);

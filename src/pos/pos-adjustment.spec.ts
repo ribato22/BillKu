@@ -23,9 +23,9 @@ describe('Register receipt adjustments', () => {
     items: [{ productId, productName: 'Teh', qty: 2, unitPrice: 100 }],
   });
   const stock = () => db.product.findUniqueOrThrow({ where: { id: productId } });
-  const drawer = (name: string) => db.openingBalance.create({ data: {
+  const drawer = (name: string, amount = 0) => db.openingBalance.create({ data: {
     businessId, account: name, accountKey: name, kind: 'cash', date: new Date('2024-01-01'),
-    currencyCode: 'IDR', currencyMinorUnit: 0, amount: 0,
+    currencyCode: 'IDR', currencyMinorUnit: 0, amount,
   } });
   const confirm = async (id: string, dto: Adjustment) => ({
     ...dto, reason: 'Salah input', requestId: randomUUID(), reviewVersion: (await adjust.preview(user, id, dto)).reviewVersion,
@@ -144,7 +144,7 @@ describe('Register receipt adjustments', () => {
       requestId: randomUUID(), items: [{ productId, productName: 'Teh', unitPrice: 150000 }],
     });
     await pos.closeSession(businessId, sessionId, 150000);
-    const account = await drawer('Laci'), safe = await drawer('Brankas');
+    const account = await drawer('Laci'), safe = await drawer('Brankas', 100000);
     const next = await pos.openSession(businessId, {
       cashierId: user.userId, cashierName: 'Pemilik', openingCash: 50000, drawerAccountId: account.id,
     });

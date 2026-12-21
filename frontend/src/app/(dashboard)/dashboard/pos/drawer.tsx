@@ -10,8 +10,11 @@ import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/compone
 import { Input } from "@/components/ui/input";
 import { authService } from "@/lib/auth";
 import { generateId } from "@/lib/id";
-import { ChangeHistory, DrawerChange, type Edit } from "./drawer-change";
-import { attempt, kinds, listMovements, postOrCheck, useDrawerRecovery, type Action, type Attempt, type ChangeAttempt, type Movement } from "./drawer-recovery";
+import { CashBalances, ChangeHistory, DrawerChange, type Edit } from "./drawer-change";
+import {
+  attempt, kinds, listMovements, postOrCheck, previewCashSource, useDrawerRecovery,
+  type Action, type Attempt, type ChangeAttempt, type CounterBalances, type Movement,
+} from "./drawer-recovery";
 import { minor, money, shiftTime, type Shift, type Translate } from "./types";
 
 export { useDrawerRecovery };
@@ -105,15 +108,17 @@ export function DrawerHistory({ shift, expanded = false, readOnly = false }: { s
   </details>;
 }
 
-function MovementForm({ shift, t, disabled, save }: {
-  shift: Shift; t: Translate; disabled: boolean; save: (item: Attempt) => void;
+function MovementForm({ shift, t, disabled, save, setError }: {
+  shift: Shift; t: Translate; disabled: boolean; save: (item: Attempt) => Promise<void>; setError: (error: string) => void;
 }) {
+  const { role } = useAuth();
   const accounts = useDrawerAccounts(shift.currencyCode ?? undefined);
   const [kind, setKind] = useState<Movement["kind"]>("in");
   const [account, setAccount] = useState("");
   const [amount, setAmount] = useState("");
   const [reason, setReason] = useState("");
-  const [review, setReview] = useState<Attempt>();
+  const [review, setReview] = useState<{ item: Attempt; balances?: CounterBalances }>();
+  const [checking, setChecking] = useState(false);
   const digits = shift.currencyMinorUnit!;
   const value = minor(amount, digits);
   const incoming = kind === "in";
@@ -123,16 +128,29 @@ function MovementForm({ shift, t, disabled, save }: {
   const accountLabel = incoming ? t("Rekening asal", "From account") : t("Rekening tujuan", "To account");
   const enough = incoming || !Number.isSafeInteger(value) || BigInt(value) <= BigInt(shift.expectedCash);
   const valid = value > 0 && enough && !!reason.trim() && (expense || !!counter);
-  function preview() {
-    if (!valid) return;
-    setReview(attempt.parse({
+  async function preview() {
+    if (!valid || disabled || checking) return;
+    setError("");
+    const item = attempt.parse({
       sessionId: shift.id, currencyCode: shift.currencyCode, currencyMinorUnit: digits,
       body: { requestId: generateId(), expectedVersion: shift.shiftVersion, kind, amount: value, reason: reason.trim(),
         ...(!expense && { counterAccountId: account }) },
-    }));
+    });
+    if (!incoming || counter?.kind !== "cash") return setReview({ item });
+    setChecking(true);
+    try {
+      const result = await previewCashSource(item, t);
+      if ("error" in result) return setError(result.error);
+      item.body.sourceVersion = result.sourceVersion;
+      setReview({ item, balances: result.counterBalances });
+    } catch {
+      setError(t("Saldo kas asal belum dapat diperiksa. Coba lagi.", "Could not check the source balance. Try again."));
+    } finally {
+      setChecking(false);
+    }
   }
   if (review) {
-    const changed = review.body.expectedVersion !== shift.shiftVersion;
+    const changed = review.item.body.expectedVersion !== shift.shiftVersion;
     const after = BigInt(shift.expectedCash) + BigInt(incoming ? value : -value);
     return <div className="space-y-3">
       <div className="bk-paper space-y-2 p-3">
@@ -140,7 +158,8 @@ function MovementForm({ shift, t, disabled, save }: {
           {title(kind, t)} <span className="bk-amount">{incoming ? "+" : "−"}{money(shift, value)}</span>
         </p>
         {counter && <p>{accountLabel} · {counter.account}</p>}
-        <p>{review.body.reason}</p>
+        <p>{review.item.body.reason}</p>
+        {!changed && role === "owner" && <CashBalances balances={review.balances} shift={shift} t={t} />}
         {!changed && <p className="bk-perforation flex flex-wrap justify-between gap-1 pt-2 font-medium">
           {t("Saldo setelahnya", "New drawer balance")} <span className="bk-amount">{money(shift, String(after))}</span>
         </p>}
@@ -152,12 +171,15 @@ function MovementForm({ shift, t, disabled, save }: {
             "BillKu records an internal transfer. Make sure the money has been moved.")}</p>}
       <div className="flex flex-wrap gap-2">
         <Button variant="outline" disabled={disabled} onClick={() => setReview(undefined)}>{t("Kembali", "Back")}</Button>
-        <Button className="grow" disabled={disabled || changed} onClick={() => save(review)}>{t("Simpan pergerakan", "Save movement")}</Button>
+        <Button className="grow" disabled={disabled || changed} onClick={async () => {
+          await save(review.item);
+          setReview(undefined);
+        }}>{t("Simpan pergerakan", "Save movement")}</Button>
       </div>
     </div>;
   }
   const select = "min-h-11 w-full min-w-0 truncate rounded-md border bg-card px-2 text-base";
-  return <fieldset disabled={disabled} className="min-w-0 space-y-3">
+  return <fieldset disabled={disabled || checking} className="min-w-0 space-y-3" onChange={() => setError("")}>
     <label className="grid grid-cols-1 gap-1">{t("Jenis pergerakan", "Movement type")}
       <select className={select} value={kind} onChange={e => { setKind(e.target.value as Movement["kind"]); setAccount(""); }}>
         {kinds.map(key => <option key={key} value={key}>{title(key, t)}</option>)}
@@ -185,7 +207,9 @@ function MovementForm({ shift, t, disabled, save }: {
     <label className="grid gap-1">{t("Alasan", "Reason")}
       <Input value={reason} maxLength={500} onChange={e => setReason(e.target.value)} required />
     </label>
-    <Button className="w-full" disabled={!valid || disabled} onClick={preview}>{t("Tinjau pergerakan", "Review movement")}</Button>
+    <Button className="w-full" disabled={!valid || disabled || checking} onClick={preview}>
+      {checking ? t("Memeriksa saldo…", "Checking balance…") : t("Tinjau pergerakan", "Review movement")}
+    </Button>
   </fieldset>;
 }
 
@@ -268,7 +292,7 @@ export function DrawerControls({ scope, shift, disabled, recovery, refresh }: {
         <DialogDescription>{t("Di laci", "In drawer")} · <strong className="bk-amount">{money(shift, shift.expectedCash)}</strong></DialogDescription>
       </div>
       {status}
-      {canWrite && <MovementForm key={saved} shift={shift} t={t} disabled={disabled || busy} save={item => run(item, "new")} />}
+      {canWrite && <MovementForm key={saved} shift={shift} t={t} disabled={disabled || busy} save={item => run(item, "new")} setError={setError} />}
       <DrawerHistory shift={shift} expanded readOnly={disabled || busy} />
     </DialogContent>
   </Dialog>;

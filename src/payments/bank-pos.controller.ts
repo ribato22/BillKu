@@ -1,4 +1,4 @@
-import { Body, Controller, Get, Header, Param, Post, Query, UseGuards } from '@nestjs/common';
+import { Body, Controller, Get, Header, HttpCode, Param, Post, Query, UseGuards } from '@nestjs/common';
 import { CurrentUser, CurrentUserData } from '../auth/decorators';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { PosConfirmation, PosSelection, PosUnlink } from './bank-pos.dto';
@@ -38,6 +38,20 @@ export class BankPosController {
   @Post(':id/pos')
   async match(@CurrentUser() user: CurrentUserData, @Param('id') id: string, @Body() dto: PosConfirmation) {
     return { data: await this.bank.match(user, id, dto) };
+  }
+
+  @Post(':id/pos/status')
+  @HttpCode(200)
+  @Header('Cache-Control', 'private, no-store')
+  async matchStatus(@CurrentUser() user: CurrentUserData, @Param('id') id: string, @Body() dto: PosConfirmation) {
+    return { data: await this.bank.status(user, id, dto) };
+  }
+
+  @Post(':id/pos/unlink/status')
+  @HttpCode(200)
+  @Header('Cache-Control', 'private, no-store')
+  async unlinkStatus(@CurrentUser() user: CurrentUserData, @Param('id') id: string, @Body() dto: PosUnlink) {
+    return { data: await this.bank.status(user, id, dto) };
   }
 
   @Post(':id/pos/unlink')

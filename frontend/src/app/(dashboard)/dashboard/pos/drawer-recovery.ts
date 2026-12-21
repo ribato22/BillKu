@@ -6,21 +6,27 @@ import { authService } from "@/lib/auth";
 import { clearSubmission, readSubmission, retainSubmission } from "@/lib/submission-recovery";
 import { isCurrentPosScope } from "./pos-scope";
 import type { MinorAmount } from "@/lib/money";
-import type { Translate } from "./types";
+import { money, type Translate } from "./types";
 
 const id = z.string().regex(/^[a-z0-9_-]{1,128}$/i);
+const version = z.string().regex(/^[a-f0-9]{64}$/);
+const amount = z.union([z.int(), z.string().regex(/^-?\d+$/)]);
+const balances = z.array(z.object({ id, account: z.string(), before: amount, after: amount }));
+export type CounterBalances = z.infer<typeof balances>;
+const sourcePreview = z.object({ sourceVersion: version, counterBalances: balances.optional() });
+const shortage = z.object({ available: amount, required: amount, shortage: amount });
 export const kinds = ["in", "out", "deposit", "expense"] as const;
 export const attempt = z.object({
   sessionId: id, currencyCode: z.string().regex(/^[A-Z]{3}$/), currencyMinorUnit: z.int().min(0).max(6),
   body: z.object({
-    requestId: z.uuidv4(), expectedVersion: z.string().regex(/^[a-f0-9]{64}$/),
+    requestId: z.uuidv4(), expectedVersion: version,
     kind: z.enum(kinds), amount: z.int().positive(), reason: z.string().min(1).max(500),
-    counterAccountId: id.optional(),
+    counterAccountId: id.optional(), sourceVersion: version.optional(),
   }),
 });
 export type Attempt = z.infer<typeof attempt>;
 const confirmation = z.object({
-  requestId: z.uuidv4(), reviewVersion: z.string().regex(/^[a-f0-9]{64}$/),
+  requestId: z.uuidv4(), reviewVersion: version,
   reason: z.string().min(1).max(500), revision: z.int().nonnegative(),
 });
 export const changeAttempt = attempt.omit({ body: true }).extend({
@@ -41,8 +47,9 @@ type Change = {
 export type ChangePreview = Change & {
   id: string; reviewVersion: string; expectedBefore: MinorAmount; expectedAfter: MinorAmount;
   differenceBefore: MinorAmount | null; differenceAfter: MinorAmount | null;
+  counterBalances?: CounterBalances;
 };
-export type Movement = Omit<Attempt["body"], "expectedVersion" | "counterAccountId" | "amount"> & {
+export type Movement = Omit<Attempt["body"], "expectedVersion" | "sourceVersion" | "counterAccountId" | "amount"> & {
   id: string; sessionId: string; actorName: string; amount: string | number; createdAt: string;
   counterAccountId: string | null; counterName: string | null; revision: number; cancelledAt: string | null;
   original?: MovementTerms;
@@ -71,6 +78,32 @@ export function useDrawerRecovery(scope: string) {
 
 function path(sessionId: string) {
   return "/pos/sessions/" + sessionId + "/drawer";
+}
+
+export function drawerRejection(result: { code?: string; message?: unknown }, currency: Parameters<typeof money>[0], t: Translate) {
+  if (result.code !== "INSUFFICIENT_SOURCE_CASH") {
+    return t(typeof result.message === "string" ? result.message : "Periksa kembali sif dan rekening.",
+      "Movement rejected. Check the shift, amount and accounts.");
+  }
+  const message = t("Saldo kas asal tidak cukup.", "Insufficient cash in the source account.");
+  // Supervisors receive the rejection without the owner's balance details.
+  const details = shortage.safeParse(result);
+  if (!details.success) return message;
+  return message + " " + [t("Tersedia", "Available") + " " + money(currency, details.data.available),
+    t("Dibutuhkan", "Required") + " " + money(currency, details.data.required),
+    t("Kurang", "Shortfall") + " " + money(currency, details.data.shortage)].join(" · ");
+}
+
+export async function previewCashSource(item: Attempt, t: Translate) {
+  const res = await authService.fetchWithAuth(path(item.sessionId) + "/preview", {
+    method: "POST", body: JSON.stringify(item.body), signal: AbortSignal.timeout(20000),
+  });
+  const result = await res.json();
+  if (!res.ok) return { error: drawerRejection(result, item, t) };
+  const preview = sourcePreview.parse(result.data);
+  if (preview.counterBalances && (preview.counterBalances.length !== 1 ||
+      preview.counterBalances[0].id !== item.body.counterAccountId)) throw Error("Invalid source");
+  return preview;
 }
 
 export async function listMovements(sessionId: string, signal: AbortSignal): Promise<Movement[]> {
@@ -129,8 +162,7 @@ export async function postOrCheck(scope: string, key: string, item: Attempt | Ch
       const result = await response.json();
       if ([400, 403, 404, 409, 422].includes(response.status)) {
         clearSubmission(key, item);
-        return { error: t(typeof result.message === "string" ? result.message : "Periksa kembali sif dan rekening.",
-          "Movement rejected. Check the shift, amount and accounts.") };
+        return { error: drawerRejection(result, item, t) };
       }
       if (!response.ok) throw Error("Unconfirmed");
       if (change) {

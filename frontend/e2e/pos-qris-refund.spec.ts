@@ -59,7 +59,7 @@ test("a mixed payout requires an explicit fee check which expires when the selec
   expect(await api("expenses")).toMatchObject([{ amount: "700" }]);
 });
 
-test("bulk QRIS separates two refunds from the fee, replays a lost confirmation and releases the refunds", async ({ page, baseURL }) => {
+test("bulk QRIS separates two refunds from the fee, checks a lost confirmation and releases the refunds", async ({ page, baseURL }) => {
   const { api, refund, upload, book, stock, dialog, button } = await registerRefund(page, baseURL!, "qris");
   const first = await refund(1);
   const second = await refund(1);
@@ -100,9 +100,12 @@ test("bulk QRIS separates two refunds from the fee, replays a lost confirmation 
     await route.abort("connectionreset");
   }, { times: 1 });
   await confirm.click();
-  const replay = page.waitForRequest(path);
-  await button("Kirim ulang").click();
-  expect((await replay).postDataJSON()).toEqual(saved);
+  const check = page.getByRole("button", { name: "Periksa pencairan", exact: true });
+  await expect(check).toBeVisible();
+  await page.reload();
+  const status = page.waitForRequest(path + "/status");
+  await check.click();
+  expect((await status).postDataJSON()).toEqual(saved);
   const unlink = row.getByRole("button", { name: "Lepas pencairan" });
   await expect(unlink).toBeVisible();
   expect(await api("expenses")).toMatchObject([{ amount: "700" }]);

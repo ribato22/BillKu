@@ -11,7 +11,7 @@ import type { InvoiceCurrency } from "@/components/use-business-currency";
 import { authService } from "@/lib/auth";
 import { generateId } from "@/lib/id";
 import { formatMoney, type MinorAmount } from "@/lib/money";
-import { shiftTime, type HandoverEntry, type Shift } from "./types";
+import { handoverSources, shiftTime, type HandoverEntry, type Shift } from "./types";
 
 const nonnegative = z.union([z.number().int().nonnegative(), z.string().regex(/^\d+$/)]);
 const handover = z.object({
@@ -22,6 +22,7 @@ const handover = z.object({
   expectedOpeningCash: z.union([z.number().int(), z.string().regex(/^-?\d+$/)]).optional(),
   handoverEntries: z.array(z.object({
     kind: z.enum(["in", "out", "expense"]),
+    source: z.enum(handoverSources).optional(),
     interDrawer: z.boolean().optional(),
     amount: nonnegative,
     date: z.iso.date(),
@@ -45,14 +46,31 @@ export function IntershiftEntries({ entries, expected, code, digits }: {
   const locale = useLocale();
   const t = (id: string, en: string) => locale === "id" ? id : en;
   const date = new Intl.DateTimeFormat(locale, { day: "numeric", month: "short", year: "numeric", timeZone: "UTC" });
-  const labels = { in: t("Transfer masuk", "Incoming transfer"), out: t("Transfer keluar", "Outgoing transfer"),
-    expense: t("Pengeluaran", "Expense") };
-  const drawerLabels = { in: t("Dari laci lain", "From another drawer"), out: t("Ke laci lain", "To another drawer") };
+  function label({ kind, source, interDrawer }: HandoverEntry) {
+    const incoming = kind === "in";
+    switch (source) {
+      case "payment": return incoming ? t("Pembayaran faktur", "Invoice payment")
+        : t("Koreksi pembayaran faktur", "Invoice payment correction");
+      case "pos": return t("Penjualan kasir", "POS sale");
+      case "posRefund": return t("Pengembalian dana kasir", "POS refund");
+      case "balanceRefund": return incoming ? t("Koreksi pengembalian saldo", "Balance refund correction")
+        : t("Pengembalian saldo pelanggan", "Customer balance refund");
+      case "supplierPayment": return incoming ? t("Koreksi pembayaran pemasok", "Supplier payment correction")
+        : t("Pembayaran pemasok", "Supplier payment");
+      case "supplierRefund": return incoming ? t("Pengembalian dari pemasok", "Supplier refund")
+        : t("Koreksi pengembalian pemasok", "Supplier refund correction");
+      case "saleRefund": return incoming ? t("Koreksi retur penjualan", "Sales refund correction")
+        : t("Pengembalian dana penjualan", "Sales refund");
+    }
+    if (kind === "expense") return t("Pengeluaran", "Expense");
+    if (interDrawer) return incoming ? t("Dari laci lain", "From another drawer") : t("Ke laci lain", "To another drawer");
+    return incoming ? t("Transfer masuk", "Incoming transfer") : t("Transfer keluar", "Outgoing transfer");
+  }
   return <section aria-label={t("Mutasi antarsif", "Between-shift movements")} className="grid min-w-0 gap-2 rounded-md bg-muted p-3">
     <h3 className="font-semibold">{t("Mutasi antarsif", "Between-shift movements")}</h3>
     <ul className="max-h-44 divide-y overflow-auto">
       {entries.map((entry, index) => <li key={index} className="flex flex-wrap items-center justify-between gap-x-2 py-1">
-        <span>{entry.interDrawer && entry.kind !== "expense" ? drawerLabels[entry.kind] : labels[entry.kind]}
+        <span>{label(entry)}
           <time dateTime={entry.date} className="block text-xs text-muted-foreground">
             {date.format(new Date(entry.date))}
           </time>

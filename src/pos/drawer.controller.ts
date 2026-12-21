@@ -24,6 +24,13 @@ export class DrawerController {
     return { data: await this.service.list(user, sessionId) };
   }
 
+  @Post('sessions/:sessionId/drawer/preview')
+  @Roles('supervisor')
+  @Header('Cache-Control', 'private, no-store')
+  async source(@CurrentUser() user: CurrentUserData, @Param('sessionId') sessionId: string, @Body() body: DrawerInput) {
+    return { data: await this.service.save(user, sessionId, body, true) };
+  }
+
   @Post('sessions/:sessionId/drawer')
   @Roles('supervisor')
   async save(@CurrentUser() user: CurrentUserData, @Param('sessionId') sessionId: string, @Body() body: DrawerInput) {

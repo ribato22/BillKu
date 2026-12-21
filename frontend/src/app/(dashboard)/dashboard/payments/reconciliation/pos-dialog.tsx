@@ -12,6 +12,7 @@ import { generateId } from "@/lib/id";
 import { toMinorUnits, type MinorAmount } from "@/lib/money";
 import { methodLabel } from "../../pos/types";
 import { BankDate, base, money, pageSize, Pagination, type BankEntry } from "./reconciliation";
+import { recoverSettlement, settlement } from "./pos-attempt";
 
 type Receipt = { id: string; receiptNumber: string; date: string; paymentMethod: string; amount: MinorAmount; archived?: boolean };
 type Review = {
@@ -172,8 +173,8 @@ function Candidates({ path, entry, choice, returns, replace, clear, setHasRefund
   </>;
 }
 
-export default function PosDialog({ entry, onClose, onReload, onSaved }: {
-  entry: BankEntry; onClose: () => void; onReload: () => void; onSaved: () => void;
+export default function PosDialog({ entry, storageKey, onClose, onReload, onSaved }: {
+  entry: BankEntry; storageKey: string; onClose: () => void; onReload: () => void; onSaved: () => void;
 }) {
   const locale = useLocale();
   const t = (id: string, en: string) => locale === "id" ? id : en;
@@ -192,7 +193,6 @@ export default function PosDialog({ entry, onClose, onReload, onSaved }: {
   const [review, setReview] = useState<Review | null>(null);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
-  const [retry, setRetry] = useState<string | null>(null);
   const running = useRef(false);
   const path = base + "/" + encodeURIComponent(entry.id);
   const unlink = entry.recordKind === "pos";
@@ -266,8 +266,7 @@ export default function PosDialog({ entry, onClose, onReload, onSaved }: {
     if (running.current || !valid || !isOnline || !navigator.onLine) return;
     running.current = true;
     setBusy(true);
-    // If the reply gets lost, retry the exact approved request, including its ID.
-    const body = retry ?? JSON.stringify({
+    const body = {
       expectedVersion: entry.version,
       ...(unlink ? { reason: reason.trim() } : {
         transactionIds: selected.map(item => item.id), fee,
@@ -276,21 +275,27 @@ export default function PosDialog({ entry, onClose, onReload, onSaved }: {
         ...(checkRefunds && { reviewedRefunds: true }),
       }),
       ...(review && { reviewVersion: review.reviewVersion, requestId: generateId() }),
-    });
+    };
     try {
-      const res = await authService.fetchWithAuth(path + "/pos" + (unlink ? "/unlink" : review ? "" : "/preview"), {
-        method: "POST", body, signal: AbortSignal.timeout(30000),
+      if (review) {
+        const { id, date, amount, currencyCode, currencyMinorUnit } = entry;
+        const attempt = settlement.safeParse({ entryId: id, date, amount, currencyCode, currencyMinorUnit, body });
+        if (!attempt.success) return setError(records("changed"));
+        const result = await recoverSettlement(storageKey, attempt.data, "new");
+        if (result === "saved") onSaved();
+        else if (result === "blocked") setError(t("Periksa pencairan di tab lain dan izin penyimpanan peramban.",
+          "Check other tabs and browser storage permissions before saving."));
+        else setError(result === "denied" ? correction("denied") : records("changed"));
+        return;
+      }
+      const res = await authService.fetchWithAuth(path + "/pos/preview", {
+        method: "POST", body: JSON.stringify(body), signal: AbortSignal.timeout(30000),
       });
       if (res.status === 403) setError(correction("denied"));
       else if ([400, 404, 409, 422].includes(res.status)) setError(records("changed"));
       else {
         if (!res.ok) throw Error();
         const { data } = await res.json();
-        if (review) {
-          if (data?.id !== entry.id || (unlink ? data.recordKind || data.status !== "unmatched" : data.recordKind !== "pos")) throw Error();
-          onSaved();
-          return;
-        }
         if (!data?.reviewVersion || !matches(data.receipts, selected) || !matches(data.refunds ?? [], refunds) ||
           String(data.refunded ?? 0) !== String(refunded) ||
           String(data.gross) !== String(gross) || String(data.fee) !== String(fee) || String(data.net) !== String(entry.amount)) {
@@ -298,7 +303,7 @@ export default function PosDialog({ entry, onClose, onReload, onSaved }: {
         } else setReview(data);
       }
     } catch {
-      if (review) setRetry(body);
+      if (review) onReload();
       else setError(bank("loadError"));
     } finally {
       resetScroll();
@@ -306,7 +311,7 @@ export default function PosDialog({ entry, onClose, onReload, onSaved }: {
       setBusy(false);
     }
   }
-  const close = error || retry ? onReload : onClose;
+  const close = error ? onReload : onClose;
   return <Dialog open onOpenChange={open => { if (!open && !busy) close(); }}>
     <DialogContent showCloseButton={false} className="flex max-h-[92dvh] flex-col gap-0 overflow-hidden p-0 sm:max-w-lg"
       onOpenAutoFocus={event => { event.preventDefault(); heading.current?.focus(); }}>
@@ -321,10 +326,6 @@ export default function PosDialog({ entry, onClose, onReload, onSaved }: {
       <div ref={viewport} className="min-h-0 space-y-3 overflow-y-auto px-4 py-3 text-sm wrap-anywhere">
         {error ? <p role="alert" className="text-destructive">{error}</p> :
           review ? <>
-            {retry && <p role="alert" className="rounded-md border border-amber-500 p-3">
-              {t("Hasil belum terkonfirmasi. Kirim ulang permintaan yang sama atau periksa mutasi.",
-                "Confirmation unavailable. Retry the same request or check the statement.")}
-            </p>}
             <BankDate date={entry.date} />
             <dl className="bk-paper space-y-2 p-3">
               <div className="flex justify-between gap-2"><dt>{t("Total struk", "Gross sales")}</dt><dd className="bk-amount">{fmt(review.gross)}</dd></div>
@@ -351,7 +352,7 @@ export default function PosDialog({ entry, onClose, onReload, onSaved }: {
             {unlink && (review.closed ? <p role="status">{t("Periode sudah dikunci. Tautan tidak dapat dilepas.",
               "The period is closed. This settlement cannot be unlinked.")}</p> :
               <label className="grid gap-1.5 font-medium">{t("Alasan pelepasan", "Reason for unlinking")}
-                <Textarea maxLength={500} value={reason} disabled={busy || !!retry} onChange={event => setReason(event.target.value)} />
+                <Textarea maxLength={500} value={reason} disabled={busy} onChange={event => setReason(event.target.value)} />
               </label>)}
             <p className="font-semibold">{review.receipts.length} {t("struk", "receipts")}</p>
             <ul className="divide-y divide-dashed">
@@ -428,13 +429,13 @@ export default function PosDialog({ entry, onClose, onReload, onSaved }: {
         <div className="flex flex-wrap justify-end gap-2">
           {error ? <Button onClick={onReload}>{correction("reload")}</Button> : <>
             <Button variant="outline" disabled={busy} onClick={() => {
-              if (review && !unlink && !retry) { setReview(null); resetScroll(); }
+              if (review && !unlink) { setReview(null); resetScroll(); }
               else close();
             }}>
-              {retry ? t("Periksa mutasi", "Check statement") : review && !unlink ? t("Ubah", "Edit") : t("Batal", "Cancel")}
+              {review && !unlink ? t("Ubah", "Edit") : t("Batal", "Cancel")}
             </Button>
             <Button disabled={busy || !isOnline || !valid} onClick={confirm} className="max-w-full whitespace-normal">
-              {retry ? t("Kirim ulang", "Retry") : unlink ? t("Konfirmasi pelepasan", "Confirm unlink") :
+              {unlink ? t("Konfirmasi pelepasan", "Confirm unlink") :
                 review ? t("Konfirmasi pencairan", "Confirm settlement") : t("Tinjau pencairan", "Review settlement")}
             </Button>
           </>}

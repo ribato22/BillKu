@@ -21,6 +21,8 @@ import ExpenseDialog from "./expense-dialog";
 import AllocationDialog from "./allocation-dialog";
 import ReceiptDialog from "./receipt-dialog";
 import PosDialog from "./pos-dialog";
+import { settlementKey } from "./pos-attempt";
+import { PosRecovery, usePendingSettlement } from "./pos-recovery";
 import { PosFeeReview } from "./pos-fee-review";
 import { QrisPending } from "./qris-pending";
 import { base, money, pageSize, Pagination, useLedgerPage, type BankEntry } from "./reconciliation";
@@ -33,7 +35,9 @@ export default function ReconciliationPage() {
 type Bank = { id: string; account: string; currencyCode: string; date: string };
 
 function BusinessLedger() {
-  const { role } = useAuth();
+  const { business, user, role } = useAuth();
+  const storageKey = role === "owner" && business && user ? settlementKey(business.id + ":" + user.id) : null;
+  const pending = usePendingSettlement(storageKey);
   const t = useTranslations("bankReconciliation");
   const records = useTranslations("bankRecords");
   const split = useTranslations("bankAllocation");
@@ -67,8 +71,8 @@ function BusinessLedger() {
   const result = useLedgerPage<BankEntry & { possibleDuplicate?: boolean }>(base + "?" + query, revision);
   const t2 = (id: string, en: string) => locale === "id" ? id : en;
   useEffect(() => {
-    if (params.has("accountId")) document.getElementById("bank-ledger-title")?.scrollIntoView();
-  }, [params]);
+    if (!pending && params.has("accountId")) document.getElementById("bank-ledger-title")?.scrollIntoView();
+  }, [params, pending]);
   function applyFilters(next: Filters) {
     setFilters(next);
     setPage(1);
@@ -122,6 +126,10 @@ function BusinessLedger() {
       <h1 className="text-2xl font-bold tracking-tight">{t("title")}</h1>
       <p className="text-muted-foreground">{t("subtitle")}</p>
     </header>
+    {pending && !settlement && <PosRecovery key={pending.item?.body.requestId ?? "damaged"} pending={pending} onDone={message => {
+      matched(message);
+      document.getElementById("bank-ledger-title")?.focus();
+    }} />}
     {bankError && <p role="alert" className="text-sm text-destructive">{t("loadError")} <Button size="sm" variant="outline"
       onClick={refresh}>{common("refresh")}</Button></p>}
     <ImportForm banks={banks} accounts={[...new Set(result?.data.map(row => row.account))]} onImport={resetLedger} />
@@ -190,7 +198,8 @@ function BusinessLedger() {
               </ul>}
               <div><MatchHistory entry={row} /></div>
             </div>
-            <div className="flex min-w-0 flex-wrap items-center justify-end gap-2 max-lg:border-t max-lg:border-dashed max-lg:pt-3 lg:flex-col lg:items-end">
+            <fieldset disabled={pending?.item?.entryId === row.id}
+              className="flex min-w-0 flex-wrap items-center justify-end gap-2 max-lg:border-t max-lg:border-dashed max-lg:pt-3 lg:flex-col lg:items-end">
               <span className={`bk-amount flex flex-wrap items-baseline justify-between gap-x-2 text-right text-lg font-semibold max-lg:w-full ${row.direction === "outgoing" ? "text-foreground" : "text-primary"}`}>
                 <span className="text-sm font-medium text-muted-foreground">{t(row.direction === "outgoing" ? "outgoing" : "incoming")}</span>
                 {money(row.amount, row, locale)}
@@ -207,7 +216,7 @@ function BusinessLedger() {
                 </Button>}
               {role === "owner" && row.version && row.direction === "incoming" &&
                 (row.status === "unmatched" || row.recordKind === "pos") &&
-                <Button type="button" variant="outline" className="min-h-11" onClick={() => { setNotice(""); setSettlement(row); }}>
+                <Button type="button" variant="outline" disabled={!!pending} className="min-h-11" onClick={() => { setNotice(""); setSettlement(row); }}>
                   {row.recordKind === "pos" ? t2("Lepas pencairan", "Unlink settlement") : t2("Tautkan struk kasir", "Link POS receipts")}
                 </Button>}
               {row.version && !row.allocations?.length && row.recordKind !== "pos" && (row.status === "unmatched" || row.recordKind) &&
@@ -221,7 +230,7 @@ function BusinessLedger() {
               {row.receiptPublicId && row.status === "matched" && <CustomerDocumentLinks publicId={row.receiptPublicId} kind="receipt" />}
               {row.status !== "unmatched" && row.direction !== "outgoing" && !row.recordKind && !row.allocations?.length && row.version &&
                 <Button id={"bank-action-" + row.id} type="button" variant="outline" className="min-h-11" onClick={() => { setNotice(""); setCorrection(row); }}>{correct("title")}</Button>}
-            </div>
+            </fieldset>
           </section>)}
         </div>}
       {result && <Pagination total={result.total} page={page} onPage={setPage} />}
@@ -237,7 +246,7 @@ function BusinessLedger() {
     {record && <RecordDialog entry={record} onClose={() => setRecord(null)}
       onSaved={() => matched(records(record.recordKind ? "unlinked" : "linked"))}
       onReload={() => { setRecord(null); setNotice(correct("checkLedger")); refresh(); }} />}
-    {role === "owner" && settlement && <PosDialog key={settlement.id} entry={settlement} onClose={() => setSettlement(null)}
+    {storageKey && settlement && <PosDialog key={settlement.id} entry={settlement} storageKey={storageKey} onClose={() => setSettlement(null)}
       onSaved={() => matched(settlement.recordKind === "pos" ? t2("Tautan pencairan kasir dilepas.", "POS settlement unlinked.")
         : t2("Pencairan kasir ditautkan.", "POS settlement linked."))}
       onReload={() => { setSettlement(null); setNotice(correct("checkLedger")); refresh(); }} />}

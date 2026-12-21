@@ -1,7 +1,7 @@
 import type { Prisma } from '@prisma/client';
 import { bankDateRange, jakartaDateKey, jakartaDay } from '../common/jakarta-calendar';
 import { refundPortions } from '../invoices/refund-portions';
-import { legacyPayment } from '../purchase-orders/supplier-history';
+import { supplierPostings } from './supplier-postings';
 import { documentAmount } from '../payments/payment-receipt';
 import { currencyScale, posReturnScope, posScope } from './report-currency';
 
@@ -46,9 +46,7 @@ export async function cashBook(tx: Prisma.TransactionClient, businessId: string,
     tx.expense.findMany({ where: { ...where, date },
       select: { id: true, date: true, cashAccountId: true, description: true, amount: true,
         drawerMovement: { select: { id: true } }, transferFee: { select: { id: true } } } }),
-    tx.purchaseOrder.findMany({ where, select: { id: true, orderNumber: true, currencyMinorUnit: true, orderDate: true,
-      paidAmount: true, legacyCashAccountId: true, returns: { select: { refundAmount: true } }, payments: {
-        select: { id: true, date: true, amount: true, cashAccountId: true, correctsPaymentId: true, requestId: true, kind: true } } } }),
+    supplierPostings(tx, where, end),
     tx.salesReturn.findMany({ where: { ...where, invoice, createdAt: date, refundAmount: { gt: 0n } },
       select: { id: true, invoiceId: true, cashAccountId: true, returnNumber: true, replacementId: true, refundAmount: true, createdAt: true, reversedAt: true,
         invoice: { select: { currencyMinorUnit: true } } } }),
@@ -137,39 +135,8 @@ export async function cashBook(tx: Prisma.TransactionClient, businessId: string,
     add('internalOut', t.id, t.date, -amount, label, t.sourceId);
     add('internalIn', t.id, t.date, amount, label, t.targetId);
   }
-  // The bank matches the corrected amount against the original supplier payment.
-  // Keep the original and each change on their actual posting dates in the same book.
-  const corrections = new Map<string, string>();
-  const supplierRows = suppliers.flatMap(order => order.payments);
-  if (supplierRows.some(p => p.kind === 'correction')) {
-    const revised = await tx.purchaseCorrection.findMany({
-      where: { receiptItem: { receipt: { purchaseOrder: where } }, createdAt: date },
-      select: { id: true, receiptItem: { select: { receiptId: true } } },
-    });
-    for (const r of revised) corrections.set('correction:' + r.id, 'cash:' + r.receiptItem.receiptId);
-  }
-  if (supplierRows.some(p => p.kind === 'supplier_refund_correction')) {
-    const revised = await tx.purchaseReturnSettlementCorrection.findMany({
-      where: { settlement: { purchaseReturn: { purchaseOrder: where } }, date },
-      select: { requestId: true, settlement: { select: { requestId: true } } },
-    });
-    for (const r of revised) corrections.set(r.requestId, r.settlement.requestId);
-  }
-  for (const order of suppliers) {
-    const legacy = legacyPayment(order);
-    if (legacy && order.orderDate < end) {
-      add('legacyPurchase', order.id, order.orderDate, -scaled(legacy, order.currencyMinorUnit), order.orderNumber, order.legacyCashAccountId);
-    }
-    const paymentIds = new Map(order.payments.map(p => [p.requestId, p.id]));
-    const originals = new Map(order.payments.map(p => [p.id, p]));
-    for (const p of order.payments) {
-      if (p.date >= end) continue;
-      const link = p.correctsPaymentId ?? paymentIds.get(corrections.get(p.requestId) ?? '') ?? p.id;
-      const original = originals.get(link);
-      const kind = original?.kind === 'supplier_refund' ? 'supplierRefund' : 'supplierPayment';
-      add(kind, p.id, p.date, -scaled(p.amount, order.currencyMinorUnit), order.orderNumber, original?.cashAccountId, link,
-        !!original && ['supplier_refund', 'cash', 'installment'].includes(original.kind));
-    }
+  for (const p of suppliers) {
+    add(p.kind, p.id, p.date, scaled(p.amount, p.digits), p.label, p.accountId, p.link, p.editable);
   }
   for (const { origin, amount, reversals } of refundPortions(returns, end)) {
     const units = origin.invoice.currencyMinorUnit;

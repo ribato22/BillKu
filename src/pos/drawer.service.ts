@@ -9,12 +9,14 @@ import { documentAmount } from '../payments/payment-receipt';
 import { PrismaService } from '../prisma/prisma.service';
 import { catalogCurrency } from '../reports/report-currency';
 import { assertPosActor } from './pos-actor';
+import { counterCash } from './drawer-balance';
 import { changeDrawer, ConfirmDrawerChange, drawerAccounts, DrawerChange, drawerHistory } from './drawer-change';
 import { shiftView, shiftInclude } from './shift';
 
 export type DrawerInput = {
   requestId: string;
   expectedVersion: string;
+  sourceVersion?: string;
   kind: 'in' | 'out' | 'deposit' | 'expense';
   amount: number;
   reason: string;
@@ -81,11 +83,11 @@ export class DrawerService {
     });
   }
 
-  save({ businessId, userId }: CurrentUserData, sessionId: string, body: DrawerInput) {
+  save({ businessId, userId }: CurrentUserData, sessionId: string, body: DrawerInput, preview = false) {
     const { requestId, kind, amount, reason, counterAccountId } = validate(body);
     const payloadHash = digest([sessionId, userId, kind, amount, reason, counterAccountId]);
     return this.db.$transaction(async tx => {
-      await assertPosActor(tx, businessId, userId, ['supervisor']);
+      const role = await assertPosActor(tx, businessId, userId, ['supervisor']);
       const session = await tx.pOSSession.findFirst({
         where: { id: sessionId, businessId, cashierId: userId },
         include: shiftInclude(businessId),
@@ -94,6 +96,7 @@ export class DrawerService {
       // A retry may arrive after counting the drawer or closing the period.
       const prior = await tx.pOSDrawerMovement.findUnique({ where: { businessId_requestId: { businessId, requestId } } });
       if (prior) {
+        if (preview) throw new ConflictException('Periksa mutasi yang sudah tersimpan.');
         if (prior.payloadHash !== payloadHash) throw new ConflictException('Referensi ini sudah dipakai untuk mutasi laci lain.');
         if (!prior.revision) return movementView(prior);
         // The original request describes the posting before the owner's
@@ -121,6 +124,17 @@ export class DrawerService {
       const date = new Date();
       await assertPeriodOpen(tx, businessId, date);
       const other = await drawerAccounts(tx, businessId, currencyCode, date, drawerAccountId, kind, counterAccountId);
+      if (kind === 'in' && other?.kind === 'cash') {
+        const { counterBalances, versions } = await counterCash(tx, businessId,
+          { code: currencyCode, minorUnit: currencyMinorUnit }, kind, null, { counterAccountId, amount }, role === 'owner');
+        const sourceVersion = digest([businessId, payloadHash, versions]);
+        if (preview) return { sourceVersion, ...(role === 'owner' && { counterBalances }) };
+        if (body.sourceVersion !== undefined && body.sourceVersion !== sourceVersion) {
+          throw new ConflictException('Saldo kas asal berubah. Tinjau kembali pergerakan.');
+        }
+      } else if (preview || body.sourceVersion !== undefined) {
+        throw new BadRequestException('Pilih kas asal untuk uang masuk.');
+      }
 
       // The opening count never creates a posting. Each subsequent movement has
       // exactly one source in the books, committed together with its drawer row.

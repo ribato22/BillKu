@@ -11,8 +11,8 @@ async function fixture(page: Page, baseURL: string, openingCash = 100000, closin
   } });
   expect(registration.ok()).toBe(true);
   const headers = { Authorization: "Bearer " + (await registration.json()).data.accessToken };
-  async function api(path: string, data?: object) {
-    const response = await page.request.fetch("/api/v1/" + path, { headers, data, method: data ? "POST" : "GET" });
+  async function api(path: string, data?: object, method = data ? "POST" : "GET") {
+    const response = await page.request.fetch("/api/v1/" + path, { headers, data, method });
     expect(response.ok(), path + " " + response.status()).toBe(true);
     return (await response.json()).data;
   }
@@ -50,6 +50,35 @@ async function depositBetweenShifts(page: Page, baseURL: string) {
   return { api, button, date, drawer, cash, details, open: button("Buka sif"),
     confirm: page.getByRole("checkbox", { name: /Saya sudah memeriksa mutasi/ }) };
 }
+
+test("cash invoice payments between shifts update the drawer once and stay private",
+  async ({ page, baseURL }) => {
+    const { api, button, picker, drawer } = await fixture(page, baseURL!, 100000, 100000);
+    const date = new Date(Date.now() + 7 * 3600000).toISOString().slice(0, 10);
+    const customer = await api("customers", { name: "Pelanggan pribadi" });
+    const invoice = await api("invoices", { customerId: customer.id, issueDate: date, dueDate: date,
+      items: [{ description: "Pesanan pribadi", qty: 1, unitPrice: 30000 }] });
+    const path = "invoices/" + invoice.id;
+    await api(path + "/status", { status: "sent" }, "PATCH");
+    await api(path + "/payments", { date, amount: 30000, method: "cash", idempotencyKey: randomUUID(),
+      cashAccountId: drawer.id, note: "Catatan pribadi" });
+    await page.goto("/dashboard/pos");
+    await page.getByLabel("Uang awal").fill("130000");
+    await picker.selectOption(drawer.id);
+    const details = page.getByRole("region", { name: "Mutasi antarsif" });
+    await expect(details).toContainText(/Pembayaran faktur.*\+Rp\s?30\.000/);
+    await expect(details).not.toContainText("pribadi");
+    await expect(details).toContainText(/Uang awal seharusnya\s*Rp\s?130\.000/);
+    await expect(page.getByLabel("Alasan selisih awal")).toHaveCount(0);
+    await page.getByRole("checkbox", { name: /Saya sudah memeriksa mutasi/ }).check();
+    await button("Buka sif").click();
+    await expect(button("Tutup sif")).toBeVisible();
+    expect(await api("pos/sessions/active")).toMatchObject({ expectedCash: 130000, openingDifference: 0, cashIn: 0 });
+    const book = await api("reports/opening-balances?currencyCode=IDR");
+    const account = book.accounts.find((row: { id: string }) => row.id === drawer.id);
+    expect(account.book.balance).toBe(130000);
+    expect(account.book.entries).toHaveLength(1);
+  });
 
 test("money sent by another drawer explains the next opening and stays in shift history",
   async ({ page, baseURL }) => {

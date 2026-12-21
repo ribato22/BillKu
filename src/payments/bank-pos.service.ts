@@ -104,27 +104,38 @@ async function review(tx: Tx, row: EntryWithReceipt, closedThrough: string | nul
   return { result, bankId: bank.id, catalogFee, expenseId: expense?.id };
 }
 
-async function write(tx: Tx, user: CurrentUserData, id: string, input: PosConfirmation | PosUnlink) {
-  const { businessId, userId } = user;
+function requestTerms(input: PosConfirmation | PosUnlink) {
   const selection = 'transactionIds' in input ? input : undefined;
   const reason = 'reason' in input && typeof input.reason === 'string' ? input.reason.trim() : undefined;
   const { expectedVersion, requestId } = input;
   if (!isUUID(requestId, '4') || !input.reviewVersion || (!selection && (!reason || reason.length > 500))) {
     throw new BadRequestException('Periksa pratinjau, referensi dan alasan melepas tautan.');
   }
-  const { row, closedThrough } = await entry(tx, user, id);
   const signature = digest([expectedVersion, requestId.toLowerCase(), input.reviewVersion, reason,
     selection && [...selection.transactionIds].sort(), selection?.fee, ...(selection?.qrisBatch ? ['qrisBatch'] : []),
     ...(selection?.refundIds?.length ? [[...selection.refundIds].sort()] : []),
     ...(selection?.reviewedRefunds ? ['reviewedRefunds'] : [])]);
+  return { selection, reason, expectedVersion, signature };
+}
+
+// Replay only the exact latest event, even after month-end. A subsequent
+// unlink must never resurrect an old match or its fee.
+async function savedRequest(tx: Tx, user: CurrentUserData, row: EntryWithReceipt,
+  { expectedVersion, signature }: ReturnType<typeof requestTerms>) {
+  if (Number(expectedVersion?.split('.')[0]) + 1 !== row.matchVersion) return false;
+  const prior = await tx.auditLog.findFirst({ where: { businessId: user.businessId, userId: user.userId,
+    resource: 'bank-reconciliation', resourceId: row.id, id: matchAuditId(row.id, row.matchVersion) },
+    select: { changes: true } });
+  return !!prior?.changes && JSON.parse(prior.changes).posSignature === signature;
+}
+
+async function write(tx: Tx, user: CurrentUserData, id: string, input: PosConfirmation | PosUnlink) {
+  const { businessId, userId } = user;
+  const terms = requestTerms(input);
+  const { selection, reason, expectedVersion, signature } = terms;
+  const { row, closedThrough } = await entry(tx, user, id);
   if (entryVersion(row) !== expectedVersion) {
-    // A response may be lost before a month closes. Replay only the exact
-    // latest event. A subsequent unlink must never resurrect the old match.
-    if (Number(expectedVersion?.split('.')[0]) + 1 === row.matchVersion) {
-      const prior = await tx.auditLog.findFirst({ where: { businessId, userId, resource: 'bank-reconciliation',
-        resourceId: id, id: matchAuditId(id, row.matchVersion) }, select: { changes: true } });
-      if (prior?.changes && JSON.parse(prior.changes).posSignature === signature) return rowView(row);
-    }
+    if (await savedRequest(tx, user, row, terms)) return rowView(row);
     throw stale();
   }
   const { result, bankId, catalogFee, expenseId } = await review(tx, row, closedThrough, selection);
@@ -183,6 +194,28 @@ async function write(tx: Tx, user: CurrentUserData, id: string, input: PosConfir
 @Injectable()
 export class BankPosService {
   constructor(private readonly db: PrismaService) {}
+
+  async status(user: CurrentUserData, id: string, input: PosConfirmation | PosUnlink) {
+    if ('transactionIds' in input) validate(input);
+    const terms = requestTerms(input);
+    return this.db.$transaction(async tx => {
+      const { closedThrough } = await bankOwner(tx, user);
+      const row = await tx.bankStatementEntry.findFirst({ where: { id, businessId: user.businessId }, include: withReceipt });
+      if (!row) return { status: 'deleted' };
+      if (entryVersion(row) !== terms.expectedVersion) {
+        return { status: await savedRequest(tx, user, row, terms) ? 'saved' : 'changed' };
+      }
+      // The statement version alone does not cover changes to receipts,
+      // refunds or the closing period. Only a still-valid review can retry.
+      try {
+        const { result } = await review(tx, row, closedThrough, terms.selection);
+        return { status: !result.closed && result.reviewVersion === input.reviewVersion ? 'missing' : 'changed' };
+      } catch (error) {
+        if (error instanceof ConflictException || error instanceof BadRequestException) return { status: 'changed' };
+        throw error;
+      }
+    });
+  }
 
   async pending(user: CurrentUserData, page = 1, pageSize = 20) {
     if (!Number.isInteger(page) || page < 1 || page > 1000000 ||
