@@ -259,11 +259,12 @@
     }
   },
   "bankRecords": {
+    "pos": "POS settlement",
     "receipts": "Existing receipts",
     "select": "Match record",
     "search": "Search records",
     "outgoingHint": "Choose an existing expense, supplier payment or customer refund.",
-    "incomingHint": "Choose an existing supplier refund. For a customer payment, use Select invoice.",
+    "incomingHint": "Choose an existing supplier refund. For a POS sale, go back and choose Link POS receipts. For a customer payment, use Select invoice.",
     "available": "Same amount and currency, up to 3 days apart (WIB)",
     "empty": "No matching records. Check the search, Jakarta date, amount, currency or links to other transactions.",
     "expense": "Expense",
@@ -481,6 +482,7 @@
   },
   "transactionReview": {
     "paymentCorrection": "Payment correction",
+    "posSale": "POS sale",
     "title": "Needs review",
     "closeBooks": "Close books",
     "reopenBooks": "Reopen books",
@@ -836,6 +838,7 @@
     "finance": "Finance",
     "management": "Management",
     "sales": "Sales",
+    "pos": "Point of sale",
     "operations": "Operations",
     "templates": "Invoice templates",
     "customFields": "Custom fields",
@@ -1896,7 +1899,7 @@
       "reviewProductCosts": "Update costs in the product catalog",
       "costBasis": "Inventory value uses the weighted average cost, before rounding the displayed unit cost.",
       "inventoryCurrency": "The business uses {currency}. No stock has a recorded cost in the selected currency.",
-      "cashScope": "Cash includes opening balances, invoice payments, refunds, expenses and supplier payments. POS sales are excluded.",
+      "cashScope": "Cash includes opening balances, invoice payments, POS sales, refunds, expenses and supplier payments.",
       "basisUnavailable": "The server has not provided an inventory valuation basis.",
       "title": "Balance Sheet",
       "subtitle": "Financial position report",

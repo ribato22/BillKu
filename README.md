@@ -76,10 +76,11 @@ The public pilot stores business records on BillKu's server. It runs on Railway 
 - Contact management with transaction history
 
 ### 🛒 POS (Point of Sale)
-- Session-based cash management
-- Fast product search and barcode support
-- Auto-deduct inventory on sale
-- Receipt generation
+- Owner register for phones and desktops with live cash and shift totals
+- Product search, barcode assignment and manual or camera scanning on compatible browsers
+- Cash, transfer and manual QRIS recording with stock deduction and interrupted sale recovery
+- Share receipts or print at 58 or 80 mm
+- Complete missing historical costs and reconcile noncash payouts with bank deposits
 
 ### 👥 HR & Payroll
 - Employee records (tax ID, social security, bank details)
@@ -281,7 +282,7 @@ Use a generated `JWT_SECRET` unique to the installation and keep it stable acros
 
 The API includes a command for online SQLite snapshots, checksum verification and recovery into an empty volume. The operator guide covers Railway and Docker Compose. [Panduan cadangan dan pemulihan](docs/pemulihan-cadangan.md)
 
-To use the v2.35.0 API and web images, combine `docker-compose.yaml` with `compose.release.yaml`. Keep your volumes and environment. Verify a SQLite backup before updating the API, then the web service. The upgrade from v2.32.0 adds nullable POS currency, account and cost snapshots. Close any old register sessions before upgrading and open new ones afterwards. Reload open tabs. Keep browser storage until you resolve any pending transactions.
+To use the v2.38.0 API and web images, combine `docker-compose.yaml` with `compose.release.yaml`. Keep your volumes and environment. Verify a SQLite backup before updating the API, then the web service. The upgrade from v2.35.0 adds optional product barcodes and bank links for POS receipts and payout fees. Close any sessions opened before v2.35.0 and open new ones. Reload open tabs. Keep browser storage until you resolve any pending transactions.
 
 In **Bank reconciliation**, check existing receipts and records up to three Jakarta calendar days either side of the bank date. Review possible internal transfers and supplier refunds before confirming a separate customer payment. For a combined deposit, select 2–20 existing transfer receipts from different invoices for one customer. The amounts must add up exactly. Linking and unlinking preserve cash balances and receipts.
 
@@ -289,7 +290,9 @@ In **Overview**, follow pending cost changes to **Products** and compare them wi
 
 In **Payments**, owners can correct a manual payment's date, method, receiving account, amount or target invoice. Check the cash movements and invoice balances before confirming. Share the replacement receipt after the correction.
 
-Sales through the [POS API](docs/api-spec.md#pos) appear in cash and profit reports without creating invoices. Profit is provisional if a sale lacks cost data. Review older receipts with missing currency details separately as their amounts are excluded from totals.
+Open **Sales → Point of sale** or use the [POS API](docs/api-spec.md#pos). Confirm that funds have arrived before recording a transfer or QRIS sale. These buttons record a payment manually. If a reply is lost, check the existing sale from Overview. Complete missing costs in **Profit and loss** using evidence from the sale date. Review older receipts with missing currency details separately as their amounts are excluded from totals.
+
+In **Bank reconciliation**, link a deposit to existing noncash receipts from the same bank account or unassigned receipts within three Jakarta calendar days. Enter any withheld fee explicitly. The deposit must equal the receipt total less the fee. Unlink from the bank entry to remove the fee and return the receipts to their original assignments.
 
 For internal transfers, review the debit, credit and booking dates and any fee. Both bank entries and the booking must fall within three Jakarta calendar days of each other in open periods. Matching reuses a recorded transfer. A new transfer posts on the debit date. Month-end checks explain transfers crossing the cutoff without changing book or bank dates.
 

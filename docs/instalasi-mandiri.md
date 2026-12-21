@@ -38,9 +38,15 @@ Setelah layanan siap, buka [pendaftaran di komputer ini](http://localhost:4001/r
 
 Anda bisa menjalankan pemasang lagi dari folder yang sama. Simpan `.env` beserta kunci sesi di tempat privat. Jika membawa volume dari BillKu v1.1.1, ikuti [prosedur peningkatan versi](https://github.com/ribato22/BillKu#upgrading-a-v111-sqlite-volume) lebih dahulu.
 
-## Image Docker v2.35.0
+## Image Docker v2.38.0
 
-Pasang pembaruan `api` sebelum `frontend`. Pembaruan dari v2.32.0 menambahkan kolom mata uang, rekening penerima, dan HPP untuk transaksi kasir. Tutup sesi kasir sebelum pembaruan, lalu buka sesi baru sesudahnya. Verifikasi cadangan SQLite sebelum memperbarui API. Setelah web diperbarui, muat ulang tab tanpa menghapus data browser.
+Verifikasi cadangan SQLite sebelum memasang pembaruan `api`, lalu perbarui `frontend`. Dua migrasi dari v2.35.0 menambahkan barcode produk dan tautan pencairan kasir. Jika masih ada sesi kasir dari sebelum v2.35.0, tutup sesi tersebut lalu buka sesi baru. Muat ulang tab tanpa menghapus data peramban.
+
+**Penjualan → Kasir.** Masuk sebagai pemilik. Buka sif dengan uang awal laci. Cari produk atau atur barcode melalui ikon di kartu produk. Gunakan kamera pada peramban yang mendukung pemindaian melalui HTTPS, pemindai yang bekerja seperti papan ketik, atau masukkan kode secara manual. Atur diskon dan pajak di keranjang. Konfirmasi dana masuk sebelum mencatat QRIS atau transfer secara manual. Bagikan struk atau cetak pada kertas 58/80 mm. Jika koneksi terputus, buka Ringkasan → Perlu diperiksa sebelum mengirim ulang. Saat menutup sif, hitung uang fisik dan periksa selisih laci.
+
+**HPP struk.** Di Laba Rugi, pilih periode dan mata uang, lalu tekan **Lengkapi HPP struk**. Masukkan biaya per unit sesuai bukti saat penjualan, tinjau laba kotor, lalu simpan. Gunakan riwayat untuk mengoreksi isian manual selama periode terbuka. Nilai yang dihitung dari persediaan tetap terkunci.
+
+**Pencairan kasir.** Di Rekonsiliasi bank, pilih **Tautkan struk kasir** pada mutasi masuk di rekening terdaftar. Pilih 1–20 struk nontunai pada rekening itu atau yang belum memiliki rekening, dalam rentang tiga hari kalender WIB dari mutasi. Contohnya, struk Rp100.000 dan Rp50.000 dengan potongan Rp1.000 harus cocok dengan mutasi Rp149.000. Potongan menjadi satu pengeluaran operasional. Gunakan **Lepas pencairan** dengan alasan untuk membatalkan tautan dan biaya selama periode terkait masih terbuka. Penjualan dan stok tetap sama.
 
 **Mutasi masuk.** Periksa kemungkinan transfer internal atau pengembalian dari pemasok sebelum mencatat pembayaran pelanggan. Untuk satu setoran gabungan, tautkan 2–20 kuitansi transfer dari faktur berbeda milik satu pelanggan. Rekening, mata uang, dan total harus sesuai, dengan selisih maksimal tiga hari kalender WIB dari mutasi. Melepas tautan memerlukan alasan dan tetap mempertahankan kuitansi serta saldo.
 
@@ -102,9 +108,9 @@ Jika koneksi putus saat menyimpan penawaran atau jadwal baru, buka kembali halam
 
 Jika koneksi putus saat mencatat pembayaran, buka kembali **Pembayaran** di peramban dan akun usaha yang sama. Pilih pembayaran yang belum terkonfirmasi. BillKu memeriksa referensi transaksi dan membuka kuitansi jika sudah tercatat. Jika belum ditemukan, periksa nominal dan rekening sebelum menyimpan ulang. Jangan menghapus data situs selagi ada perubahan atau pembayaran yang masih perlu diperiksa.
 
-Untuk memakai image siap pakai di server Linux AMD64, gunakan berkas Compose dari tag `v2.35.0`. Untuk **instalasi baru**, ambil tag dengan `git clone --branch v2.35.0 https://github.com/ribato22/BillKu.git`, masuk ke folder `BillKu`, lalu salin `.env.example` menjadi `.env`. Ganti `JWT_SECRET` di dalamnya dengan nilai acak privat, misalnya 32 byte yang dibuat oleh pengelola kata sandi. Untuk server dengan HTTPS, atur juga `FRONTEND_URL` dan `COOKIE_SECURE=true`.
+Untuk memakai image siap pakai di server Linux AMD64, gunakan berkas Compose dari tag `v2.38.0`. Untuk **instalasi baru**, ambil tag dengan `git clone --branch v2.38.0 https://github.com/ribato22/BillKu.git`, masuk ke folder `BillKu`, lalu salin `.env.example` menjadi `.env`. Ganti `JWT_SECRET` di dalamnya dengan nilai acak privat, misalnya 32 byte yang dibuat oleh pengelola kata sandi. Untuk server dengan HTTPS, atur juga `FRONTEND_URL` dan `COOKIE_SECURE=true`.
 
-Jika sudah menggunakan **v1.2.0 hingga v2.32.0**, [buat cadangan SQLite dan uji pemulihannya](pemulihan-cadangan.md) terlebih dahulu. Simpan salinan di luar volume aplikasi. Di folder instalasi yang sama, jalankan `git fetch origin tag v2.35.0` lalu `git switch --detach v2.35.0`. Pertahankan berkas `.env` dan volume. Jalankan kedua perintah Compose di bawah untuk memperbarui API dan web.
+Jika sudah menggunakan **v1.2.0 hingga v2.35.0**, [buat cadangan SQLite dan uji pemulihannya](pemulihan-cadangan.md) terlebih dahulu. Simpan salinan di luar volume aplikasi. Di folder instalasi yang sama, jalankan `git fetch origin tag v2.38.0` lalu `git switch --detach v2.38.0`. Pertahankan berkas `.env` dan volume. Jalankan kedua perintah Compose di bawah untuk memperbarui API dan web.
 
 Formulir faktur baru menyimpan satu isian per pengguna dan usaha di peramban ini. Tekan **Buang isian** untuk membersihkannya. Isian lokal belum masuk cadangan server. Di Ringkasan, pemilik dapat mencatat cicilan dari Faktur terbaru dan kembali ke mata uang yang sama.
 
@@ -203,7 +209,7 @@ docker compose -f docker-compose.yaml -f compose.release.yaml pull api frontend
 docker compose -f docker-compose.yaml -f compose.release.yaml up -d --no-build --wait
 ```
 
-Buka `/register` di alamat web instalasi. Kedua image menggunakan tag `v2.35.0`. Web menghubungi layanan `api` di jaringan Compose pada port 4000.
+Buka `/register` di alamat web instalasi. Kedua image menggunakan tag `v2.38.0`. Web menghubungi layanan `api` di jaringan Compose pada port 4000.
 
 ## Upgrade dari v1.1.1 ke v1.2.0
 

@@ -35,7 +35,7 @@ export async function matchingRecords(tx: Tx, entry: EntryWithReceipt) {
     const currency = await tx.currency.findUniqueOrThrow({ where: { code: currencyCode } });
     const amount = inInvoiceUnits(entry, { currencyCode, currencyMinorUnit: currency.minorUnit });
     if (amount && amount <= 9223372036854775807n) {
-      const expenses = await tx.expense.findMany({ where: { businessId, currencyCode, date, amount,
+      const expenses = await tx.expense.findMany({ where: { businessId, currencyCode, date, amount, posFee: null,
         ...account },
         select: { id: true, date: true, description: true, vendorName: true, transferFee: { select: { id: true, amount: true } } } });
       const fees = expenses.flatMap(e => e.transferFee ? [e.transferFee.id] : []);
@@ -131,6 +131,9 @@ export async function linkRecord(tx: Tx, row: EntryWithReceipt, userId: string, 
     throw new ConflictException('Versi mutasi berubah. Muat ulang sebelum mencocokkan.');
   }
   if (row.invoiceId || row.allocations.length || linking === Boolean(row.recordId)) throw new ConflictException('Periksa status mutasi sebelum melanjutkan.');
+  if (row.recordKind === 'pos') {
+    throw new ConflictException('Gunakan menu lepas tautan struk agar biaya pencairan juga dibatalkan.');
+  }
   if (!linking && row.recordId && (row.recordKind === 'internalIn' || row.recordKind === 'internalOut')) {
     const other = await tx.bankStatementEntry.findFirst({ where: { businessId, recordId: row.recordId,
       recordKind: row.recordKind === 'internalOut' ? 'internalIn' : 'internalOut' } });

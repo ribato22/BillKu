@@ -23,7 +23,7 @@ export function SourceReview({ entry, warning, checked, onChange, disabled, onMa
         : "If this is the same transaction, do not record a customer payment."}</p>
       <ul className="divide-y">
         {warning.records.map((record, index) => <li key={index} className="py-2">
-          <p className="font-medium">{t(record.kind)} · {record.label}</p>
+          <p className="font-medium">{record.kind === "pos" ? (id ? "Penjualan kasir" : "POS sale") : t(record.kind)} · {record.label}</p>
           {record.possibleFee && <p className="tabular-nums">
             {id ? "Dana keluar " : "Debit "}
             {money(record.possibleFee.debit, { currencyCode: entry.currencyCode, currencyMinorUnit: record.possibleFee.currencyMinorUnit }, locale)}
@@ -34,6 +34,10 @@ export function SourceReview({ entry, warning, checked, onChange, disabled, onMa
         </li>)}
       </ul>
     </div>
+    {warning.records.some(r => r.kind === "pos") && <p className="font-medium">
+      {id ? "Jika ini penjualan kasir, kembali ke mutasi lalu tautkan struk agar kas tidak dihitung dua kali." :
+        "For a POS sale, return to the bank entry and link the receipt to avoid counting it twice."}
+    </p>}
     {!disabled && transfer && <Link prefetch={false}
       href={"/dashboard/reports/balance-sheet?currencyCode=" + encodeURIComponent(entry.currencyCode)}
       className="flex min-h-11 items-center font-medium text-primary underline underline-offset-4">

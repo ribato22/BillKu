@@ -9,6 +9,7 @@ import { readAttempt as readExpense } from "../expenses/expense-attempt";
 import { checkBalance, readBalanceAttempt } from "../payments/customer-balances/balance-attempt";
 import { attemptKey, readAttempt as readPayment } from "../payments/payment-attempt";
 import { checkCorrection, correctionKey, readCorrection } from "../payments/manual-correction-attempt";
+import { checkSale, readSale, saleKey } from "../pos/sale-attempt";
 import { orderPath, orderRequestPath, type OrderAction } from "../purchase-orders/order";
 import { readAttempt as readPurchase } from "../purchase-orders/order-attempt";
 import { readTransfer, transferEndpoint } from "../reports/transfer-attempt";
@@ -20,7 +21,7 @@ type ReviewStatus = "saved" | "changed" | "missing" | "deleted";
 export type ReviewEntry = {
   id: string;
   kind: "payment" | "transfer" | "balance" | "expense" | "purchase" | "credit" | "delivery" | "return" |
-    "stockCount" | "stockAdjustment" | "closeBooks" | "reopenBooks" | "paymentCorrection";
+    "stockCount" | "stockAdjustment" | "closeBooks" | "reopenBooks" | "paymentCorrection" | "posSale";
   href: string;
   date?: string;
   label?: string;
@@ -71,6 +72,15 @@ async function checkPurchase(action: OrderAction): Promise<ReviewStatus> {
 }
 
 function entryFor(key: string, scope: string, paymentScope: string): ReviewEntry | undefined {
+  if (key === saleKey(scope)) {
+    const attempt = readSale(key);
+    if (!attempt) return;
+    return {
+      id: key + ":" + attempt.body.requestId, kind: "posSale", href: "/dashboard/pos",
+      label: formatMoney(attempt.total, attempt.currencyCode, attempt.currencyMinorUnit),
+      check: async () => (await checkSale(attempt)).status,
+    };
+  }
   if (key === correctionKey(scope)) {
     const attempt = readCorrection(key);
     if (!attempt) return;

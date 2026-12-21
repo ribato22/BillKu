@@ -20,6 +20,7 @@ import RecordDialog from "./record-dialog";
 import ExpenseDialog from "./expense-dialog";
 import AllocationDialog from "./allocation-dialog";
 import ReceiptDialog from "./receipt-dialog";
+import PosDialog from "./pos-dialog";
 import { base, money, pageSize, Pagination, useLedgerPage, type BankEntry } from "./reconciliation";
 
 export default function ReconciliationPage() {
@@ -57,6 +58,7 @@ function BusinessLedger() {
   const [expense, setExpense] = useState<BankEntry | null>(null);
   const [allocation, setAllocation] = useState<BankEntry | null>(null);
   const [receipts, setReceipts] = useState<BankEntry | null>(null);
+  const [settlement, setSettlement] = useState<BankEntry | null>(null);
   const [notice, setNotice] = useState("");
   const query = new URLSearchParams({ page: String(page), pageSize: String(pageSize), ...filters });
   if (onlyUnmatched) query.set("status", "unmatched");
@@ -106,6 +108,7 @@ function BusinessLedger() {
     setExpense(null);
     setAllocation(null);
     setReceipts(null);
+    setSettlement(null);
     if (onlyUnmatched && result?.data.length === 1 && page > 1) setPage(page - 1);
     refresh();
   }
@@ -190,7 +193,12 @@ function BusinessLedger() {
                 <Button type="button" variant="outline" className="min-h-11" onClick={() => { setNotice(""); setReceipts(row); }}>
                   {row.recordKind === "receipts" ? t2("Lepas tautan kuitansi", "Unlink receipts") : t2("Tautkan beberapa kuitansi", "Link multiple receipts")}
                 </Button>}
-              {row.version && !row.allocations?.length && (row.status === "unmatched" || row.recordKind) &&
+              {role === "owner" && row.version && row.direction === "incoming" &&
+                (row.status === "unmatched" || row.recordKind === "pos") &&
+                <Button type="button" variant="outline" className="min-h-11" onClick={() => { setNotice(""); setSettlement(row); }}>
+                  {row.recordKind === "pos" ? t2("Lepas pencairan", "Unlink settlement") : t2("Tautkan struk kasir", "Link POS receipts")}
+                </Button>}
+              {row.version && !row.allocations?.length && row.recordKind !== "pos" && (row.status === "unmatched" || row.recordKind) &&
                 <Button type="button" variant="outline" className="min-h-11" onClick={() => { setNotice(""); setRecord(row); }}>
                   {records(row.recordKind ? "unlink" : "select")}
                 </Button>}
@@ -217,6 +225,10 @@ function BusinessLedger() {
     {record && <RecordDialog entry={record} onClose={() => setRecord(null)}
       onSaved={() => matched(records(record.recordKind ? "unlinked" : "linked"))}
       onReload={() => { setRecord(null); setNotice(correct("checkLedger")); refresh(); }} />}
+    {role === "owner" && settlement && <PosDialog key={settlement.id} entry={settlement} onClose={() => setSettlement(null)}
+      onSaved={() => matched(settlement.recordKind === "pos" ? t2("Tautan pencairan kasir dilepas.", "POS settlement unlinked.")
+        : t2("Pencairan kasir ditautkan.", "POS settlement linked."))}
+      onReload={() => { setSettlement(null); setNotice(correct("checkLedger")); refresh(); }} />}
     {role === "owner" && receipts && <ReceiptDialog entry={receipts} onClose={() => setReceipts(null)}
       onSaved={() => matched(receipts.recordKind === "receipts" ? t2("Tautan kuitansi dilepas.", "Receipts unlinked.") : t2("Kuitansi ditautkan.", "Receipts linked."))}
       onReload={() => { setReceipts(null); setNotice(correct("checkLedger")); refresh(); }} />}

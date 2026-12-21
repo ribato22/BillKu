@@ -14,6 +14,9 @@ type Filters = { currencyCode?: string; categoryType?: string; from?: string; to
 
 async function assertEditable(tx: Prisma.TransactionClient, businessId: string, id: string) {
   await requireUnmatched(tx, businessId, 'expense', id);
+  if (await tx.posBankMatch.findFirst({ where: { feeExpenseId: id, entry: { businessId } }, select: { entryId: true } })) {
+    throw new ConflictException('Lepas tautan struk di Rekonsiliasi bank sebelum mengubah biaya pencairan kasir.');
+  }
   if (await tx.internalTransfer.findFirst({ where: { businessId, feeExpenseId: id }, select: { id: true } })) {
     throw new ConflictException('Biaya transfer antar rekening tidak dapat diubah atau dihapus secara terpisah.');
   }

@@ -4,9 +4,10 @@ import { bankDateRange, bankDayDistance, jakartaDateKey } from '../common/jakart
 import { isPeriodClosed } from '../common/period-lock';
 import { digest, entryVersion, inInvoiceUnits, type EntryWithReceipt } from './bank-match';
 import { matchingRecords } from './bank-records';
+import { exactPosSources } from './bank-pos';
 
 type Source = {
-  kind: 'internalIn' | 'supplierRefund'; label: string; date: string;
+  kind: 'internalIn' | 'supplierRefund' | 'pos'; label: string; date: string;
   id: string; revision: number; distance: number;
   possibleFee?: { amount: number; debit: number; currencyMinorUnit: number };
 };
@@ -16,6 +17,9 @@ type Source = {
 export async function depositSources(tx: Prisma.TransactionClient, row: EntryWithReceipt) {
   const { businessId, accountKey, currencyCode } = row;
   const records: Source[] = [];
+  for (const ticket of await exactPosSources(tx, row)) {
+    records.push({ ...ticket, kind: 'pos', revision: 0 });
+  }
   const refunds = await matchingRecords(tx, row);
   for (const r of refunds) {
     if (r.kind === 'supplierRefund') records.push({ kind: r.kind, label: r.label, date: r.date,
@@ -86,6 +90,6 @@ export function sourceWarning(sources: Awaited<ReturnType<typeof depositSources>
 
 export function checkSource(warning: ReturnType<typeof sourceWarning>, version?: string) {
   if (warning?.version !== version) {
-    throw new ConflictException('Periksa kembali sumber dana. Mutasi ini mungkin transfer internal atau pengembalian dari pemasok.');
+    throw new ConflictException('Periksa kembali sumber dana. Mutasi ini mungkin penjualan kasir, transfer internal, atau pengembalian dari pemasok.');
   }
 }

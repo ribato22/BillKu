@@ -11,6 +11,7 @@ import { CurrencyPicker, type ReportCurrency } from "@/components/report-currenc
 import { HistoricalCosts } from "@/components/historical-costs";
 import { MonthlyClose } from "../monthly-close";
 import { LegacyReceipts, PosSummary, type PosFigures } from "../pos-summary";
+import { PosCosts } from "../pos-costs";
 import { formatMoney, type MinorAmount } from "@/lib/money";
 import { authService } from "@/lib/auth";
 import { defaultReportPeriod } from "@/lib/jakarta-date";
@@ -127,6 +128,8 @@ function Report({ data, applied, refresh }: {
   };
   const gross = t(provisional ? "provisionalGross" : "grossProfit");
   const net = t(provisional ? "provisionalNet" : "netProfit");
+  const receiptCosts = !!data.posCount && <PosCosts filter={{ ...applied, currencyCode: data.currencyCode }}
+    missing={!!data.missingPosCount} refresh={refresh} />;
   const review = <HistoricalCosts entry={{ filter: {
     currencyCode: data.currencyCode, from: applied.from, to: applied.to,
   } }} refresh={refresh} />;
@@ -144,6 +147,7 @@ function Report({ data, applied, refresh }: {
         {!!data.missingPosCount && <p>{locale === "id"
           ? `HPP belum lengkap untuk ${data.missingPosCount} struk kasir. Laba bisa terlihat lebih tinggi.`
           : `Some costs are missing on ${data.missingPosCount} POS receipt(s). Profit may be overstated.`}</p>}
+        {!!data.missingPosCount && receiptCosts}
         {data.missingInvoiceCount > 0 && <>
           <p>{data.missingPosCount ? (locale === "id"
             ? `HPP juga belum lengkap pada ${data.missingInvoiceCount} faktur.`
@@ -188,6 +192,7 @@ function Report({ data, applied, refresh }: {
           <ReportLine name={net} value={money(data.netProfit)} total />
         </dl>
         <PosSummary data={data} code={data.currencyCode} digits={data.currencyMinorUnit} />
+        {!data.missingPosCount && receiptCosts}
         <div className="bk-perforation space-y-2 pt-4 text-sm text-muted-foreground">
           <p>{t("invoiceCount", { count: data.invoiceCount })} · {t("taxCollected", { amount: money(data.taxCollected) })}</p>
           {hasReturns && <p className="break-words">{t(hasReversals ? "returnChanges" : "returns", {
