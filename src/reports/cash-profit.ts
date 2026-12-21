@@ -119,10 +119,14 @@ export const posProfitSelect = {
   currencyMinorUnit: true, total: true, taxAmount: true, items: { select: { costAmount: true } },
 } as const;
 type PosSale = Prisma.POSTransactionGetPayload<{ select: typeof posProfitSelect }>;
+export const posReturnProfitSelect = {
+  currencyMinorUnit: true, total: true, taxAmount: true, costAmount: true, transaction: { select: { total: true } },
+} as const;
+type PosReturn = Prisma.POSReturnGetPayload<{ select: typeof posReturnProfitSelect }>;
 
 export function cashProfit(
   invoices: ProfitInvoice[], expenses: Pick<Expense, 'amount' | 'categoryType'>[], currencyMinorUnit: number,
-  startDate?: Date, endExclusive?: Date, catalogMinorUnit = currencyMinorUnit, sales: PosSale[] = [],
+  startDate?: Date, endExclusive?: Date, catalogMinorUnit = currencyMinorUnit, sales: PosSale[] = [], posReturns: PosReturn[] = [],
 ) {
   let revenue = 0n, taxCollected = 0n, costOfGoodsSold = 0n;
   let customerRefunds = 0n, returns = 0n, freeGoodsCost = 0n;
@@ -182,6 +186,20 @@ export function cashProfit(
     if (missing) missingPosCount++;
     missingCostCount += missing;
   }
+  // A POS refund is independent of the original sale date. Its frozen cost
+  // covers only goods restored to stock. Damaged goods remain expensed.
+  let posRefunds = 0n;
+  for (const row of posReturns) {
+    const factor = currencyScale(row.currencyMinorUnit, currencyMinorUnit);
+    const restored = BigInt(row.costAmount) * factor;
+    posRevenue -= (row.total - row.taxAmount) * factor;
+    posTax -= row.taxAmount * factor;
+    posCost -= restored;
+    posRefunds += row.total * factor;
+    if (row.transaction.total === 0n) freeGoodsCost -= restored;
+  }
+  returns += posRefunds;
+  customerRefunds += posRefunds;
   revenue += posRevenue;
   taxCollected += posTax;
   costOfGoodsSold += posCost;
@@ -201,7 +219,8 @@ export function cashProfit(
   const netProfit = grossProfit - totalExpenses;
   return {
     currencyMinorUnit, invoiceCount: invoices.length, missingCostCount, missingInvoiceCount,
-    ...(sales.length && { posCount: sales.length, missingPosCount, posRevenue: documentAmount(posRevenue),
+    ...(posReturns.length && { posReturnCount: posReturns.length, posRefunds: documentAmount(posRefunds) }),
+    ...((sales.length || posReturns.length) && { posCount: sales.length, missingPosCount, posRevenue: documentAmount(posRevenue),
       posTaxCollected: documentAmount(posTax), posCostOfGoodsSold: documentAmount(posCost) }),
     freeGoodsCost: documentAmount(freeGoodsCost),
     customerRefunds: documentAmount(customerRefunds), returns: documentAmount(returns),

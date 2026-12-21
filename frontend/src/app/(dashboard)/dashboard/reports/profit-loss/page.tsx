@@ -116,6 +116,7 @@ function Report({ data, applied, refresh }: {
   const ledger = useTranslations("billingLedger");
   const locale = useLocale();
   const provisional = data.missingCostCount > 0 || data.missingInvoiceCount > 0 || !!data.missingPosCount || !!data.legacyPosCount;
+  const hasPos = !!data.posCount || !!data.posReturnCount;
   const hasReturns = BigInt(data.returns ?? 0) !== BigInt(0) || BigInt(data.customerRefunds ?? 0) !== BigInt(0);
   const hasReversals = BigInt(data.returns ?? 0) < 0 || BigInt(data.customerRefunds ?? 0) < 0;
   const money = (value: MinorAmount) => formatMoney(value, data.currencyCode, data.currencyMinorUnit);
@@ -198,10 +199,10 @@ function Report({ data, applied, refresh }: {
           {hasReturns && <p className="break-words">{t(hasReversals ? "returnChanges" : "returns", {
             total: money(data.returns), refunds: money(data.customerRefunds),
           })}</p>}
-          {(!data.posCount || data.invoiceCount > 0 || hasReturns) &&
+          {(!hasPos || data.invoiceCount > 0) &&
             <p>{hasReturns ? t("returnBasis") : ledger("cashBasis")} {t("costBasis")}</p>}
           {data.freeGoodsCost != null && BigInt(data.freeGoodsCost) !== BigInt(0) && <p>{t("freeGoodsBasis")}</p>}
-          {!provisional && (!data.posCount || data.invoiceCount > 0) && review}
+          {!provisional && (!hasPos || data.invoiceCount > 0) && review}
         </div>
       </CardContent>
     </Card>

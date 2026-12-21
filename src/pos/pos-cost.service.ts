@@ -84,7 +84,8 @@ function validate(dto: PreviewPosCost) {
 
 async function plan(tx: Tx, businessId: string, business: Awaited<ReturnType<typeof owner>>, id: string, dto: PreviewPosCost) {
   const receipt = await tx.pOSTransaction.findFirst({
-    where: { businessId, session: { businessId }, id, currencyCode: { not: null }, currencyMinorUnit: { not: null } },
+    where: { businessId, session: { businessId }, id, voidedAt: null, returns: { none: {} },
+      currencyCode: { not: null }, currencyMinorUnit: { not: null } },
     select: receiptFields,
   });
   if (!receipt) throw new NotFoundException('Struk tidak tersedia untuk peninjauan HPP.');
@@ -127,7 +128,7 @@ export class PosCostService {
       const incomplete = { items: { some: { costAmount: null } } };
       const manual = { id: { in: ids.map(row => row.resourceId) } };
       const where = { ...posScope(businessId, currencyCode, reportDateRange(options.from, options.to)),
-        ...(missing === '1' ? incomplete : missing === '0' ? manual : { OR: [incomplete, manual] }) };
+        returns: { none: {} }, ...(missing === '1' ? incomplete : missing === '0' ? manual : { OR: [incomplete, manual] }) };
       const total = await tx.pOSTransaction.count({ where });
       const rows = await tx.pOSTransaction.findMany({ where, select: receiptFields,
         orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], take: limit, skip: (page - 1) * limit });

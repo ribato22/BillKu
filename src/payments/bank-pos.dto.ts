@@ -1,11 +1,14 @@
 import { Transform } from 'class-transformer';
-import { ArrayMaxSize, ArrayMinSize, ArrayUnique, IsArray, IsInt, IsString, IsUUID, Matches, Max, MaxLength, Min } from 'class-validator';
+import { IsOptional, IsBoolean, ArrayMaxSize, ArrayMinSize, ArrayUnique, IsArray, IsInt, IsString, IsUUID, Matches, Max, MaxLength, Min } from 'class-validator';
 
 const original = () => Transform(({ obj, key }) => obj[key]);
 
+export const maxQrisReceipts = 500;
+
 export class PosSelection {
+  @original() @IsOptional() @IsBoolean() qrisBatch?: boolean;
   @Matches(/^\d{1,10}\.[a-f0-9]{64}$/) expectedVersion!: string;
-  @original() @IsArray() @ArrayUnique() @ArrayMinSize(1) @ArrayMaxSize(20)
+  @original() @IsArray() @ArrayUnique() @ArrayMinSize(1) @ArrayMaxSize(maxQrisReceipts)
   @IsString({ each: true }) @MaxLength(128, { each: true }) transactionIds!: string[];
   @original() @IsInt() @Min(0) @Max(Number.MAX_SAFE_INTEGER) fee!: number;
 }

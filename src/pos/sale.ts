@@ -70,9 +70,13 @@ export function prepareSale(sessionId: string, dto: SaleInput, legacyReplay = fa
   return { data, items, payloadHash };
 }
 
-export function saleView(sale: Prisma.POSTransactionGetPayload<{ include: { items: true } }>) {
+export function saleView(sale: Prisma.POSTransactionGetPayload<{ include: { items: true } }> &
+    { returns?: { total: bigint }[] }) {
+  const { returns = [], ...ticket } = sale;
   return {
-    ...sale,
+    ...ticket,
+    hasReturns: returns.length > 0,
+    refundedTotal: documentAmount(returns.reduce((sum, refund) => sum + refund.total, 0n)),
     subtotal: documentAmount(sale.subtotal),
     taxAmount: documentAmount(sale.taxAmount),
     discount: documentAmount(sale.discount),

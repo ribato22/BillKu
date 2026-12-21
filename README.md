@@ -282,7 +282,7 @@ Use a generated `JWT_SECRET` unique to the installation and keep it stable acros
 
 The API includes a command for online SQLite snapshots, checksum verification and recovery into an empty volume. The operator guide covers Railway and Docker Compose. [Panduan cadangan dan pemulihan](docs/pemulihan-cadangan.md)
 
-To use the v2.38.0 API and web images, combine `docker-compose.yaml` with `compose.release.yaml`. Keep your volumes and environment. Verify a SQLite backup before updating the API, then the web service. The upgrade from v2.35.0 adds optional product barcodes and bank links for POS receipts and payout fees. Close any sessions opened before v2.35.0 and open new ones. Reload open tabs. Keep browser storage until you resolve any pending transactions.
+To use the v2.41.0 API and web images, combine `docker-compose.yaml` with `compose.release.yaml`. Keep your volumes and environment. Verify a SQLite backup before updating the API, then the web service. The upgrade from v2.38.0 adds POS adjustment fields and a return ledger. Existing receipts stay intact. Close any sessions opened before v2.35.0 and open new ones. Reload open tabs. Keep browser storage until you resolve any pending transactions.
 
 In **Bank reconciliation**, check existing receipts and records up to three Jakarta calendar days either side of the bank date. Review possible internal transfers and supplier refunds before confirming a separate customer payment. For a combined deposit, select 2–20 existing transfer receipts from different invoices for one customer. The amounts must add up exactly. Linking and unlinking preserve cash balances and receipts.
 
@@ -290,7 +290,7 @@ In **Overview**, follow pending cost changes to **Products** and compare them wi
 
 In **Payments**, owners can correct a manual payment's date, method, receiving account, amount or target invoice. Check the cash movements and invoice balances before confirming. Share the replacement receipt after the correction.
 
-Open **Sales → Point of sale** or use the [POS API](docs/api-spec.md#pos). Confirm that funds have arrived before recording a transfer or QRIS sale. These buttons record a payment manually. If a reply is lost, check the existing sale from Overview. Complete missing costs in **Profit and loss** using evidence from the sale date. Review older receipts with missing currency details separately as their amounts are excluded from totals.
+Open **Sales → Point of sale** or use the [POS API](docs/api-spec.md#pos). Confirm that funds have arrived before recording a transfer or QRIS sale. These buttons record a payment manually. If a reply is lost, check the existing sale from Overview. Complete missing costs in **Profit and loss** using evidence from the sale date. In **History**, search for a receipt across shifts. Review the change, record a private reason and confirm. Void a mistaken sale or record an item return for an actual customer refund. Return records do not transfer money. Select **Bulk QRIS** in bank reconciliation to check a deposit against up to 500 QRIS receipts. Review older receipts with missing currency details separately as their amounts are excluded from totals.
 
 In **Bank reconciliation**, link a deposit to existing noncash receipts from the same bank account or unassigned receipts within three Jakarta calendar days. Enter any withheld fee explicitly. The deposit must equal the receipt total less the fee. Unlink from the bank entry to remove the fee and return the receipts to their original assignments.
 

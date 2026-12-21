@@ -4,11 +4,17 @@ import type { Prisma } from '@prisma/client';
 // Old receipts did not record a currency. Never infer one from today's
 // business settings or include an unscaled amount in a cash balance.
 export function posScope(businessId: string, currencyCode: string, createdAt?: Prisma.DateTimeFilter): Prisma.POSTransactionWhereInput {
-  return { businessId, session: { businessId }, currencyCode, currencyMinorUnit: { not: null }, createdAt };
+  return { businessId, session: { businessId }, voidedAt: null, currencyCode, currencyMinorUnit: { not: null }, createdAt };
 }
 
 export function legacyPosScope(businessId: string, createdAt?: Prisma.DateTimeFilter): Prisma.POSTransactionWhereInput {
-  return { businessId, session: { businessId }, createdAt, OR: [{ currencyCode: null }, { currencyMinorUnit: null }] };
+  return { businessId, session: { businessId }, voidedAt: null, createdAt, OR: [{ currencyCode: null }, { currencyMinorUnit: null }] };
+}
+
+// A valid return keeps the precision of its source. Filter the date of the
+// refund only, so a return after month end never changes the issued receipt.
+export function posReturnScope(businessId: string, currencyCode: string, createdAt?: Prisma.DateTimeFilter): Prisma.POSReturnWhereInput {
+  return { businessId, currencyCode, createdAt, transaction: posScope(businessId, currencyCode) };
 }
 
 export async function catalogCurrency(db: Prisma.TransactionClient, businessId: string, requested?: string) {

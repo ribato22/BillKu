@@ -60,6 +60,49 @@ describe('Bank deposits from register sales', () => {
     sessionId = (await db.pOSSession.create({ data: { businessId, cashierId: user.userId, cashierName: 'Pemilik' } })).id;
   });
 
+  it('settles 100 QRIS receipts across a weekend, checks exact fees and releases every receipt on unlink', async () => {
+    const row = await deposit(4965000);
+    const createdAt = new Date('2025-01-03T17:00:00.000Z'); // 4 Jan WIB, 31 days before deposit
+    const records = Array.from({ length: 100 }, (_, i) => ({
+      id: randomUUID(), businessId, sessionId, createdAt, receiptNumber: 'RCP-20250104-' + String(i).padStart(4, '0'),
+      paymentMethod: 'qris' as const, total: 50000, subtotal: 50000, currencyCode: 'IDR', currencyMinorUnit: 0,
+    }));
+    await db.pOSTransaction.createMany({ data: records });
+    const ids = records.map(record => record.id);
+    const excluded = [
+      await sale(50000, { createdAt: new Date(createdAt.getTime() - 1) }),
+      await sale(50000, { createdAt, paymentMethod: 'transfer' }),
+      await sale(50000, { createdAt, voidedAt: date }),
+      await sale(50000, { createdAt: new Date('2025-02-04T17:00:00Z') }),
+    ];
+    const selection = { ...choice(row, ids, 35000), qrisBatch: true };
+    const range = { from: '2025-01-04', to: '2025-02-04' };
+    expect(await bank.candidates(user, row.id, '', 1, 500, range)).toMatchObject({ total: 100, totalPages: 1 });
+    expect(await bank.candidates(user, row.id, '0001', 1, 500, range)).toMatchObject({ total: 1 });
+    for (const bad of [{ ...range, from: '2025-01-03' }, { ...range, to: '2025-02-05' }, { ...range, to: '' }]) {
+      await expect(bank.candidates(user, row.id, '', 1, 500, bad)).rejects.toMatchObject({ status: 400 });
+    }
+    await expect(bank.preview(user, row.id, { ...selection, transactionIds: Array.from({ length: 501 }, () => randomUUID()) }))
+      .rejects.toMatchObject({ status: 400 });
+    const preview = await bank.preview(user, row.id, selection);
+    expect(preview).toMatchObject({ gross: 5000000, fee: 35000, net: 4965000 });
+    for (const bad of excluded) {
+      await expect(bank.preview(user, row.id, { ...selection, transactionIds: [...ids.slice(1), bad.id] }))
+        .rejects.toMatchObject({ status: 409 });
+    }
+    await expect(bank.preview(user, row.id, { ...selection, fee: 35001 })).rejects.toMatchObject({ status: 400 });
+    const input = { ...selection, reviewVersion: preview.reviewVersion, requestId: randomUUID() };
+    const linked = await bank.match(user, row.id, input);
+    expect(await bank.match(user, row.id, input)).toEqual(linked);
+    expect(await expenses()).toMatchObject([{ amount: 35000n }]);
+    const detail = await bank.detail(user, row.id);
+    expect(detail.receipts).toHaveLength(100);
+    await bank.unlink(user, row.id, { expectedVersion: linked.version, reviewVersion: detail.reviewVersion,
+      reason: 'Kelompok salah', requestId: randomUUID() });
+    expect(await db.posBankAllocation.count({ where: { entryId: row.id } })).toBe(0);
+    expect(await expenses()).toEqual([]);
+  });
+
   it('links a net payout once and unlinks only its own fee with a private audit trail', async () => {
     const row = await deposit(149000);
     const one = await sale(100000, { createdAt: first });

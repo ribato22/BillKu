@@ -6,7 +6,8 @@ import { isPeriodClosed } from '../common/period-lock';
 import { PrismaService } from '../prisma/prisma.service';
 import { bankOwner } from './bank-imports';
 import { digest, type EntryWithReceipt, entryVersion, inInvoiceUnits, matchAuditId, rowView, withReceipt } from './bank-match';
-import { posReceipts, settlementBank } from './bank-pos';
+import { posReceipts, settlementBank, type QrisDates } from './bank-pos';
+import { maxQrisReceipts } from './bank-pos.dto';
 import type { PosConfirmation, PosSelection, PosUnlink } from './bank-pos.dto';
 import { documentAmount } from './payment-receipt';
 
@@ -24,9 +25,11 @@ async function entry(tx: Tx, user: CurrentUserData, id: string) {
 
 function validate(input: PosSelection) {
   const ids = input?.transactionIds;
-  if (!Array.isArray(ids) || !ids.length || ids.length > 20 || new Set(ids).size !== ids.length ||
+  if ((input?.qrisBatch !== undefined && typeof input.qrisBatch !== 'boolean') ||
+      !Array.isArray(ids) || !ids.length || ids.length > (input.qrisBatch ? maxQrisReceipts : 20) || new Set(ids).size !== ids.length ||
       ids.some(id => typeof id !== 'string' || !id.trim() || id.length > 128) ||
       !Number.isSafeInteger(input.fee) || input.fee < 0) {
+    if (input?.qrisBatch) throw new BadRequestException('Pilih 1–500 struk QRIS berbeda dan periksa biayanya.');
     throw new BadRequestException('Pilih 1–20 struk berbeda. Isi biaya yang dipotong, atau nol jika tidak ada.');
   }
 }
@@ -46,8 +49,8 @@ async function review(tx: Tx, row: EntryWithReceipt, closedThrough: string | nul
   } });
   if (input ? !!match : !match) throw stale();
   const ids = input?.transactionIds ?? match!.allocations.map(item => item.transactionId);
-  const selected = await posReceipts(tx, row, bank, { ids, linked: !input });
-  if (!ids.length || ids.length > 20 || selected.length !== ids.length) throw stale();
+  const selected = await posReceipts(tx, row, bank, { ids, linked: !input, qrisBatch: input?.qrisBatch });
+  if (!ids.length || ids.length > maxQrisReceipts || selected.length !== ids.length) throw stale();
   const closed = isPeriodClosed(closedThrough, row.date) || selected.some(item => isPeriodClosed(closedThrough, item.createdAt));
   if (input && closed) throw new ConflictException('Periode mutasi atau penjualan kasir sudah ditutup.');
 
@@ -84,7 +87,7 @@ async function write(tx: Tx, user: CurrentUserData, id: string, input: PosConfir
   }
   const { row, closedThrough } = await entry(tx, user, id);
   const signature = digest([expectedVersion, requestId.toLowerCase(), input.reviewVersion, reason,
-    selection && [...selection.transactionIds].sort(), selection?.fee]);
+    selection && [...selection.transactionIds].sort(), selection?.fee, ...(selection?.qrisBatch ? ['qrisBatch'] : [])]);
   if (entryVersion(row) !== expectedVersion) {
     // A response may be lost before a month closes. Replay only the exact
     // latest event. A subsequent unlink must never resurrect the old match.
@@ -144,15 +147,15 @@ async function write(tx: Tx, user: CurrentUserData, id: string, input: PosConfir
 export class BankPosService {
   constructor(private readonly db: PrismaService) {}
 
-  async candidates(user: CurrentUserData, id: string, q = '', page = 1, pageSize = 20) {
+  async candidates(user: CurrentUserData, id: string, q = '', page = 1, pageSize = 20, batch?: QrisDates) {
     if (typeof q !== 'string' || q.length > 128 || !Number.isSafeInteger(page) || page < 1 || page > 1000000 ||
-        !Number.isInteger(pageSize) || pageSize < 1 || pageSize > 100) {
+        !Number.isInteger(pageSize) || pageSize < 1 || pageSize > (batch ? maxQrisReceipts : 100)) {
       throw new BadRequestException('Periksa pencarian dan halaman struk kasir.');
     }
     return this.db.$transaction(async tx => {
       const { row, closedThrough } = await entry(tx, user, id);
       const bank = available(row) && !isPeriodClosed(closedThrough, row.date) && await settlementBank(tx, row);
-      const found = bank ? await posReceipts(tx, row, bank, { closedThrough, q: q.trim() }) : [];
+      const found = bank ? await posReceipts(tx, row, bank, { closedThrough, q: q.trim(), qrisBatch: !!batch, dates: batch }) : [];
       const receipts = found.map(item => item.line).sort((a, b) =>
         Number(BigInt(b.amount) === row.amount) - Number(BigInt(a.amount) === row.amount) || a.dayDistance - b.dayDistance);
       return { receipts: receipts.slice((page - 1) * pageSize, page * pageSize),

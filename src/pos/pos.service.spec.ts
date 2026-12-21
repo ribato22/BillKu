@@ -41,6 +41,38 @@ describe('POS stock movements', () => {
     } })).id;
   });
 
+  it('keeps the original tax rate and finds a receipt by number after its shift closes', async () => {
+    const receipt = await pos.createTransaction(businessId, sessionId, { ...sale(1), taxPercent: 7 });
+    expect(receipt).toMatchObject({ taxPercent: 7, hasReturns: false, refundedTotal: 0 });
+    await pos.closeSession(businessId, sessionId);
+    expect(await pos.searchReceipts(businessId, receipt.receiptNumber)).toEqual([receipt]);
+    expect(await pos.searchReceipts((await business()).id, receipt.receiptNumber)).toEqual([]);
+  });
+
+  it('detects a payment edit with an unchanged receipt count and excludes voids from the drawer', async () => {
+    const receipt = await pos.createTransaction(businessId, sessionId, sale(1));
+    const before = await pos.getActiveSession(businessId, cashierId);
+    await db.pOSTransaction.update({ where: { id: receipt.id }, data: { paymentMethod: 'qris' } });
+    await expect(pos.closeSession(businessId, sessionId, 100, 1, before.shiftVersion))
+      .rejects.toMatchObject({ status: 409 });
+    await db.pOSTransaction.update({ where: { id: receipt.id }, data: { voidedAt: new Date() } });
+    expect(await pos.closeSession(businessId, sessionId, 0, 0)).toMatchObject({ totalSales: 0, totalTx: 0, voidCount: 1 });
+  });
+
+  it('rejects a stale closing after a refund from another shift and keeps private refund data out of the register', async () => {
+    const saleRow = await pos.createTransaction(businessId, sessionId, sale(1));
+    await pos.closeSession(businessId, sessionId, 100);
+    const next = await pos.openSession(businessId, { cashierId, cashierName: 'Pemilik', openingCash: 125 });
+    await db.pOSReturn.create({ data: { businessId, transactionId: saleRow.id, currencyCode: 'IDR',
+      currencyMinorUnit: 0, sessionId: next.id, paymentMethod: 'cash', total: 100, taxAmount: 0,
+      costAmount: '33', reason: 'Catatan privat', items: '[]' } });
+    const active = await pos.getActiveSession(businessId, cashierId);
+    expect(active).toMatchObject({ expectedCash: 25, totalSales: 0, refundCash: 100 });
+    expect(active).not.toHaveProperty('refunds');
+    await expect(pos.closeSession(businessId, next.id, 125, 0, next.shiftVersion)).rejects.toMatchObject({ status: 409 });
+    expect(await pos.closeSession(businessId, next.id, 25, 0, active.shiftVersion)).toMatchObject({ difference: 0 });
+  });
+
   it('reports live method totals, isolates drawer cash and blocks a close reviewed before another sale', async () => {
     await pos.closeSession(businessId, sessionId, 0);
     const opened = await pos.openSession(businessId, { cashierId, cashierName: 'Owner', openingCash: 50 });

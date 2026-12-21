@@ -12,8 +12,10 @@ export class BankPosController {
   @Get(':id/pos-candidates')
   @Header('Cache-Control', 'private, no-store')
   async candidates(@CurrentUser() user: CurrentUserData, @Param('id') id: string, @Query('q') q = '',
-    @Query('page') page = '1', @Query('pageSize') size = '20') {
-    return { data: await this.bank.candidates(user, id, q, Number(page), Number(size)) };
+    @Query('page') page = '1', @Query('pageSize') size = '20',
+    @Query('qrisFrom') from?: string, @Query('qrisTo') to?: string) {
+    const range = from === undefined && to === undefined ? undefined : { from: from ?? '', to: to ?? '' };
+    return { data: await this.bank.candidates(user, id, q, Number(page), Number(size), range) };
   }
 
   @Get(':id/pos')

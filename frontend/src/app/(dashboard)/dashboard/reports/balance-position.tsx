@@ -10,6 +10,7 @@ import { formatMoney, reportUnits, type MinorAmount } from "@/lib/money";
 
 export interface BalanceSheetData extends ReportCurrency {
   posReceipts?: MinorAmount;
+  posRefunds?: MinorAmount;
   legacyPosCount?: number;
   asOf: string;
   defaultCurrencyCode: string;

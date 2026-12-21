@@ -14,6 +14,7 @@ export function jakartaDateKey(date: Date) {
 }
 
 export const bankWindowDays = 3;
+export const posBankWindowDays = 31;
 
 export function bankDayDistance(a: Date, b: Date) {
   return Math.abs(jakartaDay(a) - jakartaDay(b));

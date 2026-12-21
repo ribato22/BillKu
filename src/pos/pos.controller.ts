@@ -28,8 +28,8 @@ export class PosController {
 
   @Post('sessions/:id/close')
   async closeSession(@CurrentUser() user: CurrentUserData, @Param('id') id: string,
-    @Body() body: { closingCash?: number; expectedTotalTx?: number }) {
-    const data = await this.service.closeSession(user.businessId, id, body?.closingCash, body?.expectedTotalTx);
+    @Body() body: { closingCash?: number; expectedTotalTx?: number; expectedVersion?: string }) {
+    const data = await this.service.closeSession(user.businessId, id, body?.closingCash, body?.expectedTotalTx, body?.expectedVersion);
     return { data };
   }
 
@@ -46,6 +46,11 @@ export class PosController {
   }
 
   // Transactions
+  @Get('transactions/search')
+  async searchReceipts(@CurrentUser() user: CurrentUserData, @Query('q') q: string) {
+    return { data: await this.service.searchReceipts(user.businessId, q) };
+  }
+
   @Get('requests/:requestId')
   async getRequest(@CurrentUser() user: CurrentUserData, @Param('requestId') requestId: string) {
     return { data: await this.service.getRequest(user.businessId, requestId) };

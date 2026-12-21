@@ -483,6 +483,7 @@
   "transactionReview": {
     "paymentCorrection": "Koreksi pembayaran",
     "posSale": "Penjualan kasir",
+    "posChange": "Perubahan struk kasir",
     "title": "Perlu diperiksa",
     "closeBooks": "Tutup buku",
     "reopenBooks": "Buka ulang buku",
@@ -2533,6 +2534,8 @@
       "purchase_replacement_correction": "Koreksi pengganti dari pemasok",
       "delivery": "Penyerahan barang",
       "delivery_correction": "Koreksi penyerahan",
+      "pos_void": "Pembatalan struk kasir",
+      "pos_return": "Retur kasir",
       "return": "Retur penjualan",
       "return_correction": "Koreksi retur",
       "adjustment": "Penyesuaian stok",

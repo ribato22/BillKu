@@ -59,6 +59,28 @@ test("unpriced POS items flag provisional profit without inventing a missing inv
   await expect(page.getByRole("region", { name: "Penjualan kasir" })).toContainText("10.000");
 });
 
+test("POS reports show net receipts, tax and costs after a partial return", async ({ page, baseURL }) => {
+  const { api, sale } = await cashier(page, baseURL!);
+  const product = await api("products", { name: "Teh", price: 50000, unitCost: 30000, trackStock: true, currentStock: 2 });
+  const ticket = await api(sale, { requestId: randomUUID(), paymentMethod: "cash", cashReceived: 110000, taxPercent: 10,
+    items: [{ productName: product.name, productId: product.id, qty: 2, unitPrice: 50000 }] });
+  const path = "pos/transactions/" + ticket.id + "/adjustments";
+  const input = { mode: "return", items: [{ id: ticket.items[0].id, qty: 1, restock: true }] };
+  const { reviewVersion } = await api(path + "/preview", input);
+  await api(path, { ...input, reviewVersion, requestId: randomUUID(), reason: "Salah varian" });
+  await page.goto("/dashboard");
+  await expect(page.getByText(/Dari kasir.*55\.000/)).toBeVisible({ timeout: 7000 });
+  await page.goto("/dashboard/reports/profit-loss");
+  const pos = page.getByRole("region", { name: "Penjualan kasir" });
+  for (const value of ["1 struk", "1 retur", "50.000", "30.000", "55.000"]) await expect(pos).toContainText(value);
+  await expect(page.getByRole("region", { name: "Laba Kotor", exact: true })).toContainText("20.000");
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+  await page.goto("/dashboard/reports/balance-sheet");
+  await expect(page.getByText(/Dari kasir setelah retur.*55\.000/)).toBeVisible();
+  expect((await api("reports/balance-sheet")).assets).toMatchObject({ cash: 55000, inventory: 30000 });
+  expect((await api("reports/general-ledger")).summary.balance).toBe(55000);
+});
+
 test("owner completes POS costs in profit, retries one lost response and can review its history", async ({ page, baseURL }) => {
   const { api, sale } = await cashier(page, baseURL!);
   const receipt = await api(sale, { requestId: randomUUID(), taxPercent: 10,

@@ -64,7 +64,7 @@ export class MonthlyCloseService {
       tx.purchaseOrder.groupBy({ by: ['currencyCode'], where: { businessId } }),
       tx.openingBalance.groupBy({ by: ['currencyCode'], where: { businessId, date: through } }),
       tx.stockMovement.groupBy({ by: ['currencyCode'], where: { businessId, currencyCode: { not: null }, currentStock: { gt: 0 } } }),
-      tx.pOSTransaction.groupBy({ by: ['currencyCode'], where: { businessId, session: { businessId }, createdAt: through,
+      tx.pOSTransaction.groupBy({ by: ['currencyCode'], where: { businessId, session: { businessId }, voidedAt: null, createdAt: through,
         currencyCode: { not: null }, currencyMinorUnit: { not: null } } }),
       tx.invoice.count({ where: { businessId, status: 'draft', issueDate: through } }),
       tx.bankStatementEntry.count({ where: { businessId, invoiceId: null, recordId: null, allocations: { none: {} }, date: through } }),

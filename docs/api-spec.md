@@ -242,7 +242,8 @@ date,reference,description,amount,currency
 | `POST /bank-reconciliation/:id/receipts/preview` | Supply `expectedVersion` and `paymentIds` for 2–20 distinct invoices of one customer, or an empty array to unlink the whole set. The account, currency and exact sum must match within three Jakarta calendar days of the deposit. |
 | `POST /bank-reconciliation/:id/receipts` | Repeat the selection with `reviewVersion` from the preview. Unlinking requires a private `reason` (1–500 characters). Linking and unlinking leave the payments intact. |
 | `GET /bank-reconciliation/:id/pos-candidates?q=&page=1&pageSize=20` | List unlinked noncash receipts on the registered bank account or with no account. Each must be in the same currency, within three Jakarta calendar days of the incoming entry, and eligible for reconciliation. |
-| `POST /bank-reconciliation/:id/pos/preview` | Supply `expectedVersion`, 1–20 distinct `transactionIds` and integer `fee` in statement minor units, including zero. Review the gross sum, fee and net deposit. The net must match exactly. |
+| `GET /bank-reconciliation/:id/pos-candidates?qrisFrom=YYYY-MM-DD&qrisTo=YYYY-MM-DD&pageSize=500` | List eligible QRIS receipts in an inclusive Jakarta date range from at most 31 days before the deposit through the deposit day. Narrow the range or receipt search if there are more than 500 results. |
+| `POST /bank-reconciliation/:id/pos/preview` | Supply `expectedVersion`, 1–20 distinct `transactionIds` and integer `fee` in statement minor units, including zero. Set `qrisBatch: true` to use 1–500 QRIS receipts in the extended window. Review the gross sum, fee and net deposit. The net must match exactly. |
 | `POST /bank-reconciliation/:id/pos` | Repeat the selection with the preview's `reviewVersion` and a fresh UUID v4 `requestId`. A positive fee creates one operating expense on the bank date. Retry the identical request on a lost reply. |
 | `GET /bank-reconciliation/:id/pos` | Read the linked receipts, fee, period lock status and current review version. |
 | `POST /bank-reconciliation/:id/pos/unlink` | Send current `expectedVersion`, `reviewVersion` from the linked detail, a fresh UUID v4 `requestId` and private `reason`. All affected periods must be open. Removing the link also removes its fee expense and preserves the original receipts and inventory movements. |
@@ -298,6 +299,18 @@ Use `GET /pos/products/search?q=...` for active products. An exact barcode match
 New sales apply item discounts, then the cart discount, then tax rounded half up. Cash reports use the receipt total after change. Profit excludes collected tax and uses the recorded cost at sale time. Unknown costs leave profit provisional. Older receipts with incomplete currency information are flagged and excluded from totals. POS sales do not create invoices or appear as invoice CSV rows.
 
 If the connection drops, query `GET /pos/requests/:requestId` before sending the sale again. A saved result includes the original receipt. A missing result permits an explicit retry with the same payload.
+
+### Corrections, voids and refunds
+
+Read `GET /pos/transactions/search?q=RCP-` to find up to 50 receipts across shifts. Read `GET /pos/transactions/:id/adjustments` for the receipt, saleVersion, quantities already returned, history and locks. These routes are for the business owner.
+
+Preview with `POST /pos/transactions/:id/adjustments/preview`. Include the current `saleVersion` and select one mode.
+
+- `correct` accepts a payment method, cash account, cash received, tax percent, cart discount or item prices. Use `items: [{id,unitPrice}]` in minor units. Quantities and product identities stay fixed. Unlink a matched bank payout first.
+- `void` reverses an erroneous receipt and restores stock. Use this before reissuing a sale with different products or quantities. Neither correction nor void is allowed after a return or after the sale period closes.
+- `return` accepts `items: [{id,qty,restock}]`, `paymentMethod` and an optional `cashAccountId`. Complete missing costs first. A positive cash refund requires an active shift in the same currency. The original sale and linked payout stay on their original dates. The refund is a separate posting today and never instructs a payment provider. Damaged items retain their cost and do not increase stock.
+
+Repeat the body at `POST /pos/transactions/:id/adjustments` with a private `reason`, the preview's `reviewVersion` and a UUID v4 `requestId`. Preserve the full body and ID on retry. Do not pay a customer a second time on a lost response. When closing a shift send its latest `shiftVersion` as `expectedVersion` alongside `expectedTotalTx`. The expected drawer balance deducts cash refunds from the active shift, even when the original sale was in a previous shift.
 
 ### POS cost reviews
 

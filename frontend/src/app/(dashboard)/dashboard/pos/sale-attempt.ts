@@ -32,7 +32,7 @@ export function readSale(key: string) {
 export function confirmed(sale: Sale, item: Attempt) {
   if (!sale?.receiptNumber || !Array.isArray(sale.items) || sale.sessionId !== item.sessionId ||
       sale.currencyCode !== item.currencyCode || sale.currencyMinorUnit !== item.currencyMinorUnit ||
-      String(sale.total) !== String(item.total) || sale.paymentMethod !== item.body.paymentMethod) {
+      (!sale.correctedAt && (String(sale.total) !== String(item.total) || sale.paymentMethod !== item.body.paymentMethod))) {
     throw Error("Unexpected receipt");
   }
   return { status: "saved", sale } as const;

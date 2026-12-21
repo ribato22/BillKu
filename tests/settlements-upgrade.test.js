@@ -123,6 +123,14 @@ test('upgrade from v1.17 preserves costs, documents and old return settlements w
     migrate('20261221010000_pos_reporting');
     migrate('20261221020000_pos_barcodes');
     migrate('20261221030000_pos_bank_matches');
+    migrate('20261221040000_pos_adjustments');
+    migrate('20261221050000_pos_returns');
+    assert.deepEqual(Object.values(db.prepare('SELECT voided_at, corrected_at, tax_percent FROM pos_transactions WHERE id=?')
+      .get('sale')), [null, null, null]);
+    assert.equal(db.prepare('SELECT count(*) n FROM pos_returns').get().n, 0);
+    assert.throws(() => db.exec(`INSERT INTO pos_returns
+      (id,business_id,transaction_id,currency_code,currency_minor_unit,total,tax_amount,cost_amount,payment_method,items,reason)
+      VALUES ('r','legacy-business','absent','IDR',0,10,0,'0','transfer','[]','Test')`), /FOREIGN KEY/);
     for (const table of ['pos_bank_matches', 'pos_bank_allocations']) {
       assert.equal(db.prepare('SELECT count(*) n FROM ' + table).get().n, 0);
     }
