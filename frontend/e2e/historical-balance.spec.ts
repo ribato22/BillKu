@@ -42,12 +42,18 @@ test("mobile historical balance shows earlier debt after a later payment and arc
   await expect(comparison.getByText("Piutang Usaha").locator("..")).toContainText(/1\.000\.000.*Selisih -Rp\s?1\.000\.000/);
   await page.getByRole("combobox").selectOption("USD");
   await expect(comparison).toContainText("USD");
+  // The heading renders before the previous month's balance arrives. Wait for
+  // its rows so a currency switch cannot cancel the comparison under test.
+  await expect(comparison.getByText("Kas & Bank", { exact: true })).toBeVisible();
   await expect(comparison).not.toContainText("6.000.000");
   await expect(when).toHaveValue(day(-1, 3));
   await page.getByRole("combobox").selectOption("IDR");
+  await expect(comparison).toContainText("IDR");
+  await expect(comparison.getByText("Piutang Usaha").locator("..")).toContainText("1.000.000");
   await when.fill(end);
   await expect(card("Piutang Usaha")).toContainText(/1\.000\.000/);
   await expect(card("Kas & Bank")).toContainText(/5\.000\.000/);
+  await expect(comparison.getByText("Kas & Bank", { exact: true })).toBeVisible();
   await expect(page.getByLabel("Pilih bulan arus kas (WIB)")).toHaveValue(month);
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(360);
   await page.getByRole("button", { name: "Tutup buku", exact: true }).click();
@@ -55,10 +61,14 @@ test("mobile historical balance shows earlier debt after a later payment and arc
   await expect(dialog.getByLabel("Bulan laporan (WIB)")).toHaveValue(month);
   const idr = dialog.getByRole("region", { name: "IDR", exact: true });
   await expect(idr.getByText("Piutang Usaha").locator("..")).toContainText("1.000.000");
-  const ack = dialog.getByRole("checkbox");
-  if (await ack.count()) await ack.check();
-  await dialog.getByRole("button", { name: "Kunci " + month }).click();
+  // This fixture has an unverified bank balance. Acknowledge it and wait for
+  // the local pending-cost check before requesting the archive.
+  await dialog.getByRole("checkbox").check();
+  const lock = dialog.getByRole("button", { name: "Kunci " + month });
+  await expect(lock).toBeEnabled();
+  await lock.click();
   const archive = dialog.getByRole("button", { name: "Lihat arsip" });
+  await expect(archive).toBeVisible();
   await archive.click();
   await expect(dialog.getByRole("heading", { name: "Arsip tutup buku" })).toBeVisible();
   await expect(idr.getByText("Kas & Bank", { exact: true }).locator("..")).toContainText("5.000.000");
@@ -75,6 +85,7 @@ test("mobile historical balance shows earlier debt after a later payment and arc
   delete snapshot.reports[0].balanceSheet;
   await page.route("**/api/v1/" + path, route => route.fulfill({ json: { data: snapshot } }));
   await dialog.getByRole("button", { name: "Kembali" }).click();
+  await expect(archive).toBeVisible();
   await archive.click();
   await expect(idr).toContainText("Neraca belum disimpan");
   await expect(idr.getByText("Piutang Usaha")).toHaveCount(0);
