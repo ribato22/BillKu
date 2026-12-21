@@ -191,7 +191,8 @@ function Report({ currency, setCurrency, reviewTransfer, asOf, compare }: {
                   <div className={lineClass}>
                     <div>{t("cash")}
                       {data.posReceipts != null && <p className="text-xs text-muted-foreground">
-                        {id ? "Dari kasir" : "From POS"} {formatCurrency(data.posReceipts)}
+                        {Number(data.posRefunds) > 0 ? (id ? "Dari kasir setelah retur" : "From POS after returns") :
+                          (id ? "Dari kasir" : "From POS")} {formatCurrency(data.posReceipts)}
                       </p>}
                       {data.openingCash != null && Number(data.openingCash) !== 0 && <p className="text-xs text-muted-foreground">
                         {id ? "Termasuk saldo awal" : "Includes opening balances"} {formatCurrency(data.openingCash)}

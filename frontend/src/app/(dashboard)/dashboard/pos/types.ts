@@ -18,6 +18,11 @@ export interface Sale extends Currency {
   id: string;
   sessionId: string;
   createdAt: string;
+  voidedAt?: string | null;
+  correctedAt?: string | null;
+  hasReturns?: boolean;
+  refundedTotal?: MinorAmount;
+  taxPercent?: number | null;
   receiptNumber: string;
   customerName: string | null;
   paymentMethod: string;
@@ -43,6 +48,9 @@ export interface Shift extends Currency {
   closingCash: MinorAmount | null;
   totalSales: MinorAmount;
   totalTx: number;
+  voidCount: number;
+  refundCash: MinorAmount;
+  shiftVersion: string;
   cashSales: MinorAmount;
   byMethod: Record<string, MinorAmount>;
   expectedCash: MinorAmount;

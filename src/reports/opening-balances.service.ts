@@ -63,6 +63,7 @@ function movePosting(tx: Tx, kind: AccountKind, id: string, from: string | null,
   switch (kind) {
     case 'payment': return tx.payment.updateMany(args);
     case 'pos': return tx.pOSTransaction.updateMany(args);
+    case 'posRefund': return tx.pOSReturn.updateMany(args);
     case 'expense': return tx.expense.updateMany(args);
     case 'saleRefund': return tx.salesReturn.updateMany(args);
     case 'balanceRefund': return tx.customerBalanceUse.updateMany(args);
@@ -112,7 +113,7 @@ export class OpeningBalancesService {
       if (original) {
         if (original.kind !== kind || original.accountKey !== accountKey || jakartaDay(date) > jakartaDay(original.date)) {
           const attached = await tx.openingBalance.count({ where: { id: original.id, OR: [
-            { posTransactions: { some: {} } },
+            { posTransactions: { some: {} } }, { posReturns: { some: {} } },
             { supplierPayments: { some: {} } }, { salesReturns: { some: {} } }, { customerRefunds: { some: {} } },
             { legacyPurchases: { some: {} } }, { payments: { some: {} } }, { expenses: { some: {} } }, { sent: { some: {} } }, { received: { some: {} } },
           ] } });

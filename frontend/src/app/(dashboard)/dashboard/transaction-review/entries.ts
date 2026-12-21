@@ -1,9 +1,10 @@
+import { z } from "zod";
 import { creditStatus, readCreditAttempt } from "@/components/credit-note-attempt";
 import { checkReturn, readReturnAttempt, returnAttemptKey } from "@/components/return-attempt";
 import { authService } from "@/lib/auth";
 import { jakartaDay } from "@/lib/jakarta-date";
 import { formatMoney } from "@/lib/money";
-import { checkSubmission } from "@/lib/submission-recovery";
+import { checkSubmission, readSubmission } from "@/lib/submission-recovery";
 import { checkDelivery, readDelivery } from "../delivery-notes/delivery-attempt";
 import { readAttempt as readExpense } from "../expenses/expense-attempt";
 import { checkBalance, readBalanceAttempt } from "../payments/customer-balances/balance-attempt";
@@ -21,7 +22,7 @@ type ReviewStatus = "saved" | "changed" | "missing" | "deleted";
 export type ReviewEntry = {
   id: string;
   kind: "payment" | "transfer" | "balance" | "expense" | "purchase" | "credit" | "delivery" | "return" |
-    "stockCount" | "stockAdjustment" | "closeBooks" | "reopenBooks" | "paymentCorrection" | "posSale";
+    "stockCount" | "stockAdjustment" | "closeBooks" | "reopenBooks" | "paymentCorrection" | "posSale" | "posChange";
   href: string;
   date?: string;
   label?: string;
@@ -71,7 +72,27 @@ async function checkPurchase(action: OrderAction): Promise<ReviewStatus> {
   return "changed";
 }
 
+// Keep only the identifiers needed to check the receipt. A pending correction
+// can affect an earlier sale, so leave it undated for every month-end review.
+const receiptChange = z.object({
+  saleId: z.string().regex(/^[a-z0-9_-]+$/i), receiptNumber: z.string(),
+  body: z.object({ requestId: z.uuidv4(), mode: z.enum(["correct", "void", "return"]) }),
+});
+
 function entryFor(key: string, scope: string, paymentScope: string): ReviewEntry | undefined {
+  if (key === "pos-change:" + scope) {
+    const raw = readSubmission(key);
+    if (!raw) return;
+    const { saleId, receiptNumber, body } = receiptChange.parse(JSON.parse(raw));
+    return {
+      id: key + ":" + body.requestId, kind: "posChange", href: "/dashboard/pos", label: numberLabel(receiptNumber),
+      check: async () => {
+        const detail = await get("/pos/transactions/" + saleId + "/adjustments");
+        if (detail?.sale?.id !== saleId || !Array.isArray(detail.history)) throw new Error("Unexpected receipt");
+        return detail.history.some((entry: { requestId: string }) => entry.requestId === body.requestId) ? "saved" : "missing";
+      },
+    };
+  }
   if (key === saleKey(scope)) {
     const attempt = readSale(key);
     if (!attempt) return;

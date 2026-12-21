@@ -3,6 +3,8 @@ import { formatMoney, type MinorAmount } from "@/lib/money";
 
 export interface PosFigures {
   posCount?: number;
+  posReturnCount?: number;
+  posRefunds?: MinorAmount;
   posRevenue?: MinorAmount;
   posTaxCollected?: MinorAmount;
   posCostOfGoodsSold?: MinorAmount;
@@ -21,7 +23,7 @@ export function LegacyReceipts({ count }: { count?: number }) {
 
 export function PosSummary({ data, code, digits }: { data: PosFigures; code: string; digits: number }) {
   const id = useLocale() === "id";
-  if (!data.posCount) return null;
+  if (!data.posCount && !data.posReturnCount) return null;
   const money = (value?: MinorAmount) => value == null ? "—" : formatMoney(value, code, digits);
   const title = id ? "Penjualan kasir" : "POS sales";
   const rows = [
@@ -30,10 +32,14 @@ export function PosSummary({ data, code, digits }: { data: PosFigures; code: str
     [data.missingPosCount ? (id ? "HPP yang diketahui" : "Known cost of sales") :
       (id ? "Harga pokok penjualan" : "Cost of sales"), money(data.posCostOfGoodsSold)],
   ];
+  if (data.posReturnCount) rows.push([id ? "Dana yang dikembalikan" : "Refunds issued", money(data.posRefunds)]);
   return <section aria-label={title} className="space-y-2 border-y border-dashed py-3 text-sm">
     <div className="flex flex-wrap items-baseline justify-between gap-2">
       <h3 className="font-semibold">{title}</h3>
-      <span className="tabular-nums">{data.posCount} {id ? "struk" : data.posCount === 1 ? "receipt" : "receipts"}</span>
+      <span className="tabular-nums">
+        {data.posCount ?? 0} {id ? "struk" : data.posCount === 1 ? "receipt" : "receipts"}
+        {!!data.posReturnCount && <> · {data.posReturnCount} {id ? "retur" : data.posReturnCount === 1 ? "return" : "returns"}</>}
+      </span>
     </div>
     <dl className="space-y-1">
       {rows.map(([label, value]) => <div key={label} className="flex flex-wrap items-baseline justify-between gap-x-2">
@@ -41,7 +47,10 @@ export function PosSummary({ data, code, digits }: { data: PosFigures; code: str
         <dd className="bk-amount ml-auto wrap-anywhere text-right">{value}</dd>
       </div>)}
     </dl>
-    <p className="text-xs text-muted-foreground">{id ? "Sudah termasuk dalam laporan. HPP mengikuti nilai saat barang terjual." :
-      "Included in report totals. Costs are recorded at the time of sale."}</p>
+    <p className="text-xs text-muted-foreground">{data.posReturnCount
+      ? (id ? "Pendapatan dan pajak sudah dikurangi retur. Hanya barang yang masuk kembali ke stok yang mengurangi HPP." :
+        "Revenue and tax are net of returns. Only restocked goods reduce the cost of sales.")
+      : (id ? "Sudah termasuk dalam laporan. HPP mengikuti nilai saat barang terjual." :
+        "Included in report totals. Costs are recorded at the time of sale.")}</p>
   </section>;
 }

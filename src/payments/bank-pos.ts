@@ -1,5 +1,7 @@
 import type { Prisma } from '@prisma/client';
-import { bankDateRange, bankDayDistance, jakartaDateKey } from '../common/jakarta-calendar';
+import { BadRequestException } from '@nestjs/common';
+import { reportDateRange } from '../reports/report-period';
+import { bankDateRange, bankDayDistance, jakartaDateKey, jakartaDateRange, jakartaDay, posBankWindowDays } from '../common/jakarta-calendar';
 import { isPeriodClosed } from '../common/period-lock';
 import { type EntryWithReceipt, inInvoiceUnits } from './bank-match';
 import { documentAmount } from './payment-receipt';
@@ -17,7 +19,23 @@ export async function settlementBank(tx: Tx, row: EntryWithReceipt) {
 }
 
 type Bank = NonNullable<Awaited<ReturnType<typeof settlementBank>>>;
+export type QrisDates = { from: string; to: string };
+
+function qrisRange(date: Date, dates?: QrisDates) {
+  const end = jakartaDay(date);
+  const min = jakartaDateRange(end - posBankWindowDays).gte;
+  const max = jakartaDateRange(end).lt;
+  if (!dates) return { gte: min, lt: max };
+  const valid = (value: string) => typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value);
+  if (valid(dates.from) && valid(dates.to)) {
+    const range = reportDateRange(dates.from, dates.to);
+    if ('lt' in range && range.gte && range.lt && range.gte >= min && range.lt <= max) return range;
+  }
+  throw new BadRequestException('Pilih tanggal QRIS dari 31 hari sebelum pencairan hingga hari pencairan.');
+}
+
 type Search = {
+  qrisBatch?: boolean; dates?: QrisDates;
   ids?: string[]; linked?: boolean; exact?: boolean; q?: string; closedThrough?: string | null;
 };
 
@@ -36,8 +54,11 @@ export async function posReceipts(tx: Tx, row: EntryWithReceipt, bank: Bank, sea
   const { businessId, currencyCode, currencyMinorUnit } = row;
   const sales = await tx.pOSTransaction.findMany({
     where: {
-      businessId, session: { businessId }, currencyCode, currencyMinorUnit: { not: null },
-      createdAt: bankDateRange(row.date), paymentMethod: { not: 'cash' }, total: { gt: 0n },
+      businessId, session: { businessId }, voidedAt: null, currencyCode, currencyMinorUnit: { not: null },
+      // Linked IDs were already validated when matched. Keep longer QRIS
+      // payouts visible when reviewing an unlink or a closed period.
+      createdAt: search.linked ? undefined : search.qrisBatch ? qrisRange(row.date, search.dates) : bankDateRange(row.date),
+      paymentMethod: search.qrisBatch ? 'qris' : { not: 'cash' }, total: { gt: 0n },
       bankAllocation: search.linked ? { entryId: row.id } : null,
       OR: [{ cashAccountId: null }, { cashAccountId: bank.id }],
       ...(search.exact && { AND: { OR: exactPrices(row) } }),

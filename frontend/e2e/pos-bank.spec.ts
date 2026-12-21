@@ -46,8 +46,37 @@ async function setup(page: Page, url: string) {
     return page.getByRole("region", { name, exact: true });
   };
   const book = () => api("reports/opening-balances?currencyCode=IDR");
-  return { api, accountId, product, sell, upload, open, dialog, button, choose, book };
+  return { api, accountId, shift, product, sell, upload, open, dialog, button, choose, book };
 }
+
+test("bulk QRIS selects across pages, verifies a withheld fee and leaves transfers alone", async ({ page, baseURL }) => {
+  await page.setViewportSize({ width: 360, height: 740 });
+  const { api, shift, upload, open, dialog, button, book } = await setup(page, baseURL!);
+  const path = "pos/sessions/" + shift.id + "/transactions";
+  for (let i = 0; i < 26; i++) {
+    await api(path, { requestId: randomUUID(), paymentMethod: i ? "qris" : "transfer",
+      items: [{ productName: "Tiket", unitPrice: 10000 }] });
+  }
+  await upload("QR-BATCH", 248000);
+  const row = await open("QR-BATCH");
+  await row.getByRole("button", { name: "Tautkan struk kasir" }).click();
+  await button("QRIS massal").click();
+  await button("Pilih semua 25 struk").click();
+  await expect(button("Tinjau pencairan")).toBeDisabled();
+  await dialog.getByLabel("Biaya pencairan").fill("1000");
+  await expect(button("Gunakan selisih sebagai biaya")).toHaveCount(0);
+  await expect(button("Tinjau pencairan")).toBeDisabled();
+  await dialog.getByLabel("Biaya pencairan").fill("");
+  await button("Gunakan selisih sebagai biaya").click();
+  await button("Tinjau pencairan").click();
+  await expect(dialog).toContainText("250.000");
+  await expect(dialog).toContainText("248.000");
+  await expect(dialog.evaluate(el => el.scrollWidth <= el.clientWidth)).resolves.toBe(true);
+  await button("Konfirmasi pencairan").click();
+  await expect(row.getByRole("button", { name: "Lepas pencairan" })).toBeVisible();
+  expect(await api("expenses")).toMatchObject([{ amount: "2000" }]);
+  expect(await book()).toMatchObject({ accounts: [{ book: { balance: 248000 }, statement: { unmatched: 0 } }] });
+});
 
 test("the invoice flow warns about a POS transfer and linking that receipt never pays the invoice", async ({ page, baseURL }) => {
   const { api, product, sell, upload, open, dialog, button, choose, book } = await setup(page, baseURL!);

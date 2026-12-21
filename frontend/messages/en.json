@@ -483,6 +483,7 @@
   "transactionReview": {
     "paymentCorrection": "Payment correction",
     "posSale": "POS sale",
+    "posChange": "POS receipt change",
     "title": "Needs review",
     "closeBooks": "Close books",
     "reopenBooks": "Reopen books",
@@ -2532,6 +2533,8 @@
       "purchase_replacement_correction": "Supplier replacement correction",
       "delivery": "Delivery",
       "delivery_correction": "Delivery correction",
+      "pos_void": "Voided register sale",
+      "pos_return": "Register return",
       "return": "Sales return",
       "return_correction": "Return correction",
       "adjustment": "Stock adjustment",

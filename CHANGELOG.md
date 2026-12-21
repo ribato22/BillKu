@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.41.0] - 2026-12-21
+
+- Search register history by receipt number across shifts. Correct a price, payment method, account, tax or discount with a preview and a private reason. Voiding a mistake restores tracked stock and removes that sale from reports. Closed periods and linked settlements protect the original.
+- Record full or partial refunds on the return date. Only saleable goods go back into inventory. Split refunds preserve the original discount, tax and cost totals. Cash refunds reduce the active drawer. BillKu records the refund after the merchant pays the customer separately.
+- Match one deposit to up to 500 QRIS receipts with an explicit date range up to 31 days before the deposit in Jakarta time. Review the withheld fee and exact net amount. Unlinking releases all receipts and reverses only the fee expense.
+- Back up SQLite before upgrading from v2.38.0. Deploy the API first for two additive migrations, then update the web client. Finish pending register actions before clearing browser data.
+
 ## [2.38.0] - 2026-12-21
 
 - Open **Sales → Point of sale** as an owner. Look up products by name or barcode, apply a discount and tax, record cash, transfer or manually confirmed QRIS, share a receipt or print at 58/80 mm. Check interrupted sales before resending. Compare actual cash with the expected drawer balance when closing a shift.

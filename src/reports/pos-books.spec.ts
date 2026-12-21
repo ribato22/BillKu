@@ -66,6 +66,150 @@ describe('POS in cash books, historical balances and month-end', () => {
     } });
   };
 
+  it('removes a voided receipt from every sale source including currency discovery', async () => {
+    const { businessId } = user;
+    const voided = await sale({ currencyCode: 'USD', currencyMinorUnit: 3 });
+    await db.pOSTransaction.update({ where: { id: voided.id }, data: { voidedAt: next } });
+    const options = { currencyCode: 'USD' };
+    expect(await reports.getDashboard(businessId, 'USD')).toMatchObject({ currencyMinorUnit: 2, revenue: { total: 0 } });
+    expect(await reports.getRevenueReport(businessId, options)).toMatchObject({ summary: { total: 0 } });
+    expect(await reports.getBalanceSheet(businessId, 'USD')).toMatchObject({ assets: { cash: 0 }, tax: { collected: 0 } });
+    expect(await books.list(user, 'USD')).toMatchObject({ difference: 0, unassigned: { entries: [] } });
+    expect(await reports.getProfitLoss(businessId, options)).toMatchObject({ revenue: 0, costOfGoodsSold: 0 });
+    expect(await reports.getCashFlowStatement(businessId, options)).toMatchObject({ netCashFlow: 0 });
+    expect((await reports.getGeneralLedger(businessId, options)).entries).toEqual([]);
+    expect((await close.preview(user, month)).checks.map(check => check.currencyCode)).toEqual(['IDR']);
+  });
+
+  it('restates stock for a void only between the erroneous sale and its stock reversal', async () => {
+    const { businessId } = user;
+    const voidedAt = new Date('2025-02-02T00:00:00Z');
+    const product = await db.product.create({ data: { businessId, name: 'Teh', trackStock: true, currentStock: 3,
+      unitCost: 40, stockValue: '120', unitCostCurrencyCode: 'IDR', createdAt: new Date('2025-01-15') } });
+    const receipt = await sale();
+    await db.pOSTransaction.update({ where: { id: receipt.id }, data: { voidedAt } });
+    const item = await db.pOSTransactionItem.findFirstOrThrow({ where: { transactionId: receipt.id } });
+    await db.pOSTransactionItem.update({ where: { id: item.id }, data: { productId: product.id, costAmount: '34' } });
+    const stock = { businessId, productId: product.id, currencyCode: 'IDR', unitCost: 34 };
+    await db.stockMovement.createMany({ data: [
+      { ...stock, kind: 'opening', delta: 3, previousStock: 0, currentStock: 3, stockValue: '101', createdAt: product.createdAt },
+      { ...stock, kind: 'sale', delta: -1, previousStock: 3, currentStock: 2, previousValue: '101',
+        stockValue: '67', sourceId: item.id, createdAt: last },
+      { ...stock, kind: 'cost', delta: 0, previousStock: 2, currentStock: 2, previousValue: '67',
+        stockValue: '80', unitCost: 40, createdAt: next },
+      { ...stock, kind: 'pos_void', delta: 1, previousStock: 2, currentStock: 3, previousValue: '80',
+        stockValue: '120', unitCost: 40, sourceId: item.id, createdAt: voidedAt },
+    ] });
+    for (const day of ['2025-01-30', '2025-01-31']) {
+      expect((await reports.getBalanceSheet(businessId, 'IDR', day)).assets).toMatchObject({ cash: 0, inventory: 101 });
+    }
+    for (const day of ['2025-02-01', '2025-02-02']) {
+      expect((await reports.getBalanceSheet(businessId, 'IDR', day)).assets).toMatchObject({ cash: 0, inventory: 120 });
+    }
+  });
+
+  it('posts POS refunds once on their own WIB date and keeps the original month intact', async () => {
+    const { businessId } = user;
+    const receipt = await sale();
+    const january = await close.preview(user, month);
+    const issued = await close.save(user, { action: 'close', month, requestId: randomUUID(), expectedVersion: january.version });
+    const refund = await db.pOSReturn.create({ data: {
+      businessId, transactionId: receipt.id, currencyCode: 'IDR', currencyMinorUnit: 0, paymentMethod: 'cash',
+      total: 110, taxAmount: 10, costAmount: '40', createdAt: next, items: '[]', reason: 'Dikembalikan',
+    } });
+    const feb = { from: '2025-02-01', to: '2025-02-28' };
+    expect(await reports.getBalanceSheet(businessId, 'IDR', '2025-01-31')).toMatchObject({
+      assets: { cash: 110 }, tax: { collected: 10 }, equity: 100,
+    });
+    expect((await close.archive(user, issued.id)).reports[0].profitLoss).toMatchObject({ netProfit: 60 });
+    expect(await reports.getProfitLoss(businessId, feb)).toMatchObject({
+      revenue: -100, posRevenue: -100, taxCollected: -10, posTaxCollected: -10,
+      grossProfit: -60, netProfit: -60, costOfGoodsSold: -40, customerRefunds: 110, returns: 110,
+      posCount: 0, posReturnCount: 1, posRefunds: 110, missingCostCount: 0,
+    });
+    expect(await reports.getBalanceSheet(businessId)).toMatchObject({
+      assets: { cash: 0 }, posReceipts: 0, tax: { collected: 0 }, customerRefunds: 110,
+    });
+    expect(await reports.getDashboard(businessId)).toMatchObject({ revenue: { total: 0, posTotal: 0 } });
+    expect(await reports.getCashFlowStatement(businessId, feb)).toMatchObject({
+      netCashFlow: -110, operatingActivities: { outflows: { customerRefunds: 110, transactionCount: 1 } },
+    });
+    expect(await reports.getRevenueReport(businessId, { startDate: feb.from, endDate: feb.to })).toMatchObject({
+      summary: { count: 0, posCount: 0, posTotal: -110, total: -110 },
+      posSales: [{ id: refund.id, receiptNumber: receipt.receiptNumber, total: -110, refund: true }],
+    });
+    expect(await reports.getGeneralLedger(businessId, feb)).toMatchObject({
+      entries: [{ type: 'POS_REFUND', reference: receipt.receiptNumber, debit: 110 }], summary: { balance: -110 },
+    });
+    expect(await books.list(user)).toMatchObject({ cash: 0, difference: 0, unassigned: { entries: [
+      { id: refund.id, kind: 'posRefund', amount: -110, assignable: true }, { id: receipt.id, amount: 110 },
+    ] } });
+    expect((await close.preview(user, '2025-02')).checks[0].cashReconciliation)
+      .toMatchObject({ opening: 110, netFlow: -110, actual: 0, difference: 0 });
+    const drawer = await opening('Laci', feb.from);
+    await books.assign(user, { id: refund.id, kind: 'posRefund', cashAccountId: drawer.id, requestId: randomUUID() });
+    expect(await books.list(user)).toMatchObject({ difference: 0, accounts: [{ book: { balance: 890 } }] });
+    const target = await opening('Laci B', feb.from);
+    const move = { id: refund.id, kind: 'posRefund' as const, sourceId: drawer.id, cashAccountId: target.id };
+    const preview = await books.correct(user, move);
+    if (!('reviewVersion' in preview)) throw Error('Expected correction preview');
+    await books.correct(user, move, { requestId: randomUUID(), reviewVersion: preview.reviewVersion, reason: 'Laci yang benar' });
+    expect(await books.list(user)).toMatchObject({ difference: 0,
+      accounts: [{ book: { balance: 1000 } }, { book: { balance: 890 } }] });
+  });
+
+  it('reverses the original free goods cost without recording a cash refund for zero consideration', async () => {
+    const { businessId } = user;
+    const receipt = await sale({ total: 0, taxAmount: 0 });
+    await db.pOSReturn.create({ data: {
+      businessId, transactionId: receipt.id, currencyCode: 'IDR', currencyMinorUnit: 0, paymentMethod: 'cash',
+      total: 0, taxAmount: 0, costAmount: '40', createdAt: next, items: '[]', reason: 'Hadiah dikembalikan',
+    } });
+    expect(await reports.getProfitLoss(businessId)).toMatchObject({ freeGoodsCost: 0, netProfit: 0, posReturnCount: 1 });
+    expect(await reports.getProfitLoss(businessId, { from: '2025-02-01' })).toMatchObject({
+      freeGoodsCost: -40, posCostOfGoodsSold: -40, netProfit: 40, customerRefunds: 0,
+    });
+    expect((await reports.getGeneralLedger(businessId)).entries).toEqual([]);
+    expect((await books.list(user)).unassigned.entries).toEqual([]);
+    expect((await reports.getCashFlowStatement(businessId)).operatingActivities.outflows.transactionCount).toBe(0);
+  });
+
+  it('keeps damaged goods expensed and converts the original POS precision before reporting refunds', async () => {
+    const { businessId } = user;
+    const usd = { currencyCode: 'USD', currencyMinorUnit: 3 };
+    const receipt = await sale({ ...usd, createdAt: new Date() });
+    const original = await sale({ ...usd, currencyMinorUnit: 2, createdAt: new Date() });
+    const refund = { businessId, ...usd, transactionId: original.id, currencyMinorUnit: 2,
+      paymentMethod: 'transfer' as const, total: 110, taxAmount: 10, costAmount: '0', items: '[]', reason: 'Rusak' };
+    await db.pOSReturn.createMany({ data: [
+      refund, { ...refund, transactionId: receipt.id, businessId: (await shop()).user.businessId },
+    ] });
+    expect(await reports.getDashboard(businessId, 'USD')).toMatchObject({ revenue: { total: 110, posThisMonth: 110 } });
+    expect((await reports.getChartData(businessId, 1, 'USD')).monthlyRevenue[0].revenue).toBe(110);
+    expect(await reports.getProfitLoss(businessId, usd)).toMatchObject({
+      revenue: 100, posRefunds: 1100, posCostOfGoodsSold: 440, taxCollected: 10, netProfit: -340,
+    });
+  });
+
+  it('attributes a late QRIS payout to the receipt bank without backdating the deposit', async () => {
+    const { businessId } = user;
+    const account = await books.save(user, { requestId: randomUUID(), account: 'Bank Rona', date: '2025-01-01',
+      kind: 'bank', currencyCode: 'IDR', amount: 0 });
+    const { accountKey } = await db.openingBalance.findUniqueOrThrow({ where: { id: account.id } });
+    const receipt = await sale();
+    await db.pOSTransaction.update({ where: { id: receipt.id }, data: { paymentMethod: 'qris' } });
+    const id = randomUUID();
+    await db.bankStatementEntry.create({ data: {
+      id, businessId, account: 'Bank Rona', accountKey, date: new Date('2025-02-16'), direction: 'incoming', amount: 110,
+      reference: 'QRIS', description: 'Payout', currencyCode: 'IDR', currencyMinorUnit: 0,
+      recordId: id, recordKind: 'pos', posMatch: { create: { allocations: { create: { transactionId: receipt.id } } } },
+    } });
+    expect((await close.preview(user, month)).checks[0]).toMatchObject({
+      accounts: [{ id: account.id, balance: 110 }], unassignedCount: 0, difference: 0,
+    });
+    expect((await close.preview(user, month)).checks[0].accounts[0]).not.toHaveProperty('statementBalance');
+  });
+
   it('warns about an unlinked noncash sale, then attributes it and locks the linked sale and fee across WIB month end', async () => {
     const { businessId } = user;
     const account = await books.save(user, { requestId: randomUUID(), account: 'Bank Rona', date: '2025-01-01',

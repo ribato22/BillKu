@@ -32,11 +32,16 @@ function receiptLines(sale: Sale, t: Translate) {
     totals.push([t("Uang diterima", "Cash received"), money(sale, sale.cashReceived)]);
     if (sale.changeAmount != null) totals.push([t("Kembalian", "Change"), money(sale, sale.changeAmount)]);
   }
+  if (sale.hasReturns) {
+    const refunded = sale.refundedTotal ?? 0;
+    totals.push([t("Refund retur", "Refund"), "−" + money(sale, refunded)],
+      [t("Setelah retur", "Net after returns"), money(sale, String(BigInt(sale.total) - BigInt(refunded)))]);
+  }
   return { items, totals };
 }
 
-export function PosReceipt({ sale, businessName, onClose }: {
-  sale: Sale; businessName: string; onClose: () => void;
+export function PosReceipt({ sale, businessName, onClose, onManage }: {
+  sale: Sale; businessName: string; onClose: () => void; onManage: () => void;
 }) {
   const locale = useLocale();
   const t: Translate = (id, en) => locale === "id" ? id : en;
@@ -45,12 +50,14 @@ export function PosReceipt({ sale, businessName, onClose }: {
   const shareable = useSyncExternalStore(subscribe, canShare, () => false);
   const busy = action === "sharing" || action === "copying";
   const title = t("Struk kasir", "Sales receipt");
+  const status = sale.voidedAt ? t("Struk dibatalkan", "Voided receipt")
+    : sale.correctedAt ? t("Struk dikoreksi", "Corrected receipt") : "";
   const date = shiftTime(sale.createdAt, locale);
-  const thanks = t("Terima kasih", "Thank you");
+  const thanks = sale.voidedAt ? t("Tidak berlaku", "Invalid receipt") : t("Terima kasih", "Thank you");
   const legacy = !sale.currencyCode || sale.currencyMinorUnit == null;
   const { items, totals } = receiptLines(sale, t);
   const text = [
-    businessName.replace(/\s+/g, " "), title + " · " + sale.receiptNumber, date,
+    businessName.replace(/\s+/g, " "), title + " · " + sale.receiptNumber, date, ...(status ? [status] : []),
     ...items.map(line => line.name + "\n" + line.details + " = " + line.amount),
     ...totals.map(row => row.join("  ")), thanks,
   ].join("\n");
@@ -88,6 +95,7 @@ export function PosReceipt({ sale, businessName, onClose }: {
             <p className="text-lg font-bold tracking-tight">{businessName}</p>
             <p className="bk-code mt-1">{sale.receiptNumber}</p>
             <p className="text-xs text-muted-foreground">{date}</p>
+            {status && <p className={"mt-2 font-semibold " + (sale.voidedAt ? "text-destructive" : "text-primary")}>{status}</p>}
           </header>
           {legacy && <p role="status" className="mt-3 border-y py-3">
             {t("Mata uang struk lama belum lengkap. Periksa struk asli untuk melihat nominal.",
@@ -113,7 +121,7 @@ export function PosReceipt({ sale, businessName, onClose }: {
         </article>
       </div>
       <div className="shrink-0 space-y-2 border-t p-3 print:hidden">
-        {!legacy && <>
+        {!legacy && !sale.voidedAt && <>
           <div className="flex gap-2">
             <select className="min-h-11 min-w-0 flex-1 rounded-md border bg-card px-2 text-base"
               aria-label={t("Lebar kertas", "Paper width")} value={paper} onChange={event => setPaper(event.target.value)}>
@@ -137,7 +145,7 @@ export function PosReceipt({ sale, businessName, onClose }: {
           {action === "copied" && <p role="status" className="text-sm">{t("Struk disalin.", "Receipt copied.")}</p>}
         </>}
         <div className="flex flex-wrap gap-2">
-          {!legacy && <>
+          {!legacy && !sale.voidedAt && <>
             {shareable && <Button type="button" variant="outline" className="grow" disabled={busy} onClick={share}>
               <Share2 aria-hidden />{t("Bagikan struk", "Share receipt")}
             </Button>}
@@ -146,6 +154,9 @@ export function PosReceipt({ sale, businessName, onClose }: {
               {action === "copied" ? <Check aria-hidden /> : <Copy aria-hidden />}{!shareable && copyLabel}
             </Button>
           </>}
+          {!legacy && <Button type="button" variant="outline" className="grow" disabled={busy} onClick={onManage}>
+            {t("Kelola struk", "Manage receipt")}
+          </Button>}
           <Button type="button" className="grow" onClick={onClose}>{t("Selesai", "Done")}</Button>
         </div>
       </div>

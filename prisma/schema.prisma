@@ -539,6 +539,7 @@ model CustomerBalanceReversal {
 }
 
 model OpeningBalance {
+  posReturns        POSReturn[]
   posTransactions   POSTransaction[]
   bankImports       BankImport[]
   supplierPayments  SupplierPayment[]
@@ -1788,6 +1789,7 @@ model POSSession {
 
   business     Business        @relation(fields: [businessId], references: [id], onDelete: Cascade)
   transactions POSTransaction[]
+  refunds      POSReturn[]
 
   @@map("pos_sessions")
 }
@@ -1802,6 +1804,10 @@ enum POSPaymentMethod {
 }
 
 model POSTransaction {
+  voidedAt      DateTime?        @map("voided_at")
+  correctedAt   DateTime?        @map("corrected_at")
+  taxPercent    Int?             @map("tax_percent")
+  returns       POSReturn[]
   id            String           @id @default(cuid())
   businessId    String           @map("business_id")
   sessionId     String           @map("session_id")
@@ -1828,6 +1834,31 @@ model POSTransaction {
   @@unique([businessId, receiptNumber])
   @@index([businessId, currencyCode, createdAt])
   @@map("pos_transactions")
+}
+
+model POSReturn {
+  id                String           @id @default(cuid())
+  businessId        String           @map("business_id")
+  transactionId     String           @map("transaction_id")
+  transaction       POSTransaction   @relation(fields: [transactionId], references: [id], onDelete: Cascade)
+  currencyCode      String           @map("currency_code")
+  currencyMinorUnit Int              @map("currency_minor_unit")
+  total             BigInt
+  taxAmount         BigInt           @map("tax_amount")
+  costAmount        String           @map("cost_amount")
+  paymentMethod     POSPaymentMethod @map("payment_method")
+  cashAccountId     String?          @map("cash_account_id")
+  cashAccount       OpeningBalance?  @relation(fields: [cashAccountId], references: [id], onDelete: SetNull)
+  sessionId         String?          @map("session_id")
+  session           POSSession?      @relation(fields: [sessionId], references: [id])
+  items             String
+  reason            String
+  createdAt         DateTime         @default(now()) @map("created_at")
+
+  @@index([transactionId])
+  @@index([sessionId])
+  @@index([businessId, currencyCode, createdAt])
+  @@map("pos_returns")
 }
 
 model POSTransactionItem {

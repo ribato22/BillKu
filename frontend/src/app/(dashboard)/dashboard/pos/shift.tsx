@@ -47,7 +47,9 @@ export function Breakdown({ shift }: { shift: Shift }) {
     ...Object.entries(shift.byMethod).filter(([key, amount]) => key === "cash" || BigInt(amount) > 0)
       .map(([key, amount]) => [methodLabel(key, t), money(shift, amount)]),
     [t("Total penjualan", "Total sales"), money(shift, shift.totalSales)],
+    ...(shift.voidCount ? [[t("Struk dibatalkan", "Voided receipts"), String(shift.voidCount)]] : []),
     [t("Uang awal", "Opening cash"), money(shift, shift.openingCash)],
+    ...(BigInt(shift.refundCash ?? 0) > 0 ? [[t("Refund tunai", "Cash refunded"), "−" + money(shift, shift.refundCash)]] : []),
     [t("Seharusnya di laci", "Expected cash"), money(shift, shift.expectedCash)],
     ...(shift.closingCash != null ? [[t("Uang akhir", "Closing cash"), money(shift, shift.closingCash)]] : []),
     ...(shift.difference != null ? [[t("Selisih", "Difference"), money(shift, shift.difference)]] : []),
@@ -90,21 +92,23 @@ export function CloseShift({ shift, close, cancel, disabled }: {
   </Dialog>;
 }
 
-function Tickets({ shiftId, view }: { shiftId: string; view: (sale: Sale) => void }) {
+function Tickets({ shiftId, query, view }: { shiftId?: string; query?: string; view: (sale: Sale) => void }) {
   const locale = useLocale();
   const t = (id: string, en: string) => locale === "id" ? id : en;
   const [rows, setRows] = useState<Sale[] | null>();
   useEffect(() => {
     const controller = new AbortController();
-    authService.fetchWithAuth("/pos/sessions/" + shiftId + "/transactions", {
+    const path = query ? "/pos/transactions/search?q=" + encodeURIComponent(query) : "/pos/sessions/" + shiftId + "/transactions";
+    const timer = window.setTimeout(() => void authService.fetchWithAuth(path, {
       cache: "no-store", signal: controller.signal,
     }).then(async res => {
       if (!res.ok) throw Error("Unavailable");
       const { data } = await res.json();
       if (!controller.signal.aborted) setRows(data);
-    }).catch(() => { if (!controller.signal.aborted) setRows(null); });
-    return () => controller.abort();
-  }, [shiftId]);
+    }).catch(() => { if (!controller.signal.aborted) setRows(null); }), query ? 200 : 0);
+    return () => { controller.abort(); window.clearTimeout(timer); };
+  }, [shiftId, query]);
+  if (query && rows && !rows.length) return <p>{t("Nomor struk tidak ditemukan.", "No matching receipts.")}</p>;
   if (!rows) return <p>{rows === null ? t("Gagal memuat struk.", "Failed to load receipts.") : t("Memuat…", "Loading…")}</p>;
   if (!rows.length) return <p>{t("Belum ada struk.", "No receipts yet.")}</p>;
   return <ul className="divide-y divide-dashed">
@@ -112,6 +116,9 @@ function Tickets({ shiftId, view }: { shiftId: string; view: (sale: Sale) => voi
       <button className="flex w-full items-center gap-2 rounded py-3 text-left hover:bg-secondary" onClick={() => view(sale)}>
         <span className="min-w-0 flex-1">
           <span className="bk-code">{sale.receiptNumber}</span>
+          {sale.voidedAt && <span className="block text-xs text-destructive">{t("Dibatalkan", "Voided")}</span>}
+          {sale.hasReturns && <span className="block text-xs text-primary">{t("Retur", "Returned")} · {money(sale, sale.refundedTotal ?? 0)}</span>}
+          {!sale.voidedAt && sale.correctedAt && <span className="block text-xs text-primary">{t("Dikoreksi", "Corrected")}</span>}
           <span className="block text-xs text-muted-foreground">{methodLabel(sale.paymentMethod, t)} · {shiftTime(sale.createdAt, locale)}</span>
         </span>
         <span className="bk-amount max-w-2/5 font-semibold">{money(sale, sale.total)}</span>
@@ -125,6 +132,8 @@ export function History({ view, cancel }: { view: (sale: Sale) => void; cancel: 
   const locale = useLocale();
   const t = (id: string, en: string) => locale === "id" ? id : en;
   const [page, setPage] = useState(1);
+  const [search, setSearch] = useState("");
+  const query = search.trim();
   const [expanded, setExpanded] = useState<string | null>();
   const [history, setHistory] = useState<{ data: Shift[]; pagination: { page: number; totalPages: number } } | null>();
   useEffect(() => {
@@ -145,7 +154,13 @@ export function History({ view, cancel }: { view: (sale: Sale) => void; cancel: 
     <DialogContent className="max-h-[90dvh] grid-cols-1 overflow-y-auto p-4 text-sm sm:p-6">
       <DialogTitle>{t("Riwayat sif", "Shift history")}</DialogTitle>
       <DialogDescription>{t("Pilih struk untuk melihat atau mencetak ulang.", "Select a receipt to view or reprint.")}</DialogDescription>
-      {history === null ? <p role="alert">{t("Gagal memuat riwayat. Buka ulang untuk mencoba lagi.", "Reopen history to try again.")}</p> :
+      <label className="grid grid-cols-1 gap-1">
+        {t("Cari nomor struk", "Search receipt number")}
+        <Input type="search" value={search} maxLength={64} onChange={e => setSearch(e.target.value)}
+          placeholder={t("Semua sif · RCP-…", "All shifts · RCP-…")} />
+      </label>
+      {query ? <Tickets key={query} query={query} view={view} /> :
+        history === null ? <p role="alert">{t("Gagal memuat riwayat. Buka ulang untuk mencoba lagi.", "Reopen history to try again.")}</p> :
         history?.pagination.page !== page ? <p>{t("Memuat…", "Loading…")}</p> : <>
           {!history.data.length && <p>{t("Belum ada sif.", "No shifts yet.")}</p>}
           {history.data.map(shift => <section key={shift.id} className="min-w-0">

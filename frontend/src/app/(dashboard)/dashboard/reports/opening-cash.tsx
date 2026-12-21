@@ -406,7 +406,7 @@ function Transactions({ ledger, book, assign, correct, disabled }: {
     {open && <ol className="divide-y">
       {ledger.entries.slice(0, limit).map(row => <li key={row.kind + ":" + row.id} className="space-y-1 py-3 [overflow-wrap:anywhere]">
         <div className="flex flex-wrap justify-between gap-x-2 font-medium">
-          <span>{row.label}</span>
+          <span>{row.kind === "posRefund" && t("Retur kasir · ", "POS refund · ")}{row.label}</span>
           <span className={BigInt(row.amount) > 0 ? "tabular-nums text-emerald-700 dark:text-emerald-400" : "tabular-nums"}>
             {BigInt(row.amount) > 0 ? "+" : ""}{money(row.amount)}
           </span>
