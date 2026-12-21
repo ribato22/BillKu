@@ -37,7 +37,7 @@ export class BankPosFeeReviewController {
         where: { businessId, direction: 'incoming', recordKind: 'pos', currencyCode: { in: codes },
           date: { gte: jakartaDateRange(jakartaDay(refunds.at(-1)!.createdAt)).gte,
             lt: jakartaDateRange(jakartaDay(refunds[0].createdAt) + posBankWindowDays).lt },
-          posRefunds: { none: {} }, posMatch: {
+          posMatch: {
             feeExpense: { businessId, amount: { gt: 0n }, cashAccount: { businessId, kind: 'bank' } },
             allocations: { some: { transaction: { businessId, paymentMethod: 'qris', voidedAt: null } } },
           } },

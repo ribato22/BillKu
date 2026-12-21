@@ -12,7 +12,7 @@ import { currencyScale } from './report-currency';
 import { documentAmount } from '../payments/payment-receipt';
 import type { StockIssue } from './historical-inventory';
 import { monthlyShifts } from './monthly-shifts';
-import { archivedQris, pendingQris, qrisTotals } from '../payments/qris-pending';
+import { archivedQris, closingQris, qrisTotals } from '../payments/qris-pending';
 
 type Tx = Prisma.TransactionClient;
 export interface CloseRequest {
@@ -79,7 +79,7 @@ export class MonthlyCloseService {
     const reports = [];
     const checks = [];
     const locked = closedThrough && month <= closedThrough ? await archivedQris(tx, businessId, month) : null;
-    const pending = locked ? [...locked.values()] : await pendingQris(tx, businessId,
+    const pending = locked ? [...locked.values()] : await closingQris(tx, businessId,
       new Date(to > today ? today : to), closedThrough);
     let reviewRequired = pending.length > 0;
     let missingCostCount = 0;

@@ -275,6 +275,33 @@ describe('POS in cash books, historical balances and month-end', () => {
     expect((await bank.candidates(user, row.id, '', 1, 20, range)).total).toBe(1);
   });
 
+  it.each([true, false])('carries a January receipt through February only with prior approval (legacy %s)', async legacy => {
+    const { businessId } = user;
+    const bank = new BankPosService(db);
+    const account = await books.save(user, { requestId: randomUUID(), account: 'Bank Rona', date: '2025-01-01',
+      kind: 'bank', currencyCode: 'IDR', amount: 0 });
+    const { accountKey } = await db.openingBalance.findUniqueOrThrow({ where: { id: account.id } });
+    const ticket = await sale();
+    await db.pOSTransaction.update({ where: { id: ticket.id }, data: { paymentMethod: 'qris' } });
+    const lock = async (period: string) => close.save(user, { month: period, action: 'close', requestId: randomUUID(),
+      expectedVersion: (await close.preview(user, period)).version, acknowledgeWarnings: true });
+    const january = await lock(month);
+    if (legacy) {
+      const snapshot = await close.archive(user, january.id);
+      delete snapshot.pendingQris;
+      delete snapshot.pendingQrisTotals;
+      await db.monthlyClosure.update({ where: { id: january.id }, data: { snapshot: JSON.stringify(snapshot) } });
+    }
+    await lock('2025-02');
+    const row = await db.bankStatementEntry.create({ data: { businessId, account: 'Bank Rona', accountKey,
+      date: new Date('2025-03-01'), direction: 'incoming', amount: 110, reference: 'QRIS', description: 'Payout',
+      currencyCode: 'IDR', currencyMinorUnit: 0 }, include: withReceipt });
+    const list = await bank.candidates(user, row.id, '', 1, 20, { from: '2025-01-31', to: '2025-03-01' });
+    expect(list.total).toBe(legacy ? 0 : 1);
+    if (legacy) await expect(bank.preview(user, row.id, { expectedVersion: entryVersion(row), qrisBatch: true,
+      transactionIds: [ticket.id], fee: 0 })).rejects.toMatchObject({ status: 409 });
+  });
+
   it('links a prior-month refund to a later QRIS payout without backdating the deposit or posting the refund twice', async () => {
     const { businessId } = user;
     const account = await books.save(user, { requestId: randomUUID(), account: 'Bank Rona', date: '2025-01-01',

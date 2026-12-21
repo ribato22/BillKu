@@ -69,3 +69,18 @@ export async function archivedQris(tx: Tx, businessId: string, month: string) {
   const rows: PendingQris[] = archive?.snapshot ? JSON.parse(archive.snapshot).pendingQris ?? [] : [];
   return new Map(rows.map(item => [item.kind + ':' + item.id, item]));
 }
+
+// A new close may carry a previously reviewed item, but cannot retroactively
+// approve an entry from an older archive with no pending QRIS list.
+export async function closingQris(tx: Tx, businessId: string, asOf: Date, closedThrough: string | null) {
+  const rows = await pendingQris(tx, businessId, asOf, closedThrough);
+  if (!closedThrough || !rows.some(item => item.closed)) return rows;
+  const prior = await archivedQris(tx, businessId, closedThrough);
+  return rows.filter(item => {
+    if (!item.closed) return true;
+    const saved = prior.get(item.kind + ':' + item.id);
+    return saved && saved.date === item.date && saved.receiptNumber === item.receiptNumber &&
+      saved.currencyCode === item.currencyCode && saved.currencyMinorUnit === item.currencyMinorUnit &&
+      saved.accountId === item.accountId && saved.amount === item.amount;
+  });
+}

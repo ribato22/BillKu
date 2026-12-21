@@ -83,6 +83,16 @@ describe('QRIS fee review', () => {
     expect(await review.list(owner)).toMatchObject({ meta: { total: 1 }, data: [{ closed: false, refundCount: 1 }] });
   });
 
+  it('checks the remaining fee even after a different refund was deducted from the same deposit', async () => {
+    const entry = await db.bankStatementEntry.findFirstOrThrow({ where: { businessId } });
+    const first = await refund({ total: 10000 });
+    await refund({ total: 10000 });
+    await db.posRefundAllocation.create({ data: { returnId: first.id, kind: 'qris', entryId: entry.id } });
+    await db.expense.updateMany({ where: { businessId }, data: { amount: 10700 } });
+    expect(await review.list(owner)).toMatchObject({ meta: { total: 1 },
+      data: [{ fee: 10700, refund: 10000, refundCount: 1 }] });
+  });
+
   it('requires business ownership and a valid page', async () => {
     await expect(review.list({ ...owner, userId: randomUUID() })).rejects.toMatchObject({ status: 403 });
     await expect(review.list(owner, '0')).rejects.toMatchObject({ status: 400 });
