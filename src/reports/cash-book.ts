@@ -35,12 +35,14 @@ export async function cashBook(tx: Prisma.TransactionClient, businessId: string,
       select: { id: true, amount: true, date: true, cashAccountId: true,
         invoice: { select: { invoiceNumber: true, currencyMinorUnit: true } } } }),
     tx.pOSTransaction.findMany({ where: { ...posScope(businessId, currencyCode, date), total: { gt: 0n } },
-      select: { id: true, cashAccountId: true, receiptNumber: true, createdAt: true, total: true, currencyMinorUnit: true } }),
+      select: { id: true, cashAccountId: true, receiptNumber: true, createdAt: true, total: true, currencyMinorUnit: true,
+        paymentMethod: true, session: { select: { drawerAccountId: true } } } }),
     tx.pOSReturn.findMany({ where: { ...posReturnScope(businessId, currencyCode, date), total: { gt: 0n } },
       select: { id: true, cashAccountId: true, createdAt: true, total: true, currencyMinorUnit: true,
-        transaction: { select: { receiptNumber: true } } } }),
+        paymentMethod: true, session: { select: { drawerAccountId: true } }, transaction: { select: { receiptNumber: true } } } }),
     tx.expense.findMany({ where: { ...where, date },
-      select: { id: true, date: true, cashAccountId: true, description: true, amount: true, transferFee: { select: { id: true } } } }),
+      select: { id: true, date: true, cashAccountId: true, description: true, amount: true,
+        drawerMovement: { select: { id: true } }, transferFee: { select: { id: true } } } }),
     tx.purchaseOrder.findMany({ where, select: { id: true, orderNumber: true, currencyMinorUnit: true, orderDate: true,
       paidAmount: true, legacyCashAccountId: true, returns: { select: { refundAmount: true } }, payments: {
         select: { id: true, date: true, amount: true, cashAccountId: true, correctsPaymentId: true, requestId: true, kind: true } } } }),
@@ -103,10 +105,11 @@ export async function cashBook(tx: Prisma.TransactionClient, businessId: string,
   for (const p of payments) add('payment', p.id, p.date, scaled(p.amount, p.invoice.currencyMinorUnit),
     p.invoice.invoiceNumber, p.cashAccountId);
   for (const sale of sales) add('pos', sale.id, sale.createdAt, scaled(sale.total, sale.currencyMinorUnit!),
-    sale.receiptNumber, sale.cashAccountId);
+    sale.receiptNumber, sale.cashAccountId, sale.id, sale.paymentMethod !== 'cash' || !sale.session.drawerAccountId);
   for (const refund of posReturns) add('posRefund', refund.id, refund.createdAt, -scaled(refund.total, refund.currencyMinorUnit),
-    refund.transaction.receiptNumber, refund.cashAccountId);
-  for (const e of expenses) add('expense', e.id, e.date, -scaled(e.amount, catalogMinorUnit), e.description, e.cashAccountId, e.id, !e.transferFee);
+    refund.transaction.receiptNumber, refund.cashAccountId, refund.id, refund.paymentMethod !== 'cash' || !refund.session?.drawerAccountId);
+  for (const e of expenses) add('expense', e.id, e.date, -scaled(e.amount, catalogMinorUnit), e.description,
+    e.cashAccountId, e.id, !e.transferFee && !e.drawerMovement);
   // Explain both sides of the cutoff without backdating either bank entry.
   const transit = transfers.flatMap(t => {
     const debit = transferDates.get('internalOut:' + t.id);

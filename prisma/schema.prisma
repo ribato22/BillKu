@@ -73,6 +73,8 @@ enum UserRole {
   owner
   admin
   staff
+  cashier
+  supervisor
 }
 
 enum RecurringFrequency {
@@ -539,6 +541,7 @@ model CustomerBalanceReversal {
 }
 
 model OpeningBalance {
+  drawerSessions POSSession[]
   posReturns        POSReturn[]
   posTransactions   POSTransaction[]
   bankImports       BankImport[]
@@ -567,6 +570,7 @@ model OpeningBalance {
 }
 
 model InternalTransfer {
+  drawerMovement POSDrawerMovement?
   revision       Int @default(0)
   cancelledAt    DateTime? @map("cancelled_at")
   id             String @id @default(cuid())
@@ -1203,6 +1207,7 @@ model DeliveryCorrection {
 // ===== EXPENSES =====
 
 model Expense {
+  drawerMovement POSDrawerMovement?
   cashAccountId String? @map("cash_account_id")
   cashAccount OpeningBalance? @relation(fields: [cashAccountId], references: [id], onDelete: SetNull)
   transferFee InternalTransfer?
@@ -1773,7 +1778,35 @@ model CustomerTag {
 // POS (Point of Sale / Kasir)
 // ==========================================
 
+model POSDrawerMovement {
+  id String @id @default(cuid())
+  businessId String @map("business_id")
+  sessionId String @map("session_id")
+  actorId String @map("actor_id")
+  actorName String @map("actor_name")
+  requestId String @map("request_id")
+  payloadHash String @map("payload_hash")
+  kind String
+  amount BigInt
+  reason String
+  counterAccountId String? @map("counter_account_id")
+  counterName String? @map("counter_name")
+  transferId String? @unique @map("transfer_id")
+  expenseId String? @unique @map("expense_id")
+  createdAt DateTime @default(now()) @map("created_at")
+
+  session POSSession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+  transfer InternalTransfer? @relation(fields: [transferId], references: [id], onDelete: Restrict)
+  expense Expense? @relation(fields: [expenseId], references: [id], onDelete: Restrict)
+  @@unique([businessId, requestId])
+  @@index([sessionId, createdAt])
+  @@map("pos_drawer_movements")
+}
+
 model POSSession {
+  drawerAccountId String? @map("drawer_account_id")
+  drawerAccount OpeningBalance? @relation(fields: [drawerAccountId], references: [id], onDelete: Restrict)
+  movements POSDrawerMovement[]
   id           String   @id @default(cuid())
   businessId   String   @map("business_id")
   cashierId    String   @map("cashier_id")
@@ -1837,6 +1870,9 @@ model POSTransaction {
 }
 
 model POSReturn {
+  cancelledAt       DateTime?        @map("cancelled_at")
+  revisedAt         DateTime?        @map("revised_at")
+  replacesId        String?          @unique @map("replaces_id")
   id                String           @id @default(cuid())
   businessId        String           @map("business_id")
   transactionId     String           @map("transaction_id")

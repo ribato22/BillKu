@@ -76,7 +76,9 @@ The public pilot stores business records on BillKu's server. It runs on Railway 
 - Contact management with transaction history
 
 ### 🛒 POS (Point of Sale)
-- Owner register for phones and desktops with live cash and shift totals
+- Mobile and desktop register with separate cashier and supervisor invitations
+- Owners can correct or cancel the latest active return with a stock and cash preview and a private audit trail
+- Optional linked drawer per shift, transfers, deposits, operating expenses and closing differences
 - Product search, barcode assignment and manual or camera scanning on compatible browsers
 - Cash, transfer and manual QRIS recording with stock deduction and interrupted sale recovery
 - Share receipts or print at 58 or 80 mm
@@ -282,13 +284,17 @@ Use a generated `JWT_SECRET` unique to the installation and keep it stable acros
 
 The API includes a command for online SQLite snapshots, checksum verification and recovery into an empty volume. The operator guide covers Railway and Docker Compose. [Panduan cadangan dan pemulihan](docs/pemulihan-cadangan.md)
 
-To use the v2.41.0 API and web images, combine `docker-compose.yaml` with `compose.release.yaml`. Keep your volumes and environment. Verify a SQLite backup before updating the API, then the web service. The upgrade from v2.38.0 adds POS adjustment fields and a return ledger. Existing receipts stay intact. Close any sessions opened before v2.35.0 and open new ones. Reload open tabs. Keep browser storage until you resolve any pending transactions.
+To use the v2.44.0 API and web images, combine `docker-compose.yaml` with `compose.release.yaml`. Keep your volumes and environment. Verify a SQLite backup before updating the API, then the web service. The upgrade from v2.41.0 adds return revisions and linked drawer movements in two migrations. Existing receipts stay intact. Close any sessions opened before v2.35.0 and open new ones. Reload open tabs. Keep browser storage until you resolve any pending transactions.
 
 In **Bank reconciliation**, check existing receipts and records up to three Jakarta calendar days either side of the bank date. Review possible internal transfers and supplier refunds before confirming a separate customer payment. For a combined deposit, select 2–20 existing transfer receipts from different invoices for one customer. The amounts must add up exactly. Linking and unlinking preserve cash balances and receipts.
 
 In **Overview**, follow pending cost changes to **Products** and compare them with the latest stock valuation. Month-end closing waits for relevant edits in this browser to sync. Check each device for offline changes before closing. Integrations that edit or clear costs need the [updated product API](docs/api-spec.md#products).
 
 In **Payments**, owners can correct a manual payment's date, method, receiving account, amount or target invoice. Check the cash movements and invoice balances before confirming. Share the replacement receipt after the correction.
+
+Give each operator a separate account through **Team**. Cashiers can sell from the catalog at the listed price and reprint their own receipts. Supervisors can also void receipts, process customer returns across shifts and record cash movements on their own shift. Owners can close a departed cashier's shift after counting the drawer.
+
+Link a dedicated cash account when opening a shift to record movements. Opening cash is a physical count. Record a new float transfer only when money actually moves. Deposits create internal transfers and drawer expenses create expense records. Avoid entering these a second time in the cash book. Record any real money movement separately with the bank or customer.
 
 Open **Sales → Point of sale** or use the [POS API](docs/api-spec.md#pos). Confirm that funds have arrived before recording a transfer or QRIS sale. These buttons record a payment manually. If a reply is lost, check the existing sale from Overview. Complete missing costs in **Profit and loss** using evidence from the sale date. In **History**, search for a receipt across shifts. Review the change, record a private reason and confirm. Void a mistaken sale or record an item return for an actual customer refund. Return records do not transfer money. Select **Bulk QRIS** in bank reconciliation to check a deposit against up to 500 QRIS receipts. Review older receipts with missing currency details separately as their amounts are excluded from totals.
 

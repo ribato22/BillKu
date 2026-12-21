@@ -58,7 +58,7 @@ export class AuthController {
   }
 
   @UseGuards(JwtAuthGuard)
-  @Roles('admin', 'staff')
+  @Roles('admin', 'staff', 'cashier', 'supervisor')
   @Post('switch-business')
   @HttpCode(HttpStatus.OK)
   async switchBusiness(@CurrentUser() user: CurrentUserData, @Body() dto: SwitchBusinessDto, @Res() res: Response) {
@@ -115,7 +115,7 @@ export class AuthController {
    * Get current user info
    */
   @UseGuards(JwtAuthGuard)
-  @Roles('admin', 'staff')
+  @Roles('admin', 'staff', 'cashier', 'supervisor')
   @Get('me')
   async getMe(@CurrentUser() user: CurrentUserData) {
     const result = await this.authService.getMe(user.userId, user.businessId);
@@ -157,7 +157,7 @@ export class AuthController {
    * Change password for authenticated user
    */
   @UseGuards(JwtAuthGuard)
-  @Roles('admin', 'staff')
+  @Roles('admin', 'staff', 'cashier', 'supervisor')
   @Post('change-password')
   @HttpCode(HttpStatus.OK)
   async changePassword(

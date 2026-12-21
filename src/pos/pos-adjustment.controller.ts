@@ -1,10 +1,12 @@
 import { Body, Controller, Get, Header, Param, Post, UseGuards } from '@nestjs/common';
 import { CurrentUser, CurrentUserData } from '../auth/decorators';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
+import { Roles } from '../roles/decorators/roles.decorator';
 import { Adjustment, PosAdjustmentService, SaveAdjustment } from './pos-adjustment.service';
 
 @Controller('pos/transactions/:id/adjustments')
 @UseGuards(JwtAuthGuard)
+@Roles('supervisor')
 export class PosAdjustmentController {
   constructor(private readonly service: PosAdjustmentService) {}
 

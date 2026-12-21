@@ -19,7 +19,7 @@ export class BusinessController {
    * Get current user's business
    */
   @Get()
-  @Roles('admin', 'staff')
+  @Roles('admin', 'staff', 'cashier', 'supervisor')
   async getBusiness(@CurrentUser() user: CurrentUserData) {
     const business = user.role === 'owner'
       ? await this.businessService.findOne(user.businessId)

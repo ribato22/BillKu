@@ -22,7 +22,7 @@ type ReviewStatus = "saved" | "changed" | "missing" | "deleted";
 export type ReviewEntry = {
   id: string;
   kind: "payment" | "transfer" | "balance" | "expense" | "purchase" | "credit" | "delivery" | "return" |
-    "stockCount" | "stockAdjustment" | "closeBooks" | "reopenBooks" | "paymentCorrection" | "posSale" | "posChange";
+    "stockCount" | "stockAdjustment" | "closeBooks" | "reopenBooks" | "paymentCorrection" | "posSale" | "posChange" | "posDrawer";
   href: string;
   date?: string;
   label?: string;
@@ -76,10 +76,25 @@ async function checkPurchase(action: OrderAction): Promise<ReviewStatus> {
 // can affect an earlier sale, so leave it undated for every month-end review.
 const receiptChange = z.object({
   saleId: z.string().regex(/^[a-z0-9_-]+$/i), receiptNumber: z.string(),
-  body: z.object({ requestId: z.uuidv4(), mode: z.enum(["correct", "void", "return"]) }),
+  body: z.object({ requestId: z.uuidv4(), mode: z.enum(["correct", "void", "return", "reviseReturn", "cancelReturn"]) }),
 });
 
 function entryFor(key: string, scope: string, paymentScope: string): ReviewEntry | undefined {
+  if (key === "pos-drawer:" + scope) {
+    const raw = readSubmission(key);
+    if (!raw) return;
+    const { sessionId, body } = z.object({
+      sessionId: z.string().regex(/^[a-z0-9_-]+$/i), body: z.object({ requestId: z.uuidv4() }),
+    }).parse(JSON.parse(raw));
+    return {
+      id: key + ":" + body.requestId, kind: "posDrawer", href: "/dashboard/pos",
+      check: async () => {
+        const rows = await get("/pos/sessions/" + sessionId + "/drawer");
+        if (!Array.isArray(rows)) throw new Error("Unexpected drawer history");
+        return rows.some(row => row.requestId === body.requestId && row.sessionId === sessionId) ? "saved" : "missing";
+      },
+    };
+  }
   if (key === "pos-change:" + scope) {
     const raw = readSubmission(key);
     if (!raw) return;

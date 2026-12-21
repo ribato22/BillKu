@@ -131,7 +131,16 @@ test('upgrade from v1.17 preserves costs, documents and old return settlements w
     assert.throws(() => db.exec(`INSERT INTO pos_returns
       (id,business_id,transaction_id,currency_code,currency_minor_unit,total,tax_amount,cost_amount,payment_method,items,reason)
       VALUES ('r','legacy-business','absent','IDR',0,10,0,'0','transfer','[]','Test')`), /FOREIGN KEY/);
-    for (const table of ['pos_bank_matches', 'pos_bank_allocations']) {
+    db.exec(`INSERT INTO pos_returns
+      (id,business_id,transaction_id,currency_code,currency_minor_unit,total,tax_amount,cost_amount,payment_method,items,reason)
+      VALUES ('old','legacy-business','sale','IDR',0,10,0,'0','transfer','[]','Test')`);
+    migrate('20261221060000_pos_return_revisions');
+    migrate('20261221070000_pos_drawer');
+    assert.deepEqual(Object.values(db.prepare('SELECT total,cancelled_at,revised_at,replaces_id FROM pos_returns WHERE id=?')
+      .get('old')), [10, null, null, null]);
+    assert.equal(db.prepare('SELECT drawer_account_id FROM pos_sessions WHERE id=?').get('session').drawer_account_id, null);
+    assert.throws(() => db.exec("UPDATE pos_sessions SET drawer_account_id='missing'"), /FOREIGN KEY/);
+    for (const table of ['pos_bank_matches', 'pos_bank_allocations', 'pos_drawer_movements']) {
       assert.equal(db.prepare('SELECT count(*) n FROM ' + table).get().n, 0);
     }
     assert.equal(db.prepare('SELECT count(*) n FROM products WHERE barcode IS NOT NULL').get().n, 0);

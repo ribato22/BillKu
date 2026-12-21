@@ -59,6 +59,17 @@ describe('POS stock movements', () => {
     expect(await pos.closeSession(businessId, sessionId, 0, 0)).toMatchObject({ totalSales: 0, totalTx: 0, voidCount: 1 });
   });
 
+  it('keeps a cancelled refund out of drawer totals and customer receipts', async () => {
+    const receipt = await pos.createTransaction(businessId, sessionId, sale(1));
+    const row = await db.pOSReturn.create({ data: { businessId, transactionId: receipt.id, currencyCode: 'IDR',
+      currencyMinorUnit: 0, sessionId, paymentMethod: 'cash', total: 100, taxAmount: 0,
+      costAmount: '33', reason: 'Salah retur', items: '[]' } });
+    await db.pOSReturn.update({ where: { id: row.id }, data: { cancelledAt: new Date() } });
+    expect(await pos.getActiveSession(businessId, cashierId)).toMatchObject({
+      expectedCash: 100, refundCash: 0, transactions: [{ hasReturns: false, refundedTotal: 0 }],
+    });
+  });
+
   it('rejects a stale closing after a refund from another shift and keeps private refund data out of the register', async () => {
     const saleRow = await pos.createTransaction(businessId, sessionId, sale(1));
     await pos.closeSession(businessId, sessionId, 100);

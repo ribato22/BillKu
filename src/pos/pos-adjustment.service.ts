@@ -5,15 +5,17 @@ import type { CurrentUserData } from '../auth/decorators';
 import { jakartaDateKey } from '../common/jakarta-calendar';
 import { isPeriodClosed } from '../common/period-lock';
 import { digest } from '../invoices/return-allocation';
-import { assertCashAccount } from '../payments/cash-account';
+import { assertRegisterAccount } from '../payments/cash-account';
 import { documentAmount } from '../payments/payment-receipt';
 import { PrismaService } from '../prisma/prisma.service';
-import { planReturn, postReturn, returnedLines } from './pos-return';
+import { assertPosActor } from './pos-actor';
+import { assertReturnAllocation, drawerAccount, planReturn, postReturn, refundShift, returnItems, returnedLines, reviseReturn } from './pos-return';
 import { restoreStock } from './restore-stock';
 import { minorAmount, saleView } from './sale';
 
 export type Adjustment = {
-  mode: 'correct' | 'void' | 'return';
+  mode: 'correct' | 'void' | 'return' | 'reviseReturn' | 'cancelReturn';
+  returnId?: string;
   saleVersion?: string;
   items?: { id: string; unitPrice?: number; qty?: number; restock?: boolean }[];
   paymentMethod?: string;
@@ -31,10 +33,17 @@ const stale = () => new ConflictException('Struk atau sif berubah. Tinjau kembal
 const max = 9223372036854775807n;
 const optionalAmount = (amount: bigint | null) => amount === null ? null : documentAmount(amount);
 
-async function owner(tx: Tx, user: CurrentUserData) {
-  const shop = await tx.business.findFirst({ where: { id: user.businessId, userId: user.userId },
+const supervisorMode = (mode: Adjustment['mode']) => mode === 'void' || mode === 'return';
+
+async function authorizedShop(tx: Tx, user: CurrentUserData, dto?: Adjustment) {
+  const role = await assertPosActor(tx, user.businessId, user.userId, ['supervisor']);
+  if (user.role !== role || role !== 'owner' && (role !== 'supervisor' ||
+    dto && (!supervisorMode(dto.mode) || dto.cashAccountId != null))) {
+    throw new ForbiddenException('Peran Anda tidak dapat melakukan perubahan ini.');
+  }
+  const shop = await tx.business.findUnique({ where: { id: user.businessId },
     select: { closedThrough: true, closingRevision: true } });
-  if (!shop || user.role !== 'owner') throw new ForbiddenException('Hanya pemilik yang dapat mengubah struk.');
+  if (!shop) throw stale();
   return shop;
 }
 
@@ -43,8 +52,8 @@ async function receipt(tx: Tx, businessId: string, id: string) {
     where: { id, businessId, session: { businessId } },
     include: {
       items: { orderBy: { id: 'asc' } },
-      returns: { orderBy: { id: 'asc' } },
-      bankAllocation: true, session: { select: { closedAt: true } },
+      returns: { where: { cancelledAt: null }, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }] },
+      bankAllocation: true, session: { select: { closedAt: true, drawerAccountId: true } },
     },
   });
   if (!row) throw new NotFoundException('Struk tidak ditemukan.');
@@ -52,7 +61,7 @@ async function receipt(tx: Tx, businessId: string, id: string) {
     r.currencyMinorUnit !== row.currencyMinorUnit)) throw stale();
   const logs = await tx.auditLog.findMany({
     where: { businessId, resource, resourceId: id, id: { startsWith: resource + ':' + businessId + ':' } },
-    select: { id: true, changes: true, createdAt: true }, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+    select: { id: true, userId: true, changes: true, createdAt: true }, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
   });
   return { row, logs, saleVersion: digest([row, logs.map(log => log.id)]) };
 }
@@ -60,7 +69,11 @@ async function receipt(tx: Tx, businessId: string, id: string) {
 export type Ticket = Awaited<ReturnType<typeof receipt>>['row'];
 
 function validate(dto: Adjustment) {
-  if (!dto || !['correct', 'void', 'return'].includes(dto.mode) ||
+  const revising = dto?.mode === 'reviseReturn' || dto?.mode === 'cancelReturn';
+  if (!dto || !['correct', 'void', 'return', 'reviseReturn', 'cancelReturn'].includes(dto.mode) ||
+      (revising ? typeof dto.returnId !== 'string' || !dto.returnId.trim() || dto.returnId.length > 128 ||
+        dto.cashAccountId !== undefined || dto.paymentMethod !== undefined : dto.returnId !== undefined) ||
+      dto.mode === 'cancelReturn' && dto.items !== undefined ||
       dto.cashAccountId != null && (typeof dto.cashAccountId !== 'string' || !dto.cashAccountId.trim() || dto.cashAccountId.length > 128) ||
       dto.items !== undefined && (!Array.isArray(dto.items) || dto.items.length > 100 ||
         dto.items.some(item => typeof item?.id !== 'string' || !item.id) ||
@@ -111,25 +124,47 @@ function correction(row: Ticket, dto: Adjustment, paymentMethod: POSPaymentMetho
     cashReceived, changeAmount: cashReceived === null ? null : cashReceived - total } };
 }
 
-async function plan(tx: Tx, user: CurrentUserData, shop: Awaited<ReturnType<typeof owner>>, id: string, dto: Adjustment) {
+async function plan(tx: Tx, user: CurrentUserData, shop: Awaited<ReturnType<typeof authorizedShop>>, id: string, dto: Adjustment) {
   const { businessId } = user;
   const { row, saleVersion } = await receipt(tx, businessId, id);
   if (dto.saleVersion !== undefined && dto.saleVersion !== saleVersion) throw stale();
   const now = new Date();
   if (row.voidedAt || !row.currencyCode || row.currencyMinorUnit === null) throw stale();
-  const returning = dto.mode === 'return';
+  // Earlier returns determine the rounded share of each later unit. Only the
+  // latest active refund can be replaced without repricing subsequent refunds.
+  const target = dto.returnId ? row.returns[0] : null;
+  if (dto.returnId && target?.id !== dto.returnId) {
+    throw new ConflictException('Pilih retur aktif terakhir pada struk ini.');
+  }
+  if (target && isPeriodClosed(shop.closedThrough, target.createdAt)) {
+    throw new ConflictException('Periode retur sudah ditutup.');
+  }
+  if (target) assertReturnAllocation(row, target);
+  const returning = dto.mode === 'return' || !!target;
   if (isPeriodClosed(shop.closedThrough, now) || !returning && isPeriodClosed(shop.closedThrough, row.createdAt)) {
     throw new ConflictException('Periode struk sudah ditutup.');
   }
   if (!returning && row.bankAllocation) throw new ConflictException('Lepaskan pencocokan mutasi bank lebih dahulu.');
   if (!returning && row.returns.length) throw new ConflictException('Struk yang sudah diretur tidak dapat dikoreksi atau dibatalkan.');
-  const paymentMethod = (dto.paymentMethod ?? row.paymentMethod) as POSPaymentMethod;
-  const cashAccountId = dto.cashAccountId !== undefined ? dto.cashAccountId :
-    paymentMethod === row.paymentMethod ? row.cashAccountId : null;
+  const paymentMethod = (target?.paymentMethod ?? dto.paymentMethod ?? row.paymentMethod) as POSPaymentMethod;
+  const requested = target ? target.cashAccountId : dto.cashAccountId !== undefined ? dto.cashAccountId :
+    user.role === 'owner' && paymentMethod === row.paymentMethod ? row.cashAccountId : null;
+  const refund = dto.mode === 'return' || dto.mode === 'reviseReturn'
+    ? await planReturn(tx, row, user.userId, dto, paymentMethod, requested, target) : null;
+  const cashAccountId = dto.mode === 'correct' && paymentMethod === 'cash'
+    ? drawerAccount(row.session.drawerAccountId, dto.cashAccountId, requested) : refund ? refund.data.cashAccountId : requested;
   const account = dto.mode === 'void' ? null :
-    await assertCashAccount(tx, businessId, row.currencyCode, returning ? now : row.createdAt, cashAccountId);
+    await assertRegisterAccount(tx, businessId, row.currencyCode, target?.createdAt ?? (returning ? now : row.createdAt), cashAccountId);
+  if (account && !target) {
+    const allowedDrawer = paymentMethod === 'cash' ? (refund ? refund.data.sessionId : row.sessionId) : null;
+    if (await tx.pOSSession.findFirst({ where: { businessId, drawerAccountId: account.id, closedAt: null,
+      ...(allowedDrawer && { id: { not: allowedDrawer } }) }, select: { id: true } })) {
+      throw new ConflictException('Rekening laci sedang dipakai. Pilih rekening lain atau tutup sif terlebih dahulu.');
+    }
+  }
   const edit = dto.mode === 'correct' ? correction(row, dto, paymentMethod, cashAccountId) : null;
-  const refund = returning ? await planReturn(tx, row, user.userId, dto.items, paymentMethod, cashAccountId) : null;
+  const beforeTotal = row.total - row.returns.reduce((sum, r) => sum + r.total, 0n);
+  const afterTotal = returning ? beforeTotal + (target?.total ?? 0n) - (refund?.data.total ?? 0n) : edit?.data.total ?? 0n;
   // Keep the names reviewed by the owner in the event even if the account
   // changes later. These private details never go through saleView.
   const previous = edit && row.cashAccountId && row.cashAccountId !== cashAccountId
@@ -137,14 +172,15 @@ async function plan(tx: Tx, user: CurrentUserData, shop: Awaited<ReturnType<type
     : account;
   const beforeAccountName = row.cashAccountId ? previous?.account ?? null : null;
   const result = {
-    mode: dto.mode, beforeTotal: documentAmount(refund?.remaining ?? row.total), beforePaymentMethod: row.paymentMethod,
-    paymentMethod, cashAccountId: refund ? refund.data.cashAccountId : cashAccountId,
+    mode: dto.mode, beforeTotal: documentAmount(beforeTotal), beforePaymentMethod: target?.paymentMethod ?? row.paymentMethod,
+    ...(target && { returnId: target.id, beforeRefund: documentAmount(target.total), beforeItems: returnItems(target) }),
+    paymentMethod, cashAccountId,
     ...(edit && {
       beforeCashAccountId: row.cashAccountId, beforeAccountName, accountName: account?.account ?? null,
       beforeCashReceived: optionalAmount(row.cashReceived), cashReceived: optionalAmount(edit.data.cashReceived),
       beforeChangeAmount: optionalAmount(row.changeAmount), changeAmount: optionalAmount(edit.data.changeAmount),
     }),
-    afterTotal: documentAmount(refund ? refund.remaining - refund.data.total : edit?.data.total ?? 0n),
+    afterTotal: documentAmount(afterTotal),
     discount: documentAmount(refund?.discount ?? edit?.data.discount ?? 0n),
     taxAmount: documentAmount(refund?.data.taxAmount ?? edit?.data.taxAmount ?? 0n),
     refund: documentAmount(refund?.data.total ?? 0n),
@@ -154,12 +190,13 @@ async function plan(tx: Tx, user: CurrentUserData, shop: Awaited<ReturnType<type
       })) ?? [],
     reviewVersion: digest([shop, saleVersion, account, beforeAccountName, dto.mode, edit, refund, jakartaDateKey(now)]),
   };
-  return { row, edit, refund, now, result };
+  return { row, edit, refund, target, now, result };
 }
 
 async function apply(tx: Tx, user: CurrentUserData, change: Awaited<ReturnType<typeof plan>>, reason: string) {
   const { businessId, userId } = user;
-  const { row, edit, refund, now } = change;
+  const { row, edit, refund, target, now } = change;
+  if (target) return reviseReturn(tx, row, target, refund, userId, now, reason);
   if (refund) return postReturn(tx, refund, userId, row.receiptNumber, now, reason);
   if (edit) {
     for (const { id, unitPrice, amount } of edit.changes) {
@@ -186,23 +223,39 @@ async function apply(tx: Tx, user: CurrentUserData, change: Awaited<ReturnType<t
 
 type Event = { payloadHash: string; requestId: string; reason: string; result: Awaited<ReturnType<typeof plan>>['result'] };
 
+function visibleResult(user: CurrentUserData, result: Event['result']) {
+  return user.role === 'owner' ? result : { ...result, cashAccountId: null };
+}
+
 @Injectable()
 export class PosAdjustmentService {
   constructor(private readonly db: PrismaService) {}
 
   async detail(user: CurrentUserData, id: string) {
     return this.db.$transaction(async tx => {
-      const shop = await owner(tx, user);
+      const shop = await authorizedShop(tx, user);
+      const owner = user.role === 'owner';
       const { row, logs, saleVersion } = await receipt(tx, user.businessId, id);
       const { session, bankAllocation, returns, ...ticket } = row;
+      const latest = owner ? returns[0] : null;
+      const active = owner ? await refundShift(tx, row, user.userId) : null;
       return {
-        saleVersion, sale: saleView({ ...ticket, returns: returns.map(({ total }) => ({ total })) }),
+        saleVersion, sale: saleView({ ...ticket, cashAccountId: owner ? ticket.cashAccountId : null,
+          returns: returns.map(({ total }) => ({ total })) }),
+        saleDrawerAccountId: owner ? session.drawerAccountId : null,
+        refundDrawerAccountId: active?.drawerAccountId ?? null,
         closed: isPeriodClosed(shop.closedThrough, row.createdAt), matched: !!bankAllocation,
         missingCosts: row.items.filter(item => item.costAmount === null).map(item => item.id),
         returned: Array.from(returnedLines(returns).values()),
-        history: logs.map(({ changes, createdAt }) => {
+        latestReturn: latest ? {
+          id: latest.id, createdAt: latest.createdAt, total: documentAmount(latest.total),
+          paymentMethod: latest.paymentMethod, cashAccountId: latest.cashAccountId,
+          closed: isPeriodClosed(shop.closedThrough, latest.createdAt), items: returnItems(latest),
+        } : null,
+        history: logs.filter(log => owner || log.userId === user.userId).flatMap(({ changes, createdAt }) => {
           const { requestId, reason, result } = JSON.parse(changes!) as Event;
-          return { requestId, reason, createdAt, ...result };
+          if (!owner && !supervisorMode(result.mode)) return [];
+          return [{ requestId, reason, createdAt, ...visibleResult(user, result) }];
         }),
       };
     });
@@ -210,7 +263,10 @@ export class PosAdjustmentService {
 
   async preview(user: CurrentUserData, id: string, dto: Adjustment) {
     validate(dto);
-    return this.db.$transaction(async tx => (await plan(tx, user, await owner(tx, user), id, dto)).result);
+    return this.db.$transaction(async tx => {
+      const shop = await authorizedShop(tx, user, dto);
+      return visibleResult(user, (await plan(tx, user, shop, id, dto)).result);
+    });
   }
 
   async save(user: CurrentUserData, id: string, dto: SaveAdjustment) {
@@ -225,14 +281,14 @@ export class PosAdjustmentService {
     const request = resource + ':' + businessId + ':' + requestId;
     const payloadHash = digest([userId, id, reason, dto.mode, dto.saleVersion, dto.reviewVersion, dto.paymentMethod, dto.discount,
       dto.taxPercent, dto.cashReceived, dto.cashAccountId === undefined, dto.cashAccountId,
-      dto.items?.map(item => [item.id, item.qty, item.restock, item.unitPrice])]);
+      dto.items?.map(item => [item.id, item.qty, item.restock, item.unitPrice]), ...(dto.returnId ? [dto.returnId] : [])]);
     return this.db.$transaction(async tx => {
-      const shop = await owner(tx, user);
+      const shop = await authorizedShop(tx, user, dto);
       const prior = await tx.auditLog.findUnique({ where: { id: request } });
       if (prior) {
         const event = JSON.parse(prior.changes!) as Event;
         if (event.payloadHash !== payloadHash) throw new ConflictException('Referensi ini sudah digunakan.');
-        return event.result;
+        return visibleResult(user, event.result);
       }
       const change = await plan(tx, user, shop, id, dto);
       if (change.result.reviewVersion !== dto.reviewVersion) throw stale();
@@ -244,7 +300,7 @@ export class PosAdjustmentService {
       }, (_, value) => typeof value === 'bigint' ? value.toString() : value);
       await tx.auditLog.create({ data: { id: request, businessId, userId, resource, resourceId: id,
         action: dto.mode, changes, createdAt: change.now } });
-      return result;
+      return visibleResult(user, result);
     });
   }
 }

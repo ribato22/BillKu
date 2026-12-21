@@ -108,6 +108,38 @@ describe('POS in cash books, historical balances and month-end', () => {
     }
   });
 
+  it.each([false, true])('restates the effective refund day once after a later correction (revalued %s)', async revalue => {
+    const { businessId } = user;
+    const receipt = await sale();
+    const item = await db.pOSTransactionItem.findFirstOrThrow({ where: { transactionId: receipt.id } });
+    const product = await db.product.create({ data: { businessId, name: 'Teh', trackStock: true, currentStock: 1,
+      unitCost: 40, stockValue: '40', unitCostCurrencyCode: 'IDR', createdAt: last } });
+    const cancelledAt = new Date('2025-02-03T00:00:00Z');
+    const cost = revalue ? 80 : 40;
+    const refund = await db.pOSReturn.create({ data: {
+      businessId, transactionId: receipt.id, currencyCode: 'IDR', currencyMinorUnit: 0, paymentMethod: 'cash',
+      total: 110, taxAmount: 10, costAmount: '40', createdAt: next, items: '[]', reason: 'Retur', cancelledAt,
+    } });
+    const stock = { businessId, productId: product.id, currencyCode: 'IDR', unitCost: 40 };
+    const sourceId = refund.id + ':' + item.id;
+    await db.stockMovement.createMany({ data: [
+      { ...stock, kind: 'opening', delta: 1, previousStock: 0, currentStock: 1, stockValue: '40', createdAt: last },
+      { ...stock, kind: 'pos_return', delta: 1, sourceId, previousStock: 1, currentStock: 2,
+        previousValue: '40', stockValue: '80', createdAt: next },
+      ...(revalue ? [{ ...stock, kind: 'cost', delta: 0, unitCost: cost, previousStock: 2, currentStock: 2,
+        previousValue: '80', stockValue: '160', createdAt: new Date('2025-02-02T00:00:00Z') }] : []),
+      { ...stock, kind: 'pos_return_correction', delta: -1, sourceId, previousStock: 2, currentStock: 1,
+        previousValue: String(2 * cost), unitCost: cost, stockValue: String(cost), createdAt: cancelledAt },
+    ] });
+    for (const day of ['2025-01-31', '2025-02-01', '2025-02-02', '2025-02-03']) {
+      const inventory = day < '2025-02-02' ? 40 : cost;
+      expect((await reports.getBalanceSheet(businessId, 'IDR', day)).assets).toMatchObject({ cash: 110, inventory });
+    }
+    expect(await reports.getProfitLoss(businessId, { currencyCode: 'IDR' })).toMatchObject({ grossProfit: 60, revenue: 100 });
+    expect(await reports.getDashboard(businessId)).toMatchObject({ revenue: { total: 110 } });
+    expect((await reports.getGeneralLedger(businessId, { currencyCode: 'IDR' })).entries).toHaveLength(1);
+  });
+
   it('posts POS refunds once on their own WIB date and keeps the original month intact', async () => {
     const { businessId } = user;
     const receipt = await sale();

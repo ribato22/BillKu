@@ -41,7 +41,7 @@ function receiptLines(sale: Sale, t: Translate) {
 }
 
 export function PosReceipt({ sale, businessName, onClose, onManage }: {
-  sale: Sale; businessName: string; onClose: () => void; onManage: () => void;
+  sale: Sale; businessName: string; onClose: () => void; onManage?: () => void;
 }) {
   const locale = useLocale();
   const t: Translate = (id, en) => locale === "id" ? id : en;
@@ -154,7 +154,7 @@ export function PosReceipt({ sale, businessName, onClose, onManage }: {
               {action === "copied" ? <Check aria-hidden /> : <Copy aria-hidden />}{!shareable && copyLabel}
             </Button>
           </>}
-          {!legacy && <Button type="button" variant="outline" className="grow" disabled={busy} onClick={onManage}>
+          {!legacy && onManage && <Button type="button" variant="outline" className="grow" disabled={busy} onClick={onManage}>
             {t("Kelola struk", "Manage receipt")}
           </Button>}
           <Button type="button" className="grow" onClick={onClose}>{t("Selesai", "Done")}</Button>

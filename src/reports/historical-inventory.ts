@@ -3,7 +3,7 @@ import { carryingValue, trackingMarkers } from '../products/stock-ledger';
 
 type Valuation = Pick<Product, 'currentStock' | 'unitCost' | 'unitCostCurrencyCode' | 'stockValue'>;
 type Snapshot = Valuation & { productId: string; kind: string };
-type VoidedStock = { productId: string; qty: bigint; previousValue: string | null;
+type Restatement = { productId: string; qty: bigint; previousValue: string | null;
   stockValue: string | null; currencyCode: string | null; repriced: bigint };
 export type StockIssue = { id: string; name: string; reason: 'cost' | 'history' };
 
@@ -12,7 +12,7 @@ export async function historicalInventory(db: Prisma.TransactionClient, business
   // Opening movements from the original SQLite migration use CURRENT_TIMESTAMP
   // text, while Prisma writes epoch milliseconds. Use the committed sequence
   // within the cutoff, including when two events share a timestamp.
-  const [rows, catalog, markers, audits, voids] = await Promise.all([
+  const [rows, catalog, markers, audits, restatements] = await Promise.all([
     db.$queryRaw<Snapshot[]>`
       SELECT product_id AS productId, kind, current_stock AS currentStock,
              unit_cost AS unitCost, currency_code AS unitCostCurrencyCode, stock_value AS stockValue
@@ -31,8 +31,10 @@ export async function historicalInventory(db: Prisma.TransactionClient, business
     ] }, orderBy: { createdAt: 'asc' }, select: { resourceId: true, action: true, createdAt: true, changes: true } }),
     // Voids remove the erroneous sale from its original day. Only cutoffs
     // between the two stock movements still need the original value restored.
-    // Real returns, in contrast, always belong to their actual posting day.
-    db.$queryRaw<VoidedStock[]>`
+    // Return revisions affect the original refund date. For a cutoff before
+    // a revaluation, apply the signed quantity at the historical cost instead
+    // of importing the later correction's value into the earlier balance.
+    db.$queryRaw<Restatement[]>`
       SELECT s.product_id AS productId, -s.delta AS qty, s.previous_value AS previousValue,
              s.stock_value AS stockValue, s.currency_code AS currencyCode,
              EXISTS(SELECT 1 FROM stock_movements c WHERE c.business_id = s.business_id
@@ -41,25 +43,35 @@ export async function historicalInventory(db: Prisma.TransactionClient, business
       FROM stock_movements v JOIN stock_movements s ON s.business_id = v.business_id
         AND s.product_id = v.product_id AND s.source_id = v.source_id AND s.kind = 'sale'
       WHERE v.business_id = ${businessId} AND v.kind = 'pos_void'
-        AND s.created_at < ${BigInt(end.getTime())} AND v.created_at >= ${BigInt(end.getTime())} ORDER BY v.id`,
+        AND s.created_at < ${BigInt(end.getTime())} AND v.created_at >= ${BigInt(end.getTime())}
+      UNION ALL
+      SELECT v.product_id, v.delta, v.stock_value, v.previous_value, v.currency_code,
+             EXISTS(SELECT 1 FROM stock_movements c WHERE c.business_id = v.business_id
+               AND c.product_id = v.product_id AND c.kind = 'cost' AND c.id < v.id
+               AND c.created_at >= ${BigInt(end.getTime())})
+      FROM stock_movements v JOIN pos_returns r ON r.business_id = v.business_id
+        AND r.id = substr(v.source_id, 1, instr(v.source_id, ':') - 1)
+      WHERE v.business_id = ${businessId} AND v.kind = 'pos_return_correction'
+        AND r.created_at < ${BigInt(end.getTime())} AND v.created_at >= ${BigInt(end.getTime())}`,
   ]);
   const latest = new Map(rows.map(row => [row.productId, row]));
-  for (const sale of voids) {
-    const snapshot = latest.get(sale.productId);
+  for (const movement of restatements) {
+    const snapshot = latest.get(movement.productId);
     if (!snapshot) continue;
     const value = carryingValue(snapshot);
-    if (sale.repriced && value !== null && snapshot.unitCost !== null) {
+    if (movement.repriced && value !== null && snapshot.unitCost !== null) {
       // As in moveStock, an explicit revaluation supersedes the sale cost.
-      const qty = BigInt(sale.qty), count = BigInt(snapshot.currentStock);
-      const added = count ? (value * qty + count / 2n) / count : snapshot.unitCost * qty;
-      snapshot.stockValue = (value + added).toString();
-    } else if (value !== null && sale.previousValue !== null && sale.stockValue !== null && sale.currencyCode === snapshot.unitCostCurrencyCode) {
-      snapshot.stockValue = (value + BigInt(sale.previousValue) - BigInt(sale.stockValue)).toString();
+      const qty = BigInt(movement.qty), count = BigInt(snapshot.currentStock);
+      const units = qty < 0n ? -qty : qty;
+      const amount = count ? (value * units + count / 2n) / count : snapshot.unitCost * units;
+      snapshot.stockValue = (qty < 0n ? value - amount : value + amount).toString();
+    } else if (value !== null && movement.previousValue !== null && movement.stockValue !== null && movement.currencyCode === snapshot.unitCostCurrencyCode) {
+      snapshot.stockValue = (value + BigInt(movement.previousValue) - BigInt(movement.stockValue)).toString();
     } else {
       snapshot.unitCost = null;
       snapshot.stockValue = null;
     }
-    snapshot.currentStock = Number(snapshot.currentStock) + Number(sale.qty);
+    snapshot.currentStock = Number(snapshot.currentStock) + Number(movement.qty);
   }
   const tracked = new Map(catalog.filter(p => p.createdAt < end || latest.has(p.id)).map(p => [p.id, p.trackStock]));
   const known = new Set<string>();

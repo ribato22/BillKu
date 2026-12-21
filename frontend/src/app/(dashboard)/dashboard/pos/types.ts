@@ -41,6 +41,7 @@ export interface Sale extends Currency {
 
 export interface Shift extends Currency {
   id: string;
+  cashierId: string;
   cashierName: string;
   openedAt: string;
   closedAt: string | null;
@@ -50,6 +51,11 @@ export interface Shift extends Currency {
   totalTx: number;
   voidCount: number;
   refundCash: MinorAmount;
+  drawerAccountId: string | null;
+  cashIn: MinorAmount;
+  cashOut: MinorAmount;
+  cashDeposit: MinorAmount;
+  cashExpense: MinorAmount;
   shiftVersion: string;
   cashSales: MinorAmount;
   byMethod: Record<string, MinorAmount>;

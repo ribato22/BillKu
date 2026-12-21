@@ -6,7 +6,9 @@ import { History as HistoryIcon, LockKeyhole, RefreshCcw } from "lucide-react";
 import { useAuth } from "@/components/auth-provider";
 import { useSync } from "@/components/sync-provider";
 import { Button } from "@/components/ui/button";
-import { authService } from "@/lib/auth";
+import { DrawerControls, useDrawerRecovery } from "./drawer";
+import { isCurrentPosScope } from "./pos-scope";
+import { authService, isRegisterRole } from "@/lib/auth";
 import { readSubmission } from "@/lib/submission-recovery";
 import { Catalog } from "./catalog";
 import { AdjustmentDialog, useAdjustmentRecovery } from "./adjustment";
@@ -19,7 +21,7 @@ import { money, shiftTime, type ActiveShift, type CartLine, type Product, type R
 
 export default function CashierPage() {
   const { business, user, role } = useAuth();
-  if (!business || !user || role !== "owner") return null;
+  if (!business || !user || (role !== "owner" && !isRegisterRole(role))) return null;
   const scope = business.id + ":" + user.id;
   return <Cashier key={scope} scope={scope} name={business.name} />;
 }
@@ -33,6 +35,9 @@ function Cashier({ scope, name }: { scope: string; name: string }) {
   const [receipt, setReceipt] = useState<Sale | null>(null);
   const [manage, setManage] = useState<string | null>(null);
   const recovery = useAdjustmentRecovery(scope);
+  const drawer = useDrawerRecovery(scope);
+  const { role } = useAuth();
+  const canManage = role === "owner" || role === "supervisor";
   const [panel, setPanel] = useState<"close" | "history" | null>(null);
   const [failed, setFailed] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -78,9 +83,9 @@ function Cashier({ scope, name }: { scope: string; name: string }) {
     };
   }, [revision, refresh]);
 
-  async function changeShift(cash?: number) {
+  async function changeShift(cash?: number, drawerAccountId?: string) {
     if (writing.current || !isOnline || sale.pending || shift === undefined ||
-        readSubmission(saleKey(scope)) || readSubmission(recovery.key) || authService.getCacheScope() !== scope.split(":")[0]) return;
+        readSubmission(saleKey(scope)) || (canManage && readSubmission(recovery.key)) || readSubmission(drawer.key) || !isCurrentPosScope(scope)) return;
     writing.current = true;
     current.current?.abort();
     setBusy(true);
@@ -88,7 +93,7 @@ function Cashier({ scope, name }: { scope: string; name: string }) {
     try {
       const res = await authService.fetchWithAuth(shift ? "/pos/sessions/" + shift.id + "/close" : "/pos/sessions/open", {
         method: "POST", signal: AbortSignal.timeout(30000),
-        body: JSON.stringify(shift ? { closingCash: cash, expectedTotalTx: shift.totalTx, expectedVersion: shift.shiftVersion } : { openingCash: cash }),
+        body: JSON.stringify(shift ? { closingCash: cash, expectedTotalTx: shift.totalTx, expectedVersion: shift.shiftVersion } : { openingCash: cash, drawerAccountId }),
       });
       if (!res.ok) throw Error("Unconfirmed");
       const { data } = await res.json();
@@ -107,7 +112,7 @@ function Cashier({ scope, name }: { scope: string; name: string }) {
     }
   }
 
-  const disabled = !isOnline || busy || !!sale.pending || !!recovery.pending || failed;
+  const disabled = !isOnline || busy || !!sale.pending || (canManage && !!recovery.pending) || !!drawer.pending || drawer.corrupt || failed;
   return <div className="mx-auto max-w-7xl space-y-4">
     <div className="flex flex-wrap items-center justify-between gap-2">
       <h1>{t("Kasir", "Register")}</h1>
@@ -125,13 +130,14 @@ function Cashier({ scope, name }: { scope: string; name: string }) {
       "Connect to the internet to save sales.")}</p>}
     {(notice || sale.error) && <p role="alert" className="bk-paper p-3 text-sm text-destructive">{notice || sale.error}</p>}
     {sale.pending && <PendingSale pending={sale.pending} online={isOnline} run={sale.run} />}
-    {recovery.pending && <section role="status" className="bk-paper space-y-2 p-3 text-sm">
+    {canManage && recovery.pending && <section role="status" className="bk-paper space-y-2 p-3 text-sm">
       <p>{t("Perubahan struk belum terkonfirmasi. Periksa statusnya sebelum melanjutkan.", "Receipt change unconfirmed. Check its status before continuing.")}</p>
       <Button variant="outline" disabled={!isOnline} onClick={() => setManage(recovery.pending!.saleId)}>
         {t("Periksa perubahan", "Check change")} · {recovery.pending.receiptNumber}
       </Button>
     </section>}
-    {recovery.corrupt && <p role="alert">{t("Referensi perubahan rusak. Periksa riwayat.", "Invalid saved change. Check receipt history.")}</p>}
+    {canManage && recovery.corrupt && <p role="alert">{t("Referensi perubahan rusak. Periksa riwayat.", "Invalid saved change. Check receipt history.")}</p>}
+    <DrawerControls scope={scope} shift={shift} disabled={disabled} recovery={drawer} refresh={refresh} />
     {failed && <Button variant="outline" onClick={refresh}>{t("Muat ulang sif", "Reload shift")}</Button>}
     {shift === undefined ? !failed && <p role="status">{t("Memeriksa sif…", "Checking shift…")}</p> : !shift ? <>
         {closed && <section aria-live="polite" className="bk-paper mx-auto max-w-md space-y-3 p-5">
@@ -158,8 +164,8 @@ function Cashier({ scope, name }: { scope: string; name: string }) {
       cancel={() => setPanel(null)} disabled={disabled} />}
     {panel === "history" && <History cancel={() => setPanel(null)} view={item => { setPanel(null); setReceipt(item); }} />}
     {receipt && <PosReceipt sale={receipt} businessName={name} onClose={() => setReceipt(null)}
-      onManage={() => { setReceipt(null); setManage(receipt.id); }} />}
-    {manage && <AdjustmentDialog key={manage} saleId={manage} recovery={recovery} refresh={() => { setClosed(null); refresh(); }}
+      onManage={canManage ? () => { setReceipt(null); setManage(receipt.id); } : undefined} />}
+    {canManage && manage && <AdjustmentDialog key={manage} saleId={manage} recovery={recovery} refresh={() => { setClosed(null); refresh(); }}
       close={item => { setManage(null); if (item) setReceipt(item); }} />}
   </div>;
 }

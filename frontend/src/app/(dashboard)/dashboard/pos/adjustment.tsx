@@ -3,6 +3,7 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { useLocale } from "next-intl";
 import { z } from "zod";
+import { useAuth } from "@/components/auth-provider";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
 import { authService } from "@/lib/auth";
@@ -11,8 +12,11 @@ import type { MinorAmount } from "@/lib/money";
 import { clearSubmission, readSubmission, retainSubmission } from "@/lib/submission-recovery";
 import { methodLabel, money, shiftTime, type Sale, type Translate } from "./types";
 import { AdjustmentForm, type Draft } from "./adjustment-form";
+import { isCurrentPosScope } from "./pos-scope";
 
 type Mode = Draft["mode"];
+type Item = { id: string; productName: string; qty: number };
+type ReturnItem = Item & { amount: MinorAmount; restock: boolean };
 type Review = {
   reviewVersion: string; beforeTotal: MinorAmount; afterTotal: MinorAmount;
   paymentMethod: string; taxAmount: MinorAmount; discount: MinorAmount;
@@ -21,19 +25,25 @@ type Review = {
   beforeAccountName: string | null; accountName: string | null;
   beforeCashReceived: MinorAmount | null; cashReceived: MinorAmount | null;
   beforeChangeAmount: MinorAmount | null; changeAmount: MinorAmount | null;
-  items: ({ id: string; productName: string; qty: number } & (
-    { amount: MinorAmount; restock: boolean } | { beforeUnitPrice: MinorAmount; unitPrice: MinorAmount }
-  ))[];
+  items: (ReturnItem | Item & { beforeUnitPrice: MinorAmount; unitPrice: MinorAmount })[];
+  beforeItems?: ReturnItem[]; beforeRefund?: MinorAmount;
 };
 type Change = Review & { requestId: string; mode: Mode; reason: string; createdAt: string };
 export type ReceiptDetail = {
   sale: Sale; history: Change[]; matched: boolean; closed: boolean; saleVersion: string;
+  saleDrawerAccountId: string | null; refundDrawerAccountId: string | null;
   returned: { id: string; qty: number }[]; missingCosts: string[];
+  latestReturn: {
+    id: string; createdAt: string; closed: boolean; total: MinorAmount; paymentMethod: string; items: ReturnItem[];
+  } | null;
 };
 const id = z.string().regex(/^[a-z0-9_-]+$/i);
 const retained = z.object({
   saleId: id, receiptNumber: z.string().min(1).max(100),
-  body: z.looseObject({ mode: z.enum(["correct", "void", "return"]), requestId: z.uuidv4(), reviewVersion: z.string(), reason: z.string() }),
+  body: z.looseObject({
+    mode: z.enum(["correct", "void", "return", "reviseReturn", "cancelReturn"]),
+    requestId: z.uuidv4(), reviewVersion: z.string(), reason: z.string(),
+  }),
 });
 type Attempt = z.infer<typeof retained>;
 const changed = "billku:pos-change";
@@ -50,19 +60,21 @@ export function useAdjustmentRecovery(scope: string) {
   const key = "pos-change:" + scope;
   const raw = useSyncExternalStore(subscribe, () => readSubmission(key), () => null);
   try {
-    return { key, pending: raw === null ? null : retained.parse(JSON.parse(raw)), corrupt: false };
-  } catch { return { key, pending: null, corrupt: true }; }
+    return { key, scope, pending: raw === null ? null : retained.parse(JSON.parse(raw)), corrupt: false };
+  } catch { return { key, scope, pending: null, corrupt: true }; }
 }
 
 function label(mode: Mode, t: Translate) {
   if (mode === "return") return t("Retur barang", "Return items");
+  if (mode === "reviseReturn") return t("Koreksi retur", "Correct return");
+  if (mode === "cancelReturn") return t("Pembatalan retur", "Return cancellation");
   return mode === "void" ? t("Pembatalan", "Cancellation") : t("Koreksi", "Correction");
 }
 
-function ChangedItems({ sale, review, t }: { sale: Sale; review: Review; t: Translate }) {
-  if (!review.items.length) return null;
+function ItemLines({ sale, items, t }: { sale: Sale; items: Review["items"]; t: Translate }) {
+  if (!items.length) return null;
   return <div className="space-y-2 text-sm">
-    {review.items.map(line => <div key={line.id} className="flex flex-wrap justify-between gap-1">
+    {items.map(line => <div key={line.id} className="flex flex-wrap justify-between gap-1">
       <span>{line.qty} × {line.productName}
         {"restock" in line && " · " + (line.restock ? t("Layak jual", "Saleable") : t("Rusak", "Damaged"))}
       </span>
@@ -70,6 +82,19 @@ function ChangedItems({ sale, review, t }: { sale: Sale; review: Review; t: Tran
         ? money(sale, line.beforeUnitPrice) + " → " + money(sale, line.unitPrice)
         : money(sale, line.amount)}</span>
     </div>)}
+  </div>;
+}
+
+function ChangedItems({ sale, review, t }: { sale: Sale; review: Review; t: Translate }) {
+  if (!review.beforeItems?.length) return <ItemLines sale={sale} items={review.items} t={t} />;
+  return <div className="space-y-2">
+    <p className="font-medium">{review.items.length ? t("Retur sebelumnya", "Previous return") : t("Retur yang dibatalkan", "Cancelled return")}</p>
+    <ItemLines sale={sale} items={review.beforeItems} t={t} />
+    {!!review.items.length && <>
+      <p className="font-medium">{t("Retur setelah koreksi", "Corrected return")}</p>
+      <ItemLines sale={sale} items={review.items} t={t} />
+    </>}
+    {review.beforeRefund != null && <p className="bk-amount">Refund · {money(sale, review.beforeRefund)} → {money(sale, review.refund)}</p>}
   </div>;
 }
 
@@ -114,6 +139,9 @@ export function AdjustmentDialog({ saleId, recovery, close, refresh }: {
   close: (item?: Sale) => void; refresh: () => void;
 }) {
   const locale = useLocale();
+  const { role } = useAuth();
+  const owner = role === "owner";
+  const permitted = (action: Mode) => owner || role === "supervisor" && (action === "return" || action === "void");
   const t: Translate = (id, en) => locale === "id" ? id : en;
   const path = "/pos/transactions/" + saleId + "/adjustments";
   const [detail, setDetail] = useState<ReceiptDetail | null>();
@@ -125,8 +153,7 @@ export function AdjustmentDialog({ saleId, recovery, close, refresh }: {
   const [message, setMessage] = useState("");
   const [missing, setMissing] = useState("");
   const lock = useRef(false);
-  const { key, pending } = recovery;
-  const business = key.split(":")[1];
+  const { key, scope, pending } = recovery;
   const sale = detail?.sale;
   const content = useRef<HTMLDivElement>(null);
   const stage = preview ? "review" : mode ?? "details";
@@ -148,7 +175,7 @@ export function AdjustmentDialog({ saleId, recovery, close, refresh }: {
   }
 
   async function review(input: Draft) {
-    if (lock.current || pending || !detail) return;
+    if (lock.current || pending || !detail || !permitted(input.mode) || !isCurrentPosScope(scope)) return;
     const draft = { ...input, saleVersion: detail.saleVersion };
     lock.current = true;
     setBusy(true);
@@ -165,7 +192,7 @@ export function AdjustmentDialog({ saleId, recovery, close, refresh }: {
   }
 
   async function submit(item: Attempt, action: "new" | "check" | "resume") {
-    if (lock.current || item.saleId !== saleId || authService.getCacheScope() !== business) return;
+    if (lock.current || item.saleId !== saleId || !isCurrentPosScope(scope) || !permitted(item.body.mode)) return;
     lock.current = true;
     setBusy(true);
     setMissing("");
@@ -223,7 +250,8 @@ export function AdjustmentDialog({ saleId, recovery, close, refresh }: {
       {error && <p role="alert" className="text-destructive">{error}</p>}
       {message && <p role="status" className="font-medium text-primary">{message}</p>}
       {pending && busy ? <p role="status">{t("Memeriksa perubahan…", "Checking change…")}</p> :
-        pending ? pending.saleId !== saleId ? <p>{t("Periksa perubahan struk lain terlebih dahulu.", "Check the other receipt change first.")}</p> :
+        pending ? !permitted(pending.body.mode) ? <p>{t("Hubungi pemilik untuk memeriksa perubahan.", "Ask the owner to review this change.")}</p> :
+        pending.saleId !== saleId ? <p>{t("Periksa perubahan struk lain terlebih dahulu.", "Check the other receipt change first.")}</p> :
         <>
           <p>{label(pending.body.mode, t)} · {pending.body.reason}</p>
           {missing === pending.body.requestId && <>
@@ -233,10 +261,10 @@ export function AdjustmentDialog({ saleId, recovery, close, refresh }: {
           <Button disabled={busy} variant="outline" onClick={() => submit(pending, "check")}>{t("Periksa status", "Check status")}</Button>
         </> :
         !detail ? <p>{detail === null ? t("Tutup dan buka ulang untuk mencoba lagi.", "Close and reopen to retry.") : t("Memuat…", "Loading…")}</p> :
-        !mode ? <Overview detail={detail} edit={edit} locale={locale} t={t} /> :
+        !mode ? <Overview detail={detail} edit={edit} locale={locale} t={t} owner={owner} /> :
         <>
           <div hidden={!!preview}>
-            <AdjustmentForm detail={detail} mode={mode} busy={busy} t={t} review={review} cancel={() => edit()} />
+            <AdjustmentForm detail={detail} mode={mode} busy={busy} t={t} review={review} cancel={() => edit()} owner={owner} />
           </div>
           {preview && <ReviewChange sale={detail.sale} review={preview.review} mode={mode} t={t}
             reason={reason} setReason={setReason} confirm={confirm} back={() => setPreview(undefined)} busy={busy} />}
@@ -246,10 +274,10 @@ export function AdjustmentDialog({ saleId, recovery, close, refresh }: {
   </Dialog>;
 }
 
-function Overview({ detail, edit, locale, t }: {
-  detail: ReceiptDetail; edit: (next: Mode) => void; locale: string; t: Translate;
+function Overview({ detail, edit, locale, t, owner }: {
+  detail: ReceiptDetail; edit: (next: Mode) => void; locale: string; t: Translate; owner: boolean;
 }) {
-  const { sale, matched, closed, history, returned, missingCosts } = detail;
+  const { sale, matched, closed, history, returned, missingCosts, latestReturn } = detail;
   const canReturn = sale.items.some(line => (returned.find(item => item.id === line.id)?.qty ?? 0) < line.qty);
   return <>
     <div className="bk-paper flex flex-wrap items-center justify-between gap-2 p-3">
@@ -262,13 +290,33 @@ function Overview({ detail, edit, locale, t }: {
       closed ? <p>{t("Periode penjualan sudah ditutup.", "Sale period closed.")}</p> :
       matched ? <p>{t("Lepas pencocokan bank sebelum mengoreksi atau membatalkan struk.", "Unlink the bank deposit before correcting or voiding the receipt.")}</p> :
       <div className="flex flex-wrap gap-2">
-        <Button className="grow" onClick={() => edit("correct")}>{t("Koreksi", "Correct")}</Button>
+        {owner && <Button className="grow" onClick={() => edit("correct")}>{t("Koreksi", "Correct")}</Button>}
         <Button variant="outline" className="grow text-destructive" onClick={() => edit("void")}>
           {t("Batalkan transaksi", "Void sale")}
         </Button>
       </div>}
+    {owner && !sale.voidedAt && latestReturn && <section className="space-y-3 rounded-md border p-3">
+      <div>
+        <h3 className="font-semibold">{t("Retur terakhir", "Latest return")}</h3>
+        <p className="text-xs text-muted-foreground">{shiftTime(latestReturn.createdAt, locale)}</p>
+      </div>
+      <ItemLines sale={sale} items={latestReturn.items} t={t} />
+      <p className="flex flex-wrap justify-between gap-1">
+        <span>Refund · {methodLabel(latestReturn.paymentMethod, t)}</span>
+        <strong className="bk-amount">{money(sale, latestReturn.total)}</strong>
+      </p>
+      {latestReturn.closed
+        ? <p>{t("Periode retur ini sudah ditutup.", "This return belongs to a closed period.")}</p>
+        : <div className="flex flex-wrap gap-2">
+          <Button variant="outline" className="grow" onClick={() => edit("reviseReturn")}>{label("reviseReturn", t)}</Button>
+          <Button variant="outline" className="grow text-destructive" onClick={() => edit("cancelReturn")}>
+            {t("Batalkan retur", "Cancel return")}
+          </Button>
+        </div>}
+    </section>}
     {!sale.voidedAt && canReturn && (missingCosts.length
-      ? <p>{t("Lengkapi HPP struk di Laba Rugi untuk memproses retur.", "Complete receipt costs in Profit and loss before returning items.")}</p>
+      ? <p>{owner ? t("Lengkapi HPP struk di Laba Rugi untuk memproses retur.", "Complete receipt costs in Profit and loss before returning items.") :
+        t("Minta pemilik melengkapi biaya barang sebelum retur.", "Ask the owner to complete item costs before processing a return.")}</p>
       : <Button variant="outline" onClick={() => edit("return")}>{t("Retur barang", "Return items")}</Button>)}
     {!!history.length && <section>
       <h3 className="font-semibold">{t("Riwayat perubahan", "Change history")}</h3>
@@ -276,7 +324,7 @@ function Overview({ detail, edit, locale, t }: {
         <p className="font-medium">{label(entry.mode, t)} · {entry.mode === "correct" && entry.beforePaymentMethod !== entry.paymentMethod &&
           methodLabel(entry.beforePaymentMethod, t) + " → "}{methodLabel(entry.paymentMethod, t)}</p>
         <ChangedItems sale={sale} review={entry} t={t} />
-        {entry.mode === "correct" && <PaymentChanges sale={sale} review={entry} t={t} />}
+        {owner && entry.mode === "correct" && <PaymentChanges sale={sale} review={entry} t={t} />}
         {entry.mode === "return" && <p className="bk-amount">Refund · {money(sale, entry.refund)}</p>}
         <p className="bk-amount">{String(entry.beforeTotal) === String(entry.afterTotal)
           ? "Total · " + money(sale, entry.afterTotal)
@@ -294,12 +342,18 @@ function ReviewChange({ sale, review, mode, t, reason, setReason, confirm, back,
 }) {
   const voiding = mode === "void";
   const returning = mode === "return";
+  const cancelling = mode === "cancelReturn";
+  const revising = mode === "reviseReturn" || cancelling;
   const rows = [
-    ...(String(review.beforeTotal) === String(review.afterTotal) ? [["Total", money(sale, review.afterTotal)]] : [
+    ...(revising ? [
+      [t("Penjualan bersih sebelumnya", "Previous net sale"), money(sale, review.beforeTotal)],
+      [t("Penjualan bersih sesudahnya", "New net sale"), money(sale, review.afterTotal)],
+      [t("Metode refund", "Refund method"), methodLabel(review.paymentMethod, t)],
+    ] : String(review.beforeTotal) === String(review.afterTotal) ? [["Total", money(sale, review.afterTotal)]] : [
       [t("Sebelum", "Before"), money(sale, review.beforeTotal)],
       [t("Sesudah", "After"), money(sale, review.afterTotal)],
     ]),
-    ...(!voiding ? [
+    ...(!voiding && !revising ? [
       [t("Diskon", "Discount"), money(sale, review.discount)],
       [t("Pajak", "Tax"), money(sale, review.taxAmount)],
       [returning ? t("Metode refund", "Refund method") : t("Metode", "Payment"), methodLabel(review.paymentMethod, t)],
@@ -317,14 +371,18 @@ function ReviewChange({ sale, review, mode, t, reason, setReason, confirm, back,
     {returning && BigInt(review.refund) > 0 && <p className="font-medium">{t(
       "Pastikan dana sudah dikembalikan. BillKu hanya mencatat refund dan tidak mengirim uang.",
       "Confirm that you have returned the funds. BillKu records this refund and does not send money.")}</p>}
+    {revising && String(review.beforeRefund) !== String(review.refund) && <p className="font-medium">{t(
+      "Selesaikan selisih dana dengan pelanggan. BillKu hanya memperbarui catatan dan tidak memindahkan uang.",
+      "Settle the difference with the customer. BillKu updates records and does not move funds.")}</p>}
     <label className="grid gap-1">{t("Alasan internal", "Private reason")}
       <textarea className="min-h-20 rounded-md border bg-card p-3 text-base" maxLength={500} required
         value={reason} onChange={e => setReason(e.target.value)} disabled={busy} />
     </label>
     <div className="flex flex-wrap gap-2">
       <Button disabled={busy} variant="outline" className="grow" onClick={back}>{t("Kembali", "Back")}</Button>
-      <Button disabled={!reason.trim() || busy} className="grow" variant={voiding ? "destructive" : "default"} onClick={confirm}>
-        {voiding ? t("Ya, batalkan transaksi", "Yes, void sale") : returning
+      <Button disabled={!reason.trim() || busy} className="grow" variant={voiding || cancelling ? "destructive" : "default"} onClick={confirm}>
+        {cancelling ? t("Ya, batalkan retur", "Yes, cancel return") : revising ? t("Simpan koreksi retur", "Save return correction") :
+          voiding ? t("Ya, batalkan transaksi", "Yes, void sale") : returning
           ? BigInt(review.refund) > 0 ? t("Catat retur dan refund", "Record return and refund") : t("Catat retur", "Record return")
           : t("Simpan koreksi", "Save correction")}
       </Button>
