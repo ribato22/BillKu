@@ -18,6 +18,7 @@ interface InvoiceMargin {
   marginPercent: number | null;
   missingCostCount: number;
   returnCount?: number;
+  manualCreditAmount?: number;
   historicalCostCount?: number;
 }
 
@@ -46,18 +47,26 @@ export function InvoiceMarginCard({ invoiceId }: { invoiceId: string }) {
   const money = (value: number | null) => value === null || !margin
     ? t("unavailable")
     : formatMoney(value, margin.currencyCode, margin.currencyMinorUnit);
+  const credit = margin?.manualCreditAmount;
+  const title = credit ? (margin?.returnCount ? "creditReturnTitle" : "creditTitle") :
+    margin?.returnCount ? "returnTitle" : "title";
 
   return <section aria-labelledby="invoice-margin-title" className="print:hidden">
     <Card className="gap-4 p-4 sm:p-6">
       <div>
-        <h2 id="invoice-margin-title" className="font-semibold">{t(margin?.returnCount ? "returnTitle" : "title")}</h2>
+        <h2 id="invoice-margin-title" className="font-semibold">{t(title)}</h2>
         <p className="mt-1 text-sm text-muted-foreground">{t(margin?.returnCount ? "returnBasis" : "basis")}</p>
       </div>
       {failed ? <div className="space-y-2">
         <p role="alert" className="text-sm">{t("loadError")}</p>
         <Button type="button" variant="outline" onClick={() => { setFailed(false); setAttempt(n => n + 1); }}>{t("retry")}</Button>
       </div> : !margin ? <p role="status" className="text-sm text-muted-foreground">{t("loading")}</p> : <>
-        <dl className="grid gap-3 text-sm sm:grid-cols-3">
+        {!!credit && <div className="space-y-1 border-l-2 border-primary pl-3 text-sm wrap-anywhere">
+          <p className="font-medium tabular-nums">{t("creditApplied", { amount: money(credit) })}</p>
+          <p className="text-muted-foreground">{t("creditBasis")}</p>
+          {margin.netSales === 0 && <p className="text-muted-foreground">{t("zeroSales")}</p>}
+        </div>}
+        <dl className="grid gap-3 text-sm wrap-anywhere sm:grid-cols-3">
           <div><dt className="text-muted-foreground">{t("sales")}</dt><dd className="font-medium tabular-nums">{money(margin.netSales)}</dd></div>
           <div><dt className="text-muted-foreground">{t("cost")}</dt><dd className="font-medium tabular-nums">{margin.totalCost === null && margin.status !== "out_of_range" ? t("unknownCost") : money(margin.totalCost)}</dd></div>
           <div><dt className="text-muted-foreground">{t("profit")}</dt><dd className="font-semibold tabular-nums">

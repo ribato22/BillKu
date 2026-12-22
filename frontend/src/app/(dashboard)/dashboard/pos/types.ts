@@ -53,6 +53,7 @@ export interface Shift extends Currency {
   closedAt: string | null;
   previousSessionId: string | null;
   previousCash: MinorAmount | null;
+  openingCount?: { id: string; countedAt: string; amount: MinorAmount };
   handoverEntries?: HandoverEntry[];
   expectedOpeningCash?: MinorAmount | null;
   openingDifference: MinorAmount | null;

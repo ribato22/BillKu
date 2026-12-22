@@ -11,6 +11,11 @@ type Tx = Prisma.TransactionClient;
 export type Item = Pick<BankStatementEntry, 'date' | 'reference' | 'amount' | 'currencyCode' | 'currencyMinorUnit' | 'direction'>;
 const resource = 'bank-import';
 
+export class ImportStatus {
+  @IsUUID() requestId!: string;
+  @Matches(/^[a-f0-9]{64}$/) reviewVersion!: string;
+}
+
 export class ImportChange {
   @IsIn(['move', 'cancel']) action!: 'move' | 'cancel';
   @Transform(({ obj }) => obj.revision) @IsInt() @Min(0) revision!: number;
@@ -28,6 +33,34 @@ export async function bankOwner(tx: Tx, { userId, businessId }: Pick<CurrentUser
   const business = await tx.business.findFirst({ where: { id: businessId, userId }, select: { closedThrough: true } });
   if (!business) throw new ForbiddenException('Hanya pemilik usaha yang dapat mengelola impor bank.');
   return business;
+}
+
+export const importAuditId = (businessId: string, requestId: string) => 'import:' + businessId + ':' + requestId.toLowerCase();
+
+export async function importStatus(tx: Tx, user: CurrentUserData, input: ImportStatus) {
+  const { businessId, userId } = user;
+  await bankOwner(tx, user);
+  const audit = await tx.auditLog.findFirst({
+    where: { businessId, id: importAuditId(businessId, input.requestId) },
+    select: { userId: true, resource: true, resourceId: true, action: true, changes: true },
+  });
+  if (!audit) return { status: 'missing' };
+  // Older audits contain only a hash over the entire CSV. Never ask for the
+  // file to check status, or turn an unprovable outcome into a retry.
+  const changed = { status: 'changed' };
+  if (audit.userId !== userId || audit.resource !== resource || audit.action !== 'import' || !audit.changes) return changed;
+  const saved = JSON.parse(audit.changes);
+  if (!saved?.reviewVersion || saved.reviewVersion !== input.reviewVersion || !saved.result) return changed;
+  const { imported, duplicates, excluded } = saved.result;
+  if (![imported, duplicates, excluded ?? 0].every(n => Number.isSafeInteger(n) && n >= 0)) return changed;
+  if (imported > 0) {
+    const batch = await tx.bankImport.findFirst({
+      where: { businessId, id: audit.resourceId, revision: 0, cancelledAt: null },
+      select: { _count: { select: { entries: true } } },
+    });
+    if (batch?._count.entries !== imported) return changed;
+  } else if (audit.resourceId !== businessId) return changed;
+  return { status: 'saved', result: { imported, duplicates, ...(excluded != null && { excluded }) } };
 }
 
 export function accountKey(value: string) {
@@ -111,7 +144,8 @@ export async function importHistory(tx: Tx, user: CurrentUserData, page: number,
   return { data, meta: { total, page, pageSize } };
 }
 
-export async function changeImport(tx: Tx, user: CurrentUserData, id: string, input: ImportChange, confirm?: ConfirmImportChange) {
+export async function changeImport(tx: Tx, user: CurrentUserData, id: string, input: ImportChange, confirm?: ConfirmImportChange,
+  checkOnly = false) {
   const { businessId, userId } = user;
   const { closedThrough } = await bankOwner(tx, user);
   const { action, revision, accountId } = input;
@@ -124,14 +158,27 @@ export async function changeImport(tx: Tx, user: CurrentUserData, id: string, in
   const auditId = confirm && 'revise-import:' + businessId + ':' + confirm.requestId.toLowerCase();
   const payloadHash = digest([id, action, revision, accountId, reason, confirm?.reviewVersion, confirm?.acceptWarnings]);
   if (auditId) {
-    const prior = await tx.auditLog.findUnique({ where: { id: auditId } });
+    const prior = await tx.auditLog.findFirst({ where: { id: auditId, businessId } });
     if (prior) {
-      if (prior.businessId !== businessId || !prior.changes || JSON.parse(prior.changes).payloadHash !== payloadHash) throw changeConflict();
+      const saved = prior.changes && JSON.parse(prior.changes);
+      if (!saved || saved.payloadHash !== payloadHash) throw changeConflict();
+      if (checkOnly) {
+        const current = await tx.bankImport.findFirst({ where: { businessId, id },
+          select: { revision: true, cancelledAt: true, accountId: true } });
+        if (!current) return { status: 'deleted' };
+        if (prior.userId !== userId || prior.resource !== resource || prior.resourceId !== id || prior.action !== action ||
+          current.revision !== revision + 1 || saved.revision !== current.revision ||
+          (action === 'cancel' ? !current.cancelledAt : current.cancelledAt || current.accountId !== accountId)) throw changeConflict();
+        return { status: 'saved' };
+      }
       return { id };
     }
   }
   const batch = await tx.bankImport.findFirst({ where: { businessId, id }, include: includeEntries });
-  if (!batch) throw new NotFoundException('Impor tidak ditemukan.');
+  if (!batch) {
+    if (checkOnly) return { status: 'deleted' };
+    throw new NotFoundException('Impor tidak ditemukan.');
+  }
   const entries = batch.entries;
   if (batch.cancelledAt || batch.revision !== revision || !entries.length || entries.some(r => r.businessId !== businessId)) throw changeConflict();
   await assertPeriodOpen(tx, businessId, ...entries.map(e => e.date));
@@ -157,6 +204,7 @@ export async function changeImport(tx: Tx, user: CurrentUserData, id: string, in
     entries.map(e => [e.id, e.matchVersion])]);
   if (!confirm || !auditId) return { ...preview, reviewVersion };
   requireReview(confirm, reviewVersion, warnings);
+  if (checkOnly) return { status: 'missing' };
   const updated = await tx.bankImport.updateMany({ where: { id, businessId, revision, cancelledAt: null },
     data: { revision: { increment: 1 }, ...(bank ? { accountId: bank.id, account: bank.account } :
       { cancelledAt: new Date(), cancelledSummary: JSON.stringify(details) }) } });

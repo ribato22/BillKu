@@ -73,10 +73,16 @@ test("mobile import move survives a lost response, changes only statement balanc
     requestId: expect.any(String), reviewVersion: expect.any(String) });
   await page.reload();
   await page.getByRole("button", { name: "Periksa perubahan impor" }).click();
-  const replay = page.waitForRequest(path);
+  const writes: object[] = [];
+  const checks: object[] = [];
+  page.on("request", req => {
+    if (req.url().endsWith("/change")) writes.push(req.postDataJSON());
+    if (req.url().endsWith("/change/status")) checks.push(req.postDataJSON());
+  });
   await button("Periksa perubahan impor").click();
-  expect((await replay).postDataJSON()).toEqual(first);
   await expect(dialog).toContainText("Impor dipindahkan.");
+  expect(checks).toEqual([first]);
+  expect(writes).toEqual([]);
   await dialog.getByText("Riwayat perubahan (1)").click();
   await expect(dialog.getByText("Salah rekening")).toBeVisible();
   expect(await history()).toMatchObject([{ accountId: targetId, revision: original.revision + 1, changes: [{ action: "move" }] }]);
@@ -92,8 +98,27 @@ test("mobile import move survives a lost response, changes only statement balanc
   await button("Tinjau perubahan").click();
   await expect(dialog).toContainText(/IN-01.*IN-02/);
   expect(await api(ledger)).toHaveLength(2);
+  await page.route(path, route => route.abort("connectionreset"), { times: 1 });
   await button("Ya, batalkan impor").click();
+  await expect(dialog.getByRole("alert")).toContainText("belum diketahui");
+  // An older tab used sessionStorage and an untagged attempt.
+  await page.evaluate(() => {
+    const key = Object.keys(localStorage).find(key => key.startsWith("bank-import:"))!;
+    const prior = JSON.parse(localStorage.getItem(key)!);
+    delete prior.kind;
+    sessionStorage.setItem(key, JSON.stringify(prior));
+    localStorage.removeItem(key);
+  });
+  await page.reload();
+  await page.getByRole("button", { name: "Periksa perubahan impor" }).click();
+  await button("Periksa perubahan impor").click();
+  await expect(button("Kirim ulang")).toBeEnabled();
+  expect(await api(ledger)).toHaveLength(2);
+  expect(writes).toHaveLength(1);
+  await button("Kirim ulang").click();
   await expect(dialog).toContainText("Impor dibatalkan.");
+  expect(writes).toEqual([writes[0], writes[0]]);
+  expect(checks).toEqual([first, writes[0], writes[0]]);
   await expect(dialog.getByText("Riwayat perubahan (2)")).toBeVisible();
   await expect(button("Batalkan impor")).toHaveCount(0);
   expect(await history()).toMatchObject([{ cancelledAt: expect.any(String), count: 2, changes: [
@@ -102,6 +127,39 @@ test("mobile import move survives a lost response, changes only statement balanc
   expect(await api(ledger)).toHaveLength(0);
   await button("Tutup").click();
   await expect(mutation).toHaveCount(0);
+});
+
+test("a competing move prevents a missing cancellation from being resent after a fresh status check", async ({ page, baseURL }) => {
+  const { api, sourceId, targetId, history, dialog, button } = await setup(page, baseURL!);
+  const initial = { account: "Bank A", accountId: sourceId, csv };
+  const checked = await api(ledger + "/preview", initial);
+  await api(ledger + "/import", { ...initial, requestId: randomUUID(), reviewVersion: checked.reviewVersion });
+  const [original] = await history();
+  const path = imports + "/" + original.id;
+  await page.goto(screen);
+  await page.getByRole("button", { name: "Riwayat impor", exact: true }).click();
+  await button("Batalkan impor").click();
+  await dialog.getByLabel("Alasan pembatalan").fill("Berkas keliru");
+  await button("Tinjau perubahan").click();
+  const writes: string[] = [];
+  await page.route("**/" + path + "/change", route => {
+    writes.push(route.request().url());
+    return route.abort("connectionreset");
+  });
+  await button("Ya, batalkan impor").click();
+  await button("Periksa perubahan impor").click();
+  await expect(button("Kirim ulang")).toBeEnabled();
+  const move = { action: "move", revision: original.revision, accountId: targetId };
+  const { reviewVersion } = await api(path + "/preview", move);
+  await api(path + "/change", { ...move, reviewVersion, requestId: randomUUID(), reason: "Pindah ke Bank B" });
+  await button("Kirim ulang").click();
+  await expect(dialog).toContainText("Impor sudah berubah");
+  await expect(button("Kirim ulang")).toHaveCount(0);
+  await button("Tutup pemeriksaan").click();
+  await expect(dialog).toContainText("Pemeriksaan ditutup");
+  expect(writes).toHaveLength(1);
+  expect(await api(ledger)).toHaveLength(2);
+  expect(await history()).toMatchObject([{ accountId: targetId, cancelledAt: null, revision: original.revision + 1 }]);
 });
 
 test("a move with cross-account duplicates requires a fresh confirmation and rejects stale previews", async ({ page, baseURL }) => {

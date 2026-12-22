@@ -3,6 +3,7 @@
 import { useState } from "react";
 import { useLocale, useTranslations } from "next-intl";
 import { Input } from "@/components/ui/input";
+import { CashOutflowCheck } from "@/components/cash-outflow-check";
 import { generateId } from "@/lib/id";
 import { jakartaDay } from "@/lib/jakarta-date";
 import { exactMinorUnits } from "@/lib/money";
@@ -16,6 +17,7 @@ export function CorrectSettlement({ entry, part, submit, ...props }: FormProps &
   const t = useTranslations("purchaseOrders"), methods = useTranslations("paymentReceipt.methods");
   const dates = new Intl.DateTimeFormat(useLocale(), { timeZone: "Asia/Jakarta", dateStyle: "medium" });
   const [cancel, setCancel] = useState(false);
+  const [cashBlocked, setCashBlocked] = useState(false);
   const [input, setInput] = useState("");
   const [reason, setReason] = useState("");
   const [date, setDate] = useState(() => jakartaDay.format(new Date()));
@@ -42,10 +44,11 @@ export function CorrectSettlement({ entry, part, submit, ...props }: FormProps &
     : product && delta < 0 && BigInt(product.currentStock) + delta < 0 ? t("stockTooLow")
     : "";
   const title = t(refund ? "correctFunds" : "correctReplacement");
+  const reduction = refund && !error && delta < 0;
   const label = t(cancel ? "cancelSettlement" : "saveCorrection");
 
   return <FormFrame {...props} title={title} label={label} destructive={cancel}
-    valid={!error && validDay && !!reason.trim() && confirmed} confirm={() => submit({
+    valid={!error && validDay && !!reason.trim() && confirmed && !(reduction && cashBlocked)} confirm={() => submit({
       orderId: order.id, settleReturnId: entry.id, settlementId: part.id,
       label: order.orderNumber + " · " + title + " · " + describe(previous) + " → " + describe(actual),
       body: { requestId: generateId(), expectedVersion: entry.settlementVersion, reason: reason.trim(), date,
@@ -84,6 +87,8 @@ export function CorrectSettlement({ entry, part, submit, ...props }: FormProps &
       </>}
       <p className="text-muted-foreground">{t("settlementHint")}</p>
     </div>}
+    {part.cashAccountId && reduction && <CashOutflowCheck accountId={part.cashAccountId}
+      amount={String(-delta)} digits={digits} onBlocked={setCashBlocked} />}
     <label className="grid gap-1.5">{t("correctionDate")}
       <Input className="h-11" type="date" value={date} min={entry.minimumSettlementDate} max={today} disabled={saving}
         required onChange={event => { setDate(event.target.value); setConfirmed(false); }} />

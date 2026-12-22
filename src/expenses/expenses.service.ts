@@ -2,15 +2,26 @@ import { BadRequestException, ConflictException, Injectable, NotFoundException }
 import { ExpenseCategory, Prisma } from '@prisma/client';
 import { createHash } from 'node:crypto';
 import { assertPeriodOpen } from '../common/period-lock';
+import { jakartaDay } from '../common/jakarta-calendar';
 import { PrismaService } from '../prisma/prisma.service';
 import { CreateExpenseDto, UpdateExpenseDto } from './dto';
 import { documentAmount } from '../payments/payment-receipt';
 import { requireUnmatched } from '../payments/bank-record-lock';
 import { assertCashAccount, assertOutsideDrawer } from '../payments/cash-account';
+import { checkCashOutflow, guardCashRevision } from '../payments/cash-outflow';
 import { catalogCurrency } from '../reports/report-currency';
 import { reportDateRange } from '../reports/report-period';
 
 type Filters = { currencyCode?: string; categoryType?: string; from?: string; to?: string };
+
+async function expenseSource(tx: Prisma.TransactionClient, businessId: string, currencyCode: string,
+  date: Date, id?: string | null) {
+  const account = await assertCashAccount(tx, businessId, currencyCode, date, id);
+  // Future expenses would bypass today's physical count until the next WIB day.
+  if (account?.kind === 'cash' && jakartaDay(date) > jakartaDay(new Date())) {
+    throw new BadRequestException('Pilih tanggal hari ini atau sebelumnya untuk pengeluaran tunai.');
+  }
+}
 
 async function assertEditable(tx: Prisma.TransactionClient, businessId: string, id: string) {
   await requireUnmatched(tx, businessId, 'expense', id);
@@ -110,7 +121,8 @@ export class ExpensesService {
         const previous = await replay(tx);
         if (previous) return previous;
         await assertPeriodOpen(tx, businessId, date);
-        await assertCashAccount(tx, businessId, currencyCode, date, dto.cashAccountId);
+        await expenseSource(tx, businessId, currencyCode, date, dto.cashAccountId);
+        await checkCashOutflow(tx, businessId, dto.cashAccountId, BigInt(dto.amount));
         const expense = await tx.expense.create({ data: {
           businessId, categoryType: dto.categoryType as ExpenseCategory, description: dto.description,
           amount: BigInt(dto.amount), date, vendorName: dto.vendorName, receiptUrl: dto.receiptUrl,
@@ -140,11 +152,12 @@ export class ExpensesService {
       await assertPeriodOpen(tx, businessId, expense.date, date);
       await assertEditable(tx, businessId, id);
       const cashAccountId = dto.cashAccountId === undefined ? expense.cashAccountId : dto.cashAccountId;
-      await assertCashAccount(tx, businessId, expense.currencyCode, date ?? expense.date, cashAccountId);
+      await expenseSource(tx, businessId, expense.currencyCode, date ?? expense.date, cashAccountId);
       if (expense.cashAccountId !== cashAccountId) {
         throw new ConflictException('Gunakan Buku kas untuk memilih atau mengoreksi rekening pengeluaran.');
       }
-      return tx.expense.update({ where: { id }, data: {
+      const verify = await guardCashRevision(tx, businessId, cashAccountId);
+      const updated = await tx.expense.update({ where: { id }, data: {
         cashAccountId,
         ...(dto.categoryType && { categoryType: dto.categoryType as 'operational' | 'material' | 'salary' | 'utilities' | 'marketing' | 'other' }),
         ...(dto.description && { description: dto.description }),
@@ -154,6 +167,8 @@ export class ExpensesService {
         ...(dto.receiptUrl !== undefined && { receiptUrl: dto.receiptUrl }),
         ...(dto.notes !== undefined && { notes: dto.notes }),
       } });
+      await verify();
+      return updated;
     });
   }
 

@@ -5,6 +5,7 @@ import { useLocale, useTranslations } from "next-intl";
 import { Button } from "@/components/ui/button";
 import { DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
+import { CashOutflowCheck } from "@/components/cash-outflow-check";
 import { generateId } from "@/lib/id";
 import { jakartaDay } from "@/lib/jakarta-date";
 import { toMinorUnits } from "@/lib/money";
@@ -16,6 +17,7 @@ export function CorrectInstallment({ order, payment, submit, back, saving, error
   const t = useTranslations("purchaseOrders"), common = useTranslations("common");
   const dates = new Intl.DateTimeFormat(useLocale(), { timeZone: "Asia/Jakarta", dateStyle: "medium" });
   const [cancel, setCancel] = useState(false);
+  const [cashBlocked, setCashBlocked] = useState(false);
   const [value, setValue] = useState("");
   const [reason, setReason] = useState("");
   const [date, setDate] = useState(() => jakartaDay.format(new Date()));
@@ -32,6 +34,7 @@ export function CorrectInstallment({ order, payment, submit, back, saving, error
   const tooHigh = valid && BigInt(actualAmount) > limit;
   const tooLow = valid && BigInt(actualAmount) < minimum;
   const ready = valid && !unchanged && !tooHigh && !tooLow;
+  const increase = ready && BigInt(actualAmount) > previous;
   const action = t(cancel ? "cancelInstallment" : "saveCorrection");
 
   return <>
@@ -70,6 +73,8 @@ export function CorrectInstallment({ order, payment, submit, back, saving, error
       {ready && <p role="status" className="break-words rounded-lg bg-muted p-3 tabular-nums">
         {t("balanceAfterChange", { amount: orderMoney(order, String(limit - BigInt(actualAmount))) })}
       </p>}
+      {payment.cashAccountId && increase && <CashOutflowCheck accountId={payment.cashAccountId}
+        amount={String(BigInt(actualAmount) - previous)} digits={digits} onBlocked={setCashBlocked} />}
       <label className="block space-y-1.5"><span>{t("correctionDate")}</span>
         <Input className="h-11" type="date" value={date} min={minDay} max={today}
           disabled={saving} required onChange={event => setDate(event.target.value)} />
@@ -88,7 +93,7 @@ export function CorrectInstallment({ order, payment, submit, back, saving, error
       <DialogFooter className="grid grid-cols-[auto_1fr] sm:flex">
         <Button className="h-11" variant="outline" disabled={saving} onClick={back}>{common("back")}</Button>
         <Button className="h-11" variant={cancel ? "destructive" : "default"}
-          disabled={saving || !ready || !validDay || !reason.trim()} onClick={() => submit({
+          disabled={saving || !ready || !validDay || !reason.trim() || (increase && cashBlocked)} onClick={() => submit({
             orderId: order.id, payment: true, paymentId: payment.id,
             label: order.orderNumber + " · " + action + " · " + orderMoney(order, actualAmount),
             body: { requestId: generateId(), expectedRevision: payment.revision,

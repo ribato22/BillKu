@@ -80,10 +80,15 @@ export function Breakdown({ shift }: { shift: Shift }) {
   ];
   return <dl className="grid grid-cols-1 gap-2 text-sm wrap-anywhere">
     {shift.previousCash != null && <div className="grid grid-cols-2 gap-x-3">
-      <dt>{t("Uang akhir sif sebelumnya", "Previous closing cash")}</dt>
+      <dt>{shift.openingCount ? <>
+        {t("Hitungan kas fisik terakhir", "Last physical cash count")}
+        <time className="block text-xs text-muted-foreground" dateTime={shift.openingCount.countedAt}>
+          {shiftTime(shift.openingCount.countedAt, locale)}
+        </time>
+      </> : t("Uang akhir sif sebelumnya", "Previous closing cash")}</dt>
       <dd className="bk-amount text-right">{money(shift, shift.previousCash)}</dd>
       {!!shift.handoverEntries?.length && shift.expectedOpeningCash != null && <dd className="col-span-2 mt-2">
-        <IntershiftEntries entries={shift.handoverEntries} expected={shift.expectedOpeningCash}
+        <IntershiftEntries sinceCount={!!shift.openingCount} entries={shift.handoverEntries} expected={shift.expectedOpeningCash}
           code={shift.currencyCode} digits={shift.currencyMinorUnit} />
       </dd>}
     </div>}

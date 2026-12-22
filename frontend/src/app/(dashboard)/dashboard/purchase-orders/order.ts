@@ -56,6 +56,7 @@ export interface ReceiptItem {
 
 interface PaymentEntry {
   id: string;
+  cashAccountId: string | null;
   amount: MinorAmount;
   date: string;
   note: string | null;
@@ -79,6 +80,7 @@ type SupplierEntry = Installment | (PaymentEntry & { kind: "cash" | "correction"
 
 export interface SupplierSettlement {
   id: string;
+  cashAccountId: string | null;
   cancelled: boolean;
   corrections: {
     id: string; previousAmount: MinorAmount; actualAmount: MinorAmount;

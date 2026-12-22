@@ -349,7 +349,9 @@ describe('invoice issuance', () => {
     const note = await credits.create(businessId, { customerId, invoiceId: credited.id, issueDate: '2026-12-04',
       items: [{ description: 'Credit', qty: 1, unitPrice: 10 }] });
     await credits.applyToInvoice(businessId, note.id, credited.id);
-    expect(await read(credited.id)).toMatchObject({ status: 'complete', grossProfit: 50, marginPercent: 100 });
+    expect(await read(credited.id)).toMatchObject({
+      status: 'complete', manualCreditAmount: 10, netSales: 40, totalCost: 0, grossProfit: 40, marginPercent: 100,
+    });
     await db.product.update({ where: { id: product.id }, data: { unitCostCurrencyCode: 'IDR' } });
     const mixed = await make([line, item]);
     await invoices.updateStatus(businessId, mixed.id, 'sent');

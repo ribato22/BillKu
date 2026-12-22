@@ -164,6 +164,23 @@ describe('invoice payments', () => {
         accountKey: randomUUID(), kind, date: new Date(start), amount: 0,
       } });
 
+    it('protects spent cash on manual cancellation and verifies the net correction only', async () => {
+      const { app, first, original, request, confirm } = await correction();
+      try {
+        const cash = await account('cash', date);
+        await db.payment.update({ where: { id: original.id }, data: { method: 'cash', cashAccountId: cash.id } });
+        await db.expense.create({ data: { businessId, currencyCode: 'IDR', date: new Date(date), amount: 200000,
+          cashAccountId: cash.id, categoryType: 'operational', description: 'Barang' } });
+        await expect(payments.cancel(businessId, first, original.id, actor, { reason: 'Salah' })).rejects.toMatchObject({ status: 409 });
+        for (const amount of [199999, 200000]) {
+          const payload = { targetInvoiceId: first, method: 'cash', amount };
+          const preview = await request('/preview', payload);
+          const result = await request('', { ...payload, ...confirm, reviewVersion: preview.body.reviewVersion });
+          expect(result.status).toBe(amount === 200000 ? 201 : 409);
+        }
+      } finally { await app.close(); }
+    });
+
     it('moves a manual receipt between WIB months and accounts without changing the paid balance', async () => {
       const { app, first, original, request, confirm, token } = await correction(300000);
       try {

@@ -6,6 +6,7 @@ import { jakartaDateKey } from '../common/jakarta-calendar';
 import { assertPeriodOpen } from '../common/period-lock';
 import { activeLinkWhere, hasLinkAccess, linkAccessSelect } from '../customers/link-access';
 import { assertCashAccount } from '../payments/cash-account';
+import { checkCashOutflow } from '../payments/cash-outflow';
 import { PrismaService } from '../prisma/prisma.service';
 import { moveStock } from '../products/stock-ledger';
 import { CreateSalesReturnDto, PreviewSalesReturnDto, PreviewReturnRevisionDto, SaveReturnRevisionDto, refundMethods } from './dto/sales-return.dto';
@@ -141,7 +142,7 @@ export class SalesReturnsService {
 
   private async post(tx: Prisma.TransactionClient, state: ReturnState, plan: ReturnPlan, meta: {
     actorId: string; requestId: string; payloadHash: string; reason: string; refundMethod?: string; cashAccountId?: string;
-    createdAt: Date; revision?: boolean;
+    createdAt: Date; revision?: { refundDelta: bigint };
   }) {
     const { creditAmount, refundAmount, total, remainingAfter } = plan;
     const { actorId, requestId, payloadHash, reason, refundMethod, cashAccountId, createdAt } = meta;
@@ -151,6 +152,8 @@ export class SalesReturnsService {
     const returnNumber = prefix + String(count + 1).padStart(4, '0');
     const { customerId, currencyCode } = state.invoice;
     await assertCashAccount(tx, businessId, currencyCode, createdAt, cashAccountId);
+    // A replacement includes earlier portions already paid from their own accounts.
+    await checkCashOutflow(tx, businessId, cashAccountId, meta.revision?.refundDelta ?? refundAmount, state.invoice.currencyMinorUnit);
     // Only the outstanding part creates a credit. The cash refund is a separate outflow.
     const credit = creditAmount > 0n ? await tx.creditNote.create({ data: {
       businessId, invoiceId, customerId, currencyCode, creditNoteNumber: 'CN-' + returnNumber,
@@ -215,7 +218,7 @@ export class SalesReturnsService {
         data: { status: 'cancelled', cancelledAt: reversedAt },
       });
       const replacement = plan.parts.length ? await this.post(tx, state, plan, {
-        actorId, requestId: reversalId, payloadHash: reversalHash, reason, createdAt: reversedAt, revision: true,
+        actorId, requestId: reversalId, payloadHash: reversalHash, reason, createdAt: reversedAt, revision: { refundDelta },
         // Only new money leaves this account. Earlier refund portions keep their original accounts.
         cashAccountId: dto.cashAccountId,
         refundMethod: plan.refundAmount ? dto.refundMethod ?? prior.refundMethod ?? 'other' : undefined,

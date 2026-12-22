@@ -3,7 +3,7 @@ import { ArrayMaxSize, IsArray, IsBoolean, IsIn, IsInt, IsNotEmpty, IsObject, Is
 import { Transform, Type } from 'class-transformer';
 import { CurrentUser, CurrentUserData } from '../auth/decorators';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
-import { ImportChange, ConfirmImportChange } from './bank-imports';
+import { ImportChange, ConfirmImportChange, ImportStatus } from './bank-imports';
 import { BankReconciliationService } from './bank-reconciliation.service';
 import type { BankFilters } from './bank-filters';
 import { BankExpenseInput, ConfirmBankExpense } from './bank-expense';
@@ -118,6 +118,20 @@ export class BankReconciliationController {
   @Post('imports/:id/change')
   async changeImport(@CurrentUser() user: CurrentUserData, @Param('id') id: string, @Body() dto: ConfirmImportChange) {
     return { data: await this.bank.changeImport(user, id, dto, dto) };
+  }
+
+  @Post('imports/:id/change/status')
+  @HttpCode(200)
+  @Header('Cache-Control', 'private, no-store')
+  async importChangeStatus(@CurrentUser() user: CurrentUserData, @Param('id') id: string, @Body() dto: ConfirmImportChange) {
+    return { data: await this.bank.importChangeStatus(user, id, dto) };
+  }
+
+  @Post('import/status')
+  @HttpCode(200)
+  @Header('Cache-Control', 'private, no-store')
+  async importStatus(@CurrentUser() user: CurrentUserData, @Body() dto: ImportStatus) {
+    return { data: await this.bank.importStatus(user, dto) };
   }
 
   @Post('import')

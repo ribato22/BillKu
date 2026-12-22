@@ -6,6 +6,37 @@ import { lineAmount } from './line-amount';
 const CostDecimal = Prisma.Decimal.clone({ precision: 40 });
 export const historicalCostResource = 'invoice-historical-cost';
 
+export const manualCreditSelect = {
+  customerId: true, appliedAmount: true, status: true, appliedAt: true, issueDate: true, cancelledAt: true,
+} as const;
+
+// The report query already filters the currency. Single-invoice reads
+// determine the currency from the same snapshot as the original costs.
+export const invoiceCreditSelect = (businessId: string) => ({
+  customerId: true,
+  creditNotes: {
+    where: { businessId, salesReturn: null, appliedAmount: { gt: 0n } },
+    select: { ...manualCreditSelect, currencyCode: true },
+    orderBy: { id: 'asc' },
+  },
+} as const);
+
+type ManualCredit = Prisma.CreditNoteGetPayload<{ select: typeof manualCreditSelect }>;
+type CreditSource = {
+  customerId: string; currencyCode?: string;
+  creditNotes: readonly (ManualCredit & { currencyCode?: string })[];
+};
+
+export function manualCreditAmount(invoice: CreditSource, before?: Date): bigint {
+  return invoice.creditNotes.reduce((sum, row) => {
+    if (row.customerId !== invoice.customerId || row.appliedAmount <= 0n ||
+        (row.currencyCode && row.currencyCode !== invoice.currencyCode) ||
+        (before && (row.appliedAt ?? row.issueDate) >= before)) return sum;
+    const laterCancelled = row.status === 'cancelled' && before && row.cancelledAt && row.cancelledAt >= before;
+    return row.status === 'applied' || laterCancelled ? sum + row.appliedAmount : sum;
+  }, 0n);
+}
+
 export const issuedCostSelect = {
   id: true, currencyCode: true, currencyMinorUnit: true, total: true, taxAmount: true,
   costSnapshot: { select: { invoiceId: true } },
@@ -74,14 +105,16 @@ export function saleTax(invoice: { total: bigint; taxAmount: bigint }, gross: bi
 }
 
 // In a preview, incomplete figures represent only the known cost lines.
-export function invoiceMarginFigures(invoice: CostedInvoice & { subtotal: bigint; discountAmount: bigint }) {
+export function invoiceMarginFigures(invoice: CostedInvoice & CreditSource & { subtotal: bigint; discountAmount: bigint }) {
   const cost = costAt(invoice);
-  const netSales = cost.returnCount ? cost.total - saleTax(invoice, cost.total) : invoice.subtotal - invoice.discountAmount;
+  const credited = manualCreditAmount(invoice);
+  const gross = cost.total > credited ? cost.total - credited : 0n;
+  const netSales = cost.returnCount || credited ? gross - saleTax(invoice, gross) : invoice.subtotal - invoice.discountAmount;
   const totalCost = cost.saleCost + cost.loss;
   const grossProfit = netSales - totalCost;
   const marginPercent = netSales === 0n ? null : new CostDecimal(grossProfit.toString())
     .mul(100).div(netSales.toString()).toDecimalPlaces(2, Prisma.Decimal.ROUND_HALF_UP).toNumber();
-  return { cost, netSales, totalCost, grossProfit, marginPercent };
+  return { cost, credited, netSales, totalCost, grossProfit, marginPercent };
 }
 
 // Must run inside the same transaction that first changes the draft to an issued status.
@@ -115,13 +148,13 @@ export async function readInvoiceMargin(db: Prisma.TransactionClient, id: string
   const invoice = await db.invoice.findFirst({
     where: { id, businessId, business: { userId }, customer: { businessId } },
     select: {
-      status: true, subtotal: true, discountAmount: true, ...issuedCostSelect,
+      status: true, subtotal: true, discountAmount: true, ...issuedCostSelect, ...invoiceCreditSelect(businessId),
       salesReturns: { where: { businessId }, select: returnCostSelect },
     },
   });
   if (!invoice) throw new NotFoundException('Invoice not found');
 
-  const { cost, netSales, totalCost, grossProfit, marginPercent } = invoiceMarginFigures(invoice);
+  const { cost, credited, netSales, totalCost, grossProfit, marginPercent } = invoiceMarginFigures(invoice);
   const historicalCostCount = await db.auditLog.count({
     where: { businessId, resource: historicalCostResource, resourceId: id },
   });
@@ -131,6 +164,7 @@ export async function readInvoiceMargin(db: Prisma.TransactionClient, id: string
     currencyCode: invoice.currencyCode, currencyMinorUnit: invoice.currencyMinorUnit,
     netSales: Number.isSafeInteger(reportedSales) ? reportedSales : null,
     itemCount, missingCostCount: itemCount, totalCost: null, grossProfit: null, marginPercent: null,
+    ...(credited > 0n && Number.isSafeInteger(Number(credited)) && { manualCreditAmount: Number(credited) }),
     ...(cost.returnCount > 0 && { returnCount: cost.returnCount }),
     ...(historicalCostCount > 0 && { historicalCostCount }),
   };

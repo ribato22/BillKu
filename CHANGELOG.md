@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.62.0] - 2026-12-22
+
+- Deduct applied manual credits from invoice sales and allocate original costs over the remaining price. Recognize fully credited goods on confirmed delivery and credit, whichever comes later. Use the effective WIB period for reversals and keep return credits separate.
+- Check physical cash inside the transaction before recording an expense, supplier payment or refund. Compare net changes on corrections. Base the first shift on the latest valid physical count and later movements when available.
+- Check interrupted bank statement imports, moves and cancellations without resubmitting them. Show unresolved operations on the dashboard and at month end. Keep statement contents out of browser recovery storage.
+- Back up SQLite and update the API before the web client. The database schema is unchanged from v2.59.0.
+
 ## [2.59.0] - 2026-12-22
 
 - Review available cash including fees before making an internal transfer. Recheck funds when saving and apply the net effect of corrections and cancellations to each cash account.

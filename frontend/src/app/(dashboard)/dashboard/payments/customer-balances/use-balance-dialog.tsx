@@ -9,6 +9,7 @@ import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { CashAccountPicker } from "@/components/cash-account-picker";
+import { CashOutflowCheck } from "@/components/cash-outflow-check";
 import { Textarea } from "@/components/ui/textarea";
 import { authService } from "@/lib/auth";
 import { clearSubmission, readSubmission, retainSubmission } from "@/lib/submission-recovery";
@@ -44,6 +45,7 @@ export function UseBalanceDialog({ source, kind, change, storageKey, initial, on
   const [targetId, setTargetId] = useState(cancel ? "" : initial?.body.targetInvoiceId ?? original?.targetInvoiceId ?? "");
   const [method, setMethod] = useState(initial?.body.method ?? original?.method ?? "transfer");
   const [cashAccountId, setCashAccountId] = useState(initial?.body.cashAccountId ?? "");
+  const [cashBlocked, setCashBlocked] = useState(false);
   const today = jakartaDay.format(new Date());
   const [date, setDate] = useState(initial?.body.date ?? original?.date ?? today);
   const [reason, setReason] = useState(initial?.body.reason ?? "");
@@ -59,6 +61,8 @@ export function UseBalanceDialog({ source, kind, change, storageKey, initial, on
   const sameTarget = !!targetId && targetId === original?.targetInvoiceId;
   const earliest = target && target.issueDate > source.earliestDate ? target.issueDate : source.earliestDate;
   const amount = cancel ? 0 : toMinorUnits(input.trim().replace(",", "."), digits);
+  const refundDelta = refund ? amount - Number(original?.amount ?? 0) : 0;
+  const refundAccount = original ? review?.cashAccountId : cashAccountId;
   const format = (value: number | string, unit = digits) => formatMoney(value, currencyCode, unit);
 
   function amountIssue() {
@@ -79,7 +83,7 @@ export function UseBalanceDialog({ source, kind, change, storageKey, initial, on
   const unchanged = original && !cancel && Number(original.amount) === amount && (refund ? method === original.method : sameTarget);
   const validDate = !!change || (date && date >= earliest && date <= today);
   const needsConfirmation = !!change || refund;
-  const ready = !issue && !unchanged && !original?.reversal && (cancel || refund || target || sameTarget) &&
+  const ready = !cashBlocked && !issue && !unchanged && !original?.reversal && (cancel || refund || target || sameTarget) &&
     validDate && reason.trim() && (!needsConfirmation || !review || confirmed);
   const fields = "min-h-11 w-full min-w-0 rounded-md border bg-background px-3 text-sm";
   const close = () => { if (!sending.current) onClose(!!problem?.reload || !!pending); };
@@ -242,9 +246,11 @@ export function UseBalanceDialog({ source, kind, change, storageKey, initial, on
             <p>{refund ? t("via") + " · " + t(method === "cash" ? "cash" : "transfer") : t("applied", { number: review.targetInvoiceNumber! })}</p>
             <p className="break-all text-xl font-semibold tabular-nums">{format(amount)}</p>
             {!change && <p className="text-muted-foreground">{date} WIB</p>}
-            {!change && refund && cashAccountId && <CashAccountPicker direction="outgoing" currencyCode={currencyCode}
-              date={date} value={cashAccountId} onChange={setCashAccountId} disabled />}
+            {refund && refundAccount && <CashAccountPicker direction="outgoing" currencyCode={currencyCode}
+              date={date} value={refundAccount} onChange={setCashAccountId} disabled />}
           </div>}
+          {!pending && refundDelta > 0 && <CashOutflowCheck accountId={refundAccount} amount={refundDelta}
+            digits={digits} onBlocked={setCashBlocked} />}
           <dl className="space-y-1 rounded-lg border p-3 [&_dd]:break-words [&_dd]:font-medium [&_dd]:tabular-nums [&_dt]:text-muted-foreground">
             <dt>{t("balanceChange")}</dt>
             <dd>{format(review.availableBefore)} → {format(review.availableAfter)}</dd>
@@ -265,7 +271,7 @@ export function UseBalanceDialog({ source, kind, change, storageKey, initial, on
           <p className="break-words">{t(change ? "changeReason" : "reason")} · {reason.trim()}</p>
           {change && <p>{t(refund ? "checkRefund" : "checkReceipt")}</p>}
           {needsConfirmation ? <label className="flex items-start gap-2 rounded-md border p-3">
-            <input type="checkbox" checked={confirmed} disabled={busy || !!pending || !!problem?.reload} className="mt-0.5 size-5 shrink-0"
+            <input type="checkbox" checked={confirmed} disabled={busy || cashBlocked || !!pending || !!problem?.reload} className="mt-0.5 size-5 shrink-0"
               onChange={event => setConfirmed(event.target.checked)} />{t(change ? "confirmChange" : "confirmRefund")}
           </label> : <p>{t("noncash")}</p>}
         </>}

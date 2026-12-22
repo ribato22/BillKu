@@ -36,7 +36,7 @@ const detailFields = {
       correction: { select: { previousQty: true, actualQty: true, previousCreditAmount: true, previousRefundAmount: true,
         previousTotal: true, replacementId: true, reason: true, actorName: true, createdAt: true } },
       settlements: { orderBy: [{ date: 'desc' }, { createdAt: 'desc' }, { id: 'desc' }],
-        select: { id: true, qty: true, amount: true, date: true, refundMethod: true, actorName: true,
+        select: { id: true, requestId: true, qty: true, amount: true, date: true, refundMethod: true, actorName: true,
           corrections: { orderBy: { revision: 'desc' }, select: { id: true, previousQty: true, actualQty: true,
             previousAmount: true, actualAmount: true, reason: true, date: true, actorName: true } } } } },
   },
@@ -105,12 +105,14 @@ async function orderDetail(tx: Prisma.TransactionClient, businessId: string, id:
       quantities.set(row.receiptItemId, (quantities.get(row.receiptItemId) ?? 0) + row.qty);
     }
   }
+  const refundAccounts = new Map(payments.filter(p => p.kind === 'supplier_refund').map(p => [p.requestId, p.cashAccountId]));
   const returns = order.returns.map(row => {
     const line = lines.get(row.receiptItemId)!;
     const pending = pendingReturn(row);
-    const settlements = row.settlements.map(part => {
+    const settlements = row.settlements.map(({ requestId, ...part }) => {
       const returnedQty = replacementReturns.get(part.id) ?? 0;
-      return { ...part, amount: documentAmount(part.amount), returnedQty, returnableQty: part.qty - returnedQty,
+      return { ...part, cashAccountId: refundAccounts.get(requestId) ?? null,
+        amount: documentAmount(part.amount), returnedQty, returnableQty: part.qty - returnedQty,
         cancelled: !part.qty && !part.amount, returnVersion: returnVersion(order, line, returnedQty, part.id, part.corrections.length, voided.get(part.id)),
         corrections: part.corrections.map(change => ({
           ...change, previousAmount: documentAmount(change.previousAmount), actualAmount: documentAmount(change.actualAmount),

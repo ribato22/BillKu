@@ -6,6 +6,7 @@ import { PackageCheck } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { CashAccountPicker } from "@/components/cash-account-picker";
+import { CashOutflowCheck } from "@/components/cash-outflow-check";
 import { DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { generateId } from "@/lib/id";
 import { jakartaDay } from "@/lib/jakarta-date";
@@ -26,6 +27,7 @@ export function ReviewPurchase({ order, submit, close, saving, error }: {
   const [mode, setMode] = useState<"review" | "receive" | "correct" | "cancel" | "pay">("review");
   const [quantities, setQuantities] = useState<Record<string, string>>({});
   const [cashAccountId, setCashAccountId] = useState("");
+  const [cashBlocked, setCashBlocked] = useState(false);
   const [correction, setCorrection] = useState<ReceiptItem & { billable: boolean }>();
   const [installment, setInstallment] = useState<Installment>();
   const [returning, setReturning] = useState<{ line: ReceiptItem; source?: SupplierSettlement }>();
@@ -159,6 +161,8 @@ export function ReviewPurchase({ order, submit, close, saving, error }: {
         </div>)}
         {paysCash && <CashAccountPicker direction="outgoing" currencyCode={order.currencyCode}
           date={jakartaDay.format(new Date())} value={cashAccountId} onChange={setCashAccountId} disabled={saving} />}
+        {paysCash && cashAccountId && <CashOutflowCheck accountId={cashAccountId} amount={String(receiptValue)}
+          digits={order.currencyMinorUnit} onBlocked={setCashBlocked} />}
       </>}
       {mode === "correct" && correction && <>
         <p className="break-words font-medium">{correction.description} · {t("recorded", { qty: correction.actualQty })}</p>
@@ -195,7 +199,7 @@ export function ReviewPurchase({ order, submit, close, saving, error }: {
           disabled={saving} onClick={() => setMode("pay")}>{t("pay")}</Button>}
         {mode === "cancel" && <Button className="h-11" variant="destructive" disabled={saving}
           onClick={() => submit({ orderId, label, status: "cancelled" })}>{t("cancel")}</Button>}
-        {mode === "receive" && <Button className="h-11" disabled={saving || !validReceipt}
+        {mode === "receive" && <Button className="h-11" disabled={saving || !validReceipt || (paysCash && !!cashAccountId && cashBlocked)}
           onClick={() => submit({ orderId, label, body: { requestId: generateId(), items: received.filter(row => row.qty > 0),
             ...(paysCash && cashAccountId && { cashAccountId }) } })}>
           {saving ? common("loading") : t("saveReceipt")}

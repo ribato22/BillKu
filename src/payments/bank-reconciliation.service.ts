@@ -2,8 +2,8 @@ import { BadRequestException, ConflictException, Injectable, NotFoundException }
 import { Prisma } from '@prisma/client';
 import { isUUID } from 'class-validator';
 import { assertPeriodOpen } from '../common/period-lock';
-import { accountKey as keyFor, bankFor, bankOwner, changeConflict, changeImport, importHistory, importWarnings, requireReview,
-  type ConfirmImportChange, type ImportChange, type Item } from './bank-imports';
+import { accountKey as keyFor, bankFor, bankOwner, changeConflict, changeImport, importAuditId, importHistory, importStatus,
+  importWarnings, requireReview, type ConfirmImportChange, type ImportChange, type ImportStatus, type Item } from './bank-imports';
 import { bankDateRange, jakartaDateKey } from '../common/jakarta-calendar';
 import { PrismaService } from '../prisma/prisma.service';
 import { type BankMapping, minorAmount, parseBankCsv } from './bank-csv';
@@ -59,6 +59,21 @@ export class BankReconciliationService {
     return this.prisma.$transaction(tx => changeImport(tx, user, id, input, confirm), { timeout: 30000 });
   }
 
+  importStatus(user: CurrentUserData, input: ImportStatus) {
+    return this.prisma.$transaction(tx => importStatus(tx, user, input));
+  }
+
+  async importChangeStatus(user: CurrentUserData, id: string, input: ConfirmImportChange) {
+    try {
+      return await this.prisma.$transaction(tx => changeImport(tx, user, id, input, input, true), { timeout: 30000 });
+    } catch (error) {
+      if (error instanceof ConflictException || error instanceof BadRequestException || error instanceof NotFoundException) {
+        return { status: 'changed' };
+      }
+      throw error;
+    }
+  }
+
   async importCsv(businessId: string, userId: string, account: string, csv: string, mapping?: BankMapping, previewOnly = false,
     references?: Record<string, string>, options: { accountId?: string; reviewVersion?: string; requestId?: string; acceptWarnings?: boolean } = {}) {
     if (typeof account !== 'string' || !account.trim() || account.length > 80 || /[\u0000-\u001f]/.test(account)) {
@@ -72,7 +87,7 @@ export class BankReconciliationService {
     if (!previewOnly && accountId !== undefined && (!requestId || !reviewVersion)) {
       throw new BadRequestException('Tinjau mutasi dan sertakan referensi impor sebelum menyimpan.');
     }
-    const auditId = !previewOnly && requestId ? 'import:' + businessId + ':' + requestId.toLowerCase() : undefined;
+    const auditId = !previewOnly && requestId ? importAuditId(businessId, requestId) : undefined;
     const payloadHash = digest([accountKey, accountId, csv, mapping, references, reviewVersion, acceptWarnings]);
     return this.prisma.$transaction(async tx => {
       await bankOwner(tx, { businessId, userId });
@@ -144,7 +159,7 @@ export class BankReconciliationService {
       }
       if (auditId || pending.length) {
         await tx.auditLog.create({ data: { id: auditId, businessId, userId, action: 'import', resource: 'bank-import',
-          resourceId: batchId ?? businessId, changes: JSON.stringify({ payloadHash, result, account, warnings }) } });
+          resourceId: batchId ?? businessId, changes: JSON.stringify({ payloadHash, reviewVersion: version, result, account, warnings }) } });
       }
       return result;
     }, { timeout: 30000 });

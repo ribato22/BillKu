@@ -92,6 +92,60 @@ describe('owner supplied historical invoice costs', () => {
     return { id, line, ship, giveBack };
   }
 
+  const credit = (invoiceId: string, amount: number, appliedAt: Date | null = first, currencyCode = 'IDR') =>
+    db.creditNote.create({ data: {
+      invoiceId, businessId, customerId, currencyCode, issueDate: second, appliedAt, creditNoteNumber: randomUUID(),
+      status: 'applied', total: amount, appliedAmount: amount,
+    } });
+
+  it('uses the credited tax-inclusive price but keeps the entire cost in the margin and historical preview', async () => {
+    const { id, items: [line] } = await sale(0);
+    await db.invoice.update({ where: { id }, data: { taxAmount: 30, total: 330 } });
+    const stale = draftInput((await detail(id)).version, line.id, 80);
+    const note = await credit(id, 110);
+    await credit(id, 200, first, 'USD');
+    await expect(save(id, stale)).rejects.toThrow('Faktur berubah');
+    const request = draftInput((await detail(id)).version, line.id, 80);
+    const values = { netSales: 200, totalCost: 120, grossProfit: 80, marginPercent: 40 };
+    expect((await costs.preview(businessId, id, actor, request)).after).toMatchObject(values);
+    await save(id, request);
+    expect(await readInvoiceMargin(db, id, businessId, actor)).toMatchObject({ ...values, manualCreditAmount: 110 });
+    await db.creditNote.update({ where: { id: note.id }, data: { status: 'cancelled', cancelledAt: second } });
+    expect(await readInvoiceMargin(db, id, businessId, actor)).toMatchObject({ netSales: 300, totalCost: 120, grossProfit: 180 });
+  });
+
+  it('deducts a return only once alongside standalone credits, including a fully credited sale', async () => {
+    const { id, items: [line] } = await sale(0);
+    await save(id, draftInput((await detail(id)).version, line.id, 80));
+    await returns.create(businessId, id, actor, {
+      expectedVersion: (await returns.list(businessId, id, actor)).version, requestId: randomUUID(), reason: 'Retur',
+      items: [{ invoiceItemId: line.id, qty: 0.5, restock: false }], confirmedRefundAmount: 0,
+    });
+    await credit(id, 50);
+    expect(await readInvoiceMargin(db, id, businessId, actor)).toMatchObject({
+      manualCreditAmount: 50, netSales: 150, totalCost: 80, grossProfit: 70, marginPercent: 46.67,
+    });
+    await credit(id, 150);
+    expect(await readInvoiceMargin(db, id, businessId, actor)).toMatchObject({
+      manualCreditAmount: 200, netSales: 0, totalCost: 80, grossProfit: -80, marginPercent: null,
+    });
+  });
+
+  it.each(['delivery', 'credit'])('protects fully credited goods when %s comes first, even after cancellation', async firstEvent => {
+    const { id, line, ship } = await giveaway();
+    await db.invoice.update({ where: { id }, data: { total: 300, discountAmount: 0 } });
+    const note = await credit(id, 300, firstEvent === 'delivery' ? null : first);
+    const stale = draftInput((await detail(id)).version, line.id, 80);
+    await ship(1, firstEvent === 'delivery' ? first : second);
+    await expect(save(id, stale)).rejects.toThrow('Faktur berubah');
+    await db.business.update({ where: { id: businessId }, data: { closedThrough: '2026-01' } });
+    await save(id, draftInput((await detail(id)).version, line.id, 80));
+    await db.business.update({ where: { id: businessId }, data: { closedThrough: '2026-02' } });
+    await db.creditNote.update({ where: { id: note.id }, data: { status: 'cancelled', cancelledAt: new Date('2026-03-01') } });
+    await expect(save(id, correction((await detail(id)).version, line.id, 120))).rejects.toThrow('2026-02 WIB');
+    expect((await detail(id)).before.totalCost).toBe(240);
+  });
+
   it('recognises free goods on confirmed deliveries, corrections, restocks and their cancellations in each WIB month', async () => {
     const { id, line, ship, giveBack } = await giveaway();
     await captureIssuedCosts(db, id, businessId, 'draft');

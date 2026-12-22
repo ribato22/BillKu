@@ -206,6 +206,74 @@ test("a mobile owner pays a supplier in installments with one entry after a lost
   expect(await book("USD")).toMatchObject({ accounts: [{ id: bank.id, book: { balance: 99075 } }] });
 });
 
+test("mobile supplier cash checks block shortages and charge only the increase on a revised installment", async ({ page }) => {
+  const { api, unpaid, book } = await shop(page);
+  const cash = await api("POST", "reports/opening-balances", {
+    requestId: randomUUID(), kind: "cash", account: "Kas pembelian", currencyCode: "IDR", date: "2020-01-01", amount: 20000,
+  });
+  const order = await unpaid("Pemasok Tunai", 60000);
+  await page.goto("/dashboard/purchase-orders");
+  await page.getByRole("button", { name: /Pemasok Tunai/ }).click();
+  const dialog = page.getByRole("dialog");
+  const action = (name: string) => dialog.getByRole("button", { name, exact: true });
+  const figure = (name: string) => dialog.locator("dt").filter({ hasText: new RegExp("^" + name + "$") }).locator("../dd");
+  await action("Catat pembayaran").click();
+  const amount = dialog.getByLabel("Nominal pembayaran (IDR)");
+  await amount.fill("30000");
+  await dialog.getByRole("combobox", { name: "Rekening sumber" }).selectOption(cash.id);
+  await expect(figure("Kas tersedia")).toHaveText(/Rp\s*20\.000/);
+  await expect(figure("Kurang")).toHaveText(/Rp\s*10\.000/);
+  await expect(action("Simpan pembayaran")).toBeDisabled();
+  await amount.fill("15000");
+  await expect(figure("Sisa kas")).toHaveText(/Rp\s*5\.000/);
+  await action("Simpan pembayaran").click();
+  await action("Koreksi cicilan").click();
+  await dialog.getByLabel("Alasan koreksi").fill("Salah nominal");
+  const revised = dialog.getByLabel("Nominal yang benar (IDR)");
+  await revised.fill("21000");
+  await expect(figure("Kas keluar")).toHaveText(/Rp\s*6\.000/);
+  await expect(figure("Kurang")).toHaveText(/Rp\s*1\.000/);
+  await expect(action("Simpan koreksi")).toBeDisabled();
+  await revised.fill("20000");
+  await expect(figure("Sisa kas")).toHaveText(/Rp\s*0$/);
+  await action("Simpan koreksi").click();
+  await expect(action("Koreksi cicilan")).toBeVisible();
+  expect(await api("GET", "purchase-orders/" + order.id)).toMatchObject({ paidAmount: 20000, remainingAmount: 40000 });
+  expect(await book("IDR")).toMatchObject({ accounts: [{ id: cash.id, book: { balance: 0 } }] });
+});
+
+test("a cash delivery keeps quantities and refreshes a stale preview when another purchase spends the funds", async ({ page }) => {
+  const { api, unpaid } = await shop(page);
+  const cash = await api("POST", "reports/opening-balances", {
+    requestId: randomUUID(), kind: "cash", account: "Kas pembelian", currencyCode: "IDR", date: "2020-01-01", amount: 20000,
+  });
+  const other = await unpaid("Pemasok lain", 10000);
+  const order = await api("POST", "purchase-orders", {
+    requestId: randomUUID(), orderDate: "2020-01-01", paymentTerms: "cash", vendorName: "Toko Label",
+    items: [{ description: "Label", qty: 2, unitPrice: 10000 }],
+  });
+  await page.goto("/dashboard/purchase-orders");
+  await page.getByRole("button", { name: /Toko Label/ }).click();
+  const dialog = page.getByRole("dialog");
+  const action = (name: string) => dialog.getByRole("button", { name, exact: true });
+  await action("Terima barang").click();
+  await action("Isi semua sisa").click();
+  await dialog.getByRole("combobox", { name: "Rekening sumber" }).selectOption(cash.id);
+  await expect(dialog).toContainText(/Sisa kasRp\s*0/);
+  await api("POST", "purchase-orders/" + other.id + "/payments", {
+    requestId: randomUUID(), amount: 10000, cashAccountId: cash.id, expectedRemainingAmount: 10000,
+  });
+  const save = action("Simpan penerimaan");
+  const result = page.waitForResponse("**/purchase-orders/" + order.id + "/receive");
+  await save.click();
+  expect((await result).status()).toBe(409);
+  await expect(page.getByText(/Saldo kas tidak cukup/)).toBeVisible();
+  await action("Periksa lagi").click();
+  await expect(dialog).toContainText(/KurangRp\s*10\.000/);
+  await expect(save).toBeDisabled();
+  expect(await api("GET", "purchase-orders/" + order.id)).toMatchObject({ receivedAmount: 0, history: [], payments: [] });
+});
+
 test("a missing supplier installment in a new tab requires a successful lookup and explicit resend", async ({ page, context }) => {
   const { api, unpaid, opening, book } = await shop(page);
   const account = await opening("IDR");

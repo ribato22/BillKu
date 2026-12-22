@@ -1,6 +1,7 @@
 "use client";
 
 import { useRef, useState, type FormEvent } from "react";
+import { useSearchParams } from "next/navigation";
 import { History } from "lucide-react";
 import { useLocale, useTranslations } from "next-intl";
 import { useAuth } from "@/components/auth-provider";
@@ -11,6 +12,8 @@ import { Textarea } from "@/components/ui/textarea";
 import { authService } from "@/lib/auth";
 import { generateId } from "@/lib/id";
 import { base, money, useLedgerPage } from "./reconciliation";
+import { changeKey, ImportRejected, runImport, StorageUnavailable, useImportAttempt, type ImportChange } from "./import-attempt";
+import { ImportRecovery } from "./import-recovery";
 
 const endpoint = base + "/imports";
 const limit = 10;
@@ -30,10 +33,6 @@ type Review = {
 };
 type Selection = { batch: Batch; action: Action };
 type Query = { revision: number; action: "move"; accountId: string } | { revision: number; action: "cancel" };
-type Attempt = {
-  id: string; source: string; target: string | null; count: number;
-  body: Query & { reviewVersion: string; requestId: string; reason: string; acceptWarnings?: true };
-};
 
 function useCopy() {
   const locale = useLocale();
@@ -50,21 +49,13 @@ function targets(batch: Batch, accounts: Account[]) {
     batch.currencies.length === 1 && batch.currencies[0] === a.currencyCode);
 }
 
-function readAttempt(key: string): Attempt | null {
-  try {
-    const item = JSON.parse(sessionStorage.getItem(key) ?? "null");
-    return item?.id && item.body?.requestId && item.body.reviewVersion &&
-      ["move", "cancel"].includes(item.body.action) ? item : null;
-  } catch { return null; }
-}
-
 const scroll = "min-h-0 space-y-3 overflow-y-auto px-5 py-4 text-sm wrap-anywhere";
 const footer = "flex-row flex-wrap items-center justify-end gap-2 border-t p-4";
 
 export function ImportHistory(props: Props) {
   const { user, business, role } = useAuth();
   if (role !== "owner" || !business || !user) return null;
-  const key = ["bank-import", business.id, user.id].join(":");
+  const key = changeKey(business.id + ":" + user.id);
   return <HistoryDialog key={key} storageKey={key} {...props} />;
 }
 
@@ -72,9 +63,10 @@ function HistoryDialog({ accounts, revision, onChange, storageKey }: Props & { s
   const { t, locale } = useCopy();
   const { isOnline } = useSync();
   const common = useTranslations("common");
-  const [open, setOpen] = useState(false);
+  const params = useSearchParams();
+  const [open, setOpen] = useState(() => params.get("review") === "import-change");
   const [selection, setSelection] = useState<Selection | null>(null);
-  const [pending, setPending] = useState(() => readAttempt(storageKey));
+  const pending = useImportAttempt(storageKey);
   const [message, setMessage] = useState<{ error: boolean; text: string } | null>(null);
   const [saving, setSaving] = useState(false);
   const sending = useRef(false);
@@ -82,29 +74,30 @@ function HistoryDialog({ accounts, revision, onChange, storageKey }: Props & { s
   const history = t("Riwayat impor", "Import history");
   const retry = t("Periksa perubahan impor", "Check import changes");
 
-  async function save(attempt: Attempt) {
+  function finish(moved: boolean, saved: boolean) {
+    setMessage({ error: false, text: !saved ? t("Pemeriksaan ditutup.", "Review dismissed.") :
+      moved ? t("Impor dipindahkan.", "Import moved.") : t("Impor dibatalkan.", "Import cancelled.") });
+    setSelection(null);
+    onChange();
+  }
+
+  async function save(attempt: ImportChange) {
     if (sending.current || !navigator.onLine) return;
     sending.current = true;
     setSaving(true);
-    try { sessionStorage.setItem(storageKey, JSON.stringify(attempt)); } catch { /* Keep the request in memory. */ }
     try {
-      const response = await authService.fetchWithAuth(endpoint + "/" + encodeURIComponent(attempt.id) + "/change", {
-        method: "POST", body: JSON.stringify(attempt.body),
-      });
-      const result = await response.json().catch(() => null);
-      if (response.ok && result?.data?.id) {
-        setMessage({ error: false, text: attempt.body.action === "move"
-          ? t("Impor dipindahkan.", "Import moved.") : t("Impor dibatalkan.", "Import cancelled.") });
-      } else if ([400, 403, 404, 409, 422].includes(response.status)) {
-        const fallback = t("Tinjau kembali mutasi dan rekening sebelum mencoba lagi.", "Review the entries and account before retrying.");
-        setMessage({ error: true, text: locale === "id" && typeof result?.message === "string" ? result.message : fallback });
-      } else throw Error();
-      try { sessionStorage.removeItem(storageKey); } catch { /* Already handled in memory. */ }
-      setPending(null);
+      await runImport(storageKey, { ...attempt, kind: attempt.body.action }, "new");
+      finish(attempt.body.action === "move", true);
+    } catch (e) {
       setSelection(null);
-      onChange();
-    } catch {
-      setPending(attempt);
+      if (e instanceof ImportRejected) {
+        const fallback = t("Tinjau kembali mutasi dan rekening sebelum mencoba lagi.", "Review the entries and account before retrying.");
+        setMessage({ error: true, text: locale === "id" && e.message ? e.message : fallback });
+        onChange();
+      } else if (e instanceof StorageUnavailable) {
+        setMessage({ error: true, text: t("Periksa tab lain dan penyimpanan peramban sebelum melanjutkan.",
+          "Check other tabs and browser storage before continuing.") });
+      }
     } finally { sending.current = false; setSaving(false); }
   }
 
@@ -124,10 +117,8 @@ function HistoryDialog({ accounts, revision, onChange, storageKey }: Props & { s
       </DialogHeader>
       {!isOnline && <p className="px-5 pt-3 text-sm" role="status">{t("Hubungkan internet untuk melanjutkan.", "Reconnect to continue.")}</p>}
       {pending ? <div className={scroll}>
-        <p role="alert">{t("Hasil perubahan belum diketahui. Periksa permintaan yang sama.", "The result is unknown. Retry the same request.")}</p>
-        <p className="font-medium">{pending.source} → {pending.target ?? t("Pembatalan", "Cancellation")} · {pending.count}</p>
-        <p>{pending.body.reason}</p>
-        <Button className="min-h-11" disabled={saving || !isOnline} onClick={() => save(pending)}>{saving ? common("loading") : retry}</Button>
+        <ImportRecovery key={pending.raw} pending={pending} disabled={saving}
+          onDone={saved => finish(pending.item?.kind === "move", saved)} />
       </div> : selection ? <ReviewChange selection={selection} accounts={accounts} online={isOnline} saving={saving}
         save={save} back={() => setSelection(null)} /> : <>
         <div className={scroll}>
@@ -144,7 +135,7 @@ function HistoryDialog({ accounts, revision, onChange, storageKey }: Props & { s
 
 function ReviewChange({ selection, accounts, online, saving, save, back }: {
   selection: Selection; accounts: Account[]; online: boolean; saving: boolean;
-  save: (attempt: Attempt) => void; back: () => void;
+  save: (attempt: ImportChange) => void; back: () => void;
 }) {
   const { t, range, locale } = useCopy();
   const common = useTranslations("common");
