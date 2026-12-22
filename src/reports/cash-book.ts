@@ -21,7 +21,7 @@ export async function cashBook(tx: Prisma.TransactionClient, businessId: string,
   // this period. Only the link crosses the cutoff, never the statement amount.
   const linkWindowEnd = bankDateRange(new Date(end.getTime() - 1)).lt;
   const invoice = { ...where, customer: { businessId } };
-  const [accounts, bank, payments, sales, posReturns, expenses, suppliers, returns, refunds, transfers] = await Promise.all([
+  const [accounts, bank, payments, sales, posReturns, expenses, suppliers, returns, refunds, transfers, counts] = await Promise.all([
     tx.openingBalance.findMany({ where: { ...where, date }, orderBy: [{ kind: 'asc' }, { accountKey: 'asc' }] }),
     tx.bankStatementEntry.findMany({ where: { ...where, OR: [
       { date: { lt: linkWindowEnd } },
@@ -55,6 +55,8 @@ export async function cashBook(tx: Prisma.TransactionClient, businessId: string,
     tx.internalTransfer.findMany({ where: { ...where, date: { lt: linkWindowEnd }, cancelledAt: null }, orderBy: [{ date: 'asc' }, { id: 'asc' }],
       select: { id: true, sourceId: true, targetId: true, date: true, amount: true, fee: true, feeExpenseId: true,
         source: { select: { account: true } }, target: { select: { account: true } } } }),
+    tx.cashCount.findMany({ where: { ...where, createdAt: date },
+      select: { id: true, createdAt: true, accountId: true, delta: true, currencyMinorUnit: true } }),
   ]);
   const currencyMinorUnit = bank.reduce((digits, x) => x.date < end ? Math.max(digits, x.currencyMinorUnit) : digits,
     sheet.currencyMinorUnit);
@@ -148,6 +150,9 @@ export async function cashBook(tx: Prisma.TransactionClient, businessId: string,
   }
   for (const r of refunds) add('balanceRefund', r.id, r.date, -scaled(r.amount, r.sourceInvoice.currencyMinorUnit),
     r.sourceInvoice.invoiceNumber, r.cashAccountId);
+
+  for (const row of counts) add('cashCount', row.id, row.createdAt, scaled(row.delta, row.currencyMinorUnit),
+    'Kas fisik · ' + row.id.slice(-8).toUpperCase(), row.accountId, row.id, false);
 
   function book(id: string, initial: bigint) {
     let balance = initial;

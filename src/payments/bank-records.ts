@@ -153,7 +153,7 @@ export async function matchingRecords(tx: Tx, entry: EntryWithReceipt) {
     a.dayDistance - b.dayDistance || a.date.localeCompare(b.date) || a.label.localeCompare(b.label) || a.id.localeCompare(b.id));
 }
 
-export async function linkRecord(tx: Tx, row: EntryWithReceipt, userId: string, input: RecordSelection) {
+export async function linkRecord(tx: Tx, row: EntryWithReceipt, userId: string, input: RecordSelection, mode: 'save' | 'check' = 'save') {
   const { id, businessId } = row;
   const linking = 'kind' in input;
   const reason = !linking && typeof input.reason === 'string' ? input.reason.trim() : '';
@@ -176,6 +176,7 @@ export async function linkRecord(tx: Tx, row: EntryWithReceipt, userId: string, 
       select: { date: true } });
     if (!other || !original) throw new ConflictException('Pasangan mutasi tidak lengkap.');
     await assertPeriodOpen(tx, businessId, row.date, other.date, original.date);
+    if (mode === 'check') return rowView(row);
     const detached = await tx.bankStatementEntry.update({ where: { id: other.id, businessId, matchVersion: other.matchVersion },
       data: { recordId: null, recordKind: null, recordLabel: null, matchVersion: { increment: 1 } } });
     await tx.auditLog.create({ data: { id: matchAuditId(other.id, detached.matchVersion), businessId, userId,
@@ -186,15 +187,18 @@ export async function linkRecord(tx: Tx, row: EntryWithReceipt, userId: string, 
   const selected = linking ? (await findRecords(tx, row)).find(r => r.kind === input.kind && r.id === input.id) : null;
   if (linking && !selected) throw new ConflictException('Transaksi tidak lagi cocok atau sudah terhubung dengan mutasi lain.');
   if (selected) (await bankDates(tx, row)).requireValid(selected.date);
-  if (selected?.kind === 'posRefund') {
-    await tx.posRefundAllocation.create({ data: { returnId: selected.id, entryId: id, kind: 'debit' } });
-  } else if (!linking && row.recordKind === 'posRefund' && row.recordId) {
+  if (!linking && row.recordKind === 'posRefund' && row.recordId) {
     const allocation = await tx.posRefundAllocation.findFirst({
       where: { entryId: id, returnId: row.recordId, kind: 'debit', refund: { businessId } },
       select: { refund: { select: { createdAt: true } } },
     });
     if (!allocation) throw new ConflictException('Tautan refund kasir berubah. Periksa kembali mutasi.');
     await assertPeriodOpen(tx, businessId, row.date, allocation.refund.createdAt);
+  }
+  if (mode === 'check') return rowView(row);
+  if (selected?.kind === 'posRefund') {
+    await tx.posRefundAllocation.create({ data: { returnId: selected.id, entryId: id, kind: 'debit' } });
+  } else if (!linking && row.recordKind === 'posRefund' && row.recordId) {
     await tx.posRefundAllocation.delete({ where: { returnId: row.recordId, entryId: id, kind: 'debit' } });
   }
   const updated = await tx.bankStatementEntry.update({

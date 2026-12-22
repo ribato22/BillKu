@@ -8,7 +8,7 @@ import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
-import { authService } from "@/lib/auth";
+import { useBankPost } from "./use-bank-post";
 import { refreshReminderLedger } from "@/lib/db/remote-cache";
 import CandidatePicker, { SeparatePayment } from "./candidate-picker";
 import { BankDate, base, money, type BankEntry, type Candidate, type SourceWarning } from "./reconciliation";
@@ -22,7 +22,7 @@ type Impact = {
   receiptPublicId: string | null; receiptEffect: "keep" | "cancel" | "cancelled" | "create";
 };
 type Review = { source: Impact; target: Impact | null; reviewVersion: string; sourceWarning?: SourceWarning };
-type Problem = "stale" | "denied" | "previewFailed" | "uncertain";
+type Problem = "stale" | "denied" | "previewFailed";
 
 function InvoiceImpact({ side, target, saved, receiptId }: {
   side: Impact; target?: boolean; saved: boolean; receiptId?: string | null;
@@ -54,6 +54,7 @@ export default function CorrectionDialog({ entry, onClose, onReload, onSaved }: 
   const common = useTranslations("common");
   const locale = useLocale();
   const path = base + "/" + encodeURIComponent(entry.id);
+  const post = useBankPost(entry);
   const linked = entry.status === "matched" && !entry.createdPayment;
   const crossDate = linked && !!entry.paymentDate && entry.paymentDate !== entry.date;
   const [mode, setMode] = useState<Mode | null>(linked ? null : "move");
@@ -101,9 +102,7 @@ export default function CorrectionDialog({ entry, onClose, onReload, onSaved }: 
         ...(review && { reviewVersion: review.reviewVersion }),
         ...(review?.sourceWarning && { sourceVersion: review.sourceWarning.version }),
       };
-      const response = await authService.fetchWithAuth(path + (review ? "/correction" : "/correction/preview"), {
-        method: "POST", body: JSON.stringify(body),
-      });
+      const response = await post("correction", body, !review);
       if ([401, 403].includes(response.status)) { setProblem("denied"); return; }
       if ([400, 404, 409, 422].includes(response.status)) { setProblem("stale"); return; }
       if (!response.ok) throw new Error();
@@ -119,7 +118,8 @@ export default function CorrectionDialog({ entry, onClose, onReload, onSaved }: 
         setReview(data);
       }
     } catch {
-      setProblem(review ? "uncertain" : "previewFailed");
+      if (review) onReload();
+      else setProblem("previewFailed");
     } finally {
       inFlight.current = false;
       setBusy(false);
@@ -133,7 +133,7 @@ export default function CorrectionDialog({ entry, onClose, onReload, onSaved }: 
 
   function close() {
     if (inFlight.current) return;
-    if (problem === "uncertain" || problem === "stale") onReload();
+    if (problem === "stale") onReload();
     else onClose();
   }
 
@@ -226,7 +226,7 @@ export default function CorrectionDialog({ entry, onClose, onReload, onSaved }: 
                 : <Button type="button" className="min-h-11" variant="outline" disabled={busy} onClick={close}>{common("cancel")}</Button>}
               {problem === "stale" ? <Button type="button" className="min-h-11" onClick={onReload}>{t("reload")}</Button> :
                 problem !== "denied" && <Button type="submit" className="min-h-11" disabled={!canReview || busy}>
-                  {busy ? (review ? bank("saving") : bank("loading")) : t(problem === "uncertain" ? "check" : review ? "confirm" : "review")}
+                  {busy ? (review ? bank("saving") : bank("loading")) : t(review ? "confirm" : "review")}
                 </Button>}
             </>}
         </DialogFooter>

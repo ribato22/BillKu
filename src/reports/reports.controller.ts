@@ -20,6 +20,7 @@ import { Type, Transform } from 'class-transformer';
 import { MonthlyCloseService, type CloseRequest } from './monthly-close.service';
 import { AccountTarget, CorrectInput, AssignInput, OpeningBalancesService, OpeningInput } from './opening-balances.service';
 import { ConfirmTransferChange, InternalTransfersService, TransferChange, TransferInput } from './internal-transfers.service';
+import { CashCountsService, CountInput, ConfirmCount } from './cash-counts.service';
 
 class CashCountDto {
   @IsString() @MaxLength(128) accountId!: string;
@@ -46,12 +47,42 @@ class SaveClosureDto implements CloseRequest {
 @UseGuards(JwtAuthGuard)
 export class ReportsController {
   constructor(private readonly reportsService: ReportsService, private readonly closing: MonthlyCloseService,
-    private readonly openings: OpeningBalancesService, private readonly transfers: InternalTransfersService) {}
+    private readonly openings: OpeningBalancesService, private readonly transfers: InternalTransfersService,
+    private readonly counts: CashCountsService) {}
+
+  @Get('cash-counts/:id')
+  @Header('Cache-Control', 'private, no-store')
+  async cashPosition(@CurrentUser() user: CurrentUserData, @Param('id') id: string) {
+    return { data: await this.counts.get(user, id) };
+  }
+
+  @Post('cash-counts/:id/preview')
+  @Header('Cache-Control', 'private, no-store')
+  async previewCount(@CurrentUser() user: CurrentUserData, @Param('id') id: string, @Body() input: CountInput) {
+    return { data: await this.counts.review(user, id, input) };
+  }
+
+  @Post('cash-counts/:id')
+  async saveCount(@CurrentUser() user: CurrentUserData, @Param('id') id: string, @Body() input: ConfirmCount) {
+    return { data: await this.counts.review(user, id, input, input) };
+  }
+
+  @Get('cash-counts/:id/requests/:key')
+  @Header('Cache-Control', 'private, no-store')
+  async countStatus(@CurrentUser() user: CurrentUserData, @Param('id') id: string, @Param('key', ParseUUIDPipe) key: string) {
+    return { data: await this.counts.status(user, id, key) };
+  }
 
   @Get('internal-transfers')
   @Header('Cache-Control', 'private, no-store')
   async internalTransfers(@CurrentUser() user: CurrentUserData, @Query('currencyCode') code: string) {
     return { data: await this.transfers.list(user, code) };
+  }
+
+  @Post('internal-transfers/preview')
+  @Header('Cache-Control', 'private, no-store')
+  async previewCashTransfer(@CurrentUser() user: CurrentUserData, @Body() dto: TransferInput) {
+    return { data: await this.transfers.save(user, dto, true) };
   }
 
   @Post('internal-transfers')

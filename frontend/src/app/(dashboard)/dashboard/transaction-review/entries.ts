@@ -11,10 +11,12 @@ import { checkBalance, readBalanceAttempt } from "../payments/customer-balances/
 import { attemptKey, readAttempt as readPayment } from "../payments/payment-attempt";
 import { checkCorrection, correctionKey, readCorrection } from "../payments/manual-correction-attempt";
 import { checkSettlement, readSettlement, settlementKey } from "../payments/reconciliation/pos-attempt";
+import { reviewKind } from "../payments/reconciliation/bank-action";
 import { checkSale, readSale, saleKey } from "../pos/sale-attempt";
 import { orderPath, orderRequestPath, type OrderAction } from "../purchase-orders/order";
 import { readAttempt as readPurchase } from "../purchase-orders/order-attempt";
 import { readTransfer, transferEndpoint } from "../reports/transfer-attempt";
+import { readCashCount, cashCountPath } from "../reports/cash-count-attempt";
 import { checkClosing, readClosing } from "../reports/closing-attempt";
 import { checkStock, readPendingChange, resultingStock } from "../stock/stock-attempt";
 
@@ -24,7 +26,7 @@ export type ReviewEntry = {
   id: string;
   kind: "payment" | "transfer" | "balance" | "expense" | "purchase" | "credit" | "delivery" | "return" |
     "stockCount" | "stockAdjustment" | "closeBooks" | "reopenBooks" | "paymentCorrection" | "posSale" | "posChange" | "posDrawer" | "posDrawerChange" |
-    "posSettlement" | "posUnlink";
+    "posSettlement" | "posUnlink" | "physicalCash" | ReturnType<typeof reviewKind>;
   href: string;
   date?: string;
   label?: string;
@@ -86,11 +88,11 @@ function entryFor(key: string, scope: string, paymentScope: string): ReviewEntry
     const raw = readSubmission(key);
     if (raw === null) return;
     const item = readSettlement(raw);
-    // A single payout can include earlier receipts and refunds. Keep it in
+    // A single bank entry can include earlier receipts and refunds. Keep it in
     // the month-end review even when the bank entry is dated next month.
     return {
-      id: key + ":" + (item?.body.requestId ?? "damaged"),
-      kind: item && "reason" in item.body ? "posUnlink" : "posSettlement",
+      id: key + ":" + (item && "action" in item ? item.localId : item?.body.requestId ?? "damaged"),
+      kind: item && "action" in item ? reviewKind(item) : item && "reason" in item.body ? "posUnlink" : "posSettlement",
       href: "/dashboard/payments/reconciliation",
       label: item ? formatMoney(item.amount, item.currencyCode, item.currencyMinorUnit) : undefined,
       check: async () => {
@@ -232,6 +234,16 @@ function entryFor(key: string, scope: string, paymentScope: string): ReviewEntry
 
   const suffix = key.slice(key.lastIndexOf(":") + 1);
   if (!validId(suffix)) return;
+  if (key === "cash-count:opening-cash:" + scope + ":" + suffix && /^[A-Z]{3}$/.test(suffix)) {
+    const count = readCashCount(key);
+    if (!count) return;
+    return {
+      id: key + ":" + count.body.requestId, kind: "physicalCash", label: suffix,
+      href: "/dashboard/reports/balance-sheet?currencyCode=" + suffix + "&review=cash-count",
+      date: day(count.date),
+      check: async () => (await checkSubmission(cashCountPath(count.accountId) + "/requests/" + count.body.requestId)).status,
+    };
+  }
   if (key === "transfer:opening-cash:" + scope + ":" + suffix && /^[A-Z]{3}$/.test(suffix)) {
     const attempt = readTransfer(key);
     if (!attempt || !validId(attempt.body.requestId)) return;

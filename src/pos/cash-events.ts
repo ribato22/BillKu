@@ -8,12 +8,36 @@ import { currencyScale, posReturnScope, posScope } from '../reports/report-curre
 import { supplierPostings } from '../reports/supplier-postings';
 import { netReplacements } from './cash-replacements';
 
-type Source = 'payment' | 'supplierPayment' | 'supplierRefund' | 'saleRefund' | 'balanceRefund' | 'pos' | 'posRefund';
+type Source = 'payment' | 'supplierPayment' | 'supplierRefund' | 'saleRefund' | 'balanceRefund' | 'pos' | 'posRefund' | 'cashCount';
 type Event = { kind: 'in' | 'out' | 'expense'; amount: number | string; date: string; interDrawer?: boolean; source?: Source };
+
+// A physical count fixes the amount actually on hand, even if earlier book
+// entries are edited later. Keep the intervening movements visible at handover.
+export async function cashEvents(tx: Prisma.TransactionClient, businessId: string,
+  currency: { code: string; minorUnit: number }, id: string, start: Date, now: Date, base: bigint, firstCount = false) {
+  const rows = await tx.cashCount.findMany({
+    where: { businessId, accountId: id, currencyCode: currency.code, createdAt: { gt: start, lte: now } },
+    orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+    select: { id: true, priorId: true, action: true, createdAt: true, after: true, currencyMinorUnit: true },
+  });
+  const replaced = new Set(rows.map(row => row.priorId));
+  const latest = rows.find(row => row.action !== 'cancel' && !replaced.has(row.id));
+  const since = latest?.createdAt ?? start;
+  const movements = await postings(tx, businessId, currency, id, since, now, firstCount && !latest);
+  if (!latest) return { ...movements, countedAt: null };
+  if (latest.currencyMinorUnit !== currency.minorUnit) throw new ConflictException('Periksa ketelitian saldo akun kas.');
+  const earlier = firstCount ? null : await postings(tx, businessId, currency, id, start, since, false);
+  const difference = latest.after - base - (earlier?.delta ?? 0n);
+  const entries = earlier?.entries ?? [];
+  if (difference !== 0n) entries.push({ kind: difference > 0n ? 'in' : 'out', date: jakartaDateKey(since),
+    source: 'cashCount', amount: documentAmount(difference < 0n ? -difference : difference) });
+  return { entries: entries.concat(movements.entries), delta: latest.after - base + movements.delta,
+    version: digest([latest.id, earlier?.version, movements.version]), countedAt: since };
+}
 
 // After a physical count use both the recording time and the WIB posting day.
 // Before the first count the entire account history from its opening day applies.
-export async function cashEvents(tx: Prisma.TransactionClient, businessId: string,
+async function postings(tx: Prisma.TransactionClient, businessId: string,
   { code, minorUnit }: { code: string; minorUnit: number }, drawerAccountId: string, start: Date, now: Date, firstCount = false) {
   const where = { businessId, currencyCode: code };
   const invoice = { ...where, customer: { businessId } };

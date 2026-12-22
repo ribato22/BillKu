@@ -39,7 +39,7 @@ export interface Sale extends Currency {
   }[];
 }
 
-export const handoverSources = ["payment", "supplierPayment", "supplierRefund", "saleRefund", "balanceRefund", "pos", "posRefund"] as const;
+export const handoverSources = ["payment", "supplierPayment", "supplierRefund", "saleRefund", "balanceRefund", "pos", "posRefund", "cashCount"] as const;
 export type HandoverEntry = {
   kind: "in" | "out" | "expense"; amount: MinorAmount; date: string; interDrawer?: boolean;
   source?: typeof handoverSources[number];

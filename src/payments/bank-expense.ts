@@ -23,7 +23,7 @@ export class ConfirmBankExpense extends BankExpenseInput {
 }
 
 export async function expenseFromStatement(tx: Prisma.TransactionClient, userId: string, row: EntryWithReceipt,
-  input: BankExpenseInput, confirm?: ConfirmBankExpense) {
+  input: BankExpenseInput, confirm?: ConfirmBankExpense, mode: 'save' | 'check' = 'save') {
   const { businessId, accountKey, currencyCode, date, id } = row;
   const { expectedVersion, categoryType } = input;
   const description = typeof input.description === 'string' ? input.description.trim() : '';
@@ -109,6 +109,7 @@ export async function expenseFromStatement(tx: Prisma.TransactionClient, userId:
   if (warnings.length && confirm.acceptWarnings !== true) {
     throw new ConflictException('Periksa kemungkinan mutasi ganda di rekening lain.');
   }
+  if (mode === 'check') return rowView(row);
 
   // The statement, expense, retry receipt and both audit events commit together.
   const expense = await tx.expense.create({ data: {

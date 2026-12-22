@@ -49,6 +49,7 @@ export function IntershiftEntries({ entries, expected, code, digits }: {
   function label({ kind, source, interDrawer }: HandoverEntry) {
     const incoming = kind === "in";
     switch (source) {
+      case "cashCount": return t("Penyesuaian kas", "Cash count adjustment");
       case "payment": return incoming ? t("Pembayaran faktur", "Invoice payment")
         : t("Koreksi pembayaran faktur", "Invoice payment correction");
       case "pos": return t("Penjualan kasir", "POS sale");

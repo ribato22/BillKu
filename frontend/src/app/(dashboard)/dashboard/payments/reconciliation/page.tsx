@@ -126,7 +126,9 @@ function BusinessLedger() {
       <h1 className="text-2xl font-bold tracking-tight">{t("title")}</h1>
       <p className="text-muted-foreground">{t("subtitle")}</p>
     </header>
-    {pending && !settlement && <PosRecovery key={pending.item?.body.requestId ?? "damaged"} pending={pending} onDone={message => {
+    {pending && !settlement && !entry && !correction && !allocation && !receipts && !expense && !record && <PosRecovery
+      key={pending.item && "action" in pending.item ? pending.item.localId : pending.item?.body.requestId ?? "damaged"}
+      pending={pending} onDone={message => {
       matched(message);
       document.getElementById("bank-ledger-title")?.focus();
     }} />}
@@ -198,7 +200,7 @@ function BusinessLedger() {
               </ul>}
               <div><MatchHistory entry={row} /></div>
             </div>
-            <fieldset disabled={pending?.item?.entryId === row.id}
+            <fieldset disabled={!!pending}
               className="flex min-w-0 flex-wrap items-center justify-end gap-2 max-lg:border-t max-lg:border-dashed max-lg:pt-3 lg:flex-col lg:items-end">
               <span className={`bk-amount flex flex-wrap items-baseline justify-between gap-x-2 text-right text-lg font-semibold max-lg:w-full ${row.direction === "outgoing" ? "text-foreground" : "text-primary"}`}>
                 <span className="text-sm font-medium text-muted-foreground">{t(row.direction === "outgoing" ? "outgoing" : "incoming")}</span>
@@ -216,7 +218,7 @@ function BusinessLedger() {
                 </Button>}
               {role === "owner" && row.version && row.direction === "incoming" &&
                 (row.status === "unmatched" || row.recordKind === "pos") &&
-                <Button type="button" variant="outline" disabled={!!pending} className="min-h-11" onClick={() => { setNotice(""); setSettlement(row); }}>
+                <Button type="button" variant="outline" className="min-h-11" onClick={() => { setNotice(""); setSettlement(row); }}>
                   {row.recordKind === "pos" ? t2("Lepas pencairan", "Unlink settlement") : t2("Tautkan struk kasir", "Link POS receipts")}
                 </Button>}
               {row.version && !row.allocations?.length && row.recordKind !== "pos" && (row.status === "unmatched" || row.recordKind) &&

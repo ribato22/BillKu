@@ -49,6 +49,70 @@ async function reopenTransfer(page: Page, closeOriginal = true) {
   return { reopened, dialog };
 }
 
+test("manual cash source includes the fee, preserves the check on retry and rechecks corrections", async ({ page, baseURL }) => {
+  const { api, account, open } = await setup(page, baseURL!);
+  const sourceId = await account("Laci", 100000, "cash");
+  const targetId = await account("Bank toko", 0);
+  const shift = await api("pos/sessions/open", { openingCash: 70000, drawerAccountId: sourceId });
+  await api("pos/sessions/" + shift.id + "/close", { closingCash: 70000, expectedVersion: shift.shiftVersion, expectedTotalTx: 0 });
+  const dialog = await open();
+  const next = dialog.getByRole("button", { name: "Tinjau transfer" });
+  await dialog.getByLabel("Rekening asal").selectOption(sourceId);
+  await dialog.getByLabel("Rekening tujuan").selectOption(targetId);
+  await dialog.getByLabel("Nominal transfer").fill("70000");
+  await dialog.getByLabel("Biaya administrasi").fill("2500");
+  await next.click();
+  const warning = dialog.getByRole("alert");
+  await expect(warning).toContainText("Saldo kas tidak cukup");
+  for (const value of ["Laci", "70.000", "72.500", "2.500", "Rekonsiliasi kas fisik"]) await expect(warning).toContainText(value);
+  const confirm = dialog.getByRole("button", { name: "Konfirmasi transfer" });
+  await expect(confirm).toHaveCount(0);
+  expect((await api(endpoint + "?currencyCode=IDR")).history).toHaveLength(0);
+  await dialog.getByLabel("Nominal transfer").fill("60000");
+  await expect(warning).toHaveCount(0);
+  const preview = page.waitForResponse("**/api/v1/" + endpoint + "/preview");
+  await next.click();
+  await expect(dialog.getByRole("region", { name: "Kas tersedia" })).toContainText(/Laci.*70\.000.*7\.500/);
+  await expect(dialog).toContainText(/Saldo buku.*100\.000.*37\.500/);
+  await expect(confirm).toBeInViewport({ ratio: 1 });
+  expect(await dialog.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+  const response = await preview;
+  const { sourceVersion } = (await response.json()).data;
+  expect(sourceVersion).toMatch(/^[a-f0-9]{64}$/);
+  const posts: object[] = [];
+  page.context().on("request", req => {
+    if (req.method() === "POST" && req.url().endsWith(endpoint)) posts.push(req.postDataJSON());
+  });
+  await page.route("**/api/v1/" + endpoint, route => route.abort("connectionreset"), { times: 1 });
+  await confirm.click();
+  await expect(warning).toContainText("belum diketahui");
+  const { dialog: recovered } = await reopenTransfer(page);
+  const button = (name: string) => recovered.getByRole("button", { name, exact: true });
+  await button("Periksa transfer").click();
+  await button("Kirim ulang").click();
+  await button("Transfer antar rekening").click();
+  const body = { ...response.request().postDataJSON(), sourceVersion };
+  expect(posts).toEqual([body, body]);
+  await button("Riwayat").click();
+  await button("Koreksi transfer").click();
+  await recovered.getByLabel("Nominal transfer").fill("69000");
+  await recovered.getByLabel("Alasan koreksi").fill("Salah nominal");
+  await button("Tinjau koreksi").click();
+  await expect(recovered.getByRole("alert")).toContainText("Saldo kas tidak cukup");
+  await expect(recovered.getByRole("alert")).toContainText("1.500");
+  await recovered.getByLabel("Nominal transfer").fill("55000");
+  await button("Tinjau koreksi").click();
+  await expect(recovered.getByRole("region", { name: "Kas tersedia" })).toContainText(/7\.500.*12\.500/);
+  await expect(recovered).toContainText(/Saldo buku.*37\.500.*42\.500/);
+  await button("Simpan koreksi").click();
+  await button("Transfer antar rekening").click();
+  await button("Riwayat").click();
+  await button("Batalkan transfer").click();
+  await recovered.getByLabel("Alasan pembatalan").fill("Transfer dibatalkan");
+  await button("Tinjau pembatalan").click();
+  await expect(recovered.getByRole("region", { name: "Kas tersedia" })).toContainText(/12\.500.*70\.000/);
+});
+
 test("mobile transfer to cash debits one fee after a lost response and a new tab", async ({ page, baseURL }) => {
   const { api, account, open } = await setup(page, baseURL!);
   const sourceId = await account("Rekening Toko", 1000000);

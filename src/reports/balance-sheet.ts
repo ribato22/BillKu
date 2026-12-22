@@ -30,7 +30,7 @@ export async function balanceSheet(db: Tx, businessId: string, requested?: strin
     businessId, currencyCode,
     OR: [{ status: 'applied' }, { status: 'cancelled', cancelledAt: { gte: end } }],
   };
-  const [invoices, sales, posReturns, legacyPosCount, spent, openings, suppliers, inventory] = await Promise.all([
+  const [invoices, sales, posReturns, legacyPosCount, spent, openings, adjustments, suppliers, inventory] = await Promise.all([
     db.invoice.findMany({
       where: { businessId, currencyCode, customer: { businessId },
         // The live receivables list includes all issued invoices, even those
@@ -56,6 +56,8 @@ export async function balanceSheet(db: Tx, businessId: string, requested?: strin
     db.expense.findMany({ where: { businessId, currencyCode, date: through }, select: { amount: true } }),
     db.openingBalance.findMany({ where: { businessId, currencyCode, date: through },
       select: { amount: true, currencyMinorUnit: true } }),
+    db.cashCount.findMany({ where: { businessId, currencyCode, createdAt: through },
+      select: { delta: true, currencyMinorUnit: true } }),
     supplierPosition(db, businessId, currencyCode, currencyMinorUnit, end),
     historical ? historicalInventory(db, businessId, currencyCode, defaultCurrency, end, issues)
       : db.product.findMany({
@@ -126,7 +128,8 @@ export async function balanceSheet(db: Tx, businessId: string, requested?: strin
   collectedTax += posTaxCollected;
   const expenses = spent.reduce((total, expense) => total + expense.amount, 0n) * catalogScale;
   const openingCash = openings.reduce((sum, a) => sum + a.amount * currencyScale(a.currencyMinorUnit, currencyMinorUnit), 0n);
-  const cash = openingCash + receipts + posReceipts - expenses - supplierPayments;
+  const cashAdjustment = adjustments.reduce((sum, a) => sum + a.delta * currencyScale(a.currencyMinorUnit, currencyMinorUnit), 0n);
+  const cash = openingCash + receipts + posReceipts - expenses - supplierPayments + cashAdjustment;
   let valuedStock = 0n;
   let missingCostCount = 0;
   for (const product of products) {

@@ -7,7 +7,8 @@ import { authService } from "@/lib/auth";
 import { generateId } from "@/lib/id";
 import { formatMoney, type MinorAmount } from "@/lib/money";
 import type { Book } from "./opening-cash";
-import { parseTransfer, transferDraft, TransferDates, TransferFields, useTransferCopy, type StatementDates, type Transfer, type TransferValues } from "./transfer-fields";
+import { AvailableCash, cashChecks, cashWarning, parseTransfer, transferDraft, TransferDates, TransferFields,
+  useTransferCopy, type CashChecks, type StatementDates, type Transfer, type TransferValues } from "./transfer-fields";
 
 type Action = "correct" | "cancel";
 type Difference = { before: TransferValues; after: TransferValues | null };
@@ -20,6 +21,7 @@ export type ChangeSelection = { row: RecordedTransfer; action: Action };
 type Review = Difference & {
   date: string; currencyCode: string; currencyMinorUnit: number; catalogMinorUnit: number; reviewVersion: string;
   accounts: { id: string; account: string; before: MinorAmount; after: MinorAmount }[];
+  cashChecks?: CashChecks;
 };
 type Query = { revision: number } & ({ action: "cancel" } | ({ action: "correct" } & TransferValues));
 export type ChangeAttempt = {
@@ -99,6 +101,8 @@ function validReview(review: Review, book: Book, row: RecordedTransfer, query: Q
   if (query.action === "cancel" ? review.after !== null : !review.after || !sameTransfer(query, review.after)) return false;
   const ids = new Set([row.sourceId, row.targetId]);
   if (review.after) { ids.add(review.after.sourceId); ids.add(review.after.targetId); }
+  if (review.cashChecks !== undefined && (!cashChecks.safeParse(review.cashChecks).success ||
+      review.cashChecks.some(check => !ids.has(check.id)))) return false;
   return review.accounts.length === ids.size && review.accounts.every(a => ids.delete(a.id) &&
     [a.before, a.after].every(value => typeof value === "string" ? /^-?\d+$/.test(value) : Number.isSafeInteger(value)));
 }
@@ -134,7 +138,7 @@ export function TransferChange({ selected, pending, book, saving, online, endpoi
       const result = await response.json().catch(() => null);
       if (!response.ok) {
         const fallback = t("Periksa transfer, mutasi dan periode terkunci.", "Check the transfer, bank matches and closed months.");
-        setError(typeof result?.message === "string" ? t(result.message, fallback) : fallback);
+        setError(cashWarning(result, book, t) ?? (typeof result?.message === "string" ? t(result.message, fallback) : fallback));
         return;
       }
       const data = result?.data;
@@ -166,6 +170,8 @@ export function TransferChange({ selected, pending, book, saving, online, endpoi
             <Summary book={book} value={review.after} />
           </>}
         </div>
+        {!pending && <AvailableCash book={book} checks={review.cashChecks} />}
+        {!!review.cashChecks?.length && <h4 className="font-medium">{t("Saldo buku hari ini", "Book balances today")}</h4>}
         <dl className="space-y-2">
           {review.accounts.map(account => <div key={account.id}>
             <dt>{account.account}</dt>
@@ -173,7 +179,7 @@ export function TransferChange({ selected, pending, book, saving, online, endpoi
           </div>)}
         </dl>
         <p>{t("Alasan", "Reason")} · {attempt.body.reason}</p>
-      </> : selected && <fieldset disabled={busy} className="min-w-0 space-y-3">
+      </> : selected && <fieldset disabled={busy} className="min-w-0 space-y-3" onChange={() => setError("")}>
         {cancelling ? <Summary book={book} value={selected.row} /> : <>
           <TransferFields book={book} draft={draft} update={setDraft} fixedDate />
           {unchanged && <p className="text-xs text-muted-foreground">
@@ -183,12 +189,12 @@ export function TransferChange({ selected, pending, book, saving, online, endpoi
         <label className="block space-y-1 font-medium">{cancelling ? t("Alasan pembatalan", "Reason for cancellation") : t("Alasan koreksi", "Reason for correction")}
           <Textarea required maxLength={500} rows={2} value={reason} onChange={e => setReason(e.target.value)} />
         </label>
-        {error && <div className="space-y-2">
-          <p role="alert" className="text-destructive">{error}</p>
-          <Button type="button" variant="outline" className="min-h-11" onClick={reload}>{t("Muat ulang", "Reload")}</Button>
-        </div>}
       </fieldset>}
     </div>
+    {error && <div className="max-h-[30dvh] space-y-2 overflow-y-auto px-5 pb-3">
+      <p role="alert" className="text-destructive">{error}</p>
+      <Button type="button" variant="outline" className="min-h-11" onClick={reload}>{t("Muat ulang", "Reload")}</Button>
+    </div>}
     <div className="flex flex-wrap gap-2 border-t px-4 py-3">
       {!pending && <Button type="button" variant="outline" className="min-h-11" disabled={busy} onClick={() => preview ? setPreview(null) : back()}>
         {t("Kembali", "Back")}

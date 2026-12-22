@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.59.0] - 2026-12-22
+
+- Review available cash including fees before making an internal transfer. Recheck funds when saving and apply the net effect of corrections and cancellations to each cash account.
+- Recover interrupted bank matches, corrections, allocations, combined receipts, expense entries and record links from the original browser. Check the saved result from the dashboard before retrying.
+- Reconcile physical cash against the cash book and last drawer count. Preview adjustments, keep reasons and history, and correct or cancel the latest eligible count. Show adjustments in cash flow, the balance sheet, general ledger and shift handover separately from sales and expenses.
+- Back up SQLite and verify the restore. Upgrade the API first to add the cash_counts table, then the web client. Resolve pending transactions before clearing browser storage.
+
 ## [2.56.0] - 2026-12-22
 
 - Check available cash before a register draws from another cash account. Recheck inside the write transaction, including the net effect of corrections and cancellations. Owners see the balance impact. Supervisors can check availability without receiving private balances.

@@ -35,10 +35,11 @@ export async function previousShift(tx: Prisma.TransactionClient, businessId: st
   if (!prior?.closedAt || prior.closingCash == null) return null;
 
   const base = { ...prior, closingCash: documentAmount(prior.closingCash) };
-  const { entries, delta, version } = await cashEvents(tx, businessId, currency, drawerAccountId, prior.closedAt, new Date());
-  if (!entries.length) return { base, snapshot: null };
+  const { entries, delta, version, countedAt } = await cashEvents(tx, businessId, currency, drawerAccountId,
+    prior.closedAt, new Date(), prior.closingCash);
+  if (!entries.length) return { base, snapshot: null, countedAt };
   const handoverVersion = digest([businessId, drawerAccountId, base, version]);
-  return { base, snapshot: { handoverVersion, handoverEntries: entries,
+  return { base, countedAt, snapshot: { handoverVersion, handoverEntries: entries,
     expectedOpeningCash: documentAmount(prior.closingCash + delta) } };
 }
 

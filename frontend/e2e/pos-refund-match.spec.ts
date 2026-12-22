@@ -27,8 +27,9 @@ test("an existing POS refund matches an outgoing transfer once after a lost repl
     await route.abort("connectionreset");
   }, { times: 1 });
   await button("Tautkan catatan").click();
-  await expect(dialog.getByRole("alert")).toContainText("belum dapat dipastikan");
-  await button("Muat ulang mutasi").click();
+  const check = page.getByRole("button", { name: "Periksa hasil", exact: true });
+  await check.click();
+  await expect(check).toHaveCount(0);
   await expect(row).toContainText("Refund kasir · " + sale.receiptNumber);
   await expect(row.getByRole("button", { name: "Catat pengeluaran" })).toHaveCount(0);
   const matched = await book();

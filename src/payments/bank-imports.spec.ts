@@ -100,6 +100,108 @@ describe('reviewing bank imports over HTTP', () => {
     return { id: row.id, path, input, check };
   }
 
+  it('checks an interrupted expense, unlink and relink without creating a second expense or overwriting a later match', async () => {
+    const { id, path, check } = await debit();
+    const { confirm } = await check();
+    const status = async (operation: string, body: object) => {
+      const response = await call('/' + id + '/' + operation + '/status', body);
+      expect(response.status).toBe(200);
+      return response.body.data;
+    };
+    expect(await status('expense', confirm)).toEqual({ status: 'missing' });
+    expect(await db.expense.count({ where: { businessId } })).toBe(0);
+    const saved = await request(path, confirm);
+    expect(await status('expense', confirm)).toEqual({ status: 'saved' });
+    expect(await status('expense', { ...confirm, requestId: randomUUID() })).toEqual({ status: 'changed' });
+    const undo = { expectedVersion: saved.version, reason };
+    expect(await status('unlink-record', undo)).toEqual({ status: 'missing' });
+    expect((await request('?q=monthly'))[0].status).toBe('matched');
+    const detached = await request('/' + id + '/unlink-record', undo);
+    expect(await status('unlink-record', undo)).toEqual({ status: 'saved' });
+    expect(await status('unlink-record', { ...undo, reason: 'Other' })).toEqual({ status: 'changed' });
+    const link = { expectedVersion: detached.version, kind: 'expense', id: saved.recordId };
+    expect(await status('record', link)).toEqual({ status: 'missing' });
+    await request('/' + id + '/record', link);
+    expect(await status('record', link)).toEqual({ status: 'saved' });
+    expect(await status('expense', confirm)).toEqual({ status: 'changed' });
+    expect(await status('unlink-record', undo)).toEqual({ status: 'changed' });
+    expect(await db.expense.count({ where: { businessId } })).toBe(1);
+    expect(await db.auditLog.count({ where: { businessId, resourceId: id, resource: 'bank-reconciliation' } })).toBe(3);
+  });
+
+  async function invoiceMatch() {
+    const { id } = await debit({ direction: 'incoming' });
+    const customer = await db.customer.create({ data: { businessId, name: 'Pelanggan' } });
+    const invoice = (invoiceNumber: string) => db.invoice.create({ data: {
+      invoiceNumber, publicId: randomUUID(), businessId, customerId: customer.id, status: 'sent',
+      issueDate: start, dueDate: start, subtotal: 6500, total: 6500, currencyCode: 'IDR', currencyMinorUnit: 0,
+    } });
+    const a = await invoice('A'), b = await invoice('B');
+    const entry = (await request('?q=monthly'))[0];
+    const path = '/' + id;
+    const body = { expectedVersion: entry.version, invoiceId: a.id };
+    return { a, b, path, body };
+  }
+
+  it('stops an unsaved move when the original invoice acquires a pending gateway payment', async () => {
+    const { a, b, path, body } = await invoiceMatch();
+    const match = await request(path + '/confirm', body);
+    const move = { expectedVersion: match.version, invoiceId: b.id, mode: 'move' };
+    const { reviewVersion } = await request(path + '/correction/preview', move);
+    const correction = { ...move, reason, reviewVersion };
+    const check = async () => (await call(path + '/correction/status', correction)).body.data.status;
+    expect(await check()).toBe('missing');
+    const config = await db.paymentGatewayConfig.create({ data: { businessId, provider: 'MIDTRANS', serverKey: 'fixture' } });
+    const hold = async () => {
+      const externalId = randomUUID();
+      return db.paymentLink.create({ data: {
+        invoiceId: a.id, configId: config.id, externalId, amount: a.total, status: 'PAID',
+        paidAt: start, expiresAt: start, paymentUrl: 'https://example.test/paid',
+        pendingPayment: { create: { externalId, amount: a.total, paidAt: start, isSandbox: true } },
+      } });
+    };
+    const link = await hold();
+    expect(await check()).toBe('changed');
+    expect((await call(path + '/correction/preview', move)).status).toBe(409);
+    expect((await call(path + '/correction', correction)).status).toBe(409);
+    expect((await call(path + '/confirm/status', body)).body.data.status).toBe('saved');
+    expect(await db.payment.count({ where: { invoiceId: a.id } })).toBe(1);
+    expect(await db.payment.count({ where: { invoiceId: b.id } })).toBe(0);
+    expect(await db.cancelledPayment.count({ where: { invoiceId: a.id } })).toBe(0);
+    await db.pendingGatewayPayment.update({ where: { linkId: link.id }, data: { processedAt: start } });
+    expect(await check()).toBe('missing');
+    await request(path + '/correction', correction);
+    await hold();
+    expect(await check()).toBe('saved');
+  });
+
+  it('proves only the latest invoice match or correction and never posts payments during a status check', async () => {
+    const { a, b, path, body } = await invoiceMatch();
+    const status = async () => (await call(path + '/confirm/status', body)).body.data;
+    expect(await status()).toEqual({ status: 'missing' });
+    expect((await call(path + '/confirm/status', body, (await shop()).owner)).body.data).toEqual({ status: 'deleted' });
+    expect((await call(path + '/confirm/status', body, '')).status).toBe(401);
+    expect(await db.payment.count({ where: { invoice: { businessId } } })).toBe(0);
+    const saved = await request(path + '/confirm', body);
+    expect(await status()).toEqual({ status: 'saved' });
+    expect((await call(path + '/confirm/status', { ...body, invoiceId: b.id })).body.data).toEqual({ status: 'changed' });
+    const move = { expectedVersion: saved.version, invoiceId: b.id, mode: 'move' };
+    const preview = await request(path + '/correction/preview', move);
+    const correction = { ...move, reason, reviewVersion: preview.reviewVersion };
+    const check = async () => (await call(path + '/correction/status', correction)).body.data;
+    expect(await check()).toEqual({ status: 'missing' });
+    expect(await db.payment.count({ where: { invoiceId: a.id } })).toBe(1);
+    await db.business.update({ where: { id: businessId }, data: { closedThrough: '2025-02' } });
+    expect(await status()).toEqual({ status: 'saved' });
+    expect(await check()).toEqual({ status: 'changed' });
+    await db.business.update({ where: { id: businessId }, data: { closedThrough: null } });
+    await request(path + '/correction', correction);
+    expect(await check()).toEqual({ status: 'saved' });
+    expect(await status()).toEqual({ status: 'changed' });
+    expect(await db.payment.count({ where: { invoiceId: b.id } })).toBe(1);
+    expect(await db.cancelledPayment.count({ where: { invoiceId: a.id } })).toBe(1);
+  });
+
   it('creates one expense from an outgoing entry, persists its bank, and replays only the original request', async () => {
     const { id, path, check } = await debit();
     const { info, confirm } = await check();
