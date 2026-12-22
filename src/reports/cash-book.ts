@@ -14,6 +14,14 @@ type Posting = { id: string; kind: string; date: Date; amount: bigint; label: st
 // The statement attributes existing postings to accounts. It must never create a second cash movement.
 export async function cashBook(tx: Prisma.TransactionClient, businessId: string, sheet: Scope, end: Date,
   frozenQris?: ReadonlyMap<string, unknown> | null) {
+  const { posted, ...books } = await accountBooks(tx, businessId, sheet, end, frozenQris);
+  const cash = BigInt(sheet.assets.cash) * currencyScale(sheet.currencyMinorUnit, books.currencyMinorUnit);
+  return { ...books, cash: documentAmount(cash), difference: documentAmount(cash - posted),
+    ...(sheet.legacyPosCount && { legacyPosCount: sheet.legacyPosCount }) };
+}
+
+export async function accountBooks(tx: Prisma.TransactionClient, businessId: string, sheet: Omit<Scope, 'assets'>, end: Date,
+  frozenQris?: ReadonlyMap<string, unknown> | null) {
   const { currencyCode, catalogMinorUnit } = sheet;
   const where = { businessId, currencyCode };
   const date = { lt: end };
@@ -61,7 +69,6 @@ export async function cashBook(tx: Prisma.TransactionClient, businessId: string,
   const currencyMinorUnit = bank.reduce((digits, x) => x.date < end ? Math.max(digits, x.currencyMinorUnit) : digits,
     sheet.currencyMinorUnit);
   const scaled = (amount: bigint, digits: number) => amount * currencyScale(digits, currencyMinorUnit);
-  const cash = scaled(BigInt(sheet.assets.cash), sheet.currencyMinorUnit);
   const byId = new Map(accounts.map(a => [a.id, a]));
   const byKey = new Map(accounts.filter(a => a.kind === 'bank').map(a => [a.accountKey, a]));
   const statements = new Map(accounts.map(a => [a.id, { balance: scaled(a.amount, a.currencyMinorUnit), unmatched: 0, count: 0 }]));
@@ -173,7 +180,6 @@ export async function cashBook(tx: Prisma.TransactionClient, businessId: string,
       amount: documentAmount(a.amount), currencyMinorUnit: a.currencyMinorUnit, book: book(a.id, initial),
       ...(a.kind === 'bank' && { statement: { ...statement, balance: documentAmount(statement.balance) } }) };
   });
-  return { currencyCode, currencyMinorUnit, catalogMinorUnit, cash: documentAmount(cash),
-    ...(sheet.legacyPosCount && { legacyPosCount: sheet.legacyPosCount }),
-    accounts: rows, transit, unassigned: book('', 0n), difference: documentAmount(cash - posted) };
+  return { currencyCode, currencyMinorUnit, catalogMinorUnit, posted,
+    accounts: rows, transit, unassigned: book('', 0n) };
 }

@@ -8,6 +8,7 @@ import { ReportsService } from './reports.service';
 import { cashBook } from './cash-book';
 import { AuditService } from '../audit/audit.service';
 import { ProductsService } from '../products/products.service';
+import { moveStock } from '../products/stock-ledger';
 import { PurchaseOrdersService } from '../purchase-orders/purchase-orders.service';
 import { captureIssuedCosts, readInvoiceMargin } from '../invoices/invoice-margin';
 import { SalesReturnsService } from '../invoices/sales-returns.service';
@@ -775,6 +776,104 @@ describe('receivables across reports', () => {
       revenue: 300, taxCollected: 30, costOfGoodsSold: 108, grossProfit: 192, totalExpenses: 20, netProfit: 172,
       grossMarginPercent: 64, netMarginPercent: 57.33, missingCostCount: 0, missingInvoiceCount: 0,
     });
+  });
+
+  async function deliverAfterPurchase(qty: number) {
+    const { userId } = await db.business.findUniqueOrThrow({ where: { id: businessId } });
+    const product = await db.product.create({ data: {
+      businessId, name: 'Barang', price: 100_000, trackStock: true, currentStock: 1,
+      unitCost: 60_000, unitCostCurrencyCode: 'IDR', stockValue: '60000',
+    } });
+    const total = qty * 100_000;
+    const { id } = await createInvoice('HPP', 'paid', total, 0);
+    const invoice = await db.invoice.update({ where: { id }, data: {
+      subtotal: total, issueDate: lastJan,
+      items: { create: { productId: product.id, qty, description: product.name, unitPrice: 100_000, total } },
+      payments: { create: { currencyCode: 'IDR', date: lastJan, amount: total, method: 'cash' } },
+    }, include: { items: true } });
+    const invoiceItemId = invoice.items[0].id;
+    await captureIssuedCosts(db, id, businessId, 'draft');
+    await moveStock(db, { businessId, productId: product.id, kind: 'purchase', delta: 1,
+      price: 100_000n, currencyCode: 'IDR', createdAt: lastJan });
+    const deliveries = new DeliveryNotesService(db, new AuditService(db));
+    const note = await deliveries.create(businessId, {
+      invoiceId: id, recipient: 'Pelanggan', deliveryDate: '2025-01-31',
+      items: [{ invoiceItemId, description: product.name, qty: 1 }],
+    });
+    const margin = () => readInvoiceMargin(db, id, businessId, userId);
+    expect(await margin()).toMatchObject({ totalCost: qty * 60_000 });
+    await deliveries.confirm(businessId, note.id, userId, {});
+    await deliveries.confirm(businessId, note.id, userId, {});
+    await db.deliveryNote.update({ where: { id: note.id }, data: { confirmedAt: firstFeb } });
+    const movement = await db.stockMovement.update({
+      where: { businessId_kind_sourceId: { businessId, kind: 'delivery', sourceId: note.items[0].id } },
+      data: { createdAt: firstFeb },
+    });
+    expect(movement).toMatchObject({ delta: -1, previousValue: '160000', stockValue: '80000' });
+    return { id, invoiceItemId, productId: product.id, userId, deliveries, note, margin };
+  }
+
+  it('recognizes only the actual delivery cost difference in the confirmation month and preserves the issued snapshot', async () => {
+    const { invoiceItemId, productId, margin } = await deliverAfterPurchase(1);
+    await moveStock(db, { businessId, productId, kind: 'purchase', delta: 1,
+      price: 120_000n, currencyCode: 'IDR', createdAt: firstMar });
+    expect(await db.invoiceItemCost.findUniqueOrThrow({ where: { itemId: invoiceItemId } }))
+      .toMatchObject({ unitCost: 60_000n, lineCost: '60000' });
+    expect(await reports.getProfitLoss(businessId, { to: '2025-01-31' })).toMatchObject({
+      revenue: 100_000, costOfGoodsSold: 60_000, grossProfit: 40_000,
+    });
+    expect(await reports.getProfitLoss(businessId, { from: '2025-02-01', to: '2025-02-28' })).toMatchObject({
+      revenue: 0, costOfGoodsSold: 20_000, grossProfit: -20_000,
+    });
+    expect(await reports.getProfitLoss(businessId, { from: '2025-03-01' })).toMatchObject({ costOfGoodsSold: 0 });
+    expect(await reports.getProfitLoss(businessId)).toMatchObject({
+      revenue: 100_000, costOfGoodsSold: 80_000, grossProfit: 20_000, totalExpenses: 0, missingCostCount: 0,
+    });
+    expect(await margin()).toMatchObject({ status: 'complete', totalCost: 80_000, grossProfit: 20_000, marginPercent: 20 });
+  });
+
+  it('retains issued costs when the historical document and stock ledger use different minor units', async () => {
+    const { id, margin } = await deliverAfterPurchase(1);
+    await db.invoice.update({ where: { id }, data: { currencyMinorUnit: 2 } });
+    expect(await margin()).toMatchObject({ totalCost: 60_000, deliveryCost: { unverifiedCount: 1 } });
+    expect(await reports.getProfitLoss(businessId)).toMatchObject({ costOfGoodsSold: 60_000 });
+  });
+
+  it('retains the issued cost of undelivered units and reverses only the delivery difference on correction', async () => {
+    const { userId, deliveries, note, margin } = await deliverAfterPurchase(2);
+    expect(await margin()).toMatchObject({ totalCost: 140_000, grossProfit: 60_000 });
+    const requestId = crypto.randomUUID();
+    await deliveries.correctItem(businessId, note.id, note.items[0].id, userId, {
+      requestId, expectedQty: 1, actualQty: 0, reason: 'Batal kirim',
+    });
+    await db.deliveryCorrection.update({ where: { id: requestId }, data: { createdAt: firstMar } });
+    await db.stockMovement.updateMany({ where: { businessId, kind: 'delivery_correction', sourceId: requestId },
+      data: { createdAt: firstMar } });
+    expect(await reports.getProfitLoss(businessId, { to: '2025-02-28' })).toMatchObject({ costOfGoodsSold: 140_000 });
+    expect(await reports.getProfitLoss(businessId, { from: '2025-03-01', to: '2025-03-31' })).toMatchObject({
+      revenue: 0, costOfGoodsSold: -20_000, grossProfit: 20_000,
+    });
+    expect(await reports.getProfitLoss(businessId)).toMatchObject({ costOfGoodsSold: 120_000 });
+    expect(await margin()).toMatchObject({ totalCost: 120_000, grossProfit: 80_000 });
+  });
+
+  it.each([true, false])('reverses the actual cost only for goods returned to stock (restock=%s)', async restock => {
+    const { id, userId, invoiceItemId, productId, margin } = await deliverAfterPurchase(2);
+    const returns = new SalesReturnsService(db, new AuditService(db));
+    const { version } = await returns.list(businessId, id, userId);
+    const saleReturn = await returns.create(businessId, id, userId, {
+      expectedVersion: version, items: [{ invoiceItemId, qty: 1, restock }],
+      requestId: crypto.randomUUID(), reason: 'Retur', confirmedRefundAmount: 100_000, refundMethod: 'cash',
+    });
+    await db.salesReturn.update({ where: { id: saleReturn.id }, data: { createdAt: firstMar } });
+    const restored = await db.stockMovement.updateMany({ where: { businessId, productId, kind: 'return' },
+      data: { createdAt: firstMar } });
+    expect(restored.count).toBe(restock ? 1 : 0);
+    expect(await reports.getProfitLoss(businessId, { from: '2025-03-01', to: '2025-03-31' })).toMatchObject({
+      revenue: -100_000, costOfGoodsSold: restock ? -80_000 : 0,
+    });
+    expect(await reports.getProfitLoss(businessId)).toMatchObject({ costOfGoodsSold: restock ? 60_000 : 140_000 });
+    expect(await margin()).toMatchObject({ netSales: 100_000, totalCost: restock ? 60_000 : 140_000 });
   });
 
   async function returnedSale(paid: number, qty: number, shipped: boolean, restock: boolean) {

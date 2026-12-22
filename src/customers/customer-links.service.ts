@@ -25,11 +25,11 @@ function fingerprint(parts: unknown[]) {
 }
 
 // A customer-wide confirmation also becomes stale when another tab publishes a new link.
-async function inventory(tx: Tx, businessId: string, customerId: string, now: Date) {
+export async function inventory(tx: Tx, businessId: string, customerId: string, now: Date) {
   const customer = await tx.customer.findFirst({
-    where: { id: customerId, businessId, deletedAt: null },
+    where: { id: customerId, businessId },
     select: {
-      name: true, statementLink: { select: { publicId: true, ...linkAccessSelect } },
+      name: true, deletedAt: true, statementLink: { select: { publicId: true, ...linkAccessSelect } },
       invoices: {
         where: { businessId }, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
         select: {
@@ -92,12 +92,12 @@ async function inventory(tx: Tx, businessId: string, customerId: string, now: Da
     return {
       kind: link.kind, label: link.label, state, version,
       path: state === 'active' ? paths[link.kind] + encodeURIComponent(link.token) : null,
-      expiresAt: link.accessExpiresAt, revokedAt: link.accessRevokedAt, canRotate: link.kind !== 'checkout' && !link.archived,
+      expiresAt: link.accessExpiresAt, revokedAt: link.accessRevokedAt, canRotate: !customer.deletedAt && link.kind !== 'checkout' && !link.archived,
       cancelled: !!link.cancelled, returnStatus: link.returnStatus, contentVersion: link.contentVersion ?? null,
     };
   });
   const version = fingerprint([businessId, customerId, links.map(link => link.version).sort()]);
-  return { rows, view: { version, links } };
+  return { rows, archived: !!customer.deletedAt, view: { version, links } };
 }
 
 function stale() {
@@ -143,7 +143,7 @@ async function changeOne(tx: Tx, link: Link, dto: ManageCustomerLinkDto, now: Da
 
 // Use bounded writes even for long-running accounts. Neither a payment nor a
 // gateway transaction changes state when its public BillKu page is closed.
-async function revokeAll(tx: Tx, businessId: string, customerId: string, now: Date) {
+export async function revokeAll(tx: Tx, businessId: string, customerId: string, now: Date) {
   const data = { accessRevokedAt: now };
   const invoice = { businessId, customerId };
   const issued = { ...invoice, status: { not: 'draft' as const } };
@@ -171,7 +171,10 @@ export class CustomerLinksService {
   manage(businessId: string, customerId: string, userId: string, dto: ManageCustomerLinkDto) {
     return this.prisma.$transaction(async tx => {
       const now = new Date();
-      const { rows, view } = await inventory(tx, businessId, customerId, now);
+      const { rows, view, archived } = await inventory(tx, businessId, customerId, now);
+      if (archived && dto.action !== 'revoke' && dto.action !== 'revoke-all') {
+        throw new ConflictException('Pulihkan pelanggan sebelum mengaktifkan atau mengubah tautan.');
+      }
       let changes: object;
       if (dto.action === 'revoke-all') {
         if (view.version !== dto.expectedVersion) throw stale();

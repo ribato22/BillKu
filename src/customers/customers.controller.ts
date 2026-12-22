@@ -1,6 +1,8 @@
 import { Roles } from '../roles/decorators/roles.decorator';
 import {
   Controller,
+  ForbiddenException,
+  Header,
   Get,
   Post,
   Patch,
@@ -11,6 +13,7 @@ import {
   UseGuards,
 } from '@nestjs/common';
 import { CustomersService } from './customers.service';
+import { ArchiveCustomerDto, RestoreCustomerDto } from './customer-archive';
 import { CreateCustomerDto, UpdateCustomerDto } from './dto';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { CurrentUser, CurrentUserData } from '../auth/decorators';
@@ -29,14 +32,18 @@ export class CustomersController {
    * List customers with pagination
    */
   @Get()
+  @Header('Cache-Control', 'private, no-store')
   @Roles('admin', 'staff')
   async findAll(
     @CurrentUser() user: CurrentUserData,
     @Query('page') page?: number,
     @Query('pageSize') pageSize?: number,
     @Query('search') search?: string,
+    @Query('archived') archived?: string,
   ) {
+    if (archived === 'true' && user.role !== 'owner') throw new ForbiddenException('Arsip khusus pemilik usaha.');
     const result = await this.customersService.findAll(user.businessId, {
+      archived: archived === 'true',
       page,
       pageSize,
       search,
@@ -107,24 +114,28 @@ export class CustomersController {
     return { data: customer };
   }
 
-  /**
-   * DELETE /customers/:id
-   * Soft delete a customer
-   */
+  @Get(':id/archive-preview')
+  @Header('Cache-Control', 'private, no-store')
+  async preview(@CurrentUser() user: CurrentUserData, @Param('id') id: string) {
+    return { data: await this.customersService.preview(user.businessId, id) };
+  }
+
+  @Post(':id/archive')
+  async archive(@CurrentUser() user: CurrentUserData, @Param('id') id: string, @Body() dto: ArchiveCustomerDto) {
+    return { data: await this.customersService.archive(user.businessId, user.userId, id, dto) };
+  }
+
+  @Post(':id/restore')
+  async restore(@CurrentUser() user: CurrentUserData, @Param('id') id: string, @Body() dto: RestoreCustomerDto) {
+    return { data: await this.customersService.archive(user.businessId, user.userId, id, dto) };
+  }
+
   @Delete(':id')
   async remove(
     @CurrentUser() user: CurrentUserData,
     @Param('id') id: string,
   ) {
-    await this.customersService.remove(user.businessId, id);
-    await this.auditService.log({
-      businessId: user.businessId,
-      userId: user.userId,
-      action: 'delete',
-      resource: 'customer',
-      resourceId: id,
-    });
-    return { data: { success: true } };
+    return { data: await this.customersService.archive(user.businessId, user.userId, id) };
   }
 }
 

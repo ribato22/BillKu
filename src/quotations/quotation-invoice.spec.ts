@@ -521,6 +521,31 @@ describe('invoice issuance', () => {
     }
   });
 
+  it('blocks publication for an archived customer until the customer is restored', async () => {
+    const { id } = await quote();
+    await db.customer.update({ where: { id: customerId }, data: { deletedAt: new Date() } });
+    await expect(quotes.publish(businessId, id, 0)).rejects.toMatchObject({ status: 409 });
+    expect(await quotes.listLinks(businessId, id)).toEqual([]);
+    await db.customer.update({ where: { id: customerId }, data: { deletedAt: null } });
+    await expect(quotes.publish(businessId, id, 0)).resolves.toMatchObject({ publicId: expect.any(String) });
+  });
+
+  it('keeps retained links readable and revocable but blocks regeneration while the customer is archived', async () => {
+    const { userId } = await db.business.findUniqueOrThrow({ where: { id: businessId } });
+    const { id } = await quote();
+    const { publicId } = await quotes.publish(businessId, id, 0);
+    const manage = (action: 'revoke' | 'regenerate', expectedGeneration: number) =>
+      quotes.manageLink(businessId, id, userId, { expectedVersion: 0, expectedGeneration }, action);
+    await db.customer.update({ where: { id: customerId }, data: { deletedAt: new Date() } });
+    await expect(manage('regenerate', 1)).rejects.toMatchObject({ status: 409 });
+    expect(await readPublicQuotation(db, publicId)).toMatchObject({ state: 'open' });
+    await manage('revoke', 1);
+    await expect(manage('regenerate', 2)).rejects.toMatchObject({ status: 409 });
+    await db.customer.update({ where: { id: customerId }, data: { deletedAt: null } });
+    expect(await quotes.listLinks(businessId, id)).toMatchObject([{ state: 'revoked', generation: 2 }]);
+    await expect(readPublicQuotation(db, publicId)).rejects.toMatchObject({ status: 404 });
+  });
+
   it('lets owners revoke archived versions without affecting the current offer', async () => {
     const { userId } = await db.business.findUniqueOrThrow({ where: { id: businessId } });
     const { id } = await quote();

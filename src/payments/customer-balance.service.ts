@@ -2,7 +2,10 @@ import { BadRequestException, ConflictException, Injectable, NotFoundException }
 import type { Prisma } from '@prisma/client';
 import { createHash, randomUUID } from 'node:crypto';
 import type { CurrentUserData } from '../auth/decorators';
-import { jakartaDateKey } from '../common/jakarta-calendar';
+import { jakartaDateKey, jakartaDateRange, jakartaDay } from '../common/jakarta-calendar';
+import { accountBooks } from '../reports/cash-book';
+import { catalogCurrency, currencyScale, reportCurrency } from '../reports/report-currency';
+import { cashAvailable } from '../pos/drawer-balance';
 import { assertPeriodOpen } from '../common/period-lock';
 import { getInvoiceBalance, invoiceBalanceSelect, statusAfterSettlementChange } from '../invoices/invoice-balance';
 import { pendingCount, requireNoPendingPayment } from '../payment-gateway/pending-payment';
@@ -20,7 +23,7 @@ export type BalanceInput = {
 };
 
 export type ChangeInput = Pick<BalanceInput, 'requestId' | 'reason' | 'method' | 'targetInvoiceId' | 'confirmed' | 'reviewVersion'> & {
-  action: 'cancel' | 'correct'; amount?: number;
+  action: 'cancel' | 'correct'; amount?: number; cashAccountId?: string;
 };
 
 const historySelect = {
@@ -45,6 +48,7 @@ function proof(use: History) {
   const payment = use.targetPayment;
   return {
     id: use.id, proofNumber: balanceProofNumber(use.id), kind: use.kind, method: use.method, date: jakartaDateKey(use.date),
+    ...(use.cashAccountId && { cashAccountId: use.cashAccountId }),
     amount: Number(use.amount), actorName: use.actorName, reason: use.reason,
     targetInvoiceId: payment?.invoiceId ?? null, targetInvoiceNumber: payment?.invoice.invoiceNumber ?? null,
     receiptPublicId: visibleReceiptId(payment),
@@ -104,6 +108,47 @@ function validate(input: BalanceInput, commit: boolean) {
 
 function scope(user: CurrentUserData) {
   return { businessId: user.businessId, business: { userId: user.userId }, customer: { businessId: user.businessId } };
+}
+
+// The caller has already checked ownership. Physical cash uses the latest
+// count whereas a bank account uses the same attributed postings as Buku Kas.
+async function refundImpacts(tx: Prisma.TransactionClient, original: History, digits: number,
+  nextId: string | null, amount: bigint, method: ChangeInput['method']) {
+  const { businessId, currencyCode, date, cashAccountId: priorId } = original;
+  const ids = [...new Set([priorId, nextId].filter((id): id is string => !!id))];
+  const impacts = [];
+  let books: Awaited<ReturnType<typeof accountBooks>> | undefined;
+  for (const id of ids) {
+    const account = await assertCashAccount(tx, businessId, currencyCode, date, id);
+    if (!account) throw new BadRequestException('Pilih rekening yang berlaku.');
+    if (id === nextId && (priorId !== nextId || original.method !== method) &&
+        account.kind !== (method === 'cash' ? 'cash' : 'bank')) {
+      throw new BadRequestException('Sesuaikan rekening sumber dengan metode pengembalian dana.');
+    }
+    const change = (id === priorId ? original.amount : 0n) - (id === nextId ? amount : 0n);
+    let counted = false;
+    let balance: bigint, precision: number;
+    if (account.kind === 'cash') {
+      precision = (await catalogCurrency(tx, businessId, currencyCode)).currencyMinorUnit;
+      const available = await cashAvailable(tx, businessId, { code: currencyCode, minorUnit: precision }, id);
+      balance = available.balance;
+      // Earlier posting days affect the book, never a later physical count.
+      counted = !!available.closedAt && jakartaDay(date) < jakartaDay(available.closedAt);
+    } else {
+      books ??= await accountBooks(tx, businessId, await reportCurrency(tx, businessId, currencyCode),
+        jakartaDateRange(jakartaDay(new Date())).lt);
+      const row = books.accounts.find(a => a.id === id);
+      if (!row) throw new ConflictException('Periksa rekening pengembalian dana.');
+      balance = BigInt(row.book.balance);
+      precision = books.currencyMinorUnit;
+    }
+    const currencyMinorUnit = Math.max(precision, digits);
+    const before = balance * currencyScale(precision, currencyMinorUnit);
+    impacts.push({ id, account: account.account, kind: account.kind, currencyMinorUnit, before: documentAmount(before),
+      after: documentAmount(counted ? before : before + change * currencyScale(digits, currencyMinorUnit)),
+      ...(counted && { alreadyCounted: true }) });
+  }
+  return impacts;
 }
 
 @Injectable()
@@ -197,11 +242,12 @@ export class CustomerBalanceService {
     if (!reason?.trim() || (commit && (!input.reviewVersion || input.confirmed !== true))) {
       throw new BadRequestException('Isi alasan, periksa pratinjau dan konfirmasi perubahan saldo.');
     }
-    if (cancelling ? [input.amount, method, targetInvoiceId].some(x => x !== undefined)
+    if (cancelling ? [input.amount, method, targetInvoiceId, input.cashAccountId].some(x => x !== undefined)
       : !Number.isSafeInteger(input.amount) || input.amount! <= 0) {
       throw new BadRequestException('Periksa data perubahan saldo.');
     }
     const selection = [businessId, userId, sourceInvoiceId, useId, action, input.amount, targetInvoiceId, method, reason];
+    if (input.cashAccountId !== undefined) selection.push(input.cashAccountId);
     const payloadHash = hash([selection, input.reviewVersion]);
     return this.db.$transaction(async tx => {
       const originalProofNumber = balanceProofNumber(useId);
@@ -224,13 +270,16 @@ export class CustomerBalanceService {
       const original = source?.balanceUses.find(use => use.id === useId && use.businessId === businessId && use.currencyCode === source.currencyCode);
       if (!source || !original) throw new NotFoundException('Riwayat saldo pelanggan tidak ditemukan.');
       const applying = original.kind === 'apply';
-      if (!cancelling && (applying ? !targetInvoiceId || method !== undefined : !method || targetInvoiceId !== undefined)) {
+      if (!cancelling && (applying ? !targetInvoiceId || method !== undefined || input.cashAccountId !== undefined
+        : !method || targetInvoiceId !== undefined)) {
         throw new BadRequestException('Periksa tujuan pemakaian atau metode pengembalian.');
       }
       const amount = BigInt(input.amount ?? 0);
       const date = original.date;
       const oldId = original.targetPayment?.invoiceId;
-      if (!cancelling && original.amount === amount && (applying ? targetInvoiceId === oldId : method === original.method)) {
+      const refundAccountId = cancelling || applying ? null : input.cashAccountId ?? original.cashAccountId;
+      if (!cancelling && original.amount === amount && (applying ? targetInvoiceId === oldId :
+        method === original.method && refundAccountId === original.cashAccountId)) {
         throw new BadRequestException('Tidak ada perubahan pada transaksi saldo.');
       }
       requireNoPendingPayment(source._count.paymentLinks);
@@ -282,7 +331,9 @@ export class CustomerBalanceService {
       const before = target ? getInvoiceBalance(target).remaining : 0n;
       const capacity = same ? restored!.remaining : before;
       if (targetAmount > capacity) throw new ConflictException('Nominal melebihi sisa faktur tujuan.');
+      const accountImpacts = applying ? [] : await refundImpacts(tx, original, source.currencyMinorUnit, refundAccountId, amount, method);
       const preview = {
+        ...(accountImpacts.length && { accountImpacts }),
         availableBefore: documentAmount(sourceBefore.overpaid), availableAfter: documentAmount(sourceAfter.overpaid),
         ...(sourceBefore.remaining !== sourceAfter.remaining && {
           sourceRemainingBefore: documentAmount(sourceBefore.remaining), sourceRemainingAfter: documentAmount(sourceAfter.remaining),
@@ -300,11 +351,11 @@ export class CustomerBalanceService {
         ...(original.cashAccountId ? [original.cashAccountId] : []),
         ...[source, old, target].map(invoice => invoice?.payments.map(p => p.id).sort())]);
       if (!commit) return { ...preview, reviewVersion,
-        ...(!applying && original.cashAccountId && { cashAccountId: original.cashAccountId }) };
+        ...(refundAccountId && { cashAccountId: refundAccountId }) };
       if (reviewVersion !== input.reviewVersion) throw conflict();
-      if (!applying && amount > original.amount) {
-        await assertCashAccount(tx, businessId, source.currencyCode, date, original.cashAccountId);
-        await checkCashOutflow(tx, businessId, original.cashAccountId, amount - original.amount, source.currencyMinorUnit);
+      if (refundAccountId) {
+        const debit = amount - (refundAccountId === original.cashAccountId ? original.amount : 0n);
+        await checkCashOutflow(tx, businessId, refundAccountId, debit, source.currencyMinorUnit);
       }
 
       // Only active uses participate in reports. Archive the original proof without
@@ -318,7 +369,7 @@ export class CustomerBalanceService {
       }, userId) : null;
       const replacement = cancelling ? null : await tx.customerBalanceUse.create({
         data: { businessId, sourceInvoiceId, requestId: randomUUID(), payloadHash, kind: original.kind, method, date,
-          cashAccountId: original.cashAccountId,
+          cashAccountId: refundAccountId,
           reason, actorName: user.email, currencyCode: source.currencyCode, amount, targetPaymentId: payment?.id },
         select: historySelect,
       });
@@ -333,7 +384,7 @@ export class CustomerBalanceService {
       } });
       await tx.auditLog.create({ data: { businessId, userId, action, resource: 'customer-balance', resourceId: useId,
         changes: JSON.stringify({ sourceInvoiceId, originalProofNumber, oldPaymentId: oldPayment?.id,
-          cashAccountId: original.cashAccountId,
+          cashAccountId: original.cashAccountId, replacementCashAccountId: refundAccountId,
           replacementId: replacement?.id, oldAmount: Number(original.amount), amount: Number(amount),
           targetInvoiceId, paymentId: payment?.id, currencyCode: source.currencyCode, method, reason }) } });
       return { action, originalProofNumber, replacement: replacement ? proof(replacement) : null };

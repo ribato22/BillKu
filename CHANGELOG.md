@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.65.0] - 2026-12-22
+
+- Correct a customer credit refund's method and funding account together. Review both balances and check the full withdrawal when moving to another cash account. Recheck account availability, period locks and bank matches on confirmation.
+- Reconcile issued costs with the stock value of confirmed deliveries. Keep provisional costs on undelivered units and account for corrections, restocked returns and damaged goods at the applicable Jakarta cutoff. Existing cost snapshots and month-end archives stay intact.
+- Review outstanding invoices, credits, public links and schedules before archiving customers. Pause recurring drafts and reminders, retire the statement link and optionally revoke the other links. Restore selected schedules without reopening revoked links.
+- No schema change from v2.62.0. Verify a SQLite backup before upgrading the API, then the web service.
+
 ## [2.62.0] - 2026-12-22
 
 - Deduct applied manual credits from invoice sales and allocate original costs over the remaining price. Recognize fully credited goods on confirmed delivery and credit, whichever comes later. Use the effective WIB period for reversals and keep return credits separate.

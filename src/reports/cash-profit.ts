@@ -1,6 +1,7 @@
 import { Expense, Prisma } from '@prisma/client';
 import { costAt, CostedInvoice, issuedLineCost, manualCreditAmount, manualCreditSelect, returnCostSelect, saleTax } from '../invoices/invoice-margin';
 import { availablePortion } from '../invoices/return-allocation';
+import { deliveryEvidence } from '../invoices/delivery-cost';
 import { documentAmount } from '../payments/payment-receipt';
 import { currencyScale } from './report-currency';
 import { reportDateRange, returnActivity } from './report-period';
@@ -12,11 +13,10 @@ export function profitScope(businessId: string, currencyCode: string, date: Retu
   const throughEnd = { ...date, gte: undefined };
   const credits: Prisma.CreditNoteWhereInput = { businessId, currencyCode, salesReturn: null,
     appliedAmount: { gt: 0 }, status: { in: ['applied', 'cancelled'] } };
-  const mayBeFree: Prisma.InvoiceWhereInput = { OR: [{ total: 0n }, { creditNotes: { some: credits } }] };
   const where: Prisma.InvoiceWhereInput = { OR: [
     { payments: { some: { currencyCode, date } } },
     { salesReturns: { some: { businessId, currencyCode, ...returnActivity(date) } } },
-    { ...mayBeFree, deliveryNotes: { some: { businessId, confirmedAt: { not: null },
+    { deliveryNotes: { some: { businessId, confirmedAt: { not: null },
       items: { some: { invoiceItemId: { not: null } } },
       OR: [{ confirmedAt: { ...date, not: null } },
         { items: { some: { invoiceItemId: { not: null }, corrections: { some: { createdAt: date } } } } }],
@@ -25,16 +25,8 @@ export function profitScope(businessId: string, currencyCode: string, date: Retu
   ] };
   const select = {
     customerId: true,
-    deliveryNotes: {
-      where: { businessId, invoice: mayBeFree, confirmedAt: { ...throughEnd, not: null } },
-      select: { confirmedAt: true, items: { where: { invoiceItemId: { not: null } }, select: {
-        id: true, invoiceItemId: true, qty: true,
-        corrections: { where: { createdAt: throughEnd }, select: { actualQty: true, createdAt: true } },
-      } } },
-    },
-    salesReturns: { where: { businessId, currencyCode, createdAt: throughEnd }, select: {
-      ...returnCostSelect, items: { select: { ...returnCostSelect.items.select, qty: true } },
-    } },
+    ...deliveryEvidence(businessId, throughEnd),
+    salesReturns: { where: { businessId, currencyCode, createdAt: throughEnd }, select: returnCostSelect },
     payments: { where: { currencyCode, date: throughEnd }, select: { date: true, amount: true } },
     balanceUses: { where: { businessId, currencyCode, date: throughEnd }, select: { date: true, amount: true } },
     creditNotes: { where: credits, select: manualCreditSelect },
@@ -133,7 +125,8 @@ export function cashProfit(
   for (const invoice of invoices) {
     const factor = currencyScale(invoice.currencyMinorUnit, currencyMinorUnit);
     const start = startDate ? recognised(invoice, startDate) :
-      { gross: 0n, net: 0n, tax: 0n, cost: 0n, refunded: 0n, returned: 0n, free: false, missing: 0, incomplete: false };
+      { gross: 0n, net: 0n, tax: 0n, cost: 0n, refunded: 0n, returned: 0n, free: false, missing: 0, incomplete: false,
+        deliveredDelta: new Map<string, bigint>() };
     const end = recognised(invoice, endExclusive);
     let missing = 0;
     if (start.free || end.free) {
@@ -145,7 +138,12 @@ export function cashProfit(
         const b = after ? after[i] : empty;
         if (a.cost === null || b.cost === null) {
           if (!a.qty.eq(b.qty) || a.cost !== b.cost) missing++;
-        } else freeGoodsCost += (b.cost - a.cost) * factor;
+        } else {
+          const id = invoice.items[i].id;
+          const prior = before ? start.deliveredDelta.get(id) ?? 0n : 0n;
+          const next = after ? end.deliveredDelta.get(id) ?? 0n : 0n;
+          freeGoodsCost += (b.cost + next - a.cost - prior) * factor;
+        }
       }
     }
     const settled = end.gross !== start.gross || end.cost !== start.cost || end.refunded !== start.refunded ||

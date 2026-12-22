@@ -13,6 +13,7 @@ import { costAt, CostedInvoice, historicalCostResource, invoiceCreditSelect, inv
   issuedLineCost, manualCreditAmount, returnCostSelect } from './invoice-margin';
 import { lineAmount } from './line-amount';
 import { availablePortion, digest } from './return-allocation';
+import { attachDeliveryCosts, deliveryEvidence } from './delivery-cost';
 
 const ownership = (businessId: string, userId: string) => ({ businessId, business: { userId }, customer: { businessId } });
 const baseSelect = {
@@ -24,6 +25,7 @@ async function load(tx: Prisma.TransactionClient, businessId: string, id: string
     where: { id, ...ownership(businessId, actorId) },
     select: {
       ...baseSelect, ...invoiceCreditSelect(businessId), status: true, updatedAt: true, subtotal: true, discountAmount: true,
+      ...deliveryEvidence(businessId),
       items: { orderBy: { id: 'asc' }, select: {
         ...issuedCostSelect.items.select, description: true, unitPrice: true, product: { select: { businessId: true, unit: true } },
       } },
@@ -36,6 +38,7 @@ async function load(tx: Prisma.TransactionClient, businessId: string, id: string
   });
   if (!invoice) throw new NotFoundException('Faktur tidak ditemukan.');
   if (invoice.status === 'draft') throw new ConflictException('Terbitkan faktur terlebih dahulu.');
+  await attachDeliveryCosts(tx, businessId, [invoice]);
   if (invoice.items.some(item => item.issuedCost && item.issuedCost.invoiceId !== id) ||
       invoice.salesReturns.some(row => row.businessId !== businessId || row.currencyCode !== invoice.currencyCode)) {
     throw new ConflictException('Periksa riwayat biaya dan retur faktur ini.');
@@ -58,14 +61,8 @@ async function load(tx: Prisma.TransactionClient, businessId: string, id: string
   });
   // A free invoice recognizes cost at handover. A delivery or correction
   // after the owner opened the preview can change the affected months.
-  const deliveries = invoice.total === 0n || invoice.creditNotes.length ? await tx.deliveryNoteItem.findMany({
-    where: { deliveryNote: { businessId, invoiceId: id, confirmedAt: { not: null } }, invoiceItem: { invoiceId: id } },
-    orderBy: { id: 'asc' },
-    select: {
-      id: true, invoiceItemId: true, qty: true, deliveryNote: { select: { confirmedAt: true } },
-      corrections: { orderBy: { id: 'asc' }, select: { createdAt: true, actualQty: true } },
-    },
-  }) : [];
+  const deliveries = invoice.deliveryNotes.flatMap(note => note.items.map(item =>
+    ({ ...item, deliveryNote: { confirmedAt: note.confirmedAt } })));
   // Include the audit trail so an A → B → A correction invalidates an old preview.
   const source = deliveries.length ? { ...invoice, deliveries } : invoice;
   const version = digest(logs.length ? [source, logs.map(row => row.id)] : source);
@@ -198,6 +195,7 @@ export class HistoricalCostService {
       select: { ...baseSelect, ...activity.select },
       orderBy: [{ issueDate: 'desc' }, { id: 'desc' }],
     });
+    await attachDeliveryCosts(this.db, businessId, rows);
     const missing = rows.flatMap(invoice => {
       // The period filter must match the report, including refund-only months
       // and overpayments that do not change recognized revenue.

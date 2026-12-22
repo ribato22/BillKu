@@ -76,7 +76,7 @@ When creating an invoice, `POST /invoices` uses the business defaults for omitte
 ## Customers
 
 `GET /customers`
-- Query: `page`, `page_size`, `q`
+- Query: `page`, `pageSize`, `search`, optional owner-only `archived=true`
 - Response: list customers
 
 `POST /customers`
@@ -91,7 +91,18 @@ When creating an invoice, `POST /invoices` uses the business defaults for omitte
 - Response: customer
 
 `DELETE /customers/:id`
-- Soft delete, response `{ "success": true }`
+- Legacy owner-only archive with link revocation and schedule suspension.
+
+### Archive and restore
+
+Owners use `GET /customers/:id/archive-preview` to review receivables and credit by currency, active links and schedules. Send its `version` as `expectedVersion` to either action. Refresh on 409.
+
+- `POST /customers/:id/archive` requires `revokeLinks` (boolean). Statement access always ends. Other links can be retained and revoked from the archive. Automatic reminders and scheduled drafts pause.
+- `POST /customers/:id/restore` requires `resumeIds` (array of eligible schedule IDs). Use an empty array to keep schedules paused. Selected schedules may generate missed periods. Revoked links stay closed.
+
+### Refund account correction
+
+For corrections, `POST /customer-balances/:invoiceId/uses/:useId/change/preview` accepts an optional `cashAccountId` alongside the method. Omit it to keep the existing account. The response includes `accountImpacts` for assigned accounts. Send the same selection, `reviewVersion` and `confirmed: true` to the corresponding change endpoint. An account switch checks the full debit against the new source.
 
 ### Shareable customer statements
 
@@ -278,6 +289,8 @@ Amounts in the correction preview and public invoice and receipt documents use i
 When the original manual payment is correct and only its bank link is wrong, use `unlink` without target identifiers or `relink` with both destination identifiers. Both preserve the original payment. After unlinking, use the returned entry's `version` as `expectedVersion` when confirming its next match. A changed selection or balance can return HTTP 409 and requires a fresh preview. A retry of the same completed correction while the entry is still at the resulting version is safe.
 
 ### Invoice margin
+
+The optional `deliveryCost` object compares the issued and actual inventory costs of verified deliveries net of restocked quantities. It contains `issued`, `actual`, signed `difference` and `unverifiedCount`. The difference is already included in total cost. Unverified lines retain their issued cost. No catalog repricing is applied.
 
 Owners can request `GET /invoices/:id/margin`. Net sales reflect discounts, returns and applied manual credits before tax. The optional `manualCreditAmount` excludes return credits. Price reductions keep the original cost of retained goods. Payments determine when costs appear in cash-basis profit, including the proportional release of costs on installments. Fully credited goods require confirmed delivery. Monetary amounts use the invoice currency's minor unit. A margin percentage of 30 means 30%.
 
