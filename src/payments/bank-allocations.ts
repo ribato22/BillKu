@@ -151,8 +151,8 @@ async function review(tx: Tx, row: EntryWithReceipt, amounts: Map<string, number
 }
 
 export async function allocate(tx: Tx, payments: PaymentsService, row: EntryWithReceipt, user: CurrentUserData,
-  input: AllocationInput, commit: boolean) {
-  const { amounts, surplus } = validate(row, input, commit);
+  input: AllocationInput, commit: boolean | 'check') {
+  const { amounts, surplus } = validate(row, input, !!commit);
   const { businessId, userId } = user;
   const { id, matchVersion } = row;
   const reason = input.reason?.trim();
@@ -174,6 +174,7 @@ export async function allocate(tx: Tx, payments: PaymentsService, row: EntryWith
   checkSource(warning, input.sourceVersion);
   const correcting = row.allocations.length !== 0;
   if (correcting && !reason) throw new BadRequestException('Isi alasan koreksi pembagian transfer.');
+  if (commit === 'check') return rowView(row);
   const claimed = await tx.bankStatementEntry.updateMany({ where: { id, businessId, matchVersion, invoiceId: null, recordId: null },
     data: { matchVersion: { increment: 1 } } });
   if (!claimed.count) throw stale();

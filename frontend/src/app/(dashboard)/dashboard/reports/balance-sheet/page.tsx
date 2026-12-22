@@ -14,6 +14,7 @@ import { jakartaDay } from "@/lib/jakarta-date";
 import { authService } from "@/lib/auth";
 import { useSync } from "@/components/sync-provider";
 import { MonthlyClose } from "../monthly-close";
+import { cashAdjustments, type CashActivities } from "../monthly-figures";
 import { OpeningCash } from "../opening-cash";
 import { LegacyReceipts } from "../pos-summary";
 import { IncompleteStock, PriorMonth, readPosition, type BalanceSheetData } from "../balance-position";
@@ -29,7 +30,8 @@ function BalanceSheet() {
   const params = useSearchParams();
   const requested = params.get("currencyCode") ?? "";
   const currency = /^[A-Z]{3}$/.test(requested) ? requested : "";
-  const reviewTransfer = !!currency && params.get("review") === "transfer";
+  const requestedReview = params.get("review");
+  const review = currency && (requestedReview === "transfer" || requestedReview === "cash-count") ? requestedReview : undefined;
   function selectCurrency(code: string) {
     const url = new URL(window.location.href);
     url.searchParams.set("currencyCode", code);
@@ -63,12 +65,12 @@ function BalanceSheet() {
     {!valid ? <p role="alert" className="text-sm text-destructive">
       {id ? "Pilih tanggal hari ini atau sebelumnya dalam WIB." : "Select today or an earlier date in WIB."}
     </p> : <Report key={currency + ":" + asOf} currency={currency} setCurrency={selectCurrency}
-      reviewTransfer={reviewTransfer} asOf={asOf ?? ""} compare={compare} />}
+      review={review} asOf={asOf ?? ""} compare={compare} />}
   </div>;
 }
 
-function Report({ currency, setCurrency, reviewTransfer, asOf, compare }: {
-  currency: string; setCurrency: (code: string) => void; reviewTransfer: boolean; asOf: string; compare: boolean;
+function Report({ currency, setCurrency, review, asOf, compare }: {
+  currency: string; setCurrency: (code: string) => void; review?: "transfer" | "cash-count"; asOf: string; compare: boolean;
 }) {
   const t = useTranslations("reports.balanceSheet");
   const id = useLocale() === "id";
@@ -124,7 +126,7 @@ function Report({ currency, setCurrency, reviewTransfer, asOf, compare }: {
         <div className="flex flex-wrap items-center gap-2">
           <Button variant="outline" className="min-h-11" onClick={() => setRevision(value => value + 1)}>{t("generateReport")}</Button>
           {data && <OpeningCash currencyCode={data.currencyCode} onChange={() => setRevision(value => value + 1)}
-            onReviewClose={reviewTransfer && data.availableCurrencies.includes(currency) ? () => setCurrency(currency) : undefined} />}
+            review={review} onReviewClose={review && data.availableCurrencies.includes(currency) ? () => setCurrency(currency) : undefined} />}
           <MonthlyClose initialMonth={asOf.slice(0, 7)} />
         </div>
       </div>
@@ -289,10 +291,7 @@ function Report({ currency, setCurrency, reviewTransfer, asOf, compare }: {
 }
 
 interface CashFlow extends ReportCurrency {
-  operatingActivities: {
-    inflows: { total: MinorAmount; supplierRefunds?: MinorAmount };
-    outflows: { total: MinorAmount; supplierPayments?: MinorAmount; customerRefunds?: MinorAmount };
-  };
+  operatingActivities: CashActivities;
   netCashFlow: MinorAmount;
 }
 
@@ -318,6 +317,7 @@ function MonthlyCashFlow({ currencyCode, asOf }: { currencyCode: string; asOf: s
   }, [month, currencyCode, through]);
   const refunds = result && result !== "error" ? result.operatingActivities.outflows.customerRefunds : undefined;
   const received = result && result !== "error" ? result.operatingActivities.inflows.supplierRefunds : undefined;
+  const { increase, decrease } = cashAdjustments(result && result !== "error" ? result.operatingActivities : undefined);
   return <Card>
     <CardHeader className="flex flex-wrap items-center justify-between gap-2">
       <CardTitle>{t("cashFlow")}{through && <span className="mt-2 block text-xs font-normal text-muted-foreground">
@@ -331,8 +331,10 @@ function MonthlyCashFlow({ currencyCode, asOf }: { currencyCode: string; asOf: s
         <dl className="divide-y text-sm">
           {([
             ["inflows", result.operatingActivities.inflows.total],
+            ["cashCountIn", increase],
             [Number(received) < 0 ? "supplierRefundCorrection" : "supplierRefundShare", Number(received) ? received : undefined],
             ["outflows", result.operatingActivities.outflows.total],
+            ["cashCountOut", decrease],
             ["supplierShare", result.operatingActivities.outflows.supplierPayments],
             [Number(refunds) < 0 ? "refundReversal" : "refundShare", Number(refunds) ? refunds : undefined],
             ["netFlow", result.netCashFlow],

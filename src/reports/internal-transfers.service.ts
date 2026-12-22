@@ -11,6 +11,7 @@ import { matchAuditId } from '../payments/bank-correction';
 import { assertOutsideDrawer } from '../payments/cash-account';
 import { PrismaService } from '../prisma/prisma.service';
 import { documentAmount } from '../payments/payment-receipt';
+import { checkCashDeltas } from '../pos/drawer-balance';
 import { assertOwner, OpeningBalancesService, ReviewConfirmation } from './opening-balances.service';
 import { catalogCurrency, currencyScale } from './report-currency';
 
@@ -31,6 +32,7 @@ export class TransferInput {
   @IsOptional() @IsString() @MaxLength(128) incomingId?: string;
   @IsOptional() @IsString() @MaxLength(128) existingId?: string;
   @IsOptional() @Matches(/^[a-f0-9]{64}$/) pairVersion?: string;
+  @IsOptional() @Matches(/^[a-f0-9]{64}$/) sourceVersion?: string;
 }
 
 export class TransferChange {
@@ -62,7 +64,7 @@ function replacement(dto: TransferChange): Terms | null {
 }
 
 const pairKinds = ['internalOut', 'internalIn'];
-type Suggestion = Required<Omit<TransferInput, 'requestId' | 'existingId'>> & {
+type Suggestion = Required<Omit<TransferInput, 'requestId' | 'existingId' | 'sourceVersion'>> & {
   outgoingReference: string; incomingReference: string; existingId?: string;
   outgoingDate: string; incomingDate: string;
 };
@@ -253,7 +255,7 @@ export class InternalTransfersService {
       const { currencyMinorUnit, catalogMinorUnit } = book;
       const scale = currencyScale(catalogMinorUnit, currencyMinorUnit);
       const delta = new Map<string, bigint>();
-      const add = (account: string, value: bigint) => delta.set(account, (delta.get(account) ?? 0n) + value * scale);
+      const add = (account: string, value: bigint) => delta.set(account, (delta.get(account) ?? 0n) + value);
       // Undo the original two legs and expense, then apply the new terms once.
       add(sourceId, transfer.amount + transfer.fee);
       add(targetId, -transfer.amount);
@@ -267,10 +269,13 @@ export class InternalTransfersService {
           throw new BadRequestException('Gunakan rekening dengan mata uang yang sama dan aktif pada tanggal transfer.');
         }
         return { id: key, account: a.account, before: a.book.balance,
-          after: documentAmount(BigInt(a.book.balance) + change), version: a.version };
+          after: documentAmount(BigInt(a.book.balance) + change * scale), version: a.version };
       });
-      const preview = { date: jakartaDateKey(date), currencyCode, currencyMinorUnit, catalogMinorUnit, before, after, accounts };
-      const reviewVersion = digest([businessId, id, revision, feeExpenseId, preview]);
+      const { counterBalances: cashChecks, versions } = await checkCashDeltas(tx, businessId,
+        { code: currencyCode, minorUnit: catalogMinorUnit }, delta, true, transfer.createdAt, date);
+      const preview = { date: jakartaDateKey(date), currencyCode, currencyMinorUnit, catalogMinorUnit, before, after, accounts,
+        ...(cashChecks.length && { cashChecks }) };
+      const reviewVersion = digest([businessId, id, revision, feeExpenseId, preview, ...versions]);
       if (!confirm || !auditId) return { ...preview, reviewVersion };
       if (confirm.reviewVersion !== reviewVersion) throw new ConflictException('Transfer atau saldo berubah. Tinjau kembali sebelum menyimpan.');
 
@@ -294,7 +299,7 @@ export class InternalTransfersService {
     }, { timeout: 30000 });
   }
 
-  save(user: CurrentUserData, dto: TransferInput) {
+  save(user: CurrentUserData, dto: TransferInput, preview = false) {
     const { businessId, userId } = user;
     const { sourceId, targetId, amount, fee, outgoingId, incomingId, existingId, pairVersion } = dto;
     const requestId = dto.requestId.toLowerCase();
@@ -312,6 +317,7 @@ export class InternalTransfersService {
       const auditId = requestAuditId(businessId, requestId);
       const prior = await tx.auditLog.findUnique({ where: { id: auditId } });
       if (prior) {
+        if (preview) throw new ConflictException('Periksa transfer yang sudah tersimpan.');
         if (prior.businessId !== businessId || !prior.changes || JSON.parse(prior.changes).payloadHash !== payloadHash) {
           throw new ConflictException('Referensi transfer sudah dipakai.');
         }
@@ -326,6 +332,18 @@ export class InternalTransfersService {
         throw new BadRequestException('Mata uang harus sama dan tanggal tidak boleh sebelum saldo awal.');
       }
       const currencyCode = from.currencyCode;
+      if (from.kind === 'cash' && !pair) {
+        const { currencyMinorUnit } = await catalogCurrency(tx, businessId, currencyCode);
+        const { counterBalances: cashChecks, versions } = await checkCashDeltas(tx, businessId,
+          { code: currencyCode, minorUnit: currencyMinorUnit }, new Map([[sourceId, -BigInt(amount + fee)]]), true, undefined, date);
+        const sourceVersion = digest([businessId, payloadHash, versions]);
+        if (preview) return { sourceVersion, cashChecks };
+        if (dto.sourceVersion !== undefined && dto.sourceVersion !== sourceVersion) {
+          throw new ConflictException('Saldo kas berubah. Tinjau kembali transfer.');
+        }
+      } else if (preview || dto.sourceVersion !== undefined) {
+        throw new BadRequestException('Pilih sumber kas untuk memeriksa saldo.');
+      }
       let selected: Suggestion | undefined;
       if (pair) {
         const { suggestions } = await options(tx, businessId, currencyCode);

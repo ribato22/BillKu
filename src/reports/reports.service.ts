@@ -477,8 +477,10 @@ export class ReportsService {
       db.pOSTransaction.findMany({ where: posScope(businessId, currencyCode, dateFilter),
         select: { ...posAmountSelect, paymentMethod: true } }),
       db.pOSReturn.findMany({ where: { ...posReturnScope(businessId, currencyCode, dateFilter), total: { gt: 0n } }, select: posAmountSelect }),
+      db.cashCount.findMany({ where: { businessId, currencyCode, createdAt: dateFilter, delta: { not: 0n } },
+        select: { delta: true, createdAt: true, currencyMinorUnit: true } }),
     ] as const;
-    const [payments, refunds, creditRefunds, expenses, orders, sales, posReturns] = tx ? await Promise.all(queries) : await this.prisma.$transaction([...queries]);
+    const [payments, refunds, creditRefunds, expenses, orders, sales, posReturns, adjustments] = tx ? await Promise.all(queries) : await this.prisma.$transaction([...queries]);
     const supplierPayments = supplierMovements(orders, dateFilter);
     const monthly = new Map<string, { inflow: bigint; outflow: bigint }>();
     function group(rows: { date: Date; amount: bigint; category: string }[], side: 'inflow' | 'outflow') {
@@ -498,6 +500,9 @@ export class ReportsService {
     const scale = (document: { currencyMinorUnit: number }) => currencyScale(document.currencyMinorUnit, currency.currencyMinorUnit);
     const catalogScale = currencyScale(currency.catalogMinorUnit, currency.currencyMinorUnit);
     const incoming = group([
+      ...adjustments.filter(a => a.delta > 0n).map(a => ({
+        date: a.createdAt, amount: a.delta * scale(a), category: 'cashAdjustment',
+      })),
       ...payments.map(p => ({ date: p.date, amount: p.amount * scale(p.invoice), category: p.method })),
       ...sales.filter(sale => sale.total > 0n).map(sale => ({
         date: sale.createdAt, amount: posAmount(sale, currency.currencyMinorUnit), category: sale.paymentMethod,
@@ -509,6 +514,9 @@ export class ReportsService {
     // Supplier adjustments are signed deltas on their own posting day. Keep a
     // reversal in supplier outflows rather than treating it as a customer sale.
     const outgoing = group([
+      ...adjustments.filter(a => a.delta < 0n).map(a => ({
+        date: a.createdAt, amount: -a.delta * scale(a), category: 'cashAdjustment',
+      })),
       ...expenses.map(e => ({ date: e.date, amount: e.amount * catalogScale, category: e.categoryType })),
       ...supplierPayments.filter(p => !isSupplierRefund(p.kind)).map(p => ({
         date: p.date, amount: p.amount * scale(p.purchaseOrder), category: 'supplierPayments',
@@ -579,6 +587,16 @@ export class ReportsService {
     }> = [];
 
     // Initial funds affect the book balance once, never revenue or operating flows.
+    const counts = await db.cashCount.findMany({
+      where: { businessId, currencyCode, createdAt: dateFilter, delta: { not: 0n } },
+      select: { id: true, delta: true, currencyMinorUnit: true, createdAt: true, account: { select: { account: true } } },
+    });
+    for (const count of counts) {
+      const amount = count.delta * currencyScale(count.currencyMinorUnit, currencyMinorUnit);
+      entries.push({ date: count.createdAt, type: 'CASH_ADJUSTMENT', reference: 'KAS-' + count.id.slice(-8).toUpperCase(),
+        description: 'Penyesuaian kas fisik · ' + count.account.account,
+        debit: amount < 0n ? -amount : 0n, credit: amount > 0n ? amount : 0n });
+    }
     const openings = await db.openingBalance.findMany({
       where: { businessId, currencyCode, date: dateFilter }, orderBy: { id: 'asc' },
     });

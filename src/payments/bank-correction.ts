@@ -2,7 +2,9 @@ import { BadRequestException, ConflictException, NotFoundException } from '@nest
 import { Prisma } from '@prisma/client';
 import { CurrentUserData } from '../auth/decorators';
 import { jakartaDay } from '../common/jakarta-calendar';
+import { assertPeriodOpen } from '../common/period-lock';
 import { getInvoiceBalance } from '../invoices/invoice-balance';
+import { requireNoPendingPayment } from '../payment-gateway/pending-payment';
 import { bankDates, choices, digest, EntryWithReceipt, entryVersion, Invoice, invoiceSelect, inInvoiceUnits, matchAuditId, rowView, withReceipt } from './bank-match';
 import { checkSource, depositSources, sourceWarning } from './bank-source';
 import { PaymentsService } from './payments.service';
@@ -85,6 +87,7 @@ async function preview(tx: Tx, row: EntryWithReceipt, input: CorrectionInput) {
     throw new ConflictException('Rekonsiliasi saldo lama faktur asal sebelum mengoreksi pembayaran.');
   }
   if (!keep && previous) {
+    requireNoPendingPayment(original.paymentLinks.length);
     if (original.balanceUses.length) throw new ConflictException('Saldo lebih dari pembayaran ini sudah digunakan.');
     const refunds = await tx.salesReturn.aggregate({ where: { businessId: row.businessId, invoiceId: row.invoiceId, reversedAt: null }, _sum: { refundAmount: true } });
     if ((refunds._sum.refundAmount ?? 0n) > getInvoiceBalance(original).totalPaid - previous.amount) {
@@ -119,8 +122,8 @@ async function preview(tx: Tx, row: EntryWithReceipt, input: CorrectionInput) {
   return { source, target };
 }
 
-export async function correctBankEntry(tx: Tx, payments: PaymentsService, row: EntryWithReceipt, user: CurrentUserData, input: CorrectionInput, commit: boolean) {
-  validate(input, commit);
+export async function correctBankEntry(tx: Tx, payments: PaymentsService, row: EntryWithReceipt, user: CurrentUserData, input: CorrectionInput, commit: boolean | 'check') {
+  validate(input, !!commit);
   const { businessId, userId } = user;
   const signature = digest([input.expectedVersion, input.mode, input.invoiceId, input.paymentId, input.reviewVersion, input.reason?.trim(),
     ...(input.saveExcess ? [true, input.expectedRemaining] : []), ...(input.nearbyVersion ? [input.nearbyVersion] : []),
@@ -144,6 +147,13 @@ export async function correctBankEntry(tx: Tx, payments: PaymentsService, row: E
   if (!commit) return { ...reviewed, reviewVersion, ...(warning && { sourceWarning: warning }) };
   if (input.reviewVersion !== reviewVersion) throw stale();
   checkSource(warning, input.sourceVersion);
+  if (commit === 'check') {
+    // Linking an existing payment can leave a closed period untouched.
+    if (reviewed.source.receiptEffect === 'cancel' || reviewed.target?.receiptEffect === 'create') {
+      await assertPeriodOpen(tx, businessId, row.date);
+    }
+    return rowView(row);
+  }
   // Claim the reviewed generation before any accounting change; every write rolls back if the target fails.
   const claimed = await tx.bankStatementEntry.updateMany({ where: { id: row.id, businessId, matchVersion: row.matchVersion,
     paymentId: row.paymentId, invoiceId: row.invoiceId }, data: { matchVersion: { increment: 1 } } });

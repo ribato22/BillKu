@@ -541,6 +541,7 @@ model CustomerBalanceReversal {
 }
 
 model OpeningBalance {
+  physicalCounts    CashCount[]
   drawerSessions POSSession[]
   posReturns        POSReturn[]
   posTransactions   POSTransaction[]
@@ -567,6 +568,33 @@ model OpeningBalance {
 
   @@unique([businessId, currencyCode, kind, accountKey])
   @@map("opening_balances")
+}
+
+model CashCount {
+  id               String @id @default(cuid())
+  accountId        String @map("account_id")
+  account          OpeningBalance @relation(fields: [accountId], references: [id], onDelete: Cascade)
+  businessId       String @map("business_id")
+  requestId        String @map("request_id")
+  payloadHash      String @map("payload_hash")
+  priorId          String? @unique @map("prior_id")
+  action           String
+  currencyCode     String @map("currency_code")
+  currencyMinorUnit Int @map("currency_minor_unit")
+  originalBook     BigInt @map("original_book")
+  originalExpected BigInt @map("original_expected")
+  before           BigInt
+  after            BigInt
+  delta            BigInt
+  physicalDelta    BigInt @map("physical_delta")
+  reason           String
+  actorName        String @map("actor_name")
+  createdAt        DateTime @default(now()) @map("created_at")
+
+  @@unique([businessId, requestId])
+  @@index([accountId, createdAt])
+  @@index([businessId, currencyCode, createdAt])
+  @@map("cash_counts")
 }
 
 model InternalTransfer {

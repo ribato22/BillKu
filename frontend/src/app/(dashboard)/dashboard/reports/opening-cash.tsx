@@ -18,9 +18,12 @@ import { exactMinorUnits, formatMoney, reportUnits, toMinorUnits, type MinorAmou
 import { AccountCorrection, CorrectionHistory, correctionEndpoint, readCorrection,
   type CorrectionAttempt, type CorrectionRecord, type Selection } from "./account-correction";
 import { InternalTransfers, readTransfer, type TransferAttempt, transferEndpoint } from "./internal-transfers";
+import { cashWarning } from "./transfer-fields";
+import { CashCount } from "./cash-count";
+import { readCashCount } from "./cash-count-attempt";
 
 const endpoint = "/reports/opening-balances";
-type Props = { currencyCode: string; onChange: () => void; onReviewClose?: () => void };
+type Props = { currencyCode: string; onChange: () => void; review?: "transfer" | "cash-count"; onReviewClose?: () => void };
 type Entry = { kind: "cash" | "bank"; account: string; date: string; amount: number };
 export type CashRow = {
   id: string; kind: string; date: string; label: string; amount: MinorAmount; balance: MinorAmount; assignable: boolean;
@@ -59,7 +62,7 @@ export function OpeningCash(props: Props) {
   return <Control key={key} storageKey={key} {...props} />;
 }
 
-function Control({ currencyCode, storageKey, onChange, onReviewClose }: Props & { storageKey: string }) {
+function Control({ currencyCode, storageKey, onChange, review, onReviewClose }: Props & { storageKey: string }) {
   const t = useCopy();
   const { isOnline } = useSync();
   const [openingAttempt, setPending] = useState(() => readAttempt(storageKey, currencyCode));
@@ -68,12 +71,17 @@ function Control({ currencyCode, storageKey, onChange, onReviewClose }: Props & 
   const [correction, setCorrection] = useState<Selection | null>(null);
   const transferKey = "transfer:" + storageKey;
   const [unconfirmed, setUnconfirmed] = useState(() => readTransfer(transferKey));
-  // A dashboard link only opens the local transfer for this owner and currency.
-  // Other tab-only attempts stay intact while that transfer is under review.
-  const reviewingTransfer = !!onReviewClose && !!unconfirmed;
-  const [open, setOpen] = useState(reviewingTransfer);
-  const pending = reviewingTransfer ? null : openingAttempt;
-  const pendingCorrection = reviewingTransfer ? null : correctionAttempt;
+  const countKey = "cash-count:" + storageKey;
+  const [pendingCount, setPendingCount] = useState(() => readCashCount(countKey));
+  const [selectedCash, setSelectedCash] = useState<string | null>(null);
+  // A dashboard link opens only the requested attempt for this owner and currency.
+  const reviewingCount = !!onReviewClose && review === "cash-count" && !!pendingCount;
+  const reviewing = reviewingCount || (!!onReviewClose && review === "transfer" && !!unconfirmed);
+  const [open, setOpen] = useState(reviewing);
+  const pending = reviewing ? null : openingAttempt;
+  const pendingCorrection = reviewing ? null : correctionAttempt;
+  const countId = reviewingCount || (!pending && !pendingCorrection && !unconfirmed) ? pendingCount?.accountId ?? selectedCash : null;
+  const countLabel = t("Rekonsiliasi kas fisik", "Cash count reconciliation");
   const [missingTransfer, setMissingTransfer] = useState(false);
   useEffect(() => {
     if (unconfirmed) retainSubmission(transferKey, unconfirmed, "resume");
@@ -106,6 +114,8 @@ function Control({ currencyCode, storageKey, onChange, onReviewClose }: Props & 
   }, [open, currencyCode, loadError, revision, pending]);
 
   function reload() {
+    setPendingCount(readCashCount(countKey));
+    setSelectedCash(null);
     setMissingTransfer(false);
     setError("");
     setBook(null);
@@ -171,7 +181,7 @@ function Control({ currencyCode, storageKey, onChange, onReviewClose }: Props & 
         reload();
       } else if ([400, 403, 404, 409, 422].includes(response.status)) {
         const fallback = t("Muat ulang dan periksa rekening, mutasi serta periode terkunci.", "Reload and check accounts, bank matches and closed months.");
-        setError(typeof result?.message === "string" ? t(result.message, fallback) : fallback);
+        setError((book && cashWarning(result, book, t)) ?? (typeof result?.message === "string" ? t(result.message, fallback) : fallback));
       } else throw Error();
       clearSubmission(transferKey, attempt);
       setUnconfirmed(null);
@@ -263,14 +273,14 @@ function Control({ currencyCode, storageKey, onChange, onReviewClose }: Props & 
   }}>
     <DialogTrigger asChild><Button variant="outline" className="h-auto min-h-11 max-w-full whitespace-normal print:hidden">
       <Landmark aria-hidden />{pending ? retry : pendingCorrection ? t("Periksa koreksi rekening", "Check account correction")
-        : unconfirmed ? t("Periksa transfer", "Check transfer") : label}
+        : unconfirmed ? t("Periksa transfer", "Check transfer") : pendingCount ? t("Periksa hitungan", "Check count") : label}
     </Button></DialogTrigger>
     <DialogContent showCloseButton={!saving} className="flex max-h-[92dvh] flex-col gap-0 overflow-hidden p-0 sm:max-w-xl"
       onOpenAutoFocus={e => { e.preventDefault(); title.current?.focus(); }}>
       <DialogHeader className="border-b px-5 py-4 pr-10 text-left">
         <DialogTitle ref={title} tabIndex={-1} className="outline-none">
           {correction || pendingCorrection ? t("Koreksi rekening", "Correct account")
-            : transfer || unconfirmed ? t("Transfer antar rekening", "Internal transfer") : label}
+            : countId ? countLabel : transfer || unconfirmed ? t("Transfer antar rekening", "Internal transfer") : label}
         </DialogTitle>
         <DialogDescription>{currencyCode} · {t("Posisi hari ini (WIB)", "Current balances (WIB)")}</DialogDescription>
       </DialogHeader>
@@ -279,11 +289,20 @@ function Control({ currencyCode, storageKey, onChange, onReviewClose }: Props & 
         <p role="alert">{t("Hasil penyimpanan belum diketahui. Periksa kembali transaksi yang sama.", "Save status unknown. Retry the same request.")}</p>
         <p className="break-words">{pending.account} · {pending.date}</p>
         <Button className="min-h-11" disabled={saving || !isOnline} onClick={() => save(pending)}>{retry}</Button>
-      </div> : error ? <div className="space-y-3 p-5 text-sm">
+      </div> : error ? <div className="space-y-3 overflow-y-auto p-5 text-sm [overflow-wrap:anywhere]">
         <p role="alert">{error}</p><Button onClick={reload}>{t("Muat ulang", "Reload")}</Button>
       </div> : !book ? <p role="status" className="p-5 text-sm">{t("Memuat saldo…", "Loading balances…")}</p> :
         correction || pendingCorrection ? <AccountCorrection book={book} selected={correction} pending={pendingCorrection}
           saving={saving} online={isOnline} back={() => setCorrection(null)} reload={reload} save={saveCorrection} /> :
+        countId ? <CashCount key={countId} accountId={countId} book={book} pending={pendingCount} storageKey={countKey}
+          busy={saving} setBusy={value => { sending.current = value; setSaving(value); }} online={isOnline}
+          retain={setPendingCount} back={() => setSelectedCash(null)}
+          finish={(updated, message) => {
+            if (updated) changed.current = true;
+            if (message) { setPendingCount(null); setSelectedCash(null); setError(message); }
+            else reload();
+          }}
+          trail={book.accounts.map(row => row.id === countId && row.book && <Transactions key={row.id} ledger={row.book} book={book} disabled />)} /> :
         transfer || unconfirmed ? <InternalTransfers book={book} pending={unconfirmed} saving={saving} online={isOnline}
           missing={missingTransfer} recovery={unconfirmed && <SubmissionActions
             label={t("Periksa transfer", "Check transfer")} missing={missingTransfer} disabled={saving || !isOnline}
@@ -292,15 +311,16 @@ function Control({ currencyCode, storageKey, onChange, onReviewClose }: Props & 
         edit ? <Editor book={book} entry={edit === "new" ? null : edit} back={() => setEdit(null)}
           save={save} saving={saving} online={isOnline} /> :
           <Accounts book={book} edit={setEdit} assign={assign} correct={setCorrection} saving={saving} online={isOnline} reload={reload}
-            transfer={() => setTransfer(true)} />}
+            count={setSelectedCash} transfer={() => setTransfer(true)} />}
     </DialogContent>
   </Dialog>;
 }
 
-function Accounts({ book, edit, assign, correct, saving, online, reload, transfer }: {
+function Accounts({ book, edit, assign, correct, saving, online, reload, transfer, count }: {
   book: Book; edit: (account: Account | "new") => void; assign: Assign; saving: boolean; online: boolean; reload: () => void;
   correct: (selection: Selection) => void;
   transfer: () => void;
+  count: (accountId: string) => void;
 }) {
   const t = useCopy();
   const dates = new Intl.DateTimeFormat(useLocale(), { dateStyle: "medium", timeStyle: "short", timeZone: "Asia/Jakarta" });
@@ -367,7 +387,12 @@ function Accounts({ book, edit, assign, correct, saving, online, reload, transfe
           </Link>
         </Button>
       </div> : <p>{t("Mutasi belum tersedia.", "No imported statement available.")}</p>)}
-      {row.kind === "cash" && row.book && <Compare label={t("Kas aktual", "Actual cash")} expected={row.book.balance} book={book} />}
+      {row.kind === "cash" && row.book && <>
+        <Compare label={t("Kas aktual", "Actual cash")} expected={row.book.balance} book={book} />
+        <Button variant="outline" className="min-h-11 w-full" disabled={saving || !online} onClick={() => count(row.id)}>
+          {t("Rekonsiliasi kas fisik", "Cash count reconciliation")}
+        </Button>
+      </>}
       {row.history.length > 0 && <details>
         <summary className="cursor-pointer py-3 font-medium">{t("Riwayat saldo", "Balance history")}</summary>
         <ol className="divide-y">{row.history.map(item => <li key={item.version} className="space-y-1 break-words py-2">
@@ -406,7 +431,8 @@ function Transactions({ ledger, book, assign, correct, disabled }: {
     {open && <ol className="divide-y">
       {ledger.entries.slice(0, limit).map(row => <li key={row.kind + ":" + row.id} className="space-y-1 py-3 [overflow-wrap:anywhere]">
         <div className="flex flex-wrap justify-between gap-x-2 font-medium">
-          <span>{row.kind === "posRefund" && t("Retur kasir · ", "POS refund · ")}{row.label}</span>
+          <span>{row.kind === "posRefund" && t("Retur kasir · ", "POS refund · ")}
+            {row.kind === "cashCount" ? t("Penyesuaian kas · ", "Cash adjustment · ") + row.id.slice(-8).toUpperCase() : row.label}</span>
           <span className={BigInt(row.amount) > 0 ? "tabular-nums text-emerald-700 dark:text-emerald-400" : "tabular-nums"}>
             {BigInt(row.amount) > 0 ? "+" : ""}{money(row.amount)}
           </span>

@@ -6,7 +6,7 @@ export const transferEndpoint = "/reports/internal-transfers";
 export type Pair = { outgoingId: string; incomingId: string; existingId?: string; pairVersion: string };
 export type References = StatementDates & { outgoingReference: string; incomingReference: string };
 export type NewTransfer = {
-  body: Transfer & Partial<Pair> & { requestId: string };
+  body: Transfer & Partial<Pair> & { requestId: string; sourceVersion?: string };
   references?: References;
 };
 export type TransferAttempt = NewTransfer | ChangeAttempt;

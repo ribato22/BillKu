@@ -4,7 +4,7 @@ import { useEffect, useRef, useState } from "react";
 import { useLocale, useTranslations } from "next-intl";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
-import { authService } from "@/lib/auth";
+import { useBankPost } from "./use-bank-post";
 import CandidatePicker, { SeparatePayment } from "./candidate-picker";
 import { BankDate, base, money, type BankEntry, type Candidate } from "./reconciliation";
 import { SourceReview } from "./source-review";
@@ -18,7 +18,7 @@ export default function MatchDialog({ entry, onClose, onMatch, onMatched, onRefr
   const locale = useLocale();
   const [chosen, setChosen] = useState<Candidate | null>(null);
   const [saving, setSaving] = useState(false);
-  const [uncertain, setUncertain] = useState(false);
+  const post = useBankPost(entry);
   const [saveExcess, setSaveExcess] = useState(false);
   const [separate, setSeparate] = useState(false);
   const [sourceChecked, setSourceChecked] = useState(false);
@@ -36,21 +36,18 @@ export default function MatchDialog({ entry, onClose, onMatch, onMatched, onRefr
     setSeparate(false);
     setSourceChecked(false);
     setSaveExcess(false);
-    setUncertain(false);
   }
 
   async function confirm() {
     if (!canConfirm || !chosen) return;
     setSaving(true);
-    setUncertain(false);
     try {
-      const response = await authService.fetchWithAuth(path + "/confirm", {
-        method: "POST", body: JSON.stringify({ invoiceId: chosen.id, expectedVersion: entry.version,
-          ...(chosen.paymentId && { paymentId: chosen.paymentId }),
-          ...(separate && chosen.nearbyVersion && { nearbyVersion: chosen.nearbyVersion }),
-          ...(chosen.sourceWarning && { sourceVersion: chosen.sourceWarning.version }),
-          ...(chosen.excess && { saveExcess, expectedRemaining: chosen.remaining, reviewVersion: chosen.reviewVersion }),
-        }),
+      const response = await post("confirm", {
+        invoiceId: chosen.id, expectedVersion: entry.version,
+        ...(chosen.paymentId && { paymentId: chosen.paymentId }),
+        ...(separate && chosen.nearbyVersion && { nearbyVersion: chosen.nearbyVersion }),
+        ...(chosen.sourceWarning && { sourceVersion: chosen.sourceWarning.version }),
+        ...(chosen.excess && { saveExcess, expectedRemaining: chosen.remaining, reviewVersion: chosen.reviewVersion }),
       });
       if ([400, 404, 409, 422].includes(response.status)) {
         onStale();
@@ -59,7 +56,7 @@ export default function MatchDialog({ entry, onClose, onMatch, onMatched, onRefr
       if (!response.ok) throw new Error();
       onMatched(chosen.kind === "payment");
     } catch {
-      setUncertain(true);
+      onClose();
       onRefresh();
     } finally {
       setSaving(false);
@@ -80,7 +77,7 @@ export default function MatchDialog({ entry, onClose, onMatch, onMatched, onRefr
           <h3 ref={preview} tabIndex={-1} className="font-semibold outline-none">
             {chosen.excess ? (id ? "Tinjau kelebihan bayar" : "Review overpayment") : (id ? "Tinjau pembayaran" : "Review payment")}
           </h3>
-          <Button variant="link" type="button" disabled={saving || uncertain} className="px-0"
+          <Button variant="link" type="button" disabled={saving} className="px-0"
             onClick={() => select(null)}>{id ? "Ganti faktur" : "Change invoice"}</Button>
         </div>
         <div className="space-y-3 rounded-lg border p-3">
@@ -94,18 +91,17 @@ export default function MatchDialog({ entry, onClose, onMatch, onMatched, onRefr
           </dl> : <p>{t("balance", { amount: money(chosen.remaining, chosen, locale) })}</p>}
         </div>
         {chosen.excess ? <label className="flex cursor-pointer items-start gap-3 py-2">
-          <input type="checkbox" className="mt-0.5 size-4 shrink-0 accent-primary" checked={saveExcess} disabled={saving || uncertain}
+          <input type="checkbox" className="mt-0.5 size-4 shrink-0 accent-primary" checked={saveExcess} disabled={saving}
             onChange={event => setSaveExcess(event.target.checked)} />
           {id ? "Lunasi faktur dan simpan kelebihan sebagai saldo pelanggan ini." : "Settle the invoice and save the excess as credit for this customer."}
         </label> : null}
-      </section> : <CandidatePicker path={path} statementDate={entry.date} disabled={saving || uncertain} selected={chosen} onSelect={select} />}
+      </section> : <CandidatePicker path={path} statementDate={entry.date} disabled={saving} selected={chosen} onSelect={select} />}
       {chosen?.sourceWarning && <SourceReview entry={entry} warning={chosen.sourceWarning} checked={sourceChecked}
-        onChange={setSourceChecked} disabled={saving || uncertain} onMatch={onMatch} />}
-      {chosen?.nearbyVersion && <SeparatePayment checked={separate} onChange={setSeparate} disabled={saving || uncertain} />}
+        onChange={setSourceChecked} disabled={saving} onMatch={onMatch} />}
+      {chosen?.nearbyVersion && <SeparatePayment checked={separate} onChange={setSeparate} disabled={saving} />}
       {chosen && !chosen.excess && <p role="status" className="border-l-2 border-primary pl-3 text-sm wrap-anywhere">
         {t(chosen.kind === "payment" ? "linkHint" : "postHint", { invoice: chosen.invoiceNumber, amount })}
       </p>}
-      {uncertain && <p className="text-sm text-destructive" role="alert">{t("uncertain")}</p>}
       <DialogFooter>
         <Button type="button" variant="outline" disabled={saving} onClick={onClose}>{common("cancel")}</Button>
         <Button type="button" disabled={!canConfirm} onClick={confirm}>

@@ -71,7 +71,7 @@ export async function receiptCandidates(tx: Tx, row: EntryWithReceipt, user: Cur
     [line.customerName, line.invoiceNumber, line.receiptNumber].some(s => s.toLowerCase().includes(term)));
 }
 
-export async function linkReceipts(tx: Tx, row: EntryWithReceipt, user: CurrentUserData, input: ReceiptLinks, commit: boolean) {
+export async function linkReceipts(tx: Tx, row: EntryWithReceipt, user: CurrentUserData, input: ReceiptLinks, commit: boolean | 'check') {
   const { closedThrough } = await bankOwner(tx, user);
   const { businessId, userId } = user;
   const { id, matchVersion } = row;
@@ -107,6 +107,7 @@ export async function linkReceipts(tx: Tx, row: EntryWithReceipt, user: CurrentU
   const reviewVersion = digest([expectedVersion, row.accountKey, row.date, row.currencyCode, row.currencyMinorUnit, reviewed]);
   if (!commit) return { reviewVersion, lines };
   if (reviewVersion !== input.reviewVersion) throw stale();
+  if (commit === 'check') return rowView(row);
   const claimed = await tx.bankStatementEntry.updateMany({
     where: { id, businessId, matchVersion, invoiceId: null, paymentId: null, recordId: null },
     data: { recordKind: unlink ? null : 'receipts', matchVersion: { increment: 1 } },

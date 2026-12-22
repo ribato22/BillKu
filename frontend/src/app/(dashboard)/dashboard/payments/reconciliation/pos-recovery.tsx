@@ -1,10 +1,12 @@
 "use client";
 
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import { useLocale } from "next-intl";
+import { useLocale, useTranslations } from "next-intl";
 import { useSync } from "@/components/sync-provider";
 import { Button } from "@/components/ui/button";
 import { readSubmission } from "@/lib/submission-recovery";
+import { refreshReminderLedger } from "@/lib/db/remote-cache";
+import { reviewKind } from "./bank-action";
 import { readSettlement, recoverSettlement, settlementEvent, type SettlementAction } from "./pos-attempt";
 import { BankDate, money } from "./reconciliation";
 
@@ -29,7 +31,8 @@ export function PosRecovery({ pending, onDone }: {
   const { key, raw, item } = pending;
   const locale = useLocale();
   const t = (id: string, en: string) => locale === "id" ? id : en;
-  const { isOnline } = useSync();
+  const { isOnline, sync } = useSync();
+  const review = useTranslations("transactionReview");
   const panel = useRef<HTMLElement>(null);
   const [status, setStatus] = useState<"unknown" | "missing" | "changed" | "deleted" | "failed">("unknown");
   const [busy, setBusy] = useState(false);
@@ -55,16 +58,22 @@ export function PosRecovery({ pending, onDone }: {
     </section>;
   }
   const unlink = "reason" in item.body;
+  const bank = "action" in item;
   async function run(action: Exclude<SettlementAction, "new">) {
     if (!item || running.current || !navigator.onLine) return;
     running.current = true;
     setBusy(true);
     try {
       const result = await recoverSettlement(key, item, action);
-      if (result === "saved") onDone(unlink
-        ? t("Tautan pencairan kasir dilepas.", "POS settlement unlinked.")
-        : t("Pencairan kasir ditautkan.", "POS settlement linked."));
-      else if (result === "discarded") onDone(dismissed);
+      if (result === "saved") {
+        if ("action" in item) {
+          if (item.action === "expense") void sync();
+          if (["confirm", "allocations", "correction"].includes(item.action)) void refreshReminderLedger().catch(() => {});
+          onDone(t("Perubahan mutasi tersimpan.", "Statement change saved."));
+        } else onDone(unlink
+          ? t("Tautan pencairan kasir dilepas.", "POS settlement unlinked.")
+          : t("Pencairan kasir ditautkan.", "POS settlement linked."));
+      } else if (result === "discarded") onDone(dismissed);
       else if (result === "missing" || result === "deleted" || result === "changed") setStatus(result);
       else setStatus("failed");
     } catch {
@@ -76,8 +85,11 @@ export function PosRecovery({ pending, onDone }: {
   }
   const message = {
     unknown: t("Konfirmasi belum diterima. Periksa status sebelum melanjutkan.", "Confirmation was not received. Check the status before continuing."),
-    failed: t("Status pencairan belum dapat diperiksa. Coba lagi saat terhubung.", "Could not check the settlement status. Try again when connected."),
-    changed: t("Mutasi atau pencairan sudah berubah. Periksa riwayat mutasi. Permintaan lama tidak akan dikirim ulang.",
+    failed: bank ? t("Status mutasi belum dapat diperiksa. Coba lagi saat terhubung.", "Could not check this bank entry. Try again when connected.") :
+      t("Status pencairan belum dapat diperiksa. Coba lagi saat terhubung.", "Could not check the settlement status. Try again when connected."),
+    changed: bank ? t("Mutasi atau transaksi terkait sudah berubah. Periksa riwayat mutasi. Permintaan lama tidak akan dikirim ulang.",
+      "The statement or related transaction changed. Check the statement history. The previous request will not be resent.") :
+      t("Mutasi atau pencairan sudah berubah. Periksa riwayat mutasi. Permintaan lama tidak akan dikirim ulang.",
       "The statement or settlement changed. Check the statement history. The previous request will not be resent."),
     deleted: t("Mutasi tidak lagi tersedia. Permintaan lama tidak akan dikirim ulang.",
       "This statement entry is no longer available. The previous request will not be resent."),
@@ -86,10 +98,15 @@ export function PosRecovery({ pending, onDone }: {
   }[status];
   return <section ref={panel} tabIndex={-1} aria-live="polite" aria-busy={busy}
     className="bk-paper scroll-mt-20 space-y-3 border-amber-500 p-4 text-sm wrap-anywhere">
-    <h2 className="font-semibold">{unlink ? t("Pelepasan pencairan kasir", "Unlink POS settlement") : t("Pencairan kasir", "POS settlement")}</h2>
+    <h2 className="font-semibold">{bank ? review(reviewKind(item)) :
+      unlink ? t("Pelepasan pencairan kasir", "Unlink POS settlement") : t("Pencairan kasir", "POS settlement")}</h2>
     <div className="flex flex-wrap gap-x-4 gap-y-1">
       <BankDate date={item.date} />
       <span className="bk-amount font-semibold">{money(item.amount, item, locale)}</span>
+      {"allocations" in item.body && item.body.allocations.length > 0 &&
+        <span>{item.body.allocations.length} {t("faktur", "invoices")}</span>}
+      {"paymentIds" in item.body && item.body.paymentIds.length > 0 &&
+        <span>{item.body.paymentIds.length} {t("kuitansi", "receipts")}</span>}
       {"transactionIds" in item.body && <>
         <span>{item.body.transactionIds.length} {t("struk", "receipts")}</span>
         {!!item.body.refundIds && <span>{item.body.refundIds.length} {t("refund", "refunds")}</span>}
@@ -99,7 +116,7 @@ export function PosRecovery({ pending, onDone }: {
     <p>{message}</p>
     <div className="flex flex-wrap gap-2">
       <Button className="min-h-11" disabled={busy || !isOnline} onClick={() => run("check")}>
-        {t("Periksa pencairan", "Check settlement")}
+        {bank ? t("Periksa hasil", "Check result") : t("Periksa pencairan", "Check settlement")}
       </Button>
       {status === "missing" && <Button className="min-h-11" variant="outline" disabled={busy || !isOnline} onClick={() => run("retry")}>
         {t("Kirim ulang", "Resend")}

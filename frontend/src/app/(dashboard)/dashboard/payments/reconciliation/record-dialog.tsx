@@ -7,7 +7,7 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { useSync } from "@/components/sync-provider";
-import { authService } from "@/lib/auth";
+import { useBankPost } from "./use-bank-post";
 import { BankDate, base, money, pageSize, Pagination, useLedgerPage, type BankEntry, type BankRecord } from "./reconciliation";
 
 function RecordPicker({ path, statementDate, selected, choose, disabled }: {
@@ -65,6 +65,7 @@ export default function RecordDialog({ entry, onClose, onSaved, onReload }: {
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
   const path = base + "/" + encodeURIComponent(entry.id);
+  const post = useBankPost(entry);
   const unlink = !!entry.recordKind;
   const outgoing = entry.direction === "outgoing";
   const valid = unlink ? !!reason.trim() : !!selected;
@@ -74,15 +75,14 @@ export default function RecordDialog({ entry, onClose, onSaved, onReload }: {
     if (!navigator.onLine || saving || error || !valid) return;
     setSaving(true);
     try {
-      const response = await authService.fetchWithAuth(path + (unlink ? "/unlink-record" : "/record"), {
-        method: "POST", body: JSON.stringify({ expectedVersion: entry.version,
-          ...(unlink ? { reason: reason.trim() } : { kind: selected?.kind, id: selected?.id }) }),
+      const response = await post(unlink ? "unlink-record" : "record", {
+        expectedVersion: entry.version, ...(unlink ? { reason: reason.trim() } : { kind: selected?.kind, id: selected?.id }),
       });
       if (response.ok) onSaved();
       else if (response.status === 403) setError(correction("denied"));
       else if ([400, 404, 409, 422].includes(response.status)) setError(t("changed"));
       else setError(bank("uncertain"));
-    } catch { setError(bank("uncertain")); }
+    } catch { onReload(); }
     finally { setSaving(false); }
   }
 

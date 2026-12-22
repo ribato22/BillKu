@@ -3,6 +3,26 @@ import { formatMoney, type MinorAmount } from "@/lib/money";
 import { BalancePosition, type BalanceSheetData } from "./balance-position";
 import { PosSummary, type PosFigures } from "./pos-summary";
 
+export interface CashActivities {
+  inflows: { total: MinorAmount; supplierRefunds?: MinorAmount; byMethod?: { cashAdjustment?: MinorAmount } };
+  outflows: {
+    total: MinorAmount; supplierPayments?: MinorAmount; customerRefunds?: MinorAmount;
+    byCategory?: { cashAdjustment?: MinorAmount };
+  };
+}
+
+export function cashAdjustments(activities?: CashActivities) {
+  function positive(amount?: MinorAmount) {
+    const valid = typeof amount === "string" ? /^[1-9]\d*$/.test(amount)
+      : amount != null && Number.isSafeInteger(amount) && amount > 0;
+    return valid ? amount : undefined;
+  }
+  return {
+    increase: positive(activities?.inflows?.byMethod?.cashAdjustment),
+    decrease: positive(activities?.outflows?.byCategory?.cashAdjustment),
+  };
+}
+
 export interface CurrencyReport {
   currencyCode: string;
   currencyMinorUnit: number;
@@ -14,7 +34,7 @@ export interface CurrencyReport {
     netProfit: MinorAmount;
     missingCostCount: number;
   };
-  cashFlow: { netCashFlow: MinorAmount };
+  cashFlow: { netCashFlow: MinorAmount; operatingActivities?: CashActivities };
   balanceSheet?: BalanceSheetData;
   ledger: { summary: { totalDebit: MinorAmount; totalCredit: MinorAmount; transactionCount: number } };
 }
@@ -27,6 +47,7 @@ export function MonthFigures({ reports, archived }: { reports: CurrencyReport[];
   return <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
     {reports.map(({ currencyCode, currencyMinorUnit, profitLoss, cashFlow, balanceSheet, ledger: { summary } }) => {
       const partial = profitLoss.missingCostCount > 0 || !!profitLoss.legacyPosCount;
+      const { increase, decrease } = cashAdjustments(cashFlow.operatingActivities);
       const rows: [string, MinorAmount, boolean?][] = [
         [profit("revenue"), profitLoss.revenue],
         [profit(partial ? "knownCosts" : "costOfGoodsSold"), profitLoss.costOfGoodsSold],
@@ -35,6 +56,8 @@ export function MonthFigures({ reports, archived }: { reports: CurrencyReport[];
         [profit("totalExpenses"), profitLoss.totalExpenses],
         [profit(partial ? "provisionalNet" : "netProfit"), profitLoss.netProfit, true],
         [balance("netFlow"), cashFlow.netCashFlow, true],
+        ...(increase != null ? [[balance("cashCountIn"), increase] as [string, MinorAmount]] : []),
+        ...(decrease != null ? [[balance("cashCountOut"), decrease] as [string, MinorAmount]] : []),
         [t("debit"), summary.totalDebit],
         [t("credit"), summary.totalCredit],
       ];

@@ -12,6 +12,8 @@ import { PrismaService } from '../prisma/prisma.service';
 import { ReportsModule } from './reports.module';
 import { entryVersion, withReceipt } from '../payments/bank-match';
 import { findRecords, linkRecord } from '../payments/bank-records';
+import { cashAvailable } from '../pos/drawer-balance';
+import { jakartaDateKey } from '../common/jakarta-calendar';
 
 describe('internal cash transfers over HTTP', () => {
   const jwt = new JwtService({ secret: getJwtSecret() });
@@ -138,6 +140,139 @@ describe('internal cash transfers over HTTP', () => {
     expect(rows('EXPENSE')).toMatchObject(fee ? [{ debit: fee, credit: 0 }] : []);
     expect(rows('INTERNAL_TRANSFER')).toMatchObject(principal ? [{ debit: principal, credit: principal }] : []);
   }
+
+  it('includes admin fees, rechecks available funds and serializes two cash withdrawals', async () => {
+    const till = await account('Kas', 100000, 'cash');
+    const input = { ...transfer(), sourceId: till, amount: 100000 };
+    expect((await call(url, input)).status).toBe(409);
+    expect((await call(url + '/preview', input)).status).toBe(409);
+    expect(await db.expense.count({ where: { businessId } })).toBe(0);
+    const exact = { ...input, amount: 97500 };
+    const checked = (await call(url + '/preview', exact)).data;
+    expect(checked.cashChecks).toEqual([{ id: till, account: 'Kas', before: 100000, after: 0 }]);
+    const body = { ...exact, sourceVersion: checked.sourceVersion };
+    const other = { ...exact, requestId: randomUUID() };
+    const results = await Promise.all([call(url, body), call(url, other)]);
+    expect(results.map(r => r.status).sort()).toEqual([201, 409]);
+    const won = results[0].status === 201 ? body : other;
+    expect((await call(url, won)).status).toBe(201);
+    expect(await db.internalTransfer.count({ where: { businessId } })).toBe(1);
+    expect(await db.expense.count({ where: { businessId } })).toBe(1);
+  });
+
+  it('prefers counted cash, rejects stale source reviews, and protects spent proceeds on revisions', async () => {
+    const till = await account('Laci', 300000, 'cash');
+    await db.pOSSession.create({ data: { businessId, cashierId: 'cashier', cashierName: 'A', currencyCode: 'IDR',
+      currencyMinorUnit: 0, drawerAccountId: till, openingCash: 300000, closingCash: 100000,
+      closedAt: new Date(Date.now() - 60000) } });
+    const today = new Date(Date.now() + 7 * 3600000).toISOString().slice(0, 10);
+    const input = { ...transfer(), date: today, sourceId: till, amount: 90000 };
+    expect((await call(url, { ...input, amount: 100000 })).status).toBe(409);
+    const checked = (await call(url + '/preview', input)).data;
+    const credit = await post({ ...transfer(), date: today, targetId: till, amount: 1000, fee: 0 });
+    expect((await call(url, { ...input, sourceVersion: checked.sourceVersion })).status).toBe(409);
+    const undo = await review(credit, cancel());
+    const sent = await post({ ...input, amount: 98500 });
+    expect((await call(correctionPath(credit), undo.body)).status).toBe(409);
+    expect((await call(correctionPath(credit) + '/preview', cancel())).status).toBe(409);
+    const revise = { ...change(), amount: 98500, fee: 2501, sourceId: till };
+    expect((await call(correctionPath(sent) + '/preview', revise)).status).toBe(409);
+    const reduced = await review(sent, { ...revise, fee: 1500 });
+    expect(reduced.plan.cashChecks).toMatchObject([{ before: 0, after: 1000 }]);
+    await apply(sent, reduced.body);
+    await apply(credit, (await review(credit, cancel())).body);
+    expect((await call(url, { ...input, requestId: randomUUID(), amount: 1, fee: 0 })).status).toBe(409);
+  });
+
+  it('reconciles a counted drawer once across reports, handover, corrections and cancellation', async () => {
+    const till = await account('Kas toko', 100000, 'cash');
+    const path = '/reports/cash-counts/' + till;
+    await db.pOSSession.create({ data: { businessId, cashierId: 'kasir', cashierName: 'A', currencyCode: 'IDR',
+      currencyMinorUnit: 0, drawerAccountId: till, openingCash: 100000, closingCash: 98000,
+      closedAt: new Date(Date.now() - 60000) } });
+    const cash = async () => (await cashAvailable(db, businessId, { code: 'IDR', minorUnit: 0 }, till)).balance;
+    const count = async (input: object) => {
+      const p = (await call(path + '/preview', input)).data;
+      const command = { ...input, requestId: randomUUID(), reason: 'Hitung ulang', reviewVersion: p.reviewVersion };
+      const lookup = path + '/requests/' + command.requestId;
+      expect((await call(lookup)).data.status).toBe('missing');
+      const saved = await call(path, command);
+      expect(saved.status).toBe(201);
+      expect(await call(path, command)).toEqual(saved);
+      expect((await call(path, { ...command, reason: 'Lain' })).status).toBe(409);
+      expect((await call(lookup)).data.status).toBe('saved');
+      return saved.data.id;
+    };
+    expect((await call(path)).data).toMatchObject({ book: 100000, expected: 98000, history: [] });
+    const id = await count({ action: 'count', actual: 98000 });
+    expect(await cash()).toBe(98000n);
+    expect(await books()).toMatchObject({ cash: 1148000, difference: 0 });
+    expect((await call('/reports/cash-flow')).data).toMatchObject({ netCashFlow: -2000 });
+    expect((await call('/reports/balance-sheet')).data.assets.cash).toBe(1148000);
+    expect((await call('/reports/profit-loss')).data).toMatchObject({ revenue: 0, totalExpenses: 0 });
+    expect((await call('/reports/general-ledger')).data.entries).toContainEqual(expect.objectContaining({ type: 'CASH_ADJUSTMENT' }));
+    const prev = jakartaDateKey(new Date(Date.now() - 86400000));
+    expect((await call('/reports/balance-sheet?asOf=' + prev)).data.assets.cash).toBe(1150000);
+    const corrected = await count({ action: 'correct', priorId: id, actual: 102000 });
+    expect(await cash()).toBe(102000n);
+    expect((await call(path)).data.book).toBe(102000);
+    expect((await call(path + '/preview', { action: 'cancel', priorId: id })).status).toBe(409);
+    await count({ action: 'cancel', priorId: corrected });
+    expect(await cash()).toBe(98000n);
+    const result = (await call(path)).data;
+    expect(result.book).toBe(100000);
+    expect(result.history.map((h: { delta: number }) => h.delta)).toEqual([-2000, 4000, -2000]);
+    expect(result.canChange).toBe(false);
+  });
+
+  it('uses the last physical count even if earlier book entries change, and respects the WIB cut-off', async () => {
+    const till = await account('Kas', 100000, 'cash');
+    const path = '/reports/cash-counts/' + till;
+    const input = { action: 'count', actual: 80000 };
+    const plan = (await call(path + '/preview', input)).data;
+    const confirm = { ...input, requestId: randomUUID(), reason: 'Opname', reviewVersion: plan.reviewVersion };
+    const session = await db.pOSSession.create({ data: { businessId, drawerAccountId: till, cashierId: 'kasir',
+      cashierName: 'A', currencyCode: 'IDR', currencyMinorUnit: 0, openingCash: 100000 } });
+    expect((await call(path, confirm)).status).toBe(409);
+    await db.pOSSession.delete({ where: { id: session.id } });
+    expect((await call(path, confirm)).status).toBe(201);
+    expect((await call('/reports/opening-balances', { id: till, account: 'Kas', kind: 'cash', currencyCode: 'IDR',
+      date, amount: 200000, requestId: randomUUID(), expectedVersion: 1, reason: 'Koreksi awal' })).status).toBe(201);
+    expect((await call(path)).data).toMatchObject({ book: 180000, expected: 80000, canChange: false });
+    const withdrawal = { ...transfer(), sourceId: till, amount: 60000, fee: 0 };
+    expect((await call(url, { ...withdrawal, amount: 80001 })).status).toBe(409);
+    expect((await call(url + '/preview', withdrawal)).data.cashChecks).toMatchObject([{ before: 80000, after: 80000 }]);
+    await post(withdrawal);
+    expect((await call(path)).data).toMatchObject({ book: 120000, expected: 80000 });
+    const today = { ...withdrawal, requestId: randomUUID(), date: jakartaDateKey(new Date()) };
+    expect((await call(url, { ...today, amount: 80001 })).status).toBe(409);
+    await post(today);
+    expect((await call(path)).data).toMatchObject({ book: 60000, expected: 20000 });
+  });
+
+  it('requires owner review of a fresh open-period cash count, and never overwrites spent funds', async () => {
+    const till = await account('Kas', 1000, 'cash');
+    const path = '/reports/cash-counts/' + till;
+    const input = { action: 'count', actual: 3000 };
+    expect((await call(path, undefined, (await shop()).owner)).status).toBe(404);
+    expect((await call('/reports/cash-counts/' + sourceId + '/preview', input)).status).toBe(400);
+    const confirm = async () => ({ ...input, requestId: randomUUID(), reason: 'Terhitung',
+      reviewVersion: (await call(path + '/preview', input)).data.reviewVersion });
+    const old = await confirm();
+    expect((await call(path, { ...old, reason: ' ' })).status).toBe(400);
+    await post({ ...transfer(), targetId: till, amount: 200, fee: 0 });
+    expect((await call(path, old)).status).toBe(409);
+    const body = await confirm();
+    const results = await Promise.all([call(path, body), call(path, { ...body, requestId: randomUUID() })]);
+    expect(results.map(r => r.status).sort()).toEqual([201, 409]);
+    const saved = results.find(r => r.status === 201)!;
+    expect((await call(path)).data.book).toBe(3000);
+    await post({ ...transfer(), sourceId: till, amount: 2500, fee: 0 });
+    expect((await call(path + '/preview', { action: 'cancel', priorId: saved.data.id })).status).toBe(409);
+    await db.business.update({ where: { id: businessId }, data: { closedThrough: '2999-01' } });
+    expect((await call(path + '/preview', input)).status).toBe(409);
+    expect((await call(path)).data.book).toBe(500);
+  });
 
   it('resolves saved, missing and removed transfers per business without posting a transfer or fee', async () => {
     const input = transfer();

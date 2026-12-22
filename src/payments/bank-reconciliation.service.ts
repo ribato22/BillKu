@@ -7,7 +7,7 @@ import { accountKey as keyFor, bankFor, bankOwner, changeConflict, changeImport,
 import { bankDateRange, jakartaDateKey } from '../common/jakarta-calendar';
 import { PrismaService } from '../prisma/prisma.service';
 import { type BankMapping, minorAmount, parseBankCsv } from './bank-csv';
-import { bankDates, choices, digest, entryVersion, invoiceSelect, inInvoiceUnits, rank, rowView, withReceipt } from './bank-match';
+import { bankDates, choices, digest, type EntryWithReceipt, entryVersion, invoiceSelect, inInvoiceUnits, rank, rowView, withReceipt } from './bank-match';
 import { correctBankEntry, CorrectionInput, matchAuditId } from './bank-correction';
 import { checkSource, depositSources, sourceWarning } from './bank-source';
 import type { CurrentUserData } from '../auth/decorators';
@@ -18,6 +18,16 @@ import { findRecords, linkRecord, type RecordSelection } from './bank-records';
 import { statementPage, type BankFilters } from './bank-filters';
 import { expenseFromStatement, type BankExpenseInput, type ConfirmBankExpense } from './bank-expense';
 import { linkReceipts, receiptCandidates, type ReceiptLinks } from './bank-receipts';
+
+type MatchOptions = { saveExcess?: boolean; expectedRemaining?: number; reviewVersion?: string; nearbyVersion?: string; sourceVersion?: string };
+type InvoiceMatch = MatchOptions & { invoiceId: string; paymentId?: string; expectedVersion?: string };
+type BankAttempt =
+  | { type: 'confirm'; input: InvoiceMatch }
+  | { type: 'correction'; input: CorrectionInput }
+  | { type: 'allocations'; input: AllocationInput }
+  | { type: 'receipts'; input: ReceiptLinks }
+  | { type: 'expense'; input: ConfirmBankExpense }
+  | { type: 'record'; input: RecordSelection };
 
 function pageOptions(page: number, pageSize: number) {
   if (!Number.isSafeInteger(page) || page < 1 || page > 1000000 || !Number.isInteger(pageSize) || pageSize < 1 || pageSize > 100) {
@@ -154,6 +164,37 @@ export class BankReconciliationService {
     return entry;
   }
 
+  // The exact body and entry revision are the recovery key. The normal
+  // validators run up to (but never including) their first mutation.
+  async status(user: CurrentUserData, id: string, { type, input }: BankAttempt) {
+    const { businessId, userId } = user;
+    const expected = input.expectedVersion;
+    if (!expected || !/^\d{1,10}\.[a-f0-9]{64}$/.test(expected)) throw new BadRequestException('Periksa versi mutasi.');
+    return this.prisma.$transaction(async tx => {
+      await bankOwner(tx, user);
+      const row = await tx.bankStatementEntry.findFirst({ where: { businessId, id }, include: withReceipt });
+      if (!row) return { status: 'deleted' };
+      const current = entryVersion(row) === expected;
+      if (!current && Number(expected.split('.')[0]) + 1 !== row.matchVersion) return { status: 'changed' };
+      try {
+        switch (type) {
+          case 'confirm': await this.matchInvoice(tx, row, userId, input, 'check'); break;
+          case 'correction': await correctBankEntry(tx, this.payments, row, user, input, 'check'); break;
+          case 'allocations': await allocate(tx, this.payments, row, user, input, 'check'); break;
+          case 'receipts': await linkReceipts(tx, row, user, input, 'check'); break;
+          case 'expense': await expenseFromStatement(tx, userId, row, input, input, 'check'); break;
+          case 'record': await linkRecord(tx, row, userId, input, 'check'); break;
+        }
+        return { status: current ? 'missing' : 'saved' };
+      } catch (error) {
+        if (error instanceof ConflictException || error instanceof BadRequestException || error instanceof NotFoundException) {
+          return { status: 'changed' };
+        }
+        throw error;
+      }
+    }, { timeout: 30000 });
+  }
+
   async history(businessId: string, id: string, page: number, pageSize: number) {
     const { skip, take } = pageOptions(page, pageSize);
     const { data, total } = await this.prisma.$transaction(tx => bankHistory(tx, businessId, id, skip, take));
@@ -228,9 +269,15 @@ export class BankReconciliationService {
   }
 
   async confirm(businessId: string, userId: string, id: string, invoiceId: string, paymentId?: string, expectedVersion?: string,
-    { saveExcess, expectedRemaining, reviewVersion, nearbyVersion, sourceVersion }: {
-      saveExcess?: boolean; expectedRemaining?: number; reviewVersion?: string; nearbyVersion?: string; sourceVersion?: string;
-    } = {}) {
+    terms: MatchOptions = {}) {
+    return this.prisma.$transaction(async tx => this.matchInvoice(tx, await this.entry(tx, businessId, id), userId,
+      { ...terms, invoiceId, paymentId, expectedVersion }, 'save'));
+  }
+
+  private async matchInvoice(tx: Prisma.TransactionClient, row: EntryWithReceipt, userId: string,
+    input: InvoiceMatch, mode: 'save' | 'check') {
+    const { businessId, id } = row;
+    const { invoiceId, paymentId, expectedVersion, saveExcess, expectedRemaining, reviewVersion, nearbyVersion, sourceVersion } = input;
     if (!invoiceId || typeof invoiceId !== 'string' || invoiceId.length > 128 ||
         (paymentId !== undefined && (!paymentId || typeof paymentId !== 'string' || paymentId.length > 128))) {
       throw new BadRequestException('Pilih faktur atau pembayaran yang sah.');
@@ -248,53 +295,56 @@ export class BankReconciliationService {
       : (saveExcess !== undefined && saveExcess !== false) || expectedRemaining !== undefined || reviewVersion !== undefined) {
       throw new BadRequestException('Periksa sisa faktur dan konfirmasi kelebihan sebagai saldo pelanggan.');
     }
-    return this.prisma.$transaction(async tx => {
-      const row = await this.entry(tx, businessId, id);
-      if (row.direction !== 'incoming' || row.recordId || row.allocations.length) throw new ConflictException('Mutasi ini tidak bisa membayar faktur.');
-      if (row.invoiceId) {
-        if (row.paymentId && row.invoiceId === invoiceId && (paymentId ? paymentId === row.paymentId : row.createdPayment)) {
-          if (saveExcess || nearbyVersion || sourceVersion) {
-            const audit = await tx.auditLog.findFirst({ where: { id: matchAuditId(id, row.matchVersion), businessId, userId, action: 'match' },
-              select: { changes: true } });
-            const saved = audit?.changes && JSON.parse(audit.changes);
-            if (!saved || saved.reviewVersion !== reviewVersion || saved.nearbyVersion !== nearbyVersion || saved.sourceVersion !== sourceVersion ||
-                saved.expectedVersion !== expectedVersion || saved.expectedRemaining !== expectedRemaining) {
-              throw new ConflictException('Rincian pembayaran atau saldo pelanggan berubah.');
-            }
+    if (row.direction !== 'incoming' || row.recordId || row.allocations.length) throw new ConflictException('Mutasi ini tidak bisa membayar faktur.');
+    if (row.invoiceId) {
+      if (row.paymentId && row.invoiceId === invoiceId && (paymentId ? paymentId === row.paymentId : row.createdPayment)) {
+        if (mode === 'check' || saveExcess || nearbyVersion || sourceVersion) {
+          const audit = await tx.auditLog.findFirst({ where: { id: matchAuditId(id, row.matchVersion), businessId, userId,
+            resource: 'bank-reconciliation', resourceId: id, action: 'match' },
+            select: { changes: true } });
+          const saved = audit?.changes && JSON.parse(audit.changes);
+          if (!saved || saved.invoiceId !== invoiceId || saved.paymentId !== row.paymentId || saved.createdPayment !== !paymentId ||
+              saved.reviewVersion !== reviewVersion || saved.nearbyVersion !== nearbyVersion || saved.sourceVersion !== sourceVersion ||
+              saved.expectedVersion !== expectedVersion || saved.expectedRemaining !== expectedRemaining) {
+            throw new ConflictException('Rincian pembayaran atau saldo pelanggan berubah.');
           }
-          return rowView(row);
         }
-        throw new ConflictException('Mutasi ini sudah diproses. Muat ulang daftar mutasi.');
+        return rowView(row);
       }
-      // Old clients can confirm a fresh import. A reopened entry requires the current version to stop delayed requests.
-      if ((expectedVersion !== undefined || row.matchVersion > 0) && expectedVersion !== entryVersion(row)) {
-        throw new ConflictException('Versi mutasi berubah. Muat ulang sebelum mencocokkan.');
-      }
-      const invoice = await tx.invoice.findFirst({
-        where: { id: invoiceId, businessId, customer: { businessId } }, select: invoiceSelect,
-      });
-      if (!invoice) throw new NotFoundException('Faktur tidak ditemukan.');
-      const choice = choices(row, invoice, saveExcess).find(c => c.paymentId === (paymentId ?? null));
-      if (!choice || choice.nearbyVersion !== nearbyVersion ||
-          (saveExcess && (!choice.excess || choice.reviewVersion !== reviewVersion || choice.remaining !== expectedRemaining))) {
-        throw new ConflictException('Pilihan tidak lagi sesuai. Periksa saldo dan pembayaran transfer yang sudah tercatat.');
-      }
-      (await bankDates(tx, row)).requireValid(choice.paymentDate);
-      if (!paymentId) checkSource(sourceWarning(await depositSources(tx, row), choice), sourceVersion);
-      // Only post new funds after rechecking eligible old transfers and the balance in this transaction.
-      const matchedId = paymentId ?? (await this.payments.recordInTransaction(tx, businessId, invoiceId, {
-        date: row.date.toISOString(), amount: Number(inInvoiceUnits(row, invoice)), method: 'transfer',
-        ...(saveExcess && { saveExcess, expectedRemaining }),
-      }, userId)).id;
-      const updated = await tx.bankStatementEntry.update({ where: { id },
-        data: { invoiceId, invoiceNumber: invoice.invoiceNumber, paymentId: matchedId, createdPayment: !paymentId,
-          matchVersion: { increment: 1 } }, include: withReceipt });
-      await tx.auditLog.create({ data: { id: matchAuditId(id, updated.matchVersion), businessId, userId, action: 'match', resource: 'bank-reconciliation',
-        resourceId: id, changes: JSON.stringify({ invoiceId, invoiceNumber: invoice.invoiceNumber, paymentId: matchedId, createdPayment: !paymentId,
-          ...((saveExcess || nearbyVersion || sourceVersion) && { expectedVersion, nearbyVersion, sourceVersion }),
-          ...(saveExcess && { reviewVersion, expectedRemaining, excess: choice.excess, currencyMinorUnit: invoice.currencyMinorUnit }) }) } });
-      return rowView(updated);
+      throw new ConflictException('Mutasi ini sudah diproses. Muat ulang daftar mutasi.');
+    }
+    // Old clients can confirm a fresh import. A reopened entry requires the current version to stop delayed requests.
+    if ((expectedVersion !== undefined || row.matchVersion > 0) && expectedVersion !== entryVersion(row)) {
+      throw new ConflictException('Versi mutasi berubah. Muat ulang sebelum mencocokkan.');
+    }
+    const invoice = await tx.invoice.findFirst({
+      where: { id: invoiceId, businessId, customer: { businessId } }, select: invoiceSelect,
     });
+    if (!invoice) throw new NotFoundException('Faktur tidak ditemukan.');
+    const choice = choices(row, invoice, saveExcess).find(c => c.paymentId === (paymentId ?? null));
+    if (!choice || choice.nearbyVersion !== nearbyVersion ||
+        (saveExcess && (!choice.excess || choice.reviewVersion !== reviewVersion || choice.remaining !== expectedRemaining))) {
+      throw new ConflictException('Pilihan tidak lagi sesuai. Periksa saldo dan pembayaran transfer yang sudah tercatat.');
+    }
+    (await bankDates(tx, row)).requireValid(choice.paymentDate);
+    if (!paymentId) checkSource(sourceWarning(await depositSources(tx, row), choice), sourceVersion);
+    if (mode === 'check') {
+      if (!paymentId) await assertPeriodOpen(tx, businessId, row.date);
+      return rowView(row);
+    }
+    // Only post new funds after rechecking eligible old transfers and the balance in this transaction.
+    const matchedId = paymentId ?? (await this.payments.recordInTransaction(tx, businessId, invoiceId, {
+      date: row.date.toISOString(), amount: Number(inInvoiceUnits(row, invoice)), method: 'transfer',
+      ...(saveExcess && { saveExcess, expectedRemaining }),
+    }, userId)).id;
+    const updated = await tx.bankStatementEntry.update({ where: { id },
+      data: { invoiceId, invoiceNumber: invoice.invoiceNumber, paymentId: matchedId, createdPayment: !paymentId,
+        matchVersion: { increment: 1 } }, include: withReceipt });
+    await tx.auditLog.create({ data: { id: matchAuditId(id, updated.matchVersion), businessId, userId, action: 'match', resource: 'bank-reconciliation',
+      resourceId: id, changes: JSON.stringify({ invoiceId, invoiceNumber: invoice.invoiceNumber, paymentId: matchedId, createdPayment: !paymentId,
+        expectedVersion, nearbyVersion, sourceVersion,
+        ...(saveExcess && { reviewVersion, expectedRemaining, excess: choice.excess, currencyMinorUnit: invoice.currencyMinorUnit }) }) } });
+    return rowView(updated);
   }
 
   async correct(user: CurrentUserData, id: string, input: CorrectionInput, commit: boolean) {

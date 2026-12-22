@@ -6,7 +6,7 @@ import { useSync } from "@/components/sync-provider";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Textarea } from "@/components/ui/textarea";
-import { authService } from "@/lib/auth";
+import { useBankPost } from "./use-bank-post";
 import { refreshReminderLedger } from "@/lib/db/remote-cache";
 import { AllocationEditor, checkedAmount, inputFor, type Choice, type Selected } from "./allocation-editor";
 import { base, money, pageSize, useLedgerPage, type AllocationEffect, type BankEntry, type SourceWarning } from "./reconciliation";
@@ -19,7 +19,7 @@ type Review = {
     invoiceId: string; customerName: string; remainingBefore: number | string; remainingAfter: number | string; currencyMinorUnit: number;
   })[];
 };
-type Problem = { text: string; reload?: boolean; uncertain?: boolean };
+type Problem = { text: string; reload?: boolean };
 
 export default function AllocationDialog({ entry, onClose, onMatch, onSaved, onReload }: {
   onMatch: () => void;
@@ -30,6 +30,7 @@ export default function AllocationDialog({ entry, onClose, onMatch, onSaved, onR
   const locale = useLocale();
   const { isOnline } = useSync();
   const path = base + "/" + encodeURIComponent(entry.id);
+  const post = useBankPost(entry);
   const candidates = path + "/allocation-candidates";
   const initial = useLedgerPage<Choice>(candidates + "?q=&page=1&pageSize=" + pageSize, 0);
   const [changes, setChanges] = useState<Selected[] | null>(null);
@@ -70,7 +71,7 @@ export default function AllocationDialog({ entry, onClose, onMatch, onSaved, onR
     !unavailable.length && changed && rows.length >= 2 && rows.length <= 20 && !rows.some(row => row.error) && (left === BigInt(0) || !!credit));
   const reload = problem?.reload || initial?.error;
   const currency = (value: number | string) => money(value, entry, locale);
-  const close = problem?.uncertain || reload ? onReload : onClose;
+  const close = reload ? onReload : onClose;
 
   useEffect(() => {
     if (content.current) content.current.scrollTop = 0;
@@ -90,9 +91,7 @@ export default function AllocationDialog({ entry, onClose, onMatch, onSaved, onR
     setBusy(true);
     setProblem(null);
     try {
-      const response = await authService.fetchWithAuth(path + (commit ? "/allocations" : "/allocations/preview"), {
-        method: "POST", body: JSON.stringify(body),
-      });
+      const response = await post("allocations", body, !commit);
       const result = await response.json().catch(() => null);
       if ([400, 403, 404, 409, 422].includes(response.status)) {
         const text = locale === "id" && typeof result?.message === "string" ? result.message :
@@ -112,7 +111,8 @@ export default function AllocationDialog({ entry, onClose, onMatch, onSaved, onR
         onSaved(cancel);
       }
     } catch {
-      setProblem({ uncertain: commit, text: commit ? t("uncertain") : correct("previewFailed") });
+      if (commit) onReload();
+      else setProblem({ text: correct("previewFailed") });
     } finally { sending.current = false; setBusy(false); }
   }
 
@@ -190,13 +190,13 @@ export default function AllocationDialog({ entry, onClose, onMatch, onSaved, onR
         {problem && <p role="alert" tabIndex={-1} ref={alert} className="max-h-[18dvh] overflow-y-auto break-words text-destructive">{problem.text}</p>}
         <DialogFooter className="flex-row flex-wrap justify-end">
           <Button variant="outline" disabled={busy} className="min-h-11" onClick={() => {
-            if (review && !problem?.uncertain && !reload) { setReview(null); setProblem(null); }
+            if (review && !reload) { setReview(null); setProblem(null); }
             else close();
-          }}>{review && !problem?.uncertain && !reload ? correct("edit") : common("close")}</Button>
+          }}>{review && !reload ? correct("edit") : common("close")}</Button>
           {reload ? <Button className="min-h-11" onClick={onReload}>{correct("reload")}</Button> :
             <Button disabled={!valid || busy || !isOnline} variant={review && cancel ? "destructive" : "default"}
               className="min-h-11" onClick={submit}>
-              {busy ? bank("saving") : problem?.uncertain ? t("check") : t(!review ? "review" : cancel ? "confirmCancel" : "confirm")}
+              {busy ? bank("saving") : t(!review ? "review" : cancel ? "confirmCancel" : "confirm")}
             </Button>}
         </DialogFooter>
       </div>

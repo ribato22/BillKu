@@ -44,6 +44,83 @@ async function setup(page: Page, baseURL: string, duplicate = false) {
   return { row, create, dialog, button, recorded, manual, accountId, balances };
 }
 
+test("a missing bank expense survives reload and requires verified status before explicit retry", async ({ page, baseURL }) => {
+  const { create, button, recorded, row } = await setup(page, baseURL!);
+  const path = "**" + base + "/*/expense";
+  const posts: unknown[] = [];
+  await page.route(path, route => {
+    posts.push(route.request().postDataJSON());
+    return posts.length === 1 ? route.abort("connectionreset") : route.continue();
+  });
+  await create.click();
+  await button("Tinjau pengeluaran").click();
+  await button("Simpan dan cocokkan").click();
+  const check = page.getByRole("button", { name: "Periksa hasil", exact: true });
+  const retry = page.getByRole("button", { name: "Kirim ulang", exact: true });
+  await expect(check).toBeVisible();
+  await page.reload();
+  await expect(check).toBeVisible();
+  await expect(retry).toHaveCount(0);
+  await page.route(path + "/status", route => route.abort("connectionreset"), { times: 1 });
+  await check.click();
+  await expect(page.getByText(/Status mutasi belum dapat diperiksa/)).toBeVisible();
+  await expect(retry).toHaveCount(0);
+  await check.click();
+  await expect(retry).toBeVisible();
+  expect(posts).toHaveLength(1);
+  expect(await recorded()).toHaveLength(0);
+  await retry.click();
+  await expect(row).toContainText("Pengeluaran · Biaya admin");
+  expect(posts).toEqual([posts[0], posts[0]]);
+  expect(await recorded()).toHaveLength(1);
+});
+
+test("a newly recorded expense prevents replay even after an earlier missing status", async ({ page, baseURL }) => {
+  const { create, button, manual, recorded, balances } = await setup(page, baseURL!);
+  let attempts = 0;
+  await page.route("**" + base + "/*/expense", route => {
+    attempts++;
+    return route.abort("connectionreset");
+  });
+  await create.click();
+  await button("Tinjau pengeluaran").click();
+  await button("Simpan dan cocokkan").click();
+  const check = page.getByRole("button", { name: "Periksa hasil", exact: true });
+  const retry = page.getByRole("button", { name: "Kirim ulang", exact: true });
+  await check.click();
+  await expect(retry).toBeVisible();
+  await manual();
+  await retry.click();
+  await expect(page.getByText(/Mutasi atau transaksi terkait sudah berubah/)).toBeVisible();
+  await expect(retry).toHaveCount(0);
+  await page.getByRole("button", { name: "Tutup pemeriksaan" }).click();
+  await expect(check).toHaveCount(0);
+  expect(attempts).toBe(1);
+  expect(await recorded()).toHaveLength(1);
+  expect(await balances()).toMatchObject({ accounts: [{ book: { balance: 93500 } }] });
+});
+
+test("an unavailable browser store blocks bank actions before posting", async ({ page, baseURL }) => {
+  const { create, button, recorded } = await setup(page, baseURL!);
+  const writes: string[] = [];
+  page.on("request", request => {
+    if (request.method() === "POST" && request.url().endsWith("/expense")) writes.push(request.url());
+  });
+  await create.click();
+  await button("Tinjau pengeluaran").click();
+  await page.evaluate(() => {
+    const save = Storage.prototype.setItem;
+    Storage.prototype.setItem = function (key, value) {
+      if (key.startsWith("pos-bank:")) throw new DOMException("Full", "QuotaExceededError");
+      save.call(this, key, value);
+    };
+  });
+  await button("Simpan dan cocokkan").click();
+  await expect(page.getByText(/Permintaan belum dikirim. Periksa tab lain/)).toBeVisible();
+  expect(writes).toHaveLength(0);
+  expect(await recorded()).toHaveLength(0);
+});
+
 test("a mobile owner can confirm an expense once after the server reply is lost", async ({ page, baseURL }) => {
   const { row, create, dialog, button, recorded, accountId, balances } = await setup(page, baseURL!);
   await expect(page.getByRole("region", { name: "IN-2", exact: true })).toBeVisible();
@@ -72,10 +149,16 @@ test("a mobile owner can confirm an expense once after the server reply is lost"
     await route.abort("connectionreset");
   }, { times: 1 });
   await save.click();
-  await expect(dialog.getByRole("alert")).toContainText("belum diketahui");
-  await expect(description).toHaveAttribute("readonly", "");
-  const replay = page.waitForRequest(path);
-  await button("Periksa hasil").click();
+  const check = page.getByRole("button", { name: "Periksa hasil", exact: true });
+  await expect(check).toBeVisible();
+  await page.goto("/dashboard");
+  const center = page.getByRole("region", { name: "Perlu diperiksa", exact: true });
+  await center.getByRole("button", { name: "Periksa semua" }).click();
+  await expect(center).toContainText("Sudah tersimpan");
+  await expect(center).not.toContainText("Biaya bulanan");
+  await center.getByRole("link", { name: /Pengeluaran dari mutasi/ }).click();
+  const replay = page.waitForRequest(path + "/status");
+  await check.click();
   expect((await replay).postDataJSON()).toEqual(first);
   await expect(row).toContainText("Pengeluaran · Biaya bulanan");
   await expect(create).toHaveCount(0);

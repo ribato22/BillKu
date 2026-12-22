@@ -220,6 +220,8 @@ From v2.35.0, the preview and confirmation also accept `date` (Jakarta calendar 
 
 ### Bank statement reconciliation
 
+After a lost write response, owners can append `/status` to `POST /bank-reconciliation/:id/confirm`, `correction`, `allocations`, `receipts`, `record`, `unlink-record` or `expense`. Send the exact original body. These read-only checks return `data.status`. A `saved` result requires no further write. Only retry `missing` after explicit confirmation. For `changed` or `deleted`, review the statement and history instead. Keep the pending request in the original browser until the result is known.
+
 The owner can import incoming transfers from a UTF-8 CSV. Use a stable alias for each bank account and reuse that alias for every import from the same account. The following sample uses major currency units and a decimal point.
 
 ```csv
@@ -338,6 +340,19 @@ Repeat the body at `POST /pos/transactions/:id/adjustments` with a private `reas
 Use `GET /pos/costs?currencyCode=IDR&from=2026-12-01&to=2026-12-31&page=1` with the profit report's Jakarta date range. Use `missing=1` for incomplete receipts or `missing=0` for manually completed receipts. Inventory-derived amounts cannot be edited. For each receipt, `costAmount` is the whole line cost.
 
 Submit `reviewVersion` and `items` with `id` and nonnegative integer `unitCost` in the receipt's original minor units to `POST /pos/costs/:id/preview`. Include every missing line. Check `costAfter` and `grossAfter` and repeat the submission to `POST /pos/costs/:id` with a private `reason` and UUID v4 `requestId`. Preserve the entire body on retries. After a conflict reload the receipt and review again. Costs are private and affect profit without changing the receipt, cash, tax or inventory.
+
+## Cash book and physical counts
+
+All operations below require the owner. Use integer amounts in the currency catalog's minor units. Reuse the original UUID v4 request ID and payload when recovering a write.
+
+| Endpoint | Use |
+| --- | --- |
+| `POST /reports/internal-transfers/preview` | For a manual cash withdrawal, send the transfer body with `sourceId`, `targetId`, `date`, `amount`, `fee` and `requestId`. Review `cashChecks` and include the returned `sourceVersion` when posting to `/reports/internal-transfers`. The server rechecks funds including the fee. A movement dated before the last physical count only changes the book. |
+| `POST /reports/internal-transfers/:id/correction/preview` | Check the net cash effect on each affected account. Pass the returned `reviewVersion` with the confirmed correction or cancellation. |
+| `GET /reports/cash-counts/:id` | Use the cash account ID. Read `book`, `expected`, `lastShift`, `canChange` and history. Close any active shift for the account first. |
+| `POST /reports/cash-counts/:id/preview` | Send `action` and nonnegative `actual` for a count. For `correct` also include the latest `priorId`. For `cancel` include only `action` and `priorId`. Review `after`, `expectedAfter` and the signed book `delta`. |
+| `POST /reports/cash-counts/:id` | Add `reviewVersion`, `requestId` and a nonblank `reason` of up to 500 characters. Conflicts require a fresh preview. Corrections and cancellations require the latest eligible count, unchanged balances and no later shift in the same open WIB month. |
+| `GET /reports/cash-counts/:id/requests/:key` | Check the original request ID without writing. Returns `saved` or `missing` in `data.status`. |
 
 ## Receivables
 

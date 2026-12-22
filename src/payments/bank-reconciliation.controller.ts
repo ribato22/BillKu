@@ -1,4 +1,4 @@
-import { Body, Controller, Get, Header, Param, Post, Query, UseGuards } from '@nestjs/common';
+import { applyDecorators, Body, Controller, Get, Header, HttpCode, Param, Post, Query, UseGuards } from '@nestjs/common';
 import { ArrayMaxSize, IsArray, IsBoolean, IsIn, IsInt, IsNotEmpty, IsObject, IsOptional, IsUUID, Matches, IsString, MaxLength, Min, ValidateNested } from 'class-validator';
 import { Transform, Type } from 'class-transformer';
 import { CurrentUser, CurrentUserData } from '../auth/decorators';
@@ -87,6 +87,10 @@ class LinkRecordDto {
 class UnlinkRecordDto {
   @IsString() @IsNotEmpty() @MaxLength(80) expectedVersion!: string;
   @IsString() @IsNotEmpty() @MaxLength(500) reason!: string;
+}
+
+function StatusCheck(operation: string) {
+  return applyDecorators(Post(':id/' + operation + '/status'), HttpCode(200), Header('Cache-Control', 'private, no-store'));
 }
 
 @Controller('bank-reconciliation')
@@ -227,5 +231,40 @@ export class BankReconciliationController {
   @Post(':id/correction')
   async correct(@CurrentUser() user: CurrentUserData, @Param('id') id: string, @Body() dto: CorrectionDto) {
     return { data: await this.bank.correct(user, id, dto, true) };
+  }
+
+  @StatusCheck('confirm')
+  async confirmStatus(@CurrentUser() user: CurrentUserData, @Param('id') id: string, @Body() dto: ConfirmBankMatchDto) {
+    return { data: await this.bank.status(user, id, { type: 'confirm', input: dto }) };
+  }
+
+  @StatusCheck('correction')
+  async correctionStatus(@CurrentUser() user: CurrentUserData, @Param('id') id: string, @Body() dto: CorrectionDto) {
+    return { data: await this.bank.status(user, id, { type: 'correction', input: dto }) };
+  }
+
+  @StatusCheck('allocations')
+  async allocationsStatus(@CurrentUser() user: CurrentUserData, @Param('id') id: string, @Body() dto: AllocationDto) {
+    return { data: await this.bank.status(user, id, { type: 'allocations', input: dto }) };
+  }
+
+  @StatusCheck('receipts')
+  async receiptsStatus(@CurrentUser() user: CurrentUserData, @Param('id') id: string, @Body() dto: ReceiptLinks) {
+    return { data: await this.bank.status(user, id, { type: 'receipts', input: dto }) };
+  }
+
+  @StatusCheck('expense')
+  async expenseStatus(@CurrentUser() user: CurrentUserData, @Param('id') id: string, @Body() dto: ConfirmBankExpense) {
+    return { data: await this.bank.status(user, id, { type: 'expense', input: dto }) };
+  }
+
+  @StatusCheck('record')
+  async recordStatus(@CurrentUser() user: CurrentUserData, @Param('id') id: string, @Body() dto: LinkRecordDto) {
+    return { data: await this.bank.status(user, id, { type: 'record', input: { expectedVersion: dto.expectedVersion, kind: dto.kind, id: dto.id } }) };
+  }
+
+  @StatusCheck('unlink-record')
+  async unlinkRecordStatus(@CurrentUser() user: CurrentUserData, @Param('id') id: string, @Body() dto: UnlinkRecordDto) {
+    return { data: await this.bank.status(user, id, { type: 'record', input: { expectedVersion: dto.expectedVersion, reason: dto.reason } }) };
   }
 }

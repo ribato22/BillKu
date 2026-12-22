@@ -7,7 +7,7 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { useSync } from "@/components/sync-provider";
-import { authService } from "@/lib/auth";
+import { useBankPost } from "./use-bank-post";
 import { BankDate, base, money, pageSize, Pagination, useLedgerPage, type BankEntry } from "./reconciliation";
 
 type Receipt = {
@@ -86,6 +86,7 @@ export default function ReceiptDialog({ entry, onClose, onSaved, onReload }: {
   const [error, setError] = useState("");
   const [reason, setReason] = useState("");
   const path = base + "/" + encodeURIComponent(entry.id);
+  const post = useBankPost(entry);
   const unlink = entry.recordKind === "receipts";
   const left = entry.amount - selected.reduce((sum, r) => sum + r.amount, 0);
   const valid = unlink ? !!reason.trim() : left === 0 && selected.length >= 2;
@@ -99,12 +100,10 @@ export default function ReceiptDialog({ entry, onClose, onSaved, onReload }: {
     if (busy || error || !valid || !navigator.onLine) return;
     setBusy(true);
     try {
-      const response = await authService.fetchWithAuth(path + "/receipts" + (review ? "" : "/preview"), {
-        method: "POST", body: JSON.stringify({
-          expectedVersion: entry.version, paymentIds: selected.map(r => r.paymentId),
-          ...(review && { reviewVersion: review.reviewVersion, ...(unlink && { reason: reason.trim() }) }),
-        }),
-      });
+      const response = await post("receipts", {
+        expectedVersion: entry.version, paymentIds: selected.map(r => r.paymentId),
+        ...(review && { reviewVersion: review.reviewVersion, ...(unlink && { reason: reason.trim() }) }),
+      }, !review);
       if (response.status === 403) setError(correction("denied"));
       else if ([400, 404, 409, 422].includes(response.status)) setError(bank("changed"));
       else if (!response.ok) throw Error();
@@ -115,7 +114,10 @@ export default function ReceiptDialog({ entry, onClose, onSaved, onReload }: {
         setReview(data);
         heading.current?.focus();
       }
-    } catch { setError(review ? bank("uncertain") : bank("loadError")); }
+    } catch {
+      if (review) onReload();
+      else setError(bank("loadError"));
+    }
     finally { setBusy(false); }
   }
 

@@ -51,6 +51,32 @@ async function depositBetweenShifts(page: Page, baseURL: string) {
     confirm: page.getByRole("checkbox", { name: /Saya sudah memeriksa mutasi/ }) };
 }
 
+test("a physical count between shifts shows the drawer change separately from the book adjustment",
+  async ({ page, baseURL }) => {
+    const { api, button, picker, drawer } = await fixture(page, baseURL!, 100000, 98000);
+    const path = "reports/cash-counts/" + drawer.id;
+    const count = { action: "count", actual: 99000 };
+    const { reviewVersion } = await api(path + "/preview", count);
+    await api(path, { ...count, requestId: randomUUID(), reviewVersion, reason: "Catatan pribadi pemilik" });
+    await page.goto("/dashboard/pos");
+    await page.getByLabel("Uang awal").fill("99000");
+    await picker.selectOption(drawer.id);
+    const movements = page.getByRole("region", { name: "Mutasi antarsif" });
+    await expect(movements).toContainText(/Penyesuaian kas.*\+Rp\s?1\.000/);
+    await expect(movements).toContainText(/Uang awal seharusnya\s*Rp\s?99\.000/);
+    await expect(movements).not.toContainText("pribadi");
+    await expect(page.getByLabel("Alasan selisih awal")).toHaveCount(0);
+
+    await page.goto("/dashboard/reports/balance-sheet?currencyCode=IDR");
+    await expect(page.getByText("Pengurangan saldo dari hitung kas", { exact: true })).toBeVisible();
+    await expect(page.locator("dl").filter({ hasText: "Arus kas bersih" })).toContainText(/Arus kas bersih\s*-Rp\s?1\.000/);
+    await button("Tutup buku").click();
+    const dialog = page.getByRole("dialog");
+    await dialog.getByLabel("Bulan laporan (WIB)").fill(new Date(Date.now() + 7 * 3600000).toISOString().slice(0, 7));
+    await expect(dialog).toContainText(/Pengurangan saldo dari hitung kas\s*Rp\s?1\.000/);
+    await expect(dialog).not.toContainText("Penambahan saldo dari hitung kas");
+  });
+
 test("cash invoice payments between shifts update the drawer once and stay private",
   async ({ page, baseURL }) => {
     const { api, button, picker, drawer } = await fixture(page, baseURL!, 100000, 100000);

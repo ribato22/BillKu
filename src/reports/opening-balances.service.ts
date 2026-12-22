@@ -115,6 +115,7 @@ export class OpeningBalancesService {
         await assertOutsideDrawer(tx, businessId, original.id);
         if (original.kind !== kind || original.accountKey !== accountKey || jakartaDay(date) > jakartaDay(original.date)) {
           const attached = await tx.openingBalance.count({ where: { id: original.id, OR: [
+            { physicalCounts: { some: {} } },
             { drawerSessions: { some: {} } }, { posTransactions: { some: {} } }, { posReturns: { some: {} } },
             { supplierPayments: { some: {} } }, { salesReturns: { some: {} } }, { customerRefunds: { some: {} } },
             { legacyPurchases: { some: {} } }, { payments: { some: {} } }, { expenses: { some: {} } }, { sent: { some: {} } }, { received: { some: {} } },
