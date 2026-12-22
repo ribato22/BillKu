@@ -193,6 +193,32 @@ describe('sales return settlement', () => {
     expect(await db.invoice.findUnique({ where: { id: invoiceId } })).toMatchObject({ status: 'paid', total: 0n });
   });
 
+  it('checks only the extra physical cash on refund revisions and rolls back stock on a shortfall', async () => {
+    const { id: cashAccountId } = await db.openingBalance.create({ data: {
+      businessId: b, kind: 'cash', account: 'Laci', accountKey: 'laci', currencyCode: 'IDR', currencyMinorUnit: 0,
+      amount: 215, date: new Date('2020-01-01'),
+    } });
+    await pay(322);
+    await deliver(3);
+    await expect(commit({ ...await request(3, true, 322), cashAccountId })).rejects.toMatchObject({ status: 409 });
+    expect((await stock()).currentStock).toBe(0);
+    expect((await list()).history).toHaveLength(0);
+    const input = { ...await request(1, true, 107), cashAccountId };
+    const first = await commit(input);
+    const tooMuch = { ...await revision(3, 215), cashAccountId };
+    await expect(revise(first.id, tooMuch)).rejects.toMatchObject({ status: 409 });
+    expect((await stock()).currentStock).toBe(1);
+    expect((await list()).history).toMatchObject([{ id: first.id, status: 'active' }]);
+    const increase = { ...await revision(2, 108), cashAccountId };
+    const moved = await revise(first.id, increase);
+    expect(await revise(first.id, increase)).toEqual(moved);
+    expect((await stock()).currentStock).toBe(2);
+    const replacement = (await list()).history.find(row => row.status === 'active')!;
+    expect(replacement.refundAmount).toBe(215);
+    await revise(replacement.id, await revision(0, -215));
+    expect((await stock()).currentStock).toBe(0);
+  });
+
   it('attaches accounts only to new refund outflows and keeps them off public proofs', async () => {
     const account = (accountKey: string) => db.openingBalance.create({ data: {
       businessId: b, kind: 'bank', account: accountKey, accountKey, currencyCode: 'IDR', currencyMinorUnit: 0,

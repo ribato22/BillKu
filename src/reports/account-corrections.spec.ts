@@ -107,6 +107,40 @@ describe('cash account corrections over HTTP', () => {
     where: { id }, select: invoiceBalanceSelect,
   }));
 
+  it('blocks moving an earlier expense into cash with insufficient funds', async () => {
+    await db.openingBalance.update({ where: { id: targetId }, data: { kind: 'cash', amount: 74 } });
+    const item = await expense();
+    const { body } = await preview(move('expense', item.id));
+    expect((await call(url, body)).status).toBe(409);
+    expect((await db.expense.findUniqueOrThrow({ where: { id: item.id } })).cashAccountId).toBe(sourceId);
+  });
+
+  it('protects the source when a supplier payout includes a later cash inflow already spent after counting', async () => {
+    await db.openingBalance.update({ where: { id: sourceId }, data: { kind: 'cash', amount: 100000 } });
+    const order = await db.purchaseOrder.create({ data: { businessId, vendorName: 'Satu', orderNumber: 'PO-1',
+      orderDate: midnight, paidAmount: 20000 } });
+    const payment = { purchaseOrderId: order.id, date: midnight, actorId: 'owner', actorName: 'Demo' };
+    const original = await db.supplierPayment.create({ data: { ...payment, requestId: randomUUID(),
+      kind: 'installment', amount: 100000, cashAccountId: sourceId, createdAt: new Date('2025-02-01T01:00:00Z') } });
+    await db.cashCount.create({ data: {
+      businessId, accountId: sourceId, requestId: randomUUID(), payloadHash: 'test', action: 'count',
+      currencyCode: 'IDR', currencyMinorUnit: 0, originalBook: 0, originalExpected: 0, before: 0, after: 0,
+      delta: 0, physicalDelta: 0, reason: 'Kas kosong', actorName: 'Demo', createdAt: new Date('2025-02-01T02:00:00Z'),
+    } });
+    await db.supplierPayment.create({ data: { ...payment, requestId: randomUUID(), kind: 'installment_correction',
+      amount: -80000, correctsPaymentId: original.id, createdAt: new Date('2025-02-01T03:00:00Z') } });
+    await db.expense.create({ data: { businessId, cashAccountId: sourceId, categoryType: 'other',
+      description: 'Listrik', amount: 80000, date: midnight, createdAt: new Date('2025-02-01T04:00:00Z') } });
+    const cash = async () => (await call('/reports/cash-counts/' + sourceId)).data.expected;
+    expect(await cash()).toBe(0);
+    const { body, review } = await preview(move('supplierPayment', original.id));
+    expect(review).toMatchObject({ amount: -20000, source: { before: 0, after: 20000 } });
+    expect((await call(url, body)).status).toBe(409);
+    expect((await db.supplierPayment.findUniqueOrThrow({ where: { id: original.id } })).cashAccountId).toBe(sourceId);
+    expect(await cash()).toBe(0);
+    expect((await books()).corrections).toEqual([]);
+  });
+
   it('previews a signed move and records one audit entry without altering the receipt, debt or combined cash', async () => {
     const doc = await invoice();
     const payment = doc.payments[0];

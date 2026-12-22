@@ -11,10 +11,8 @@ import { netReplacements } from './cash-replacements';
 type Source = 'payment' | 'supplierPayment' | 'supplierRefund' | 'saleRefund' | 'balanceRefund' | 'pos' | 'posRefund' | 'cashCount';
 type Event = { kind: 'in' | 'out' | 'expense'; amount: number | string; date: string; interDrawer?: boolean; source?: Source };
 
-// A physical count fixes the amount actually on hand, even if earlier book
-// entries are edited later. Keep the intervening movements visible at handover.
-export async function cashEvents(tx: Prisma.TransactionClient, businessId: string,
-  currency: { code: string; minorUnit: number }, id: string, start: Date, now: Date, base: bigint, firstCount = false) {
+async function latestCount(tx: Prisma.TransactionClient, businessId: string,
+  currency: { code: string; minorUnit: number }, id: string, start: Date | undefined, now: Date) {
   const rows = await tx.cashCount.findMany({
     where: { businessId, accountId: id, currencyCode: currency.code, createdAt: { gt: start, lte: now } },
     orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
@@ -22,10 +20,28 @@ export async function cashEvents(tx: Prisma.TransactionClient, businessId: strin
   });
   const replaced = new Set(rows.map(row => row.priorId));
   const latest = rows.find(row => row.action !== 'cancel' && !replaced.has(row.id));
+  if (latest && latest.currencyMinorUnit !== currency.minorUnit) throw new ConflictException('Periksa ketelitian saldo akun kas.');
+  return latest;
+}
+
+// Before any shift has closed, a physical count is the only valid reference.
+// Movements already included in that count must not be applied again.
+export async function firstShiftEvents(tx: Prisma.TransactionClient, businessId: string,
+  currency: { code: string; minorUnit: number }, id: string) {
+  const now = new Date();
+  const count = await latestCount(tx, businessId, currency, id, undefined, now);
+  if (!count) return null;
+  return { count, ...await postings(tx, businessId, currency, id, count.createdAt, now) };
+}
+
+// A physical count fixes the amount actually on hand, even if earlier book
+// entries are edited later. Keep the intervening movements visible at handover.
+export async function cashEvents(tx: Prisma.TransactionClient, businessId: string,
+  currency: { code: string; minorUnit: number }, id: string, start: Date, now: Date, base: bigint, firstCount = false) {
+  const latest = await latestCount(tx, businessId, currency, id, start, now);
   const since = latest?.createdAt ?? start;
   const movements = await postings(tx, businessId, currency, id, since, now, firstCount && !latest);
   if (!latest) return { ...movements, countedAt: null };
-  if (latest.currencyMinorUnit !== currency.minorUnit) throw new ConflictException('Periksa ketelitian saldo akun kas.');
   const earlier = firstCount ? null : await postings(tx, businessId, currency, id, start, since, false);
   const difference = latest.after - base - (earlier?.delta ?? 0n);
   const entries = earlier?.entries ?? [];

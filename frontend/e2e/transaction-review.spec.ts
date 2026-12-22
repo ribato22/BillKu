@@ -151,6 +151,35 @@ test("pending register changes warn before closing and check receipt history wit
   await expect(page.getByRole("button", { name: /Periksa perubahan/ })).toBeVisible();
 });
 
+test("unresolved imports from this business stay in month-end review without disclosing statement data", async ({ page, context, baseURL }) => {
+  await context.addCookies([{ name: "NEXT_LOCALE", value: "id", url: baseURL! }]);
+  const { business, user } = await owner(page);
+  await page.evaluate(({ business, user }) => {
+    localStorage.setItem("bank-import-csv:" + business + ":" + user, "{private bank row");
+    sessionStorage.setItem("bank-import:" + business + ":" + user, "{reason private");
+    localStorage.setItem("bank-import-csv:another:" + user, "{");
+    localStorage.setItem("bank-import:" + business + ":another", "{");
+  }, { business, user });
+  const posts: string[] = [];
+  page.on("request", r => {
+    if (r.method() === "POST" && r.url().includes("/bank-reconciliation/")) posts.push(r.url());
+  });
+  await page.goto("/dashboard/reports/profit-loss");
+  await page.getByRole("button", { name: "Tutup buku", exact: true }).click();
+  const dialog = page.getByRole("dialog");
+  await expect(dialog).toContainText("2 transaksi di peramban ini");
+  await expect(dialog.getByRole("button", { name: "Kunci " + month, exact: true })).toBeDisabled();
+  await dialog.getByRole("link", { name: "Buka Ringkasan" }).click();
+  const center = page.getByRole("region", { name: "Perlu diperiksa", exact: true });
+  await expect(center.getByRole("link")).toHaveCount(2);
+  await expect(center.getByRole("link", { name: /Impor mutasi bank/ })).toHaveAttribute("href", /review=import$/);
+  await expect(center.getByRole("link", { name: /Perubahan impor mutasi/ })).toHaveAttribute("href", /review=import-change$/);
+  await center.getByRole("button", { name: "Periksa semua" }).click();
+  await expect(center.getByText("Gagal diperiksa", { exact: true })).toHaveCount(2);
+  await expect(center).not.toContainText("private");
+  expect(posts).toEqual([]);
+});
+
 test("damaged settlement references stay local, block silent replacement and only affect their owner", async ({ page, context, baseURL }) => {
   await context.addCookies([{ name: "NEXT_LOCALE", value: "id", url: baseURL! }]);
   const { business, user } = await owner(page);

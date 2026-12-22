@@ -24,6 +24,7 @@ import { toast } from "sonner";
 import { authService } from "@/lib/auth";
 import { jakartaDay } from "@/lib/jakarta-date";
 import { formatMoney, toMinorUnits, type MinorAmount } from "@/lib/money";
+import { CashOutflowCheck } from "@/components/cash-outflow-check";
 import { CurrencyPicker, type ReportCurrency } from "@/components/report-currency";
 import { CashAccountPicker } from "@/components/cash-account-picker";
 import { useAuth } from "@/components/auth-provider";
@@ -84,6 +85,7 @@ function ExpenseLedger({ storageKey }: { storageKey: string }) {
   const [page, setPage] = useState(1);
   const [revision, setRevision] = useState(0);
   const [saving, setSaving] = useState(false);
+  const [cashBlocked, setCashBlocked] = useState(false);
   const [isDialogOpen, setIsDialogOpen] = useState(!!pending);
   const [categoryFilter, setCategoryFilter] = useState<string>("all");
   const [formData, setFormData] = useState(() => pending?.form ?? newExpenseForm());
@@ -231,8 +233,8 @@ function ExpenseLedger({ storageKey }: { storageKey: string }) {
       });
       if (res.status === 400 || res.status === 409) {
         clearAttempt(attempt.idempotencyKey);
-        if (res.status === 409) { setIsDialogOpen(false); reload(); }
         const detail = await res.json().catch(() => null);
+        if (res.status === 409 && detail?.code !== "INSUFFICIENT_SOURCE_CASH") { setIsDialogOpen(false); reload(); }
         toast.error(typeof detail?.message === "string" ? detail.message : t("createError"));
         return;
       }
@@ -313,6 +315,9 @@ function ExpenseLedger({ storageKey }: { storageKey: string }) {
               <CashAccountPicker direction="outgoing" currencyCode={pending?.currencyCode ?? summary?.currencyCode ?? ""}
                 date={formData.date} value={formData.cashAccountId} disabled={saving || !!pending}
                 onChange={cashAccountId => setFormData({ ...formData, cashAccountId })} />
+              {!pending && summary && <CashOutflowCheck accountId={formData.cashAccountId}
+                amount={toMinorUnits(formData.amount.trim().replace(",", "."), summary.currencyMinorUnit)}
+                onBlocked={setCashBlocked} />}
               <div className="space-y-2">
                 <Label>{t("vendorLabel")}</Label>
                 <Input placeholder={t("vendorPlaceholder")} value={formData.vendorName}
@@ -328,7 +333,7 @@ function ExpenseLedger({ storageKey }: { storageKey: string }) {
               {missing && <Button variant="ghost" className="text-destructive" disabled={saving}
                 onClick={() => handleSubmit(true)}>{t("discard")}</Button>}
               <Button variant="outline" disabled={saving} onClick={() => setIsDialogOpen(false)}>{tc(pending ? "close" : "cancel")}</Button>
-              <Button onClick={() => handleSubmit()} disabled={(!summary && !pending) || saving}>
+              <Button onClick={() => handleSubmit()} disabled={(!pending && (!summary || cashBlocked)) || saving}>
                 {saving && <Loader2 className="size-4 animate-spin" aria-hidden />}
                 {pending ? t(missing ? "resend" : "retryExpense") : tc("save")}
               </Button>

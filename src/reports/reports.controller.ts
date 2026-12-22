@@ -50,6 +50,12 @@ export class ReportsController {
     private readonly openings: OpeningBalancesService, private readonly transfers: InternalTransfersService,
     private readonly counts: CashCountsService) {}
 
+  @Get('cash-counts/:id/available')
+  @Header('Cache-Control', 'private, no-store')
+  async availableCash(@CurrentUser() user: CurrentUserData, @Param('id') id: string) {
+    return { data: await this.counts.available(user, id) };
+  }
+
   @Get('cash-counts/:id')
   @Header('Cache-Control', 'private, no-store')
   async cashPosition(@CurrentUser() user: CurrentUserData, @Param('id') id: string) {

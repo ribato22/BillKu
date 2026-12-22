@@ -302,6 +302,36 @@ describe('customer overpayment settlement over HTTP', () => {
       expect(await db.auditLog.count({ where: { businessId, resource: 'customer-balance' } })).toBe(3);
     });
 
+    it('guards cash refunds and increases against drawer funds without blocking retries or reversal', async () => {
+      const { id: cashAccountId } = await db.openingBalance.create({ data: {
+        businessId, kind: 'cash', account: 'Kas', accountKey: 'kas', currencyCode: 'IDR',
+        currencyMinorUnit: 0, amount: 120000, date: paidAt,
+      } });
+      const tooMuch = await reviewed({ ...refund(120001), method: 'cash', cashAccountId });
+      expect((await post({ ...tooMuch, confirmed: true })).status).toBe(409);
+      expect((await summary(source)).data.overpaid).toBe(400000);
+      const input = { ...await reviewed({ ...refund(100000), method: 'cash', cashAccountId }), confirmed: true };
+      const use = await post(input);
+      expect(use.status).toBe(201);
+      expect(await post(input)).toEqual(use);
+      const id = use.data.id;
+      const revise = (amount: number) => checked(id, {
+        requestId: randomUUID(), action: 'correct', method: 'cash', amount, reason: 'Koreksi',
+      });
+      expect((await call(change(id), (await revise(120001)).body)).status).toBe(409);
+      expect((await summary(source)).data.overpaid).toBe(300000);
+      const exact = await revise(120000);
+      expect(exact.preview.cashAccountId).toBe(cashAccountId);
+      const updated = await call(change(id), exact.body);
+      expect(updated.status).toBe(201);
+      expect(await call(change(id), exact.body)).toEqual(updated);
+      await checkCash(120000);
+      const replacement = updated.data.replacement.id;
+      expect((await call(change(replacement), (await checked(replacement, cancel())).body)).status).toBe(201);
+      await checkCash(0);
+      expect((await summary(source)).data.overpaid).toBe(400000);
+    });
+
     it('validates refund accounts, binds them to review and keeps them through correction', async () => {
       const account = (accountKey: string, overrides: { date?: Date; currencyCode?: string; businessId?: string } = {}) =>
         db.openingBalance.create({ data: { businessId, kind: 'bank', account: accountKey, accountKey, currencyCode: 'IDR',

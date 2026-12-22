@@ -367,6 +367,68 @@ describe('reviewing bank imports over HTTP', () => {
     return [sourceId, targetId].map(id => book.accounts.find(a => a.id === id)?.statement?.balance);
   }
 
+  const importKey = ({ requestId, reviewVersion }: { requestId: string; reviewVersion: string }) =>
+    ({ requestId, reviewVersion });
+  async function check(path: string, data: object, token = owner) {
+    const response = await fetch(origin + path + '/status', { method: 'POST', body: JSON.stringify(data),
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token } });
+    expect(response.status).toBe(200);
+    expect(response.headers.get('cache-control')).toContain('no-store');
+    return (await response.json()).data;
+  }
+
+  it('resolves an upload by review and request only, including duplicate-only imports and unprovable older audits', async () => {
+    const { body } = await prepare(source());
+    const key = importKey(body);
+    expect(await check('/import', key)).toEqual({ status: 'missing' });
+    expect((await call('/import/status', body)).status).toBe(400);
+    expect((await call('/import/status', { requestId: key.requestId })).status).toBe(400);
+    expect(await entries()).toEqual([]);
+    const result = await request('/import', body);
+    expect(await check('/import', { ...key, requestId: key.requestId.toUpperCase() })).toEqual({ status: 'saved', result });
+    expect(await check('/import', key, (await shop()).owner)).toEqual({ status: 'missing' });
+    expect(await check('/import', { ...key, reviewVersion: '0'.repeat(64) })).toEqual({ status: 'changed' });
+    const repeated = await prepare(source());
+    await request('/import', repeated.body);
+    expect(await check('/import', importKey(repeated.body))).toEqual({ status: 'saved', result: { imported: 0, duplicates: 1 } });
+    const id = 'import:' + businessId + ':' + key.requestId;
+    const proof = await db.auditLog.findUniqueOrThrow({ where: { id } });
+    const changes = JSON.parse(proof.changes!);
+    expect(changes.reviewVersion).toBe(key.reviewVersion);
+    delete changes.reviewVersion;
+    await db.auditLog.update({ where: { id }, data: { changes: JSON.stringify(changes) } });
+    expect(await check('/import', key)).toEqual({ status: 'changed' });
+    expect(await entries()).toHaveLength(1);
+    expect(await db.auditLog.count({ where: { businessId, resource: 'bank-import' } })).toBe(2);
+  });
+
+  it('proves only the current move or cancellation without replaying an older saved action', async () => {
+    const { id, body } = await upload();
+    const path = changePath(id);
+    const transfer = (await review(id, move())).body;
+    const stale = (await review(id, cancel)).body;
+    expect(await check(path, transfer)).toEqual({ status: 'missing' });
+    expect(await check(path, transfer, (await shop()).owner)).toEqual({ status: 'deleted' });
+    expect(await check(changePath('unknown'), transfer)).toEqual({ status: 'deleted' });
+    expect(await statements()).toEqual([100000, 0]);
+    await request(path, transfer);
+    expect(await check(path, transfer)).toEqual({ status: 'saved' });
+    expect(await check(path, { ...transfer, reason: 'Lain' })).toEqual({ status: 'changed' });
+    expect(await check(path, stale)).toEqual({ status: 'changed' });
+    expect(await check('/import', importKey(body))).toEqual({ status: 'changed' });
+    const removal = (await review(id, { ...cancel, revision: 1 })).body;
+    expect(await check(path, removal)).toEqual({ status: 'missing' });
+    expect(await statements()).toEqual([0, 100000]);
+    await request(path, removal);
+    await close();
+    expect(await check(path, removal)).toEqual({ status: 'saved' });
+    expect(await check(path, { ...removal, requestId: randomUUID() })).toEqual({ status: 'changed' });
+    expect(await check(path, transfer)).toEqual({ status: 'changed' });
+    expect(await check('/import', importKey(body))).toEqual({ status: 'changed' });
+    expect(await entries()).toEqual([]);
+    expect(await db.auditLog.count({ where: { businessId, resource: 'bank-import' } })).toBe(3);
+  });
+
   it('offers only the owner’s bank accounts and enforces currency, identity and the effective WIB day', async () => {
     const other = await shop();
     const foreignId = await account(first, 'bank', 'IDR', start, other.businessId);
@@ -506,10 +568,12 @@ describe('reviewing bank imports over HTTP', () => {
     const pending = await review(id, move());
     await reject(changePath(id), pending.body, other.owner);
     await db.openingBalance.update({ where: { id: targetId }, data: { account: 'Cabang BRI', accountKey: 'cabang bri' } });
+    expect(await check(changePath(id), pending.body)).toEqual({ status: 'changed' });
     await reject(changePath(id), pending.body);
     const change = await review(id, move());
     const remove = await review(id, cancel);
     await close();
+    expect(await check(changePath(id), remove.body)).toEqual({ status: 'changed' });
     for (const body of [change.body, remove.body]) await reject(changePath(id), body);
     for (const input of [move(), cancel]) await reject(previewPath(id), input);
     expect(await request(history)).toMatchObject([{ id, revision: 0, blocked: 'closed' }]);
@@ -543,6 +607,7 @@ describe('reviewing bank imports over HTTP', () => {
       }
     }
     const before = await entries();
+    expect(await check(changePath(id), removal.body)).toEqual({ status: 'changed' });
     for (const patch of [pending.body, removal.body]) await reject(changePath(id), patch);
     for (const patch of [move(), cancel]) await reject(previewPath(id), patch);
     expect(await request(history)).toMatchObject([{ id, blocked: 'linked', revision: 0, cancelledAt: null }]);
@@ -553,12 +618,15 @@ describe('reviewing bank imports over HTTP', () => {
     const { id, body } = await upload();
     const change = await review(id, move());
     expect((await call(history, undefined, '')).status).toBe(401);
+    expect((await call('/import/status', importKey(body), '')).status).toBe(401);
+    expect((await call(changePath(id) + '/status', change.body, '')).status).toBe(401);
     for (const role of ['admin', 'staff'] as const) {
       const member = await db.businessMember.create({ data: { business: { connect: { id: businessId } }, role, acceptedAt: start,
         user: { create: { email: randomUUID() + '@example.test', passwordHash: 'fixture' } } } });
       const token = jwt.sign({ sub: member.userId, businessId, membershipId: member.id, sessionVersion: 0, type: 'access' });
       for (const path of ['/accounts', history]) expect((await call(path, undefined, token)).status).toBe(403);
       for (const [path, payload] of [['/preview', source()], ['/import', body], [previewPath(id), move()],
+        ['/import/status', importKey(body)], [changePath(id) + '/status', change.body],
         [changePath(id), change.body]] as const) expect((await call(path, payload, token)).status).toBe(403);
     }
     expect(await request(history)).toMatchObject([{ id, revision: 0 }]);

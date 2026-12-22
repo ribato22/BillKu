@@ -8,6 +8,7 @@ import { getInvoiceBalance, invoiceBalanceSelect, statusAfterSettlementChange } 
 import { pendingCount, requireNoPendingPayment } from '../payment-gateway/pending-payment';
 import { PrismaService } from '../prisma/prisma.service';
 import { assertCashAccount } from './cash-account';
+import { checkCashOutflow } from './cash-outflow';
 import { balanceProofNumber } from './customer-balance-proof';
 import { documentAmount, receiptAccessSelect, receiptNumber, visibleReceiptId } from './payment-receipt';
 import { PaymentsService } from './payments.service';
@@ -298,8 +299,13 @@ export class CustomerBalanceService {
         source.currencyCode, source.currencyMinorUnit, source.balanceUses.map(u => u.id), original.requestId,
         ...(original.cashAccountId ? [original.cashAccountId] : []),
         ...[source, old, target].map(invoice => invoice?.payments.map(p => p.id).sort())]);
-      if (!commit) return { ...preview, reviewVersion };
+      if (!commit) return { ...preview, reviewVersion,
+        ...(!applying && original.cashAccountId && { cashAccountId: original.cashAccountId }) };
       if (reviewVersion !== input.reviewVersion) throw conflict();
+      if (!applying && amount > original.amount) {
+        await assertCashAccount(tx, businessId, source.currencyCode, date, original.cashAccountId);
+        await checkCashOutflow(tx, businessId, original.cashAccountId, amount - original.amount, source.currencyMinorUnit);
+      }
 
       // Only active uses participate in reports. Archive the original proof without
       // its bearer URL, and withdraw its payment and receipt in the same transaction.
@@ -390,6 +396,7 @@ export class CustomerBalanceService {
         source.payments.map(p => p.id).sort(), target?.payments.map(p => p.id).sort()]);
       if (!commit) return { ...preview, reviewVersion };
       if (input.reviewVersion !== reviewVersion) throw new ConflictException('Saldo atau faktur berubah. Tinjau ulang transaksi.');
+      if (kind === 'refund') await checkCashOutflow(tx, businessId, cashAccountId, amount, source.currencyMinorUnit);
 
       const payment = target ? await this.payments.recordInTransaction(tx, businessId, target.id, {
         method: 'other', amount: Number(targetAmount), date: date.toISOString(), note: 'Saldo pelanggan dari ' + source.invoiceNumber,

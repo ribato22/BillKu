@@ -15,6 +15,7 @@ import { captureIssuedCosts } from '../invoices/invoice-margin';
 import { assertPeriodOpen } from '../common/period-lock';
 import { pendingCount, requireNoPendingPayment } from '../payment-gateway/pending-payment';
 import { assertCashAccount } from './cash-account';
+import { guardCashRevision } from './cash-outflow';
 import {
   canCorrect, correctionChecks, correctionCandidates, correctionResult, previewCorrection,
   correctPayment, ConfirmPaymentCorrection, ReviewPaymentCorrection,
@@ -285,6 +286,7 @@ export class PaymentsService {
   async cancelInTransaction(
     tx: Prisma.TransactionClient, businessId: string, invoiceId: string, paymentId: string,
     actor: Pick<CurrentUserData, 'userId' | 'email'>, request: CancelPaymentDto | null,
+    context: 'cancel' | 'replace' = 'cancel',
   ) {
     const reason = request?.reason;
     if (request !== null && (typeof reason !== 'string' || !reason.trim() || reason.trim().length > 500)) {
@@ -321,6 +323,7 @@ export class PaymentsService {
     if (invoice.status === 'paid' && getInvoiceBalance(invoice).remaining > 0n) {
       throw new BadRequestException('Rekonsiliasi tagihan lama ini sebelum mengubah pembayaran.');
     }
+    const verify = context === 'cancel' ? await guardCashRevision(tx, businessId, cashAccountId) : null;
     await tx.cancelledPayment.create({ data: {
       ...original,
       receiptInvoiceNumber: payment.receiptInvoiceNumber ?? invoice.invoiceNumber,
@@ -342,6 +345,7 @@ export class PaymentsService {
       changes: JSON.stringify({ invoiceId, amount: Number(payment.amount), currencyCode: payment.currencyCode, reason: cancellationReason,
         ...(cashAccountId && { cashAccountId }) }),
     } });
+    await verify?.();
     return { success: true };
   }
 

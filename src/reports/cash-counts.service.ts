@@ -7,6 +7,7 @@ import { jakartaDateKey } from '../common/jakarta-calendar';
 import { assertPeriodOpen, isPeriodClosed } from '../common/period-lock';
 import { digest } from '../payments/bank-match';
 import { documentAmount } from '../payments/payment-receipt';
+import { cashSource } from '../payments/cash-outflow';
 import { cashAvailable } from '../pos/drawer-balance';
 import { PrismaService } from '../prisma/prisma.service';
 import { assertOwner, OpeningBalancesService } from './opening-balances.service';
@@ -28,6 +29,13 @@ const stale = () => new ConflictException('Saldo, hitungan atau sif berubah. Per
 @Injectable()
 export class CashCountsService {
   constructor(private readonly db: PrismaService, private readonly openings: OpeningBalancesService) {}
+
+  available(user: CurrentUserData, id: string) {
+    return this.db.$transaction(async tx => {
+      await assertOwner(tx, user);
+      return cashSource(tx, user.businessId, id);
+    }, { timeout: 30000 });
+  }
 
   private async position(tx: Tx, businessId: string, id: string, now: Date) {
     const account = await tx.openingBalance.findFirst({ where: { id, businessId } });

@@ -14,10 +14,12 @@ import { formatMoney, type MinorAmount } from "@/lib/money";
 import { handoverSources, shiftTime, type HandoverEntry, type Shift } from "./types";
 
 const nonnegative = z.union([z.number().int().nonnegative(), z.string().regex(/^\d+$/)]);
+const timestamp = z.string().refine(value => Number.isFinite(Date.parse(value)));
 const handover = z.object({
-  id: z.string().min(1),
-  closingCash: nonnegative.nullable(),
-  closedAt: z.string().refine(value => Number.isFinite(Date.parse(value))),
+  id: z.string().min(1).optional(),
+  closingCash: nonnegative.nullable().optional(),
+  closedAt: timestamp.optional(),
+  openingCount: z.object({ id: z.string().min(1), countedAt: timestamp, amount: nonnegative }).optional(),
   handoverVersion: z.string().min(1).optional(),
   expectedOpeningCash: z.union([z.number().int(), z.string().regex(/^-?\d+$/)]).optional(),
   handoverEntries: z.array(z.object({
@@ -28,10 +30,16 @@ const handover = z.object({
     date: z.iso.date(),
   })).optional(),
 }).refine(row => {
-  if (!row.handoverEntries?.length) return !row.handoverVersion && row.expectedOpeningCash == null;
-  if (!row.handoverVersion || row.expectedOpeningCash == null || row.closingCash == null) return false;
+  if (row.openingCount) {
+    if (row.id || row.closedAt || row.closingCash !== undefined) return false;
+  } else {
+    if (!row.id || !row.closedAt || row.closingCash === undefined) return false;
+    if (!row.handoverEntries?.length) return !row.handoverVersion && row.expectedOpeningCash == null;
+  }
+  const base = row.openingCount?.amount ?? row.closingCash;
+  if (!row.handoverEntries || !row.handoverVersion || row.expectedOpeningCash == null || base == null) return false;
   const expected = row.handoverEntries.reduce((sum, item) =>
-    item.kind === "in" ? sum + BigInt(item.amount) : sum - BigInt(item.amount), BigInt(row.closingCash));
+    item.kind === "in" ? sum + BigInt(item.amount) : sum - BigInt(item.amount), BigInt(base));
   return expected === BigInt(row.expectedOpeningCash);
 }).nullable();
 
@@ -40,8 +48,8 @@ export type OpeningFields = {
 };
 export type StartShift = (amount: number, fields: OpeningFields) => void;
 
-export function IntershiftEntries({ entries, expected, code, digits }: {
-  entries: HandoverEntry[]; expected: MinorAmount; code: string; digits: number;
+export function IntershiftEntries({ entries, expected, code, digits, sinceCount }: {
+  entries: HandoverEntry[]; expected: MinorAmount; code: string; digits: number; sinceCount?: boolean;
 }) {
   const locale = useLocale();
   const t = (id: string, en: string) => locale === "id" ? id : en;
@@ -67,8 +75,10 @@ export function IntershiftEntries({ entries, expected, code, digits }: {
     if (interDrawer) return incoming ? t("Dari laci lain", "From another drawer") : t("Ke laci lain", "To another drawer");
     return incoming ? t("Transfer masuk", "Incoming transfer") : t("Transfer keluar", "Outgoing transfer");
   }
-  return <section aria-label={t("Mutasi antarsif", "Between-shift movements")} className="grid min-w-0 gap-2 rounded-md bg-muted p-3">
-    <h3 className="font-semibold">{t("Mutasi antarsif", "Between-shift movements")}</h3>
+  const title = sinceCount ? t("Mutasi sejak hitung kas", "Movements since the cash count")
+    : t("Mutasi antarsif", "Between-shift movements");
+  return <section aria-label={title} className="grid min-w-0 gap-2 rounded-md bg-muted p-3">
+    <h3 className="font-semibold">{title}</h3>
     <ul className="max-h-44 divide-y overflow-auto">
       {entries.map((entry, index) => <li key={index} className="flex flex-wrap items-center justify-between gap-x-2 py-1">
         <span>{label(entry)}
@@ -116,11 +126,15 @@ export function OpeningHandover({ drawer, revision, currency, amount, start, dis
 
   const current = result?.revision === revision && result.retry === retry;
   const previous = current && drawer ? result.data : undefined;
-  const expected = previous?.expectedOpeningCash ?? previous?.closingCash;
+  const count = previous?.openingCount;
+  const base = count?.amount ?? previous?.closingCash;
+  const countedAt = count?.countedAt ?? previous?.closedAt;
+  const expected = previous?.expectedOpeningCash ?? base;
   const diff = expected != null && Number.isSafeInteger(amount) ? BigInt(amount) - BigInt(expected) : null;
   const mismatch = diff != null && diff !== BigInt(0);
   const version = previous?.handoverVersion;
-  const key = previous?.id + ":" + (version ?? "");
+  const hasMovements = !!previous?.handoverEntries?.length;
+  const key = (count?.id ?? previous?.id) + ":" + (version ?? "");
   const reason = note?.key === key ? note.text : "";
   const checked = confirmed === key;
   const waiting = !!drawer && previous === undefined;
@@ -133,21 +147,23 @@ export function OpeningHandover({ drawer, revision, currency, amount, start, dis
         <Button variant="outline" onClick={() => setRetry(value => value + 1)}>{t("Periksa lagi", "Check again")}</Button>
       </div>)}
     {previous && currency && <div className="bk-perforation grid gap-2 pt-3 text-sm wrap-anywhere">
-      <p className="text-muted-foreground">{shiftTime(previous.closedAt, locale)}</p>
+      {countedAt && <p className="text-muted-foreground">{shiftTime(countedAt, locale)}</p>}
       <div className="flex flex-wrap justify-between gap-2">
-        <span>{t("Uang akhir sif sebelumnya", "Previous closing cash")}</span>
-        <strong className="bk-amount">{previous.closingCash == null ? "—" : formatMoney(previous.closingCash, currency.code, currency.minorUnit)}</strong>
+        <span>{count ? t("Hitungan kas fisik terakhir", "Last physical cash count") : t("Uang akhir sif sebelumnya", "Previous closing cash")}</span>
+        <strong className="bk-amount">{base == null ? "—" : formatMoney(base, currency.code, currency.minorUnit)}</strong>
       </div>
-      {version && previous.handoverEntries && expected != null && <>
-        <IntershiftEntries entries={previous.handoverEntries} expected={expected} code={currency.code} digits={currency.minorUnit} />
+      {hasMovements && previous.handoverEntries && expected != null && <>
+        <IntershiftEntries sinceCount={!!count} entries={previous.handoverEntries} expected={expected} code={currency.code} digits={currency.minorUnit} />
         <label className="flex min-h-11 items-start gap-2 py-1">
           <input type="checkbox" className="mt-0.5 size-5 shrink-0 accent-primary" disabled={disabled}
             checked={checked} onChange={e => setConfirmed(e.target.checked ? key : "")} />
-          {t("Saya sudah memeriksa mutasi ini dan memastikan uang berpindah setelah sif sebelumnya ditutup.",
+          {count ? t("Saya sudah memeriksa mutasi ini dan memastikan uang berpindah setelah kas dihitung.",
+            "I checked that these movements took place after the cash count.")
+            : t("Saya sudah memeriksa mutasi ini dan memastikan uang berpindah setelah sif sebelumnya ditutup.",
             "I checked that these movements took place after the previous shift closed.")}
         </label>
       </>}
-      {previous.closingCash != null && <div aria-live="polite" className="flex flex-wrap justify-between gap-2">
+      {base != null && <div aria-live="polite" className="flex flex-wrap justify-between gap-2">
         <span>{t("Selisih awal", "Opening difference")}</span>
         <strong className="bk-amount">{diff == null ? "—" : formatMoney(String(diff), currency.code, currency.minorUnit)}</strong>
       </div>}
@@ -156,7 +172,7 @@ export function OpeningHandover({ drawer, revision, currency, amount, start, dis
           onChange={e => setNote({ key, text: e.target.value })} />
       </label>}
     </div>}
-    <Button className="w-full" disabled={disabled || waiting || !Number.isSafeInteger(amount) || (mismatch && !reason.trim()) || (!!version && !checked)}
+    <Button className="w-full" disabled={disabled || waiting || !Number.isSafeInteger(amount) || (mismatch && !reason.trim()) || (hasMovements && !checked)}
       onClick={() => start(amount, { drawerAccountId: drawer, previousSessionId: previous?.id,
         openingReason: mismatch ? reason.trim() : undefined, handoverVersion: version })}>
       {t("Buka sif", "Open shift")}<ArrowRight aria-hidden />

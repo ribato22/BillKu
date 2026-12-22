@@ -9,6 +9,7 @@ import { jakartaDateKey, jakartaDateRange, jakartaDay } from '../common/jakarta-
 import { assertPeriodOpen } from '../common/period-lock';
 import { digest } from '../payments/bank-match';
 import { assertOutsideDrawer } from '../payments/cash-account';
+import { guardCashRevision } from '../payments/cash-outflow';
 import { documentAmount } from '../payments/payment-receipt';
 import { accountKinds, type AccountKind, cashBook } from './cash-book';
 import { PrismaService } from '../prisma/prisma.service';
@@ -124,9 +125,13 @@ export class OpeningBalancesService {
             where: { businessId, currencyCode, accountKey: original.accountKey } });
           if (attached || imports) throw new ConflictException('Rekening sudah dipakai. Pertahankan nama, jenis dan tanggal awalnya.');
         }
+        const verifyCash = original.kind === 'cash' && kind === 'cash' &&
+          (BigInt(amount) < original.amount || jakartaDay(date) < jakartaDay(original.date))
+          ? await guardCashRevision(tx, businessId, original.id) : null;
         const updated = await tx.openingBalance.updateMany({ where: { id: original.id, businessId, version: expectedVersion },
           data: { ...data, version: { increment: 1 } } });
         if (updated.count !== 1) throw new ConflictException('Muat ulang saldo awal yang sudah berubah.');
+        await verifyCash?.();
         recordId = original.id;
       } else {
         recordId = (await tx.openingBalance.create({ data: {
@@ -177,8 +182,10 @@ export class OpeningBalancesService {
         throw new ConflictException('Periksa tanggal efektif, mata uang dan rekening transaksi. Muat ulang buku kas.');
       }
       await assertPeriodOpen(tx, businessId, new Date(row.date));
+      const verify = await guardCashRevision(tx, businessId, cashAccountId);
       const updated = await movePosting(tx, kind, id, null, cashAccountId);
       if (!updated.count) throw new ConflictException('Transaksi sudah memiliki rekening.');
+      await verify();
       await tx.auditLog.create({ data: { id: key, businessId, userId, action: 'assign', resource: 'cash-account',
         resourceId: id, changes } });
       return { id };
@@ -225,8 +232,14 @@ export class OpeningBalancesService {
       const reviewVersion = digest([businessId, kind, id, preview, affected, from.version, to.version, sequence]);
       if (!confirm || !auditId) return { ...preview, reviewVersion };
       if (confirm.reviewVersion !== reviewVersion) throw new ConflictException('Saldo atau transaksi berubah. Tinjau ulang koreksi.');
+      // A payment and its corrections may straddle a physical count. The
+      // book's net direction cannot tell which drawer loses cash after it.
+      const verifySource = await guardCashRevision(tx, businessId, sourceId);
+      const verifyTarget = await guardCashRevision(tx, businessId, cashAccountId);
       const updated = await movePosting(tx, kind, id, sourceId, cashAccountId);
       if (updated.count !== 1) throw new ConflictException('Rekening transaksi sudah berubah.');
+      await verifySource();
+      await verifyTarget();
       await tx.auditLog.create({ data: { id: auditId, businessId, userId, action: 'correct', resource: 'cash-account',
         resourceId: id, changes: JSON.stringify({ ...preview, kind, actorName, reason, payloadHash, sequence: sequence + 1 }) } });
       return { id };

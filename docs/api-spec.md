@@ -220,6 +220,8 @@ From v2.35.0, the preview and confirmation also accept `date` (Jakarta calendar 
 
 ### Bank statement reconciliation
 
+For a lost import response, send only `requestId` and the original `reviewVersion` to `POST /bank-reconciliation/import/status`. A saved response includes the imported, duplicate and excluded counts under `data.result`. For a move or cancellation, send the exact original change payload to `POST /bank-reconciliation/imports/:id/change/status`. Both checks are read-only and owner-only. Only retry a missing request after explicit confirmation. A changed or deleted batch requires a new review.
+
 After a lost write response, owners can append `/status` to `POST /bank-reconciliation/:id/confirm`, `correction`, `allocations`, `receipts`, `record`, `unlink-record` or `expense`. Send the exact original body. These read-only checks return `data.status`. A `saved` result requires no further write. Only retry `missing` after explicit confirmation. For `changed` or `deleted`, review the statement and history instead. Keep the pending request in the original browser until the result is known.
 
 The owner can import incoming transfers from a UTF-8 CSV. Use a stable alias for each bank account and reuse that alias for every import from the same account. The following sample uses major currency units and a decimal point.
@@ -275,9 +277,9 @@ Amounts in the correction preview and public invoice and receipt documents use i
 
 When the original manual payment is correct and only its bank link is wrong, use `unlink` without target identifiers or `relink` with both destination identifiers. Both preserve the original payment. After unlinking, use the returned entry's `version` as `expectedVersion` when confirming its next match. A changed selection or balance can return HTTP 409 and requires a fresh preview. A retry of the same completed correction while the entry is still at the resulting version is safe.
 
-### Invoice margin at issue
+### Invoice margin
 
-Owners can request `GET /invoices/:id/margin`. Net sales use the issued invoice after discount and before tax. Payments and credits recorded later do not change this figure. Monetary amounts use the invoice currency's minor unit. A margin percentage of 30 means 30%.
+Owners can request `GET /invoices/:id/margin`. Net sales reflect discounts, returns and applied manual credits before tax. The optional `manualCreditAmount` excludes return credits. Price reductions keep the original cost of retained goods. Payments determine when costs appear in cash-basis profit, including the proportional release of costs on installments. Fully credited goods require confirmed delivery. Monetary amounts use the invoice currency's minor unit. A margin percentage of 30 means 30%.
 
 Issued invoices with known costs return `complete`. A missing cost or a cost in a different currency returns `incomplete`. An invoice issued before cost snapshots were introduced returns `historical`. The response uses null for unavailable costs and profit, and `out_of_range` for an amount that cannot be displayed with integer precision. Customer documents omit this information.
 
@@ -301,7 +303,7 @@ Owners can use all register operations. A business owner may invite or assign a 
 
 Open a register with `POST /pos/sessions/open`. The session captures the business currency and precision. Optionally pass a cash `drawerAccountId` from `GET /pos/drawer-accounts?currencyCode=IDR`. Only one active shift may use the account. Linked shifts route cash sales and cash refunds to their own drawer. Close pre-upgrade sessions with `POST /pos/sessions/:id/close` and open a new session before making new sales.
 
-Before opening a linked drawer, read `GET /pos/sessions/handover?drawerAccountId=...`. If a previous count exists, send its `id` as `previousSessionId`, the new physical `openingCash` and an `openingReason` for any difference. When `handoverEntries` are present, compare the physical count to `expectedOpeningCash`. Review the entries with the cashier, then include the returned `handoverVersion` on open. The reference uses transfers, outgoing transfer fees, expenses, invoice receipts, supplier payments and refunds, sales refunds and customer balance refunds assigned to this cash account and recorded after closing whose business dates fall between the closing day and today (WIB). A transfer recorded from a different active register carries `interDrawer: true` for the closed drawer. The stored snapshot preserves the original counts without posting money. Refresh on HTTP 409 if the preceding shift or any of these entries changed. An unlinked shift has no preceding count.
+Before opening a linked drawer, read `GET /pos/sessions/handover?drawerAccountId=...`. For a first shift with an `openingCount`, use its count and later entries to review `expectedOpeningCash`. Send `handoverVersion` even for an empty entry list and omit `previousSessionId`. If a previous shift exists, send its `id` as `previousSessionId`, the new physical `openingCash` and an `openingReason` for any difference. When `handoverEntries` are present, compare the physical count to `expectedOpeningCash`. Review the entries with the cashier, then include the returned `handoverVersion` on open. The reference uses transfers, outgoing transfer fees, expenses, invoice receipts, supplier payments and refunds, sales refunds and customer balance refunds assigned to this cash account and recorded after closing whose business dates fall between the closing day and today (WIB). A transfer recorded from a different active register carries `interDrawer: true` for the closed drawer. The stored snapshot preserves the original counts without posting money. Refresh on HTTP 409 if the preceding shift or any of these entries changed. An unlinked shift has no preceding count.
 
 For a cash-to-cash top-up (`kind: in`), post the movement body to `POST /pos/sessions/:sessionId/drawer/preview` first. Submit the same body plus the returned `sourceVersion`. The server checks funds even for older clients. Owners see `counterBalances` with the account, before and after amounts. Supervisors receive only the review token. A shortfall returns 409 with `INSUFFICIENT_SOURCE_CASH`. Owners can also see the balance impact when reviewing corrections and cancellations. A physical count supersedes older postings. Before the first count the source uses the cash account ledger.
 
@@ -342,6 +344,8 @@ Use `GET /pos/costs?currencyCode=IDR&from=2026-12-01&to=2026-12-31&page=1` with 
 Submit `reviewVersion` and `items` with `id` and nonnegative integer `unitCost` in the receipt's original minor units to `POST /pos/costs/:id/preview`. Include every missing line. Check `costAfter` and `grossAfter` and repeat the submission to `POST /pos/costs/:id` with a private `reason` and UUID v4 `requestId`. Preserve the entire body on retries. After a conflict reload the receipt and review again. Costs are private and affect profit without changing the receipt, cash, tax or inventory.
 
 ## Cash book and physical counts
+
+Owners can read `GET /reports/cash-counts/:id/available`. A cash account returns `kind`, `currencyCode`, `currencyMinorUnit` and `available`. A bank returns only `kind`. The server verifies cash availability again inside the posting transaction. Insufficient funds return HTTP 409 with `INSUFFICIENT_SOURCE_CASH`.
 
 All operations below require the owner. Use integer amounts in the currency catalog's minor units. Reuse the original UUID v4 request ID and payload when recovering a write.
 

@@ -9,6 +9,7 @@ import { getInvoiceBalance, invoiceBalanceSelect } from '../invoices/invoice-bal
 import { pendingCount } from '../payment-gateway/pending-payment';
 import { digest } from './bank-match';
 import { assertCashAccount } from './cash-account';
+import { guardCashRevision } from './cash-outflow';
 import { paymentViewSelect, receiptAccessSelect, receiptNumber, visibleReceiptId } from './payment-receipt';
 import type { PaymentsService } from './payments.service';
 
@@ -226,7 +227,8 @@ export async function correctPayment(tx: Tx, payments: PaymentsService, user: Cu
   if (previous.status !== 'missing') return previous;
   const { payment, date: postingDate, preview } = await review(tx, user, invoiceId, id, input, true);
   if (reviewVersion !== preview.reviewVersion) throw stale();
-  await payments.cancelInTransaction(tx, businessId, invoiceId, id, user, { reason });
+  const verify = await guardCashRevision(tx, businessId, payment.cashAccountId);
+  await payments.cancelInTransaction(tx, businessId, invoiceId, id, user, { reason }, 'replace');
   // The correction audit owns the request key, independently of ordinary
   // payment requests. Reusing an existing payment would lose this receipt.
   const next = await payments.recordInTransaction(tx, businessId, targetInvoiceId, {
@@ -245,5 +247,6 @@ export async function correctPayment(tx: Tx, payments: PaymentsService, user: Cu
       invoiceNumber: preview.source.invoiceNumber, receiptNumber: receiptNumber(payment.receiptPublicId, payment.originalReceiptNumber),
       correctedTo: { invoiceNumber: (preview.target ?? preview.source).invoiceNumber, receiptNumber: next.receiptNumber } }),
   } });
+  await verify();
   return currentResult(tx, user, targetInvoiceId, next.id);
 }

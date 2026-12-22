@@ -1,5 +1,5 @@
 import { Expense, Prisma } from '@prisma/client';
-import { costAt, CostedInvoice, issuedLineCost, returnCostSelect, saleTax } from '../invoices/invoice-margin';
+import { costAt, CostedInvoice, issuedLineCost, manualCreditAmount, manualCreditSelect, returnCostSelect, saleTax } from '../invoices/invoice-margin';
 import { availablePortion } from '../invoices/return-allocation';
 import { documentAmount } from '../payments/payment-receipt';
 import { currencyScale } from './report-currency';
@@ -12,21 +12,21 @@ export function profitScope(businessId: string, currencyCode: string, date: Retu
   const throughEnd = { ...date, gte: undefined };
   const credits: Prisma.CreditNoteWhereInput = { businessId, currencyCode, salesReturn: null,
     appliedAmount: { gt: 0 }, status: { in: ['applied', 'cancelled'] } };
+  const mayBeFree: Prisma.InvoiceWhereInput = { OR: [{ total: 0n }, { creditNotes: { some: credits } }] };
   const where: Prisma.InvoiceWhereInput = { OR: [
     { payments: { some: { currencyCode, date } } },
     { salesReturns: { some: { businessId, currencyCode, ...returnActivity(date) } } },
-    { total: 0n, deliveryNotes: { some: { businessId, confirmedAt: { not: null },
+    { ...mayBeFree, deliveryNotes: { some: { businessId, confirmedAt: { not: null },
       items: { some: { invoiceItemId: { not: null } } },
       OR: [{ confirmedAt: { ...date, not: null } },
         { items: { some: { invoiceItemId: { not: null }, corrections: { some: { createdAt: date } } } } }],
     } } },
-    { payments: { some: { currencyCode } },
-      creditNotes: { some: { ...credits, OR: [{ appliedAt: date }, { cancelledAt: date }] } } },
+    { creditNotes: { some: { ...credits, OR: [{ appliedAt: date }, { appliedAt: null, issueDate: date }, { cancelledAt: date }] } } },
   ] };
   const select = {
     customerId: true,
     deliveryNotes: {
-      where: { businessId, invoice: { total: 0n }, confirmedAt: { ...throughEnd, not: null } },
+      where: { businessId, invoice: mayBeFree, confirmedAt: { ...throughEnd, not: null } },
       select: { confirmedAt: true, items: { where: { invoiceItemId: { not: null } }, select: {
         id: true, invoiceItemId: true, qty: true,
         corrections: { where: { createdAt: throughEnd }, select: { actualQty: true, createdAt: true } },
@@ -37,7 +37,7 @@ export function profitScope(businessId: string, currencyCode: string, date: Retu
     } },
     payments: { where: { currencyCode, date: throughEnd }, select: { date: true, amount: true } },
     balanceUses: { where: { businessId, currencyCode, date: throughEnd }, select: { date: true, amount: true } },
-    creditNotes: { where: credits, select: { customerId: true, appliedAmount: true, appliedAt: true, cancelledAt: true, status: true } },
+    creditNotes: { where: credits, select: manualCreditSelect },
   } as const;
   return { where, select };
 }
@@ -94,17 +94,16 @@ function recognised(invoice: ProfitInvoice, before?: Date) {
   const basis = costAt(invoice, before);
   const paid = invoice.payments.reduce((sum, row) => before && row.date >= before ? sum : sum + row.amount, 0n);
   const used = invoice.balanceUses.reduce((sum, row) => before && row.date >= before ? sum : sum + row.amount, 0n);
-  const credited = invoice.creditNotes.reduce((sum, row) => {
-    if (row.customerId !== invoice.customerId || (before && row.appliedAt && row.appliedAt >= before)) return sum;
-    if (row.status === 'cancelled' && (!before || !row.cancelledAt || row.cancelledAt < before)) return sum;
-    return sum + row.appliedAmount;
-  }, 0n);
+  const credited = manualCreditAmount(invoice, before);
   const cap = basis.total > credited ? basis.total - credited : 0n;
   const netCash = paid - basis.refunded - used;
   const gross = netCash <= 0n ? 0n : netCash < cap ? netCash : cap;
   const tax = saleTax(invoice, gross);
-  const cost = basis.loss + (basis.total > 0n ? gross * basis.saleCost / basis.total : 0n);
-  return { ...basis, gross, tax, net: gross - tax, cost };
+  // The remaining price is the settlement target. A price concession does
+  // not put inventory back on the shelf. With no price left, use deliveries.
+  const free = invoice.total === 0n || (basis.total > 0n && cap === 0n);
+  const cost = free ? 0n : basis.loss + (cap > 0n ? gross * basis.saleCost / cap : 0n);
+  return { ...basis, gross, tax, net: gross - tax, cost, free };
 }
 
 function margin(profit: bigint, revenue: bigint) {
@@ -133,35 +132,33 @@ export function cashProfit(
   let missingCostCount = 0, missingInvoiceCount = 0;
   for (const invoice of invoices) {
     const factor = currencyScale(invoice.currencyMinorUnit, currencyMinorUnit);
-    if (invoice.total === 0n) {
-      const before = startDate && freeGoodsAt(invoice, startDate);
-      let incomplete = false;
-      for (const [index, end] of freeGoodsAt(invoice, endExclusive).entries()) {
-        const start = before?.[index] ?? { qty: new Prisma.Decimal(0), cost: 0n };
-        if (end.cost === null || start.cost === null) {
-          if (!start.qty.eq(end.qty) || start.cost !== end.cost) {
-            incomplete = true;
-            missingCostCount++;
-          }
-          continue;
-        }
-        freeGoodsCost += (end.cost - start.cost) * factor;
-      }
-      if (incomplete) missingInvoiceCount++;
-      continue;
-    }
-    const start = startDate ? recognised(invoice, startDate) : { gross: 0n, net: 0n, tax: 0n, cost: 0n, refunded: 0n, returned: 0n };
+    const start = startDate ? recognised(invoice, startDate) :
+      { gross: 0n, net: 0n, tax: 0n, cost: 0n, refunded: 0n, returned: 0n, free: false, missing: 0, incomplete: false };
     const end = recognised(invoice, endExclusive);
-    if (end.gross === start.gross && end.returned === start.returned &&
-        end.refunded === start.refunded && end.cost === start.cost) continue;
+    let missing = 0;
+    if (start.free || end.free) {
+      const before = start.free && freeGoodsAt(invoice, startDate);
+      const after = end.free && freeGoodsAt(invoice, endExclusive);
+      const empty = { qty: new Prisma.Decimal(0), cost: 0n };
+      for (let i = 0; i < invoice.items.length; i++) {
+        const a = before ? before[i] : empty;
+        const b = after ? after[i] : empty;
+        if (a.cost === null || b.cost === null) {
+          if (!a.qty.eq(b.qty) || a.cost !== b.cost) missing++;
+        } else freeGoodsCost += (b.cost - a.cost) * factor;
+      }
+    }
+    const settled = end.gross !== start.gross || end.cost !== start.cost || end.refunded !== start.refunded ||
+      (end.returned !== start.returned && !end.free);
     // Allocate in the invoice's original units before normalizing the totals.
     revenue += (end.net - start.net) * factor;
     taxCollected += (end.tax - start.tax) * factor;
     costOfGoodsSold += (end.cost - start.cost) * factor;
     customerRefunds += (end.refunded - start.refunded) * factor;
     returns += (end.returned - start.returned) * factor;
-    missingCostCount += end.missing;
-    if (end.incomplete) missingInvoiceCount++;
+    const basis = end.free ? start : end;
+    missingCostCount += settled ? Math.max(missing, basis.missing) : missing;
+    if (missing || (settled && basis.incomplete)) missingInvoiceCount++;
   }
 
   costOfGoodsSold += freeGoodsCost;

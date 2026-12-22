@@ -1,6 +1,72 @@
 import { randomUUID } from "node:crypto";
 import { expect, test } from "@playwright/test";
 
+test("manual credit updates invoice margin, keeps issued cost and agrees with profit on final payment", async ({ page, baseURL }) => {
+  await page.setViewportSize({ width: 360, height: 740 });
+  await page.context().addCookies([{ name: "NEXT_LOCALE", value: "id", url: baseURL! }]);
+  const registered = await page.request.post("/api/v1/auth/register", { data: {
+    email: randomUUID() + "@example.test", password: "Margin-BillKu-test", businessName: "Kedai Kredit",
+  } });
+  expect(registered.ok()).toBe(true);
+  const headers = { Authorization: "Bearer " + (await registered.json()).data.accessToken };
+  async function save(path: string, data: object, method = "POST") {
+    const result = await page.request.fetch("/api/v1/" + path, { headers, data, method });
+    expect(result.ok(), path + " " + result.status()).toBe(true);
+    return (await result.json()).data;
+  }
+  const customer = await save("customers", { name: "Pelanggan teh" });
+  const product = await save("products", { name: "Teh", price: 100000, unitCost: 60000, trackStock: true, currentStock: 8 });
+  const today = new Date(Date.now() + 7 * 3600000).toISOString().slice(0, 10);
+  const invoice = await save("invoices", {
+    customerId: customer.id, issueDate: today, dueDate: today, taxEnabled: false,
+    items: [{ productId: product.id, description: "Teh", qty: 1, unitPrice: 100000 }],
+  });
+  const path = "invoices/" + invoice.id;
+  await save(path + "/status", { status: "sent" }, "PATCH");
+  await page.goto("/dashboard/" + path);
+  const issued = page.getByRole("region", { name: "Margin saat faktur terbit" });
+  const adjusted = page.getByRole("region", { name: "Margin setelah nota kredit" });
+  const button = (name: string) => page.getByRole("button", { name, exact: true });
+  const apply = async (amount: string) => {
+    await button("Buat nota kredit").click();
+    await page.getByLabel("Jumlah kredit").fill(amount);
+    await page.getByLabel("Alasan kredit").fill("Potongan harga");
+    await button("Simpan draf").click();
+    await expect(button("Terapkan kredit")).toBeEnabled();
+    await expect(issued).toContainText("40%");
+    await button("Terapkan kredit").click();
+  };
+  await apply("100000");
+  await expect(adjusted).toContainText(/Laba kotor.*-Rp\s*60\.000/);
+  await expect(adjusted).not.toContainText("%");
+  page.once("dialog", dialog => dialog.accept());
+  await button("Batalkan kredit").click();
+  await expect(issued).toContainText("40%");
+  await expect(adjusted).toHaveCount(0);
+  await apply("20000");
+  await expect(adjusted).toContainText(/Nota kredit manual.*20\.000/);
+  await expect(adjusted).toContainText(/Penjualan bersih.*80\.000/);
+  await expect(adjusted).toContainText(/Harga pokok.*60\.000/);
+  await expect(adjusted).toContainText(/Laba kotor.*20\.000.*25%/);
+  expect(await adjusted.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+  await save(path + "/payments", { amount: 80000, date: today, method: "cash" });
+  const single = await page.request.get("/api/v1/" + path + "/csv", { headers });
+  const all = await page.request.get("/api/v1/reports/export/invoices", { headers });
+  expect(single.ok() && all.ok()).toBe(true);
+  const csv = await single.text();
+  expect(csv).toContain(",,,Nota kredit,20000\n");
+  expect(csv).toContain(",,,Pembayaran setelah pengembalian dana,80000\n");
+  expect(csv).toContain(",,,Sisa tagihan,0\n");
+  const [columns, row] = (await all.text()).trim().split("\n");
+  expect(columns.endsWith("Applied Credit,Remaining,Refunded,Net Paid,Book Remaining,Collectible,Pending Posting")).toBe(true);
+  expect(row.split(",").slice(-7)).toEqual(['"20000"', '"0"', '"0"', '"80000"', '"0"', '"0"', '"no"']);
+  await page.goto("/dashboard/reports/profit-loss");
+  const amount = (label: string) => page.locator("dl > div").filter({ has: page.getByText(label, { exact: true }) }).locator("dd");
+  await expect(amount("Pendapatan")).toHaveText(/Rp\s*80\.000/);
+  await expect(amount("Harga pokok penjualan (HPP)")).toHaveText(/Rp\s*60\.000/);
+  await expect(page.getByRole("region", { name: "Laba Bersih", exact: true })).toContainText(/20\.000.*25%/);
+});
+
 test("an owner sees the issued margin after a catalog price change and an installment, while the customer and printout omit it", async ({ page, browser, baseURL }) => {
   await page.setViewportSize({ width: 360, height: 740 });
   const registered = await page.request.post("/api/v1/auth/register", { data: {

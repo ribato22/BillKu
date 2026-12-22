@@ -8,7 +8,7 @@ import { carryingValue, moveStock } from '../products/stock-ledger';
 import { assignBarcode, BarcodeInput, findProducts } from './barcode';
 import { minorAmount, prepareSale, SaleInput, saleView } from './sale';
 import { assertPosActor } from './pos-actor';
-import { previousShift, ReviewInput, reviewDifference, varianceNote } from './handover';
+import { openingReference, ReviewInput, reviewDifference, varianceNote } from './handover';
 import { shiftInclude, shiftView } from './shift';
 
 const saleFields = { items: true, returns: { where: { cancelledAt: null }, select: { total: true } } } as const;
@@ -28,8 +28,8 @@ export class PosService {
     return this.prisma.$transaction(async tx => {
       const { defaultCurrency } = await tx.business.findUniqueOrThrow({ where: { id: businessId },
         select: { defaultCurrency: { select: { code: true, minorUnit: true } } } });
-      const previous = await previousShift(tx, businessId, defaultCurrency, drawerAccountId);
-      return previous ? { ...previous.base, ...previous.snapshot } : null;
+      const previous = await openingReference(tx, businessId, defaultCurrency, drawerAccountId);
+      return previous?.preview ?? null;
     });
   }
 
@@ -52,16 +52,16 @@ export class PosService {
       const active = await tx.pOSSession.findFirst({ where: { businessId, cashierId: dto.cashierId, closedAt: null } });
       if (active) throw new BadRequestException('Tutup sesi kasir sebelumnya terlebih dahulu.');
       const drawerAccountId = dto.drawerAccountId;
-      const previous = drawerAccountId == null ? null : await previousShift(tx, businessId, owner.defaultCurrency, drawerAccountId);
-      if ((dto.previousSessionId ?? null) !== (previous?.base.id ?? null) ||
+      const previous = drawerAccountId == null ? null : await openingReference(tx, businessId, owner.defaultCurrency, drawerAccountId);
+      if ((dto.previousSessionId ?? null) !== (previous?.previousSessionId ?? null) ||
           (dto.handoverVersion ?? null) !== (previous?.snapshot?.handoverVersion ?? null)) {
         throw new ConflictException('Serah terima berubah. Periksa ulang hitungan terakhir laci ini.');
       }
       if (previous && dto.openingCash == null) throw new BadRequestException('Hitung kas awal laci.');
-      const reference = previous && BigInt(previous.snapshot?.expectedOpeningCash ?? previous.base.closingCash);
+      const reference = previous && BigInt(previous.snapshot?.expectedOpeningCash ?? previous.previousCash);
       const openingReason = reference !== null && reference !== openingCash ? varianceNote(dto.openingReason) : null;
       const session = await tx.pOSSession.create({ data: {
-        drawerAccountId, previousSessionId: previous?.base.id, previousCash: previous ? BigInt(previous.base.closingCash) : null, openingReason,
+        drawerAccountId, previousSessionId: previous?.previousSessionId, previousCash: previous?.previousCash, openingReason,
         handoverSnapshot: previous?.snapshot ? JSON.stringify(previous.snapshot) : null,
         businessId, cashierId: dto.cashierId, cashierName: dto.cashierName.trim(), openingCash,
         currencyCode: owner.defaultCurrency.code, currencyMinorUnit: owner.defaultCurrency.minorUnit,

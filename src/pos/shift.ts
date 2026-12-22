@@ -42,7 +42,8 @@ export function shiftView(session: POSSession, tickets: Ticket[], refunds: { tot
     session.id, tickets.length, voidCount, session.openingCash, ...Object.values(paid), refundCash, ...movements.map(m => m.revision ? m.id + '/' + m.revision : m.id).sort(),
   ].join(':')).digest('hex');
   const { previousCash, handoverSnapshot, reviewVersion, reviewReason, reviewedAt, reviewerName, ...details } = session;
-  const snapshot: { expectedOpeningCash: string | number; handoverEntries: unknown[] } | null =
+  const snapshot: { expectedOpeningCash: string | number; handoverEntries: unknown[];
+    openingCount?: { id: string; countedAt: string; amount: string | number } } | null =
     handoverSnapshot ? JSON.parse(handoverSnapshot) : null;
   const openingDifference = previousCash == null ? null :
     session.openingCash - (snapshot ? BigInt(snapshot.expectedOpeningCash) : previousCash);
@@ -52,6 +53,7 @@ export function shiftView(session: POSSession, tickets: Ticket[], refunds: { tot
   return {
     ...details,
     ...(snapshot && { expectedOpeningCash: snapshot.expectedOpeningCash, handoverEntries: snapshot.handoverEntries }),
+    ...(snapshot?.openingCount && { openingCount: snapshot.openingCount }),
     previousCash: previousCash == null ? null : documentAmount(previousCash),
     openingDifference: openingDifference === null ? null : documentAmount(openingDifference),
     needsReview: Boolean(session.closedAt && (openingDifference || difference) && !review),

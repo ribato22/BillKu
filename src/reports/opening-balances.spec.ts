@@ -182,6 +182,25 @@ describe('cash and bank opening balances over HTTP', () => {
     expect(await report()).toMatchObject({ cash: 1800, difference: 0, accounts: [{ book: { balance: 1000 } }, { book: { balance: 800 } }] });
   });
 
+  it('rejects a cash opening cut below money already spent, but keeps a subsequent physical count authoritative', async () => {
+    const original = { ...opening(), kind: 'cash', account: 'Kas', amount: 100000 };
+    const id = await save(original);
+    await db.expense.create({ data: { businessId, cashAccountId: id, categoryType: 'other',
+      description: 'Sewa', amount: 80000, date: midnight, createdAt: midnight } });
+    const correction = { ...original, id, requestId: randomUUID(), amount: 0, expectedVersion: 1, reason: 'Koreksi saldo' };
+    expect((await call(path, correction)).status).toBe(409);
+    expect((await report()).accounts[0]).toMatchObject({ amount: 100000, version: 1, book: { balance: 20000 } });
+    await save({ ...correction, requestId: randomUUID(), amount: 80000 });
+    const counts = '/reports/cash-counts/' + id;
+    const count = { action: 'count', actual: 0 };
+    const preview = await call(counts + '/preview', count);
+    expect(preview.data).toMatchObject({ expected: 0 });
+    expect((await call(counts, { ...count, requestId: randomUUID(), reviewVersion: preview.data.reviewVersion,
+      reason: 'Kas sudah dihitung' })).status).toBe(201);
+    await save({ ...correction, requestId: randomUUID(), expectedVersion: 2 });
+    expect((await call(counts)).data).toMatchObject({ book: -80000, expected: 0 });
+  });
+
   it('replays exact writes once, rejects stale versions and records a reason and actor for a correction', async () => {
     const body = opening();
     const [id, retry] = await Promise.all([save(body), save(body)]);

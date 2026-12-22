@@ -697,6 +697,46 @@ describe('receivables across reports', () => {
     ]);
   });
 
+  const lastJan = new Date('2025-01-31T16:59:59.999Z');
+  const firstFeb = new Date('2025-01-31T17:00:00Z');
+  const firstMar = new Date('2025-02-28T17:00:00Z');
+  async function priceCredit(amount: number, paid: number, delivery: Date, appliedAt: Date | null) {
+    const invoice = await createInvoice('PRICE', 'paid', 100000, 0);
+    const product = await db.product.create({ data: { businessId, name: 'Barang', unitCost: 30000, unitCostCurrencyCode: 'IDR' } });
+    const row = await db.invoice.update({ where: { id: invoice.id }, data: {
+      subtotal: 100000, issueDate: lastJan,
+      items: { create: { productId: product.id, qty: 2, description: product.name, unitPrice: 50000, total: 100000 } },
+      payments: paid ? { create: { currencyCode: 'IDR', amount: paid, date: lastJan, method: 'cash' } } : undefined,
+    }, include: { items: true } });
+    await captureIssuedCosts(db, row.id, businessId, 'draft');
+    await db.deliveryNote.create({ data: { businessId, invoiceId: row.id, noteNumber: 'PRICE-D', deliveryDate: delivery,
+      confirmedAt: delivery, recipient: 'Pelanggan', items: { create: { invoiceItemId: row.items[0].id,
+        description: product.name, qty: 2 } } } });
+    return db.creditNote.create({ data: { invoiceId: row.id, customerId, businessId, creditNoteNumber: 'PRICE-CN',
+      status: 'applied', currencyCode: 'IDR', issueDate: appliedAt ?? firstFeb, appliedAt, appliedAmount: amount, total: amount } });
+  }
+  it.each([firstFeb, null])('releases the remaining cost when a manual credit settles the price (%s)', async appliedAt => {
+    const note = await priceCredit(20000, 80000, lastJan, appliedAt);
+    expect(await reports.getProfitLoss(businessId, { to: '2025-01-31' })).toMatchObject({ costOfGoodsSold: 48000 });
+    expect(await reports.getProfitLoss(businessId, { from: '2025-02-01' })).toMatchObject({
+      revenue: 0, costOfGoodsSold: 12000, grossProfit: -12000 });
+    expect(await reports.getProfitLoss(businessId)).toMatchObject({ revenue: 80000, costOfGoodsSold: 60000, grossProfit: 20000 });
+    expect(await reports.getCashFlowStatement(businessId)).toMatchObject({ netCashFlow: 80000 });
+    await db.creditNote.update({ where: { id: note.id }, data: { status: 'cancelled', cancelledAt: firstMar } });
+    expect(await reports.getProfitLoss(businessId, { to: '2025-02-28' })).toMatchObject({ grossProfit: 20000 });
+    expect(await reports.getProfitLoss(businessId, { from: '2025-03-01' })).toMatchObject({ costOfGoodsSold: -12000 });
+  });
+
+  it.each([[lastJan, firstFeb], [firstFeb, lastJan]])('charges a fully credited delivery only after both events (%s, %s)', async (delivery, appliedAt) => {
+    const note = await priceCredit(100000, 0, delivery, appliedAt);
+    expect(await reports.getProfitLoss(businessId, { to: '2025-01-31' })).toMatchObject({ costOfGoodsSold: 0 });
+    expect(await reports.getProfitLoss(businessId, { from: '2025-02-01' })).toMatchObject({
+      revenue: 0, costOfGoodsSold: 60000, freeGoodsCost: 60000, netProfit: -60000 });
+    await db.creditNote.update({ where: { id: note.id }, data: { status: 'cancelled', cancelledAt: firstMar } });
+    expect(await reports.getProfitLoss(businessId, { from: '2025-03-01' })).toMatchObject({ costOfGoodsSold: -60000 });
+    expect(await reports.getProfitLoss(businessId)).toMatchObject({ costOfGoodsSold: 0 });
+  });
+
   it('allocates frozen weighted and fractional costs with cash receipts across WIB cutoffs', async () => {
     const invoice = await createInvoice('CASH-COST', 'paid', 330, 0);
     const first = new Date('2025-01-31T16:59:59.999Z');

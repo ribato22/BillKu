@@ -48,6 +48,7 @@ export type Source = {
 };
 
 export type Review = {
+  cashAccountId?: string;
   availableBefore: MinorAmount;
   availableAfter: MinorAmount;
   sourceRemainingBefore?: MinorAmount;
@@ -71,6 +72,8 @@ export function validReview(review: Review, source: Source, amount: number, targ
   const previous = BigInt(original?.amount ?? 0);
   const next = BigInt(amount);
   if (!review?.reviewVersion) return false;
+  if (review.cashAccountId !== undefined && (original?.kind !== "refund" ||
+    typeof review.cashAccountId !== "string" || !/^[a-z0-9_-]+$/i.test(review.cashAccountId))) return false;
   const dueBefore = BigInt(review.sourceRemainingBefore ?? 0);
   const dueAfter = BigInt(review.sourceRemainingAfter ?? 0);
   if (dueAfter < BigInt(0) || dueAfter > dueBefore || (dueAfter > BigInt(0) && next > BigInt(0)) ||

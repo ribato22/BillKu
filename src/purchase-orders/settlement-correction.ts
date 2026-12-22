@@ -3,6 +3,8 @@ import { Prisma } from '@prisma/client';
 import { createHash } from 'node:crypto';
 import { assertPeriodOpen } from '../common/period-lock';
 import { requireSupplierUnmatched } from '../payments/bank-record-lock';
+import { assertCashAccount } from '../payments/cash-account';
+import { checkCashOutflow } from '../payments/cash-outflow';
 import { documentAmount } from '../payments/payment-receipt';
 import { moveStock } from '../products/stock-ledger';
 import { CorrectReturnSettlementDto } from './dto';
@@ -80,6 +82,14 @@ export async function correctSettlement(
     throw new BadRequestException('Tanggal koreksi harus antara aktivitas terakhir dan hari ini.');
   }
   await assertPeriodOpen(tx, businessId, date);
+  if (refund) {
+    // A reduction reverses money on the original refund's current account.
+    const payment = await tx.supplierPayment.findFirst({
+      where: { purchaseOrderId: id, requestId: part.requestId, kind: 'supplier_refund' }, select: { cashAccountId: true },
+    });
+    await assertCashAccount(tx, businessId, row.purchaseOrder.currencyCode, date, payment?.cashAccountId);
+    await checkCashOutflow(tx, businessId, payment?.cashAccountId, -amountDelta, row.purchaseOrder.currencyMinorUnit);
+  }
   const productId = row.receiptItem.stockProductId;
   if (productId && qtyDelta < 0) await assertStockAvailable(tx, businessId, productId, part, -qtyDelta);
 

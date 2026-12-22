@@ -9,8 +9,8 @@ import { cashProfit, profitScope } from '../reports/cash-profit';
 import { catalogCurrency } from '../reports/report-currency';
 import { reportDateRange, reportEndExclusive } from '../reports/report-period';
 import { HistoricalCostQuery, PreviewHistoricalCostDto, SaveHistoricalCostDto } from './historical-cost.dto';
-import { costAt, CostedInvoice, historicalCostResource, invoiceMarginFigures, issuedCostSelect, issuedLineCost,
-  returnCostSelect } from './invoice-margin';
+import { costAt, CostedInvoice, historicalCostResource, invoiceCreditSelect, invoiceMarginFigures, issuedCostSelect,
+  issuedLineCost, manualCreditAmount, returnCostSelect } from './invoice-margin';
 import { lineAmount } from './line-amount';
 import { availablePortion, digest } from './return-allocation';
 
@@ -23,7 +23,7 @@ async function load(tx: Prisma.TransactionClient, businessId: string, id: string
   const invoice = await tx.invoice.findFirst({
     where: { id, ...ownership(businessId, actorId) },
     select: {
-      ...baseSelect, status: true, updatedAt: true, subtotal: true, discountAmount: true,
+      ...baseSelect, ...invoiceCreditSelect(businessId), status: true, updatedAt: true, subtotal: true, discountAmount: true,
       items: { orderBy: { id: 'asc' }, select: {
         ...issuedCostSelect.items.select, description: true, unitPrice: true, product: { select: { businessId: true, unit: true } },
       } },
@@ -58,7 +58,7 @@ async function load(tx: Prisma.TransactionClient, businessId: string, id: string
   });
   // A free invoice recognizes cost at handover. A delivery or correction
   // after the owner opened the preview can change the affected months.
-  const deliveries = invoice.total === 0n ? await tx.deliveryNoteItem.findMany({
+  const deliveries = invoice.total === 0n || invoice.creditNotes.length ? await tx.deliveryNoteItem.findMany({
     where: { deliveryNote: { businessId, invoiceId: id, confirmedAt: { not: null } }, invoiceItem: { invoiceId: id } },
     orderBy: { id: 'asc' },
     select: {
@@ -74,6 +74,23 @@ async function load(tx: Prisma.TransactionClient, businessId: string, id: string
 
 type Invoice = Awaited<ReturnType<typeof load>>;
 type Summary = CostedInvoice & Pick<Invoice, 'customer' | 'invoiceNumber' | 'issueDate'>;
+
+// A fully credited delivery can incur cost even if there was never a
+// payment. Protect the first date when both conditions were true, including
+// credits cancelled later, without locking an earlier shipment by itself.
+function deliveryCostDates(invoice: Invoice, changed: Set<string>) {
+  const covered = (at: Date) => manualCreditAmount(invoice, new Date(at.getTime() + 1)) >= invoice.total;
+  const fullyCredited = invoice.creditNotes.map(note => note.appliedAt ?? note.issueDate)
+    .filter(covered).sort((a, b) => a.getTime() - b.getTime());
+  return invoice.deliveries.flatMap(item => {
+    const shipped = item.deliveryNote.confirmedAt;
+    if (!item.invoiceItemId || !changed.has(item.invoiceItemId) || !shipped) return [];
+    if (!invoice.total) return [shipped, ...item.corrections.map(c => c.createdAt)];
+    const first = covered(shipped) ? shipped : fullyCredited.find(date => date > shipped);
+    if (!first || item.corrections.some(c => c.createdAt <= first && c.actualQty.isZero())) return [];
+    return [first];
+  });
+}
 
 function summary(invoice: Summary, missingCostCount: number, endExclusive?: Date) {
   return {
@@ -247,8 +264,7 @@ export class HistoricalCostService {
         ? invoice.salesReturns.filter(row => row.items.some(item => changed.has(item.invoiceItemId)))
         : invoice.salesReturns;
       await assertPeriodOpen(tx, businessId, ...invoice.payments.map(p => p.date),
-        ...invoice.deliveries.flatMap(item => item.invoiceItemId && changed.has(item.invoiceItemId)
-          ? [item.deliveryNote.confirmedAt, ...item.corrections.map(c => c.createdAt)] : []),
+        ...deliveryCostDates(invoice, changed),
         ...affectedReturns.flatMap(r => [r.createdAt, r.reversedAt]));
       if (needsSnapshot) await tx.invoiceCostSnapshot.create({ data: { invoiceId: id } });
       for (const change of changes) {

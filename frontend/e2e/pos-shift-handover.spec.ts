@@ -51,6 +51,53 @@ async function depositBetweenShifts(page: Page, baseURL: string) {
     confirm: page.getByRole("checkbox", { name: /Saya sudah memeriksa mutasi/ }) };
 }
 
+test("the first shift compares the last physical count and later movements, and keeps their origin in history",
+  async ({ page, baseURL }) => {
+    const { api, button, picker, spare } = await fixture(page, baseURL!, 100000, 100000);
+    const path = "reports/cash-counts/" + spare.id;
+    const count = { action: "count", actual: 80000 };
+    const { reviewVersion } = await api(path + "/preview", count);
+    await api(path, { ...count, requestId: randomUUID(), reviewVersion, reason: "Catatan pribadi pemilik" });
+    await page.goto("/dashboard/pos");
+    await page.getByLabel("Uang awal").fill("80000");
+    await picker.selectOption(spare.id);
+    await expect(page.getByText("Hitungan kas fisik terakhir", { exact: true })).toBeVisible();
+    await expect(page.getByText("Uang akhir sif sebelumnya")).toHaveCount(0);
+    await expect(page.getByLabel("Alasan selisih awal")).toHaveCount(0);
+    const open = button("Buka sif");
+    await expect(open).toBeEnabled();
+    const date = new Date(Date.now() + 7 * 3600000).toISOString().slice(0, 10);
+    await api("expenses", { idempotencyKey: randomUUID(), description: "Biaya pribadi", categoryType: "operational",
+      cashAccountId: spare.id, date, amount: 5000, currencyCode: "IDR" });
+    const stale = page.waitForResponse(res => res.url().endsWith("/pos/sessions/open") && res.status() === 409);
+    await open.click();
+    await stale;
+    const movements = page.getByRole("region", { name: "Mutasi sejak hitung kas" });
+    await expect(movements).toContainText(/Pengeluaran.*5\.000/);
+    await expect(movements).toContainText(/Uang awal seharusnya\s*Rp\s?75\.000/);
+    await page.getByLabel("Uang awal").fill("74000");
+    await page.getByRole("checkbox", { name: /Saya sudah memeriksa mutasi/ }).check();
+    await expect(open).toBeDisabled();
+    await page.getByLabel("Alasan selisih awal").fill("Selisih saat hitung ulang");
+    await expect(page.locator("body")).not.toContainText("pribadi");
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(360);
+    await open.click();
+    await expect(button("Tutup sif")).toBeVisible();
+    const active = await api("pos/sessions/active");
+    expect(active).toMatchObject({ previousSessionId: null, previousCash: 80000, expectedOpeningCash: 75000,
+      openingDifference: -1000, expectedCash: 74000, cashExpense: 0 });
+    await button("Tutup sif").click();
+    await page.getByLabel("Uang akhir").fill("74000");
+    await button("Konfirmasi tutup sif").click();
+    await expect(open).toBeVisible();
+    await button("Riwayat").click();
+    const history = page.getByRole("dialog");
+    await expect(history).toContainText(/Hitungan kas fisik terakhir.*80\.000/);
+    await expect(history).toContainText(/Uang awal seharusnya\s*Rp\s?75\.000/);
+    await expect(history).toContainText("Selisih saat hitung ulang");
+    await expect(history).not.toContainText("pribadi");
+  });
+
 test("a physical count between shifts shows the drawer change separately from the book adjustment",
   async ({ page, baseURL }) => {
     const { api, button, picker, drawer } = await fixture(page, baseURL!, 100000, 98000);

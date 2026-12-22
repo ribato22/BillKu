@@ -61,6 +61,10 @@ describe('purchase receipts', () => {
       businessId: owner, kind: 'bank', account: 'Bank', accountKey: randomUUID(), amount: 0,
       date: new Date(date), currencyCode, currencyMinorUnit: currencyCode === 'IDR' ? 0 : 2,
     } })).id;
+  const cash = async (amount: number) => (await db.openingBalance.create({ data: {
+    businessId, kind: 'cash', account: 'Kas', accountKey: randomUUID(), amount,
+    date: new Date('2020-01-01'), currencyCode: 'IDR', currencyMinorUnit: 0,
+  } })).id;
 
   beforeAll(async () => {
     dir = mkdtempSync(resolve('node_modules', 'billku-purchases-'));
@@ -824,6 +828,73 @@ describe('purchase receipts', () => {
     await expect(pay(cashAccountId)).resolves.toMatchObject({ remainingAmount: 250, payments: [{ cashAccountId: updated }] });
     await expect(pay(updated)).rejects.toMatchObject({ status: 409 });
     await expect(pay()).rejects.toMatchObject({ status: 409 });
+  });
+
+  it('rolls back stock, costs and the receipt when a cash purchase exceeds available funds', async () => {
+    const order = await service.create(businessId, { ...request(), paymentTerms: 'cash' });
+    const cashAccountId = await cash(280);
+    const before = () => Promise.all([service.findOne(businessId, order.id), product(),
+      db.stockMovement.count({ where: { businessId } }), db.auditLog.count({ where: { businessId } })]);
+    const original = await before();
+    const save = (body: ReceivePurchaseDto) => service.receiveStock(businessId, order.id, { ...body, cashAccountId });
+    await expect(save(receive(order.items[0].id, 5))).rejects.toMatchObject({ status: 409 });
+    expect(await before()).toEqual(original);
+    const exact = receive(order.items[0].id, 4);
+    const result = await save(exact);
+    expect(result).toMatchObject({ paidAmount: 280, payments: [{ amount: 280, cashAccountId }] });
+    expect(await save(exact)).toEqual(result);
+    await expect(save(receive(order.items[0].id, 1, 4))).rejects.toMatchObject({ status: 409 });
+    expect((await product()).currentStock).toBe(5);
+  });
+
+  it('charges cash only for the extra amount of a supplier installment and honors retries at zero funds', async () => {
+    const order = await service.create(businessId, { ...request(), orderDate: '2020-01-01' });
+    await service.receiveStock(businessId, order.id, receive(order.items[0].id, 5));
+    const cashAccountId = await cash(150);
+    const pay = (amount: number) => service.paySupplier(businessId, order.id, {
+      ...installment(amount, 350), date: '2020-01-30', cashAccountId,
+    });
+    await expect(pay(151)).rejects.toMatchObject({ status: 409 });
+    const first = await pay(100);
+    const change = (body: CorrectSupplierPaymentDto) =>
+      service.correctSupplierPayment(businessId, order.id, first.payments[0].id, body);
+    await expect(change(correction(151, 250))).rejects.toMatchObject({ status: 409 });
+    expect(await service.findOne(businessId, order.id)).toEqual(first);
+    const exact = correction(150, 250);
+    const last = await change(exact);
+    expect(last).toMatchObject({ paidAmount: 150, remainingAmount: 200 });
+    expect(await change(exact)).toEqual(last);
+    await expect(change(correction(0, 200, 1))).resolves.toMatchObject({ paidAmount: 0 });
+    const payment = { ...installment(150, 350), cashAccountId };
+    const saved = await service.paySupplier(businessId, order.id, payment);
+    expect(await service.paySupplier(businessId, order.id, payment)).toEqual(saved);
+  });
+
+  it('keeps a supplier refund intact when the cash was already spent and allows only the remaining reduction', async () => {
+    const order = await service.create(businessId, { ...request(), paymentTerms: 'cash' });
+    const full = await service.receiveStock(businessId, order.id, receive(order.items[0].id, 5));
+    const line = full.history[0].items[0];
+    const pending = await service.returnPurchase(businessId, order.id, Number(line.id), sendBack(line.returnVersion, 2));
+    const claim = pending.returns[0];
+    const cashAccountId = await cash(0);
+    const refund = await service.settleReturn(businessId, order.id, claim.id, {
+      ...settle('cash'), expectedVersion: claim.settlementVersion, amount: 140, cashAccountId,
+    });
+    const other = await service.create(businessId, { ...request(), paymentTerms: 'cash' });
+    await service.receiveStock(businessId, other.id, { ...receive(other.items[0].id, 1), cashAccountId });
+    const before = await service.findOne(businessId, order.id);
+    const entry = refund.returns[0];
+    expect(entry.settlements[0].cashAccountId).toBe(cashAccountId);
+    expect(entry.settlements[0]).not.toHaveProperty('requestId');
+    expect(refund.payments[0]).not.toHaveProperty('requestId');
+    const change = (body: CorrectReturnSettlementDto) =>
+      service.correctReturnSettlement(businessId, order.id, claim.id, entry.settlements[0].id, body);
+    await expect(change({ ...revise(entry.settlementVersion), actualAmount: 0 })).rejects.toMatchObject({ status: 409 });
+    expect(await service.findOne(businessId, order.id)).toEqual(before);
+    const body = { ...revise(entry.settlementVersion), actualAmount: 70 };
+    const corrected = await change(body);
+    expect(corrected.pendingRefundAmount).toBe(70);
+    expect(await change(body)).toEqual(corrected);
   });
 
   it('attributes only paid cash receipts, keeping the original request after correction and reassignment', async () => {

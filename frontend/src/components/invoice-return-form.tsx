@@ -6,6 +6,7 @@ import { Button } from "@/components/ui/button";
 import { DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { CashAccountPicker } from "@/components/cash-account-picker";
+import { CashOutflowCheck } from "@/components/cash-outflow-check";
 import { useSync } from "@/components/sync-provider";
 import { authService } from "@/lib/auth";
 import { generateId } from "@/lib/id";
@@ -125,6 +126,7 @@ export function InvoiceReturnForm({ plan, path, save, saving, close, reload, rev
   const [preview, setPreview] = useState<Preview>();
   const [method, setMethod] = useState("");
   const [cashAccountId, setCashAccountId] = useState("");
+  const [cashBlocked, setCashBlocked] = useState(false);
   const [confirmed, setConfirmed] = useState(false);
   const [checking, setChecking] = useState(false);
   const [changed, setChanged] = useState(false);
@@ -148,7 +150,7 @@ export function InvoiceReturnForm({ plan, path, save, saving, close, reload, rev
   const saveLabel = cancelling ? "confirmCancellation" : original ? "saveRevision" : "save";
 
   function submit() {
-    if (!preview || !navigator.onLine || busy || (delta !== 0 && !confirmed) || (delta > 0 && !method)) return;
+    if (!preview || !navigator.onLine || busy || cashBlocked || (delta !== 0 && !confirmed) || (delta > 0 && !method)) return;
     const body = { ...request, requestId: generateId(), reason: reason.trim(), refundMethod: delta > 0 ? method : undefined,
       ...(delta > 0 && cashAccountId && { cashAccountId }) };
     save(original ? { ...body, revisionId: original.id, confirmedRefundDelta: delta }
@@ -221,9 +223,11 @@ export function InvoiceReturnForm({ plan, path, save, saving, close, reload, rev
           {delta > 0 && <CashAccountPicker direction="outgoing" currencyCode={plan.currencyCode}
             date={jakartaDay.format(new Date())} value={cashAccountId} disabled={busy}
             onChange={id => { setCashAccountId(id); setConfirmed(false); }} />}
+          {delta > 0 && <CashOutflowCheck accountId={cashAccountId} amount={delta}
+            digits={plan.currencyMinorUnit} onBlocked={setCashBlocked} />}
           <label className="flex min-h-11 cursor-pointer items-start gap-3 rounded-lg border p-3 font-medium">
             <input className="size-5 shrink-0 accent-primary" type="checkbox" checked={confirmed}
-              disabled={busy || (delta > 0 && !method)} onChange={event => setConfirmed(event.target.checked)} />
+              disabled={busy || cashBlocked || (delta > 0 && !method)} onChange={event => setConfirmed(event.target.checked)} />
             {t(delta < 0 ? "confirmReceived" : original ? "confirmAdditional" : "confirmed", { amount: money(Math.abs(delta)) })}
           </label>
         </> : !original && !plan.freeInvoice && <p>{t("creditOnly")}</p>}
@@ -262,7 +266,7 @@ export function InvoiceReturnForm({ plan, path, save, saving, close, reload, rev
           onClick={() => preview ? setPreview(undefined) : close()}>{common(preview ? "back" : "cancel")}</Button>
         {changed ? <Button className="h-11" onClick={reload}>{t("reload")}</Button>
           : preview ? <Button className="h-11" variant={cancelling ? "destructive" : "default"} onClick={submit}
-            disabled={busy || !isOnline || (delta !== 0 && !confirmed) || (delta > 0 && !method)}>
+            disabled={busy || !isOnline || cashBlocked || (delta !== 0 && !confirmed) || (delta > 0 && !method)}>
             {saving ? common("loading") : t(saveLabel)}
           </Button> : <Button className="h-11" disabled={busy || !isOnline || !ready} onClick={check}>
             {checking ? common("loading") : t("preview")}

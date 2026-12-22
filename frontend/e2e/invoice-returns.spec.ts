@@ -67,6 +67,35 @@ async function checkSaved(page: Page, endpoint: string, revisionId?: string) {
   page.off("request", record);
 }
 
+test("a return shows the physical cash shortfall and allows changing the source before posting", async ({ page }) => {
+  const { api, issue, returns, dialog, action, opening } = await store(page);
+  const drawer = await api("reports/opening-balances", {
+    requestId: randomUUID(), kind: "cash", account: "Laci", currencyCode: "IDR", date: "2026-01-01", amount: 15000,
+  });
+  const bank = await opening();
+  const { path } = await issue([{ description: "Buku", qty: 2, unitPrice: 20000 }]);
+  await api(path + "/payments", { amount: 40000, date: "2026-01-12", method: "cash" });
+  await page.goto("/dashboard/" + path);
+  await returns.getByRole("button", { name: "Catat retur" }).click();
+  await dialog.getByLabel("Jumlah retur").fill("1");
+  await dialog.getByLabel("Alasan retur").fill("Ukuran salah");
+  await action("Pratinjau retur").click();
+  const method = dialog.getByRole("combobox", { name: "Metode pengembalian" });
+  const account = dialog.getByRole("combobox", { name: "Rekening sumber" });
+  await method.selectOption("cash");
+  await account.selectOption(drawer.id);
+  await expect(dialog).toContainText(/Rp\s?5\.000/);
+  await expect(action("Simpan retur")).toBeDisabled();
+  await method.selectOption("transfer");
+  await account.selectOption(bank.id);
+  await expect(dialog).not.toContainText(/Rp\s?5\.000/);
+  await dialog.getByRole("checkbox", { name: /sudah mengembalikan/ }).check();
+  await expect(action("Simpan retur")).toBeEnabled();
+  await action("Simpan retur").click();
+  await expect(dialog).toBeHidden();
+  expect((await api(path + "/returns")).history).toMatchObject([{ refundAmount: 20000 }]);
+});
+
 test("return after tab closure shows the saved cash refund once and checks without another write", async ({ page, context }) => {
   const { api, issue, returns, dialog, action } = await store(page);
   const { path } = await issue([{ description: "Buku", qty: 2, unitPrice: 20000 }]);

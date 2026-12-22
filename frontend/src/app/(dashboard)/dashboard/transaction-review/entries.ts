@@ -12,6 +12,7 @@ import { attemptKey, readAttempt as readPayment } from "../payments/payment-atte
 import { checkCorrection, correctionKey, readCorrection } from "../payments/manual-correction-attempt";
 import { checkSettlement, readSettlement, settlementKey } from "../payments/reconciliation/pos-attempt";
 import { reviewKind } from "../payments/reconciliation/bank-action";
+import { changeKey, checkImportAttempt, importKey, readImportAttempt } from "../payments/reconciliation/import-attempt";
 import { checkSale, readSale, saleKey } from "../pos/sale-attempt";
 import { orderPath, orderRequestPath, type OrderAction } from "../purchase-orders/order";
 import { readAttempt as readPurchase } from "../purchase-orders/order-attempt";
@@ -26,7 +27,8 @@ export type ReviewEntry = {
   id: string;
   kind: "payment" | "transfer" | "balance" | "expense" | "purchase" | "credit" | "delivery" | "return" |
     "stockCount" | "stockAdjustment" | "closeBooks" | "reopenBooks" | "paymentCorrection" | "posSale" | "posChange" | "posDrawer" | "posDrawerChange" |
-    "posSettlement" | "posUnlink" | "physicalCash" | ReturnType<typeof reviewKind>;
+    "posSettlement" | "posUnlink" | "physicalCash" | "bankImport" | "bankImportChange" | "bankImportMove" |
+    "bankImportCancel" | ReturnType<typeof reviewKind>;
   href: string;
   date?: string;
   label?: string;
@@ -84,6 +86,23 @@ const receiptChange = z.object({
 });
 
 function entryFor(key: string, scope: string, paymentScope: string): ReviewEntry | undefined {
+  if (key === importKey(scope) || key === changeKey(scope)) {
+    if (readSubmission(key) === null) return;
+    const item = readImportAttempt(key);
+    const csv = key === importKey(scope);
+    // A batch can cross several periods. Keep every pending import visible
+    // before closing, without exposing file contents or an owner's reason.
+    return {
+      id: key + ":" + (item?.body.requestId ?? "damaged"),
+      kind: csv ? "bankImport" : item?.kind === "move" ? "bankImportMove" :
+        item?.kind === "cancel" ? "bankImportCancel" : "bankImportChange",
+      href: "/dashboard/payments/reconciliation?review=" + (csv ? "import" : "import-change"),
+      check: async () => {
+        if (!item) throw Error("Invalid import reference");
+        return (await checkImportAttempt(key, item)).status;
+      },
+    };
+  }
   if (key === settlementKey(scope)) {
     const raw = readSubmission(key);
     if (raw === null) return;

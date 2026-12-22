@@ -199,7 +199,12 @@ function Purchases({ businessId, storageKey, payables }: { businessId: string; s
         clearAttempt(action);
         const result = await response.json().catch(() => null);
         const message = locale === "id" && typeof result?.message === "string" ? result.message : null;
-        if (response.status === 409 || modal === "pending") {
+        const shortage = result?.code === "INSUFFICIENT_SOURCE_CASH";
+        if (shortage && modal === "review") {
+          // Preserve the quantities and reason if another tab spent the cash after the preview.
+          toast.error(locale === "id" ? "Saldo kas tidak cukup. Pilih Periksa lagi untuk memperbarui saldo."
+            : "Insufficient cash. Select Check again to refresh the balance.");
+        } else if (response.status === 409 || modal === "pending") {
           setRevision(value => value + 1);
           if (action.orderId) void openOrder(action.orderId);
           else setModal(null);

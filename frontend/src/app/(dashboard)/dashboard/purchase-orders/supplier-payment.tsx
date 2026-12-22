@@ -6,6 +6,7 @@ import { Button } from "@/components/ui/button";
 import { DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { CashAccountPicker } from "@/components/cash-account-picker";
+import { CashOutflowCheck } from "@/components/cash-outflow-check";
 import { generateId } from "@/lib/id";
 import { jakartaDay } from "@/lib/jakarta-date";
 import { toMinorUnits } from "@/lib/money";
@@ -95,6 +96,7 @@ export function SupplierPayment({ order, submit, back, saving, error }: {
   const [day, setDay] = useState(() => jakartaDay.format(new Date()));
   const [note, setNote] = useState("");
   const [cashAccountId, setCashAccountId] = useState("");
+  const [cashBlocked, setCashBlocked] = useState(false);
   const digits = order.currencyMinorUnit;
   const amount = toMinorUnits(value.trim().replace(",", "."), digits);
   const balance = BigInt(order.remainingAmount);
@@ -139,6 +141,8 @@ export function SupplierPayment({ order, submit, back, saving, error }: {
       {!validDay && <p role="alert" className="text-destructive">{t("invalidPaymentDay")}</p>}
       <CashAccountPicker direction="outgoing" currencyCode={order.currencyCode} date={day}
         value={cashAccountId} onChange={setCashAccountId} disabled={saving} />
+      {cashAccountId && valid && !overpaid && <CashOutflowCheck accountId={cashAccountId} amount={amount}
+        digits={digits} onBlocked={setCashBlocked} />}
       <label className="block space-y-1.5"><span>{t("paymentNote")}</span>
         <Input className="h-11" maxLength={300} disabled={saving} value={note} onChange={e => setNote(e.target.value)} />
       </label>
@@ -147,7 +151,7 @@ export function SupplierPayment({ order, submit, back, saving, error }: {
       {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
       <DialogFooter className="grid grid-cols-[auto_1fr] sm:flex">
         <Button className="h-11" variant="outline" disabled={saving} onClick={back}>{common("back")}</Button>
-        <Button className="h-11" disabled={saving || !valid || overpaid || !validDay} onClick={() => submit({
+        <Button className="h-11" disabled={saving || !valid || overpaid || !validDay || (!!cashAccountId && cashBlocked)} onClick={() => submit({
           orderId: order.id, payment: true, label: order.orderNumber + " · " + orderMoney(order, amount),
           body: { requestId: generateId(), amount, expectedRemainingAmount: order.remainingAmount, date: day,
             note: note.trim() || undefined, ...(cashAccountId && { cashAccountId }) },

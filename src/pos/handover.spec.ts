@@ -4,6 +4,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { jakartaDateKey, jakartaDateRange, jakartaDay } from '../common/jakarta-calendar';
 import { PrismaService } from '../prisma/prisma.service';
+import { monthlyShifts } from '../reports/monthly-shifts';
 import { counterCash } from './drawer-balance';
 import { PosService } from './pos.service';
 
@@ -41,6 +42,87 @@ describe('cash posted between drawer counts', () => {
     const customer = await db.customer.create({ data: { businessId, name: 'Private' } });
     invoiceId = (await db.invoice.create({ data: { businessId, customerId: customer.id, invoiceNumber: randomUUID(),
       publicId: randomUUID(), issueDate: date, dueDate: date, ...currency, subtotal: 500, total: 500, status: 'paid' } })).id;
+  });
+
+  async function unshiftedDrawer() {
+    const { id } = await db.openingBalance.create({ data: { businessId, accountKey: 'spare', account: 'Spare',
+      kind: 'cash', ...currency, amount: 100000, date: new Date('2024-01-01') } });
+    let time = closedAt.getTime();
+    const count = (after: number, action = 'count', priorId?: string) => db.cashCount.create({ data: {
+      accountId: id, businessId, requestId: randomUUID(), payloadHash: 'test', ...currency, action, priorId,
+      originalBook: 100000, originalExpected: 100000, before: 100000, after, delta: after - 100000,
+      physicalDelta: after - 100000, reason: 'Private', actorName: 'Private', createdAt: new Date(time += 1000),
+    } });
+    const open = (openingCash: number, handoverVersion?: string, openingReason?: string, previousSessionId?: string) =>
+      pos.openSession(businessId, { drawerAccountId: id, openingCash, handoverVersion, openingReason, previousSessionId,
+        cashierId, cashierName: 'A' });
+    return { id, count, open, check: () => pos.handover(businessId, id) };
+  }
+
+  it('freezes the latest physical count plus subsequent movements on the first shift and flags its variance at month end', async () => {
+    // Keep the original drawer balanced so only the new drawer needs review.
+    await db.pOSSession.update({ where: { id: previousSessionId }, data: { openingCash: 10000 } });
+    const { id, count, check, open } = await unshiftedDrawer();
+    expect(await check()).toBeNull();
+    const expense = { businessId, cashAccountId: id, amount: 5000, categoryType: 'operational' as const,
+      description: 'Private', date: new Date() };
+    await db.expense.create({ data: { ...expense, createdAt: closedAt } });
+    const counted = await count(80000);
+    const openingCount = { id: counted.id, countedAt: counted.createdAt.toISOString() };
+    const first = (await check())!;
+    expect(first).toMatchObject({ openingCount, expectedOpeningCash: 80000, handoverEntries: [] });
+    await expect(open(80000)).rejects.toThrow('Serah terima berubah');
+    await db.expense.create({ data: expense });
+    await expect(open(80000, first.handoverVersion)).rejects.toThrow('Serah terima berubah');
+    const current = (await check())!;
+    expect(current).toMatchObject({ openingCount, expectedOpeningCash: 75000,
+      handoverEntries: [{ kind: 'expense', amount: 5000 }] });
+    expect(JSON.stringify(current)).not.toContain('Private');
+    await expect(open(75000, current.handoverVersion, undefined, counted.id)).rejects.toThrow('Serah terima berubah');
+    await expect(open(74000, current.handoverVersion)).rejects.toThrow('Isi alasan selisih');
+    const active = await open(74000, current.handoverVersion, 'Koin kurang');
+    expect(active).toMatchObject({ openingCount, previousSessionId: null, previousCash: 80000,
+      expectedOpeningCash: 75000, openingDifference: -1000, expectedCash: 74000, cashExpense: 0 });
+    const closed = await pos.closeSession(businessId, active.id, 74000);
+    expect(closed).toMatchObject({ openingCount, difference: 0, needsReview: true });
+    const today = jakartaDateKey(new Date());
+    const review = async () => (await monthlyShifts(db, businessId, today, today)).shifts;
+    expect(await review()).toMatchObject({ unresolvedCount: 1, exceptions: [
+      { sessionId: active.id, openingDifference: -1000, openingReason: 'Koin kurang' },
+    ] });
+    await pos.reviewSession(businessId, active.id, cashierId, {
+      expectedVersion: closed.shiftVersion, reason: 'Disetujui', requestId: randomUUID(),
+    });
+    expect(await review()).toMatchObject({ unresolvedCount: 0 });
+    expect(await check()).toMatchObject({ id: active.id, closingCash: 74000 });
+    expect(await check()).not.toHaveProperty('openingCount');
+  });
+
+  it('invalidates stale first-shift counts after a correction or cancellation and restores a previous zero count', async () => {
+    const { count, check, open } = await unshiftedDrawer();
+    const older = await count(0);
+    const later = await count(80000);
+    const first = (await check())!;
+    expect(first).toMatchObject({ expectedOpeningCash: 80000 });
+    const corrected = await count(81000, 'correct', later.id);
+    await expect(open(80000, first.handoverVersion)).rejects.toThrow('Serah terima berubah');
+    const second = (await check())!;
+    expect(second).toMatchObject({ openingCount: { id: corrected.id }, expectedOpeningCash: 81000 });
+    await count(0, 'cancel', corrected.id);
+    await expect(open(81000, second.handoverVersion)).rejects.toThrow('Serah terima berubah');
+    const restored = (await check())!;
+    expect(restored).toMatchObject({ openingCount: { id: older.id }, expectedOpeningCash: 0 });
+    expect(await open(0, restored.handoverVersion)).toMatchObject({ previousSessionId: null, previousCash: 0, openingDifference: 0 });
+  });
+
+  it('rejects a cancelled first count and never substitutes a book amount for a physical count', async () => {
+    const { count, check, open } = await unshiftedDrawer();
+    const only = await count(75000);
+    const first = (await check())!;
+    await count(100000, 'cancel', only.id);
+    await expect(open(75000, first.handoverVersion)).rejects.toThrow('Serah terima berubah');
+    expect(await check()).toBeNull();
+    expect(await open(12000)).toMatchObject({ previousSessionId: null, previousCash: null, openingDifference: null });
   });
 
   it('includes only attributed cash and active balance refunds inside both windows, then freezes the confirmed opening', async () => {

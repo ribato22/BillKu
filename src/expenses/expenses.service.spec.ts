@@ -79,10 +79,35 @@ describe('expense currency and reporting periods', () => {
     }
   });
 
+  it('serializes cash expenses and checks only the increase when editing an expense', async () => {
+    const till = await db.openingBalance.create({ data: {
+      businessId, currencyCode: 'IDR', currencyMinorUnit: 0, account: 'Kas', accountKey: 'kas',
+      kind: 'cash', date: new Date('2025-01-01'), amount: 80000,
+    } });
+    const input = { categoryType: 'material', description: 'Kemasan', amount: 100000, date: '2025-01-02',
+      currencyCode: 'IDR', cashAccountId: till.id, idempotencyKey: randomUUID() };
+    await expect(expenses.create(businessId, input)).rejects.toMatchObject({ status: 409 });
+    const future = new Date(Date.now() + 2 * 86400000).toISOString();
+    await expect(expenses.create(businessId, { ...input, date: future, amount: 50000 })).rejects.toMatchObject({ status: 400 });
+    expect(await expenses.findRequest(businessId, input.idempotencyKey)).toMatchObject({ status: 'missing' });
+    const results = await Promise.allSettled([0, 1].map(() => expenses.create(businessId,
+      { ...input, amount: 60000, idempotencyKey: randomUUID() })));
+    expect(results.filter(r => r.status === 'fulfilled')).toHaveLength(1);
+    const saved = await db.expense.findFirstOrThrow({ where: { cashAccountId: till.id } });
+    await expect(expenses.update(businessId, saved.id, { date: future, amount: 80001 })).rejects.toMatchObject({ status: 400 });
+    await expect(expenses.update(businessId, saved.id, { amount: 80001 })).rejects.toMatchObject({ status: 409 });
+    await expenses.update(businessId, saved.id, { amount: 80000 });
+    await expenses.update(businessId, saved.id, { amount: 50000 });
+    await expenses.create(businessId, { ...input, amount: 30000 });
+    expect((await expenses.create(businessId, { ...input, amount: 30000 })).amount).toBe(30000n);
+    await db.expense.deleteMany({ where: { cashAccountId: till.id } });
+    await db.openingBalance.delete({ where: { id: till.id } });
+  });
+
   it('assigns, retains or clears the expense account and rejects a mismatch even after a retry', async () => {
     const account = await db.openingBalance.create({ data: {
       businessId, currencyCode: 'USD', currencyMinorUnit: 2, account: 'Tunai', accountKey: 'tunai',
-      kind: 'cash', date: new Date('2026-04-01'), amount: 0,
+      kind: 'cash', date: new Date('2026-04-01'), amount: 1000,
     } });
     const data = { categoryType: 'material', description: 'Kemasan', amount: 1000, date: '2026-03-31T17:00:00Z',
       currencyCode: 'USD', cashAccountId: account.id, idempotencyKey: randomUUID() };

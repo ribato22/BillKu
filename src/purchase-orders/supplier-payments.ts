@@ -5,6 +5,7 @@ import { assertPeriodOpen } from '../common/period-lock';
 import { documentAmount } from '../payments/payment-receipt';
 import { requireUnmatched } from '../payments/bank-record-lock';
 import { assertCashAccount } from '../payments/cash-account';
+import { checkCashOutflow } from '../payments/cash-outflow';
 import { CorrectSupplierPaymentDto, SupplierPaymentDto } from './dto';
 
 export function purchaseDay(value: string) {
@@ -19,7 +20,7 @@ export const supplierPayments = {
   // Fold each installment before its signed changes, even if they share a date.
   orderBy: { revision: { sort: 'asc', nulls: 'first' } },
   select: { id: true, amount: true, kind: true, date: true, note: true, actorName: true, cashAccountId: true,
-    correctsPaymentId: true, revision: true, createdAt: true },
+    correctsPaymentId: true, revision: true, createdAt: true, requestId: true },
 } satisfies Prisma.SupplierPaymentFindManyArgs;
 
 type Payment = Prisma.SupplierPaymentGetPayload<{ select: typeof supplierPayments.select }>;
@@ -39,7 +40,7 @@ export function paymentHistory(payments: Payment[]) {
   }
   return payments.sort((a, b) => jakartaDay(b.date) - jakartaDay(a.date) ||
     b.createdAt.getTime() - a.createdAt.getTime() || (b.revision ?? 0) - (a.revision ?? 0) || b.id.localeCompare(a.id)
-  ).map(({ createdAt, ...row }) => {
+  ).map(({ createdAt, requestId, ...row }) => {
     const current = snapshots.get(row.id);
     return {
       ...row, amount: documentAmount(row.amount), revision: current?.revision ?? null,
@@ -95,6 +96,7 @@ export async function applyReceiptAmount(tx: Prisma.TransactionClient, change?: 
   if (!change?.amount) return;
   const { order, actor, amount, date, kind, sourceId, note } = change;
   const cash = order.paymentTerms === 'cash';
+  if (cash) await checkCashOutflow(tx, order.businessId, change.cashAccountId, amount, order.currencyMinorUnit);
   await setBalance(tx, order, order.receivedAmount + amount, cash ? order.paidAmount + amount : order.paidAmount);
   if (cash) {
     await tx.supplierPayment.create({ data: {
@@ -141,6 +143,7 @@ export async function recordInstallment(
       amount > expectedRemainingAmount) {
     throw new ConflictException('Saldo pembelian berubah atau pembayaran melebihi utang. Periksa kembali pesanan.');
   }
+  await checkCashOutflow(tx, businessId, dto.cashAccountId, amount, order.currencyMinorUnit);
   await setBalance(tx, order, order.receivedAmount, order.paidAmount + amount);
   const payment = await tx.supplierPayment.create({ data: {
     purchaseOrderId: id, requestId, kind: 'installment', amount, expectedRemainingAmount,
@@ -205,6 +208,8 @@ export async function correctInstallment(
   }
   // The original payment stays unchanged. Only the signed delta posts on this date.
   await assertPeriodOpen(tx, businessId, date);
+  await assertCashAccount(tx, businessId, order.currencyCode, date, payment.cashAccountId);
+  await checkCashOutflow(tx, businessId, payment.cashAccountId, delta, order.currencyMinorUnit);
   const actor = order.business.user;
   await setBalance(tx, order, order.receivedAmount, order.paidAmount + delta);
   const row = await tx.supplierPayment.create({ data: {

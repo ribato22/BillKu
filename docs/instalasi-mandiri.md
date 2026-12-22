@@ -38,9 +38,15 @@ Setelah layanan siap, buka [pendaftaran di komputer ini](http://localhost:4001/r
 
 Anda bisa menjalankan pemasang lagi dari folder yang sama. Simpan `.env` beserta kunci sesi di tempat privat. Jika membawa volume dari BillKu v1.1.1, ikuti [prosedur peningkatan versi](https://github.com/ribato22/BillKu#upgrading-a-v111-sqlite-volume) lebih dahulu.
 
-## Image Docker v2.59.0
+## Image Docker v2.62.0
 
-Verifikasi cadangan SQLite sebelum memasang pembaruan `api`, lalu perbarui `frontend`. Pembaruan dari v2.56.0 menambahkan tabel `cash_counts` saat API dimulai. Setelah koneksi terputus, buka **Ringkasan → Perlu diperiksa** di perangkat dan peramban yang sama. Periksa hasil sebelum mengirim ulang.
+Verifikasi cadangan SQLite sebelum memasang pembaruan `api`, lalu perbarui `frontend`. Pembaruan dari v2.59.0 tidak mengubah skema basis data. Setelah koneksi terputus, buka **Ringkasan → Perlu diperiksa** di perangkat dan peramban yang sama. Periksa hasil sebelum mengirim ulang.
+
+**Nota kredit dan laba.** Untuk potongan harga tanpa retur, terapkan nota kredit manual pada faktur. Contoh tanpa pajak, faktur Rp100.000 dengan HPP Rp60.000 dan kredit Rp20.000 menghasilkan laba kotor Rp20.000 setelah pelanggan membayar Rp80.000. Selama cicilan, Laba Rugi membebankan HPP sesuai proporsi pembayaran terhadap harga setelah kredit. Jika seluruh harga dikreditkan, biaya barang mengikuti jumlah yang sudah diserahkan dan baru diakui saat kredit serta penyerahan sudah dikonfirmasi. Kredit retur dihitung melalui retur satu kali.
+
+**Kas keluar.** Pilih akun sumber ketika mencatat pengeluaran, membayar pemasok atau mengembalikan dana. Jika dana kurang, periksa sumber pembayaran dan hitung ulang kas bila perlu. Gunakan tanggal hari ini atau sebelumnya untuk pengeluaran tunai. Saat membuka sif pertama, periksa jumlah dari hitungan fisik terakhir beserta mutasi berikutnya. Jika berbeda, isi alasannya agar pemilik dapat meninjau selisih.
+
+**Impor mutasi bank.** Jika koneksi terputus, pilih **Periksa hasil impor** atau **Periksa perubahan impor**. Pemeriksaan hanya membaca status. Jika belum tersimpan, tinjau kembali sebelum memilih kirim ulang. Setelah tab ditutup, pilih kembali berkas untuk mengulang impor yang belum masuk. Isi CSV tidak disimpan dalam referensi pemulihan. Periksa riwayat jika impor sudah dipindahkan atau dibatalkan dari perangkat lain.
 
 **Neraca → Buku Kas.** Tinjau jumlah dan biaya sebelum memindahkan uang. Setelah sif ditutup, pemilik dapat membuka **Rekonsiliasi kas fisik**, menghitung uang yang ada, meninjau selisih terhadap buku, dan memberi alasan. Penyesuaian tercatat terpisah dari penjualan dan biaya. Koreksi atau batalkan hitungan terakhir selama bulan WIB yang sama masih terbuka, saldo belum berubah dan belum ada sif baru. Untuk hitungan berikutnya, gunakan jumlah uang saat ini.
 
@@ -118,9 +124,9 @@ Jika koneksi putus saat menyimpan penawaran atau jadwal baru, buka kembali halam
 
 Jika koneksi putus saat mencatat pembayaran, buka kembali **Pembayaran** di peramban dan akun usaha yang sama. Pilih pembayaran yang belum terkonfirmasi. BillKu memeriksa referensi transaksi dan membuka kuitansi jika sudah tercatat. Jika belum ditemukan, periksa nominal dan rekening sebelum menyimpan ulang. Jangan menghapus data situs selagi ada perubahan atau pembayaran yang masih perlu diperiksa.
 
-Untuk memakai image siap pakai di server Linux AMD64, gunakan berkas Compose dari tag `v2.59.0`. Untuk **instalasi baru**, ambil tag dengan `git clone --branch v2.59.0 https://github.com/ribato22/BillKu.git`, masuk ke folder `BillKu`, lalu salin `.env.example` menjadi `.env`. Ganti `JWT_SECRET` di dalamnya dengan nilai acak privat, misalnya 32 byte yang dibuat oleh pengelola kata sandi. Untuk server dengan HTTPS, atur juga `FRONTEND_URL` dan `COOKIE_SECURE=true`.
+Untuk memakai image siap pakai di server Linux AMD64, gunakan berkas Compose dari tag `v2.62.0`. Untuk **instalasi baru**, ambil tag dengan `git clone --branch v2.62.0 https://github.com/ribato22/BillKu.git`, masuk ke folder `BillKu`, lalu salin `.env.example` menjadi `.env`. Ganti `JWT_SECRET` di dalamnya dengan nilai acak privat, misalnya 32 byte yang dibuat oleh pengelola kata sandi. Untuk server dengan HTTPS, atur juga `FRONTEND_URL` dan `COOKIE_SECURE=true`.
 
-Jika sudah menggunakan **v1.2.0 hingga v2.56.0**, [buat cadangan SQLite dan uji pemulihannya](pemulihan-cadangan.md) terlebih dahulu. Simpan salinan di luar volume aplikasi. Di folder instalasi yang sama, jalankan `git fetch origin tag v2.59.0` lalu `git switch --detach v2.59.0`. Pertahankan berkas `.env` dan volume. Jalankan kedua perintah Compose di bawah untuk memperbarui API dan web.
+Jika sudah menggunakan **v1.2.0 hingga v2.59.0**, [buat cadangan SQLite dan uji pemulihannya](pemulihan-cadangan.md) terlebih dahulu. Simpan salinan di luar volume aplikasi. Di folder instalasi yang sama, jalankan `git fetch origin tag v2.62.0` lalu `git switch --detach v2.62.0`. Pertahankan berkas `.env` dan volume. Jalankan kedua perintah Compose di bawah untuk memperbarui API dan web.
 
 Formulir faktur baru menyimpan satu isian per pengguna dan usaha di peramban ini. Tekan **Buang isian** untuk membersihkannya. Isian lokal belum masuk cadangan server. Di Ringkasan, pemilik dapat mencatat cicilan dari Faktur terbaru dan kembali ke mata uang yang sama.
 
@@ -219,7 +225,7 @@ docker compose -f docker-compose.yaml -f compose.release.yaml pull api frontend
 docker compose -f docker-compose.yaml -f compose.release.yaml up -d --no-build --wait
 ```
 
-Buka `/register` di alamat web instalasi. Kedua image menggunakan tag `v2.59.0`. Web menghubungi layanan `api` di jaringan Compose pada port 4000.
+Buka `/register` di alamat web instalasi. Kedua image menggunakan tag `v2.62.0`. Web menghubungi layanan `api` di jaringan Compose pada port 4000.
 
 ## Upgrade dari v1.1.1 ke v1.2.0
 

@@ -67,6 +67,36 @@ test("a mobile installment keeps the selected bank account when the response is 
   });
 });
 
+test("cash expense shows the shortfall, rechecks competing withdrawals and keeps the form open", async ({ page, baseURL }) => {
+  const { api, cash, bank } = await setup(page, baseURL!);
+  await page.goto("/dashboard/expenses");
+  await page.getByRole("button", { name: "Tambah Pengeluaran", exact: true }).first().click();
+  const form = page.getByRole("dialog");
+  await form.locator("#expense-description").fill("Kertas");
+  const amount = form.locator("#expense-amount");
+  await amount.fill("110000");
+  const source = form.getByRole("combobox", { name: "Rekening sumber" });
+  await source.selectOption(cash.id);
+  const save = form.getByRole("button", { name: "Simpan", exact: true });
+  await expect(form).toContainText(/Kas tersedia.*100\.000.*Kurang.*10\.000/);
+  await expect(save).toBeDisabled();
+  await source.selectOption(bank.id);
+  await expect(save).toBeEnabled();
+  await source.selectOption(cash.id);
+  await amount.fill("90000");
+  await expect(form).toContainText(/Sisa kas.*10\.000/);
+  await api("expenses", { categoryType: "other", description: "Biaya lain", date: day(), amount: 30000,
+    cashAccountId: cash.id, currencyCode: "IDR", idempotencyKey: randomUUID() });
+  await save.click();
+  await expect(form).toContainText(/Kas tersedia.*70\.000.*Kurang.*20\.000/);
+  await expect(form.locator("#expense-description")).toHaveValue("Kertas");
+  await amount.fill("70000");
+  await expect(form).toContainText(/Sisa kas.*Rp\s*0/);
+  await save.click();
+  await expect(form).not.toBeVisible();
+  expect(await api("reports/cash-counts/" + cash.id + "/available")).toMatchObject({ available: 0 });
+});
+
 test("a cash expense survives reload and retry even if the account list is unavailable", async ({ page, baseURL }) => {
   const { api, cash } = await setup(page, baseURL!);
   await page.goto("/dashboard/expenses");
