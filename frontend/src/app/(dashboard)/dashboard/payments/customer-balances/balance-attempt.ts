@@ -39,7 +39,8 @@ export function readBalanceAttempt(storageKey: string): BalanceAttempt | null {
       !["correct", "cancel"].includes(change.action) : body.kind !== kind || !body.date) return null;
     if (change?.action !== "cancel" && (!Number.isSafeInteger(body.amount) || !(body.amount! > 0) ||
       (kind === "refund" ? !["cash", "transfer"].includes(body.method ?? "") : !validId(body.targetInvoiceId ?? "")))) return null;
-    if (!validReview(review, source, body.amount ?? 0, body.targetInvoiceId ?? "", change?.original)) return null;
+    if (body.cashAccountId !== undefined && (kind !== "refund" || change?.action === "cancel" || !validId(body.cashAccountId))) return null;
+    if (!validReview(review, source, body.amount ?? 0, body.targetInvoiceId ?? "", change?.original, body, true)) return null;
     return attempt;
   } catch { return null; }
 }

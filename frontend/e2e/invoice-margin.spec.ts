@@ -1,19 +1,91 @@
 import { randomUUID } from "node:crypto";
-import { expect, test } from "@playwright/test";
+import { expect, test, type Page } from "@playwright/test";
 
-test("manual credit updates invoice margin, keeps issued cost and agrees with profit on final payment", async ({ page, baseURL }) => {
-  await page.setViewportSize({ width: 360, height: 740 });
-  await page.context().addCookies([{ name: "NEXT_LOCALE", value: "id", url: baseURL! }]);
+async function registerOwner(page: Page) {
   const registered = await page.request.post("/api/v1/auth/register", { data: {
-    email: randomUUID() + "@example.test", password: "Margin-BillKu-test", businessName: "Kedai Kredit",
+    email: randomUUID() + "@example.test", password: "Margin-BillKu-test", businessName: "Kedai Margin",
   } });
   expect(registered.ok()).toBe(true);
   const headers = { Authorization: "Bearer " + (await registered.json()).data.accessToken };
-  async function save(path: string, data: object, method = "POST") {
+  async function api(path: string, data?: object, method = data ? "POST" : "GET") {
     const result = await page.request.fetch("/api/v1/" + path, { headers, data, method });
     expect(result.ok(), path + " " + result.status()).toBe(true);
     return (await result.json()).data;
   }
+  return { api, headers };
+}
+
+test("only the owner sees the cost change for goods handed over after a purchase", async ({ page, baseURL }) => {
+  await page.setViewportSize({ width: 360, height: 740 });
+  await page.context().addCookies([{ name: "NEXT_LOCALE", value: "id", url: baseURL! }]);
+  const { api } = await registerOwner(page);
+  const customer = await api("customers", { name: "Pelanggan teh" });
+  const product = await api("products", {
+    name: "Teh", price: 100000, unitCost: 50000, unit: "pak", trackStock: true, currentStock: 4,
+  });
+  const today = new Date(Date.now() + 7 * 3600000).toISOString().slice(0, 10);
+  const invoice = await api("invoices", {
+    customerId: customer.id, issueDate: today, dueDate: today, taxEnabled: false,
+    items: [{ productId: product.id, description: product.name, qty: 3, unitPrice: product.price }],
+  });
+  const path = "invoices/" + invoice.id;
+  await api(path + "/status", { status: "sent" }, "PATCH");
+  const order = await api("purchase-orders", {
+    requestId: randomUUID(), vendorName: "Pemasok Teh", orderDate: today, currencyCode: "IDR",
+    items: [{ productId: product.id, expectedStockProductId: product.id, description: product.name, qty: 4, unitPrice: 90000 }],
+  });
+  await api("purchase-orders/" + order.id + "/receive", {
+    requestId: randomUUID(), items: [{ itemId: order.items[0].id, qty: 4, expectedReceivedQty: 0, expectedStockProductId: product.id }],
+  });
+  const note = await api("delivery-notes", {
+    invoiceId: invoice.id, recipient: customer.name, deliveryDate: today,
+    items: [{ invoiceItemId: (await api(path)).items[0].id, description: product.name, qty: 2, unit: product.unit }],
+  });
+  expect(await api(path + "/margin")).toMatchObject({ totalCost: 150000, grossProfit: 150000 });
+  await api("delivery-notes/" + note.id + "/confirm", {});
+  await page.goto("/dashboard/" + path);
+  const margin = page.getByRole("region", { name: "Margin setelah penyerahan" });
+  // Two packs now cost 70,000 each. The third still uses the original 50,000.
+  await expect(margin).toContainText(/Harga pokok\s*Rp\s*190\.000/);
+  await expect(margin).toContainText(/Laba kotor\s*Rp\s*110\.000/);
+  await expect(margin).toContainText(/Saat faktur terbit\s*Rp\s*100\.000/);
+  await expect(margin).toContainText(/Saat penyerahan\s*Rp\s*140\.000/);
+  await expect(margin).toContainText(/Selisih HPP\s*\+Rp\s*40\.000/);
+  expect(await margin.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+  await page.emulateMedia({ media: "print" });
+  await expect(margin).toBeHidden();
+  const publicInvoice = await page.request.get("/api/v1/invoices/public/" + invoice.publicId);
+  expect(publicInvoice.ok()).toBe(true);
+  expect(JSON.stringify((await publicInvoice.json()).data)).not.toMatch(/deliveryCost|totalCost|grossProfit|unitCost/);
+});
+
+test("the owner can distinguish verified savings from a delivery with no recorded stock value", async ({ page, baseURL }) => {
+  await page.context().addCookies([{ name: "NEXT_LOCALE", value: "en", url: baseURL! }]);
+  const { api } = await registerOwner(page);
+  const customer = await api("customers", { name: "Tea House" });
+  const invoice = await api("invoices", {
+    customerId: customer.id, issueDate: "2026-12-04", dueDate: "2026-12-18", taxEnabled: false,
+    items: [{ description: "Tea", qty: 2, unitPrice: 100000 }],
+  });
+  const path = "invoices/" + invoice.id;
+  await api(path + "/status", { status: "sent" }, "PATCH");
+  // Legacy records with incomplete stock evidence cannot be created through the current API.
+  await page.route("**/api/v1/" + path + "/margin", route => route.fulfill({ json: { data: {
+    status: "complete", currencyCode: "IDR", currencyMinorUnit: 0, netSales: 200000,
+    totalCost: 110000, grossProfit: 90000, marginPercent: 45, missingCostCount: 0,
+    deliveryCost: { issued: 60000, actual: 50000, difference: -10000, unverifiedCount: 1 },
+  } } }));
+  await page.goto("/dashboard/" + path);
+  const margin = page.getByRole("region", { name: "Margin after delivery" });
+  await expect(margin).toContainText(/Cost difference\s*-Rp\s*10\.000/);
+  await expect(margin).toContainText("1 delivery line");
+  await expect(margin).toContainText("cost at issue");
+});
+
+test("manual credit updates invoice margin, keeps issued cost and agrees with profit on final payment", async ({ page, baseURL }) => {
+  await page.setViewportSize({ width: 360, height: 740 });
+  await page.context().addCookies([{ name: "NEXT_LOCALE", value: "id", url: baseURL! }]);
+  const { api: save, headers } = await registerOwner(page);
   const customer = await save("customers", { name: "Pelanggan teh" });
   const product = await save("products", { name: "Teh", price: 100000, unitCost: 60000, trackStock: true, currentStock: 8 });
   const today = new Date(Date.now() + 7 * 3600000).toISOString().slice(0, 10);
@@ -69,11 +141,7 @@ test("manual credit updates invoice margin, keeps issued cost and agrees with pr
 
 test("an owner sees the issued margin after a catalog price change and an installment, while the customer and printout omit it", async ({ page, browser, baseURL }) => {
   await page.setViewportSize({ width: 360, height: 740 });
-  const registered = await page.request.post("/api/v1/auth/register", { data: {
-    email: randomUUID() + "@example.test", password: "Margin-BillKu-test", businessName: "Kedai Margin",
-  } });
-  expect(registered.ok()).toBe(true);
-  const headers = { Authorization: "Bearer " + (await registered.json()).data.accessToken };
+  const { headers } = await registerOwner(page);
   const customer = await page.request.post("/api/v1/customers", { headers, data: { name: "Pembeli teh" } });
   const product = await page.request.post("/api/v1/products", { headers, data: {
     name: "Teh", price: 110000, unitCost: 60000, trackStock: true, currentStock: 8,

@@ -55,7 +55,7 @@ export class RemindersService {
     });
 
     const invoices = await this.prisma.invoice.findMany({
-      where: { businessId, customer: { businessId }, status: { in: ['sent', 'partial'] },
+      where: { businessId, customer: { businessId, deletedAt: null }, status: { in: ['sent', 'partial'] },
         paymentLinks: { none: { pendingPayment: { processedAt: null } } },
         OR: [{ dueDate: { lt: today } }, { dueDate: reminderDateRange(day + 3) }] },
       include: { customer: true, ...invoiceBalanceRelations },

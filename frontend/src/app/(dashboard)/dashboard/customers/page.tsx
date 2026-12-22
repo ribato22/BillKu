@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useEffect, useState } from "react";
 import { useTranslations } from "next-intl";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -13,7 +13,8 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Card, CardContent } from "@/components/ui/card";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import {
   Dialog,
   DialogContent,
@@ -27,7 +28,8 @@ import {
   Plus,
   Search,
   Pencil,
-  Trash2,
+  Archive,
+  ArchiveRestore,
   Users,
   Loader2,
   Link2,
@@ -36,10 +38,13 @@ import { toast } from "sonner";
 import { authService } from "@/lib/auth";
 import { getServerCustomers, refreshCustomerCatalog } from "@/lib/db/remote-cache";
 import { useAuth } from "@/components/auth-provider";
+import { useSync } from "@/components/sync-provider";
 import { CustomerStatementLink } from "@/components/customer-statement-link";
 import { CatalogCsvImport } from "@/components/catalog-csv-import";
 import { CustomerLinks } from "./customer-links";
+import { CustomerArchiveDialog } from "./archive-dialog";
 
+const pageSize = 20;
 interface CustomerData {
   id: string;
   name: string;
@@ -53,9 +58,14 @@ export default function CustomersPage() {
   const t = useTranslations("customers");
   const tc = useTranslations("common");
   const { isAuthenticated, isLoading: authLoading, role } = useAuth();
-  const [customers, setCustomers] = useState<CustomerData[]>([]);
+  const { isOnline } = useSync();
+  const [tab, setTab] = useState("active");
+  const archived = role === "owner" && tab === "archived";
+  const [page, setPage] = useState(1);
+  const [revision, setRevision] = useState(0);
+  const [list, setList] = useState<{ key: string; rows: CustomerData[]; total: number; failed?: boolean }>();
+  const [review, setReview] = useState<CustomerData | null>(null);
   const canEdit = role === "owner" || role === "admin";
-  const [loading, setLoading] = useState(true);
   const [searchQuery, setSearchQuery] = useState("");
   const [isDialogOpen, setIsDialogOpen] = useState(false);
   const [editingCustomer, setEditingCustomer] = useState<CustomerData | null>(null);
@@ -67,22 +77,40 @@ export default function CustomersPage() {
     address: "",
   });
 
-  const loadCustomers = useCallback(() => {
-    return getServerCustomers().then(setCustomers).catch(error => {
-      console.error("Failed to load customers:", error);
-      toast.error(t("loadError"));
-    }).finally(() => setLoading(false));
-  }, [t]);
+  const reload = () => setRevision(n => n + 1);
+  const search = archived ? searchQuery.trim() : "";
+  const endpoint = archived ? "/customers?" + new URLSearchParams({
+    archived: "true", page: String(page), pageSize: String(pageSize), search,
+  }) : "";
+  const key = endpoint + ":" + revision;
 
   useEffect(() => {
-    if (!authLoading && isAuthenticated) void loadCustomers();
-  }, [authLoading, isAuthenticated, loadCustomers]);
+    if (authLoading || !isAuthenticated || !isOnline) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    async function load() {
+      if (!endpoint) {
+        const rows = await getServerCustomers();
+        if (!signal.aborted) setList({ key, rows, total: rows.length });
+        return;
+      }
+      const response = await authService.fetchWithAuth(endpoint, { signal, cache: "no-store" });
+      if (!response.ok) throw new Error();
+      const { data, meta } = await response.json();
+      if (!Array.isArray(data) || !Number.isSafeInteger(meta?.total) || meta.total < 0) throw new Error();
+      if (signal.aborted) return;
+      if (page > 1 && !data.length) setPage(Math.max(1, Math.ceil(meta.total / pageSize)));
+      else setList({ key, rows: data, total: meta.total });
+    }
+    const timer = window.setTimeout(() => {
+      load().catch(() => { if (!signal.aborted) setList({ key, rows: [], total: 0, failed: true }); });
+    }, search ? 250 : 0);
+    return () => { window.clearTimeout(timer); controller.abort(); };
+  }, [authLoading, isAuthenticated, isOnline, endpoint, key, page, search]);
 
-  function handleSearch(query: string) {
-    setSearchQuery(query);
-  }
-
-  const filteredCustomers = customers.filter(
+  const result = list?.key === key ? list : undefined;
+  const customers = result?.rows ?? [];
+  const filteredCustomers = archived ? customers : customers.filter(
     (c) =>
       !searchQuery ||
       c.name.toLowerCase().includes(searchQuery.toLowerCase()) ||
@@ -133,26 +161,10 @@ export default function CustomersPage() {
         toast.success(t("addSuccess"));
       }
       setIsDialogOpen(false);
-      loadCustomers();
+      reload();
     } catch (error) {
       console.error("Failed to save customer:", error);
       toast.error(t("saveError"));
-    }
-  }
-
-  async function handleDelete(customer: CustomerData) {
-    if (!confirm(t("deleteConfirm", { name: customer.name }))) return;
-
-    try {
-      const res = await authService.fetchWithAuth(`/customers/${customer.id}`, {
-        method: "DELETE",
-      });
-      if (!res.ok) throw new Error("Failed");
-      toast.success(t("deleteSuccess"));
-      loadCustomers();
-    } catch (error) {
-      console.error("Failed to delete customer:", error);
-      toast.error(t("deleteError"));
     }
   }
 
@@ -166,10 +178,10 @@ export default function CustomersPage() {
             {t("subtitle")}
           </p>
         </div>
-        {canEdit && <div className="flex flex-wrap gap-2">
+        {canEdit && !archived && <div className="flex flex-wrap gap-2">
           <CatalogCsvImport kind="customers" owner={role === "owner"} onImported={async () => {
-            const rows = await refreshCustomerCatalog();
-            setCustomers(rows);
+            await refreshCustomerCatalog();
+            reload();
             setSearchQuery("");
           }} />
           <Dialog open={isDialogOpen} onOpenChange={setIsDialogOpen}>
@@ -251,36 +263,38 @@ export default function CustomersPage() {
         </div>}
       </div>
 
-      {/* Stats */}
-      <div className="grid gap-4 sm:grid-cols-3">
-        <Card>
-          <CardHeader className="flex flex-row items-center justify-between pb-2">
-            <CardTitle className="text-sm font-medium text-muted-foreground">
-              {t("totalCustomers")}
-            </CardTitle>
-            <Users className="h-4 w-4 text-muted-foreground" />
-          </CardHeader>
-          <CardContent>
-            <div className="text-2xl font-bold">{customers.length}</div>
-          </CardContent>
-        </Card>
-      </div>
-
-      {/* Search */}
+      <Tabs value={archived ? "archived" : "active"} onValueChange={value => {
+        setTab(value); setPage(1); setSearchQuery("");
+      }} className="gap-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          {role === "owner" && <TabsList aria-label={t("title")} className="min-h-11">
+            <TabsTrigger value="active">{tc("active")}</TabsTrigger>
+            <TabsTrigger value="archived"><Archive aria-hidden />{t("archived")}</TabsTrigger>
+          </TabsList>}
+          {result && !result.failed && <p className="text-sm text-muted-foreground">
+            {t("totalCustomers")} · <strong className="tabular-nums text-foreground">{result.total}</strong>
+          </p>}
+        </div>
+      <TabsContent value={archived ? "archived" : "active"} className="space-y-4">
       <div className="relative max-w-sm">
         <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
         <Input
           placeholder={t("searchPlaceholder")}
+          aria-label={t("searchPlaceholder")}
           className="pl-10"
           value={searchQuery}
-          onChange={(e) => handleSearch(e.target.value)}
+          onChange={e => { setSearchQuery(e.target.value); setPage(1); }}
         />
       </div>
 
-      {/* Table */}
+      {!isOnline && role === "owner" && <p role="status" className="text-sm">{t("archiveOffline")}</p>}
       <Card>
         <CardContent className="p-0">
-          {loading ? (
+          {!isOnline && (archived || !result) ? <p className="p-5 text-sm">{t("offline")}</p> :
+            result?.failed ? <div className="space-y-3 p-5">
+              <p role="alert">{t("loadError")}</p>
+              <Button variant="outline" onClick={reload}>{tc("tryAgain")}</Button>
+            </div> : !result ? (
             <div className="flex items-center justify-center py-12">
               <Loader2 className="h-6 w-6 animate-spin text-muted-foreground" />
             </div>
@@ -288,14 +302,14 @@ export default function CustomersPage() {
             <div className="flex flex-col items-center justify-center py-12 text-center">
               <Users className="h-12 w-12 text-muted-foreground/50" />
               <h3 className="mt-4 text-lg font-semibold">
-                {customers.length === 0 ? t("noCustomers") : t("noResults")}
+                {archived ? t(search ? "noResults" : "noArchive") : t(customers.length === 0 ? "noCustomers" : "noResults")}
               </h3>
-              {(canEdit || customers.length > 0) && <p className="text-muted-foreground">
+              {!archived && (canEdit || customers.length > 0) && <p className="text-muted-foreground">
                 {customers.length === 0
                   ? t("addFirst")
                   : t("changeSearch")}
               </p>}
-              {canEdit && customers.length === 0 && (
+              {canEdit && !archived && customers.length === 0 && (
                 <Button className="mt-4" onClick={openCreateDialog}>
                   <Plus className="mr-2 h-4 w-4" /> {t("addCustomer")}
                 </Button>
@@ -332,10 +346,10 @@ export default function CustomersPage() {
                     </TableCell>
                     {canEdit && <TableCell className="max-md:p-0 max-md:pt-2">
                       <div className="grid grid-cols-2 items-center gap-2 max-md:[&>button]:min-h-11 max-md:[&>button]:w-full md:flex">
-                        {role === "owner" && <Button type="button" size="sm" variant="outline"
+                        {role === "owner" && <Button type="button" size="sm" variant="outline" disabled={!isOnline}
                           onClick={() => setLinkCustomer(customer)}><Link2 aria-hidden />{t("manageLinks")}</Button>}
-                        {role === "owner" && <CustomerStatementLink customerId={customer.id} customerName={customer.name} />}
-                        <Button
+                        {role === "owner" && !archived && <CustomerStatementLink customerId={customer.id} customerName={customer.name} />}
+                        {!archived && <Button
                           variant="ghost"
                           size="icon"
                           aria-label={tc("edit")}
@@ -343,16 +357,15 @@ export default function CustomersPage() {
                         >
                           <Pencil className="h-4 w-4" />
                           <span className="md:hidden">{tc("edit")}</span>
-                        </Button>
+                        </Button>}
                         {role === "owner" && <Button
-                          aria-label={tc("delete")}
-                          variant="ghost"
-                          size="icon"
-                          className="text-destructive"
-                          onClick={() => handleDelete(customer)}
+                          variant={archived ? "default" : "ghost"}
+                          size="sm"
+                          disabled={!isOnline}
+                          onClick={() => setReview(customer)}
                         >
-                          <Trash2 className="h-4 w-4" />
-                          <span className="md:hidden">{tc("delete")}</span>
+                          {archived ? <ArchiveRestore aria-hidden /> : <Archive aria-hidden />}
+                          {t(archived ? "restore" : "archive")}
                         </Button>}
                       </div>
                     </TableCell>}
@@ -363,7 +376,24 @@ export default function CustomersPage() {
           )}
         </CardContent>
       </Card>
-      {role === "owner" && linkCustomer && <CustomerLinks customer={linkCustomer} onClose={() => setLinkCustomer(null)} />}
+      {archived && isOnline && result && result.total > pageSize &&
+        <nav aria-label={t("archived")} className="flex items-center justify-center gap-2">
+          <Button variant="outline" size="sm" className="min-h-11" disabled={page === 1} onClick={() => setPage(page - 1)}>{tc("previous")}</Button>
+          <span className="text-sm tabular-nums">{page} / {Math.ceil(result.total / pageSize)}</span>
+          <Button variant="outline" size="sm" className="min-h-11" disabled={page * pageSize >= result.total}
+            onClick={() => setPage(page + 1)}>{tc("next")}</Button>
+        </nav>}
+      </TabsContent>
+      </Tabs>
+      {role === "owner" && linkCustomer && <CustomerLinks archived={archived} customer={linkCustomer} onClose={() => setLinkCustomer(null)} />}
+      {role === "owner" && review && <CustomerArchiveDialog customer={review} archived={archived}
+        onClose={refresh => {
+          setReview(null);
+          if (refresh) {
+            reload();
+            void refreshCustomerCatalog().catch(() => toast.error(t("cacheError")));
+          }
+        }} />}
     </div>
   );
 }

@@ -93,6 +93,16 @@ describe('invoice reminders', () => {
       expect(check.mock.calls).toEqual([[], [undefined, businessId]]);
     });
 
+    it('excludes archived customers when recovering missed reminders', async () => {
+      await oldInvoice(5);
+      await schedule(-3);
+      expect(await recovery()).toMatchObject({ waiting: 1 });
+      await db.customer.update({ where: { id: customerId }, data: { deletedAt: now } });
+      expect(await recovery()).toMatchObject({ waiting: 0, missed: 0 });
+      await run();
+      expect(sender.sendMessage).not.toHaveBeenCalled();
+    });
+
     it('waits for working hours, uses the current installment balance and claims the original day once across restarts', async () => {
       const doc = await oldInvoice(5);
       const task = await schedule(-3);

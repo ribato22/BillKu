@@ -34,7 +34,7 @@ function advanceSchedule(current: Date, frequency: RecurringFrequency, anchorDay
 function ownedTemplate(businessId: string) {
   return {
     businessId,
-    customer: { businessId },
+    customer: { businessId, deletedAt: null },
     items: { every: { OR: [{ productId: null }, { product: { is: { businessId } } }] } },
   } satisfies Prisma.RecurringInvoiceWhereInput;
 }
@@ -326,6 +326,7 @@ export class RecurringService {
     const dueRecurring = await this.prisma.recurringInvoice.findMany({
       where: {
         isActive: true,
+        customer: { deletedAt: null },
         nextDueDate: { lt: tomorrow },
       },
       select: { id: true, businessId: true, nextDueDate: true },

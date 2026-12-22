@@ -2,6 +2,8 @@ import { InvoiceStatus, Prisma } from '@prisma/client';
 import { NotFoundException } from '@nestjs/common';
 import { assertPeriodOpen } from '../common/period-lock';
 import { lineAmount } from './line-amount';
+import { attachDeliveryCosts, deliveryDifference, deliveryEvidence, type ValuedDelivery } from './delivery-cost';
+import { documentAmount } from '../payments/payment-receipt';
 
 const CostDecimal = Prisma.Decimal.clone({ precision: 40 });
 export const historicalCostResource = 'invoice-historical-cost';
@@ -47,10 +49,11 @@ export const issuedCostSelect = {
 
 export const returnCostSelect = {
   currencyCode: true, createdAt: true, reversedAt: true, total: true, refundAmount: true,
-  items: { select: { invoiceItemId: true, restock: true, deliveryItemId: true, costAmount: true } },
+  items: { select: { invoiceItemId: true, restock: true, deliveryItemId: true, costAmount: true, qty: true } },
 } as const;
 
 export type CostedInvoice = Prisma.InvoiceGetPayload<{ select: typeof issuedCostSelect }> & {
+  deliveriesAtCost?: ValuedDelivery[];
   salesReturns: Prisma.SalesReturnGetPayload<{ select: typeof returnCostSelect }>[];
 };
 
@@ -65,7 +68,8 @@ export function issuedLineCost(invoice: CostedInvoice, item: CostedInvoice['item
 // margin and in every cash-basis report. Never read a later catalog price.
 export function costAt(invoice: CostedInvoice, before?: Date) {
   let returned = 0n, refunded = 0n, returnCount = 0;
-  const reductions = new Map<string, { amount: bigint; loss: bigint; unknown: boolean }>();
+  const reductions = new Map<string, { amount: bigint; loss: bigint; unknown: boolean; qty: Prisma.Decimal;
+    lines: CostedInvoice['salesReturns'][number]['items'] }>();
   for (const row of invoice.salesReturns) {
     if (row.currencyCode !== invoice.currencyCode || (before && row.createdAt >= before)) continue;
     if (row.reversedAt && (!before || row.reversedAt < before)) continue;
@@ -73,7 +77,10 @@ export function costAt(invoice: CostedInvoice, before?: Date) {
     refunded += row.refundAmount;
     returnCount++;
     for (const item of row.items) {
-      const cost = reductions.get(item.invoiceItemId) ?? { amount: 0n, loss: 0n, unknown: false };
+      const cost = reductions.get(item.invoiceItemId) ?? { amount: 0n, loss: 0n, unknown: false,
+        qty: new Prisma.Decimal(0), lines: [] as typeof row.items };
+      cost.qty = cost.qty.plus(item.qty);
+      cost.lines.push(item);
       if (item.costAmount == null || !/^\d+$/.test(item.costAmount)) cost.unknown = true;
       else {
         const amount = BigInt(item.costAmount);
@@ -85,6 +92,15 @@ export function costAt(invoice: CostedInvoice, before?: Date) {
     }
   }
   let saleCost = 0n, loss = 0n, missing = 0;
+  const deliveries = new Map<string, ValuedDelivery[]>();
+  for (const line of invoice.deliveriesAtCost ?? []) {
+    if (!line.invoiceItemId) continue;
+    const lines = deliveries.get(line.invoiceItemId) ?? [];
+    lines.push(line);
+    deliveries.set(line.invoiceItemId, lines);
+  }
+  const deliveryCost = { issued: 0n, actual: 0n, unverifiedCount: 0 };
+  const deliveredDelta = new Map<string, bigint>();
   for (const item of invoice.items) {
     const reduction = reductions.get(item.id);
     const original = issuedLineCost(invoice, item);
@@ -95,9 +111,20 @@ export function costAt(invoice: CostedInvoice, before?: Date) {
     }
     saleCost += original - deducted;
     loss += reduction?.loss ?? 0n;
+    const lines = deliveries.get(item.id);
+    if (lines) {
+      const diff = deliveryDifference(lines, item.qty, original, reduction, before);
+      saleCost += diff.saleDelta;
+      loss += diff.lossDelta;
+      deliveryCost.issued += diff.issued;
+      deliveryCost.actual += diff.actual;
+      deliveryCost.unverifiedCount += diff.unverifiedCount;
+      deliveredDelta.set(item.id, diff.actual - diff.issued);
+    }
   }
   const total = invoice.total > returned ? invoice.total - returned : 0n;
-  return { total, refunded, returned, returnCount, saleCost, loss, missing, incomplete: missing > 0 || !invoice.items.length };
+  return { total, refunded, returned, returnCount, saleCost, loss, missing, deliveryCost, deliveredDelta,
+    incomplete: missing > 0 || !invoice.items.length };
 }
 
 export function saleTax(invoice: { total: bigint; taxAmount: bigint }, gross: bigint) {
@@ -149,10 +176,12 @@ export async function readInvoiceMargin(db: Prisma.TransactionClient, id: string
     where: { id, businessId, business: { userId }, customer: { businessId } },
     select: {
       status: true, subtotal: true, discountAmount: true, ...issuedCostSelect, ...invoiceCreditSelect(businessId),
+      ...deliveryEvidence(businessId),
       salesReturns: { where: { businessId }, select: returnCostSelect },
     },
   });
   if (!invoice) throw new NotFoundException('Invoice not found');
+  await attachDeliveryCosts(db, businessId, [invoice]);
 
   const { cost, credited, netSales, totalCost, grossProfit, marginPercent } = invoiceMarginFigures(invoice);
   const historicalCostCount = await db.auditLog.count({
@@ -160,7 +189,10 @@ export async function readInvoiceMargin(db: Prisma.TransactionClient, id: string
   });
   const reportedSales = Number(netSales);
   const itemCount = invoice.items.length;
+  const { actual, issued, unverifiedCount } = cost.deliveryCost;
   const base = {
+    ...((actual !== issued || unverifiedCount > 0) && { deliveryCost: { issued: documentAmount(issued),
+      actual: documentAmount(actual), difference: documentAmount(actual - issued), unverifiedCount } }),
     currencyCode: invoice.currencyCode, currencyMinorUnit: invoice.currencyMinorUnit,
     netSales: Number.isSafeInteger(reportedSales) ? reportedSales : null,
     itemCount, missingCostCount: itemCount, totalCost: null, grossProfit: null, marginPercent: null,

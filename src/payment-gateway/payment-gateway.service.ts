@@ -106,7 +106,7 @@ export class PaymentGatewayService {
   async createPaymentLink(businessId: string, invoiceId: string, dto: CreatePaymentLinkDto) {
     // Get invoice with customer details
     const invoice = await this.prisma.invoice.findFirst({
-      where: { id: invoiceId, businessId, customer: { businessId } },
+      where: { id: invoiceId, businessId, customer: { businessId, deletedAt: null } },
       include: { customer: true, ...invoiceBalanceRelations, _count: { select: { paymentLinks: pendingCount } } },
     });
 
@@ -190,7 +190,7 @@ export class PaymentGatewayService {
         });
         const latest = await tx.invoice.findUniqueOrThrow({
           where: { id: invoiceId },
-          include: { ...invoiceBalanceRelations, _count: { select: { paymentLinks: pendingCount } } },
+          include: { customer: { select: { deletedAt: true } }, ...invoiceBalanceRelations, _count: { select: { paymentLinks: pendingCount } } },
         });
         requireNoPendingPayment(latest._count.paymentLinks);
         if (latest.status === 'draft') await assertPeriodOpen(tx, businessId, latest.issueDate);
@@ -198,7 +198,7 @@ export class PaymentGatewayService {
           where: { invoiceId, status: 'ACTIVE', paidAt: null, id: { not: link.id } },
         });
         if (
-          other ||
+          other || latest.customer.deletedAt ||
           latest.status === 'paid' ||
           latest.currencyCode !== invoice.currencyCode ||
           getInvoiceBalance(latest).remaining !== remaining

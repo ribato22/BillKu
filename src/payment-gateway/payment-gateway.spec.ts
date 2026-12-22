@@ -58,6 +58,7 @@ describe('Midtrans invoice checkout', () => {
     await db.salesReturn.deleteMany();
     await db.creditNote.deleteMany();
     await db.payment.deleteMany({ where: { id: { not: 'legacy-payment' } } });
+    await db.customer.update({ where: { id: 'legacy-customer' }, data: { deletedAt: null } });
     await db.invoice.update({ where: { id: 'legacy-invoice' }, data: { status: 'partial', accessRevokedAt: null } });
   });
 
@@ -153,6 +154,12 @@ describe('Midtrans invoice checkout', () => {
       invoice: { discountAmount: '0', subtotalAfterDiscount: (price * 2n).toString(), taxAmount: '0',
         refundAmount: '0', netPaid: price.toString() },
     });
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it('does not start a new checkout for an archived customer', async () => {
+    await db.customer.update({ where: { id: 'legacy-customer' }, data: { deletedAt: new Date() } });
+    await expect(service.createPaymentLink('legacy-business', 'legacy-invoice', { provider })).rejects.toMatchObject({ status: 404 });
     expect(fetch).not.toHaveBeenCalled();
   });
 

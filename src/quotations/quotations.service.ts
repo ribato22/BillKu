@@ -66,6 +66,10 @@ function quotationTerms(dto: CreateQuotationDto) {
 
 export type QuotationExport = Awaited<ReturnType<QuotationsService['findOneForExport']>>;
 
+function assertCanShare(customer: { deletedAt: Date | null }) {
+  if (customer.deletedAt) throw new ConflictException('Pulihkan pelanggan sebelum membuat tautan penawaran.');
+}
+
 function customerLayout(snapshot: Awaited<ReturnType<typeof readPublicQuotation>>) {
   const label = snapshot.state === 'archived' ? 'Arsip' : snapshot.state === 'accepted' ? 'Disetujui'
     : snapshot.state === 'rejected' ? 'Ditolak' : snapshot.state === 'converted' ? 'Sudah menjadi faktur' : 'Menunggu persetujuan';
@@ -191,6 +195,7 @@ export class QuotationsService {
   async publish(businessId: string, id: string, expectedVersion: number) {
     return this.prisma.$transaction(async tx => {
       const quote = await this.findOneForExport(businessId, id, tx);
+      assertCanShare(quote.customer);
       if (quote.contentVersion !== expectedVersion) throw new ConflictException('Isi penawaran berubah. Tinjau nominal terbaru.');
       return publishSnapshot(tx, quote);
     });
@@ -204,11 +209,17 @@ export class QuotationsService {
     return this.prisma.$transaction(async tx => {
       const link = await tx.quotationApprovalLink.findFirst({
         where: { quotationId: id, contentVersion: dto.expectedVersion, quotation: { businessId } },
-        include: { quotation: { select: { customerId: true, contentVersion: true, nextRevision: { select: { id: true } } } } },
+        include: { quotation: { select: {
+          customerId: true, customer: { select: { deletedAt: true } },
+          contentVersion: true, nextRevision: { select: { id: true } },
+        } } },
       });
       if (!link) throw new NotFoundException('Tautan penawaran tidak ditemukan.');
-      if (action === 'regenerate' && (link.quotation.contentVersion !== link.contentVersion || link.quotation.nextRevision)) {
-        throw new ConflictException('Tautan versi arsip tidak dapat dibuat ulang.');
+      if (action === 'regenerate') {
+        assertCanShare(link.quotation.customer);
+        if (link.quotation.contentVersion !== link.contentVersion || link.quotation.nextRevision) {
+          throw new ConflictException('Tautan versi arsip tidak dapat dibuat ulang.');
+        }
       }
       if (action === 'revoke' && link.revokedAt) return { revoked: true } as const;
       const now = new Date();

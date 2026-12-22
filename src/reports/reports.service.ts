@@ -15,6 +15,7 @@ import type { StockIssue } from './historical-inventory';
 import { isSupplierRefund, legacyPayment } from '../purchase-orders/supplier-history';
 import { cashProfit, posProfitSelect, posReturnProfitSelect, profitScope } from './cash-profit';
 import { issuedCostSelect } from '../invoices/invoice-margin';
+import { attachDeliveryCosts } from '../invoices/delivery-cost';
 
 interface Period { from?: string; to?: string; currencyCode?: string }
 
@@ -442,6 +443,7 @@ export class ReportsService {
       db.pOSTransaction.count({ where: legacyPosScope(businessId, date) }),
     ] as const;
     const [invoices, expenses, sales, posReturns, legacyPosCount] = tx ? await Promise.all(queries) : await this.prisma.$transaction([...queries]);
+    await attachDeliveryCosts(db, businessId, invoices);
     return {
       ...scope, ...cashProfit(invoices, expenses, scope.currencyMinorUnit, date.gte, reportEndExclusive(date), scope.catalogMinorUnit, sales, posReturns),
       ...(legacyPosCount && { legacyPosCount }), basis: 'cash',

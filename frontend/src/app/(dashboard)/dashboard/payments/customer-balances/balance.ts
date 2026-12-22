@@ -10,6 +10,7 @@ export type Use = {
   date: string;
   amount: MinorAmount;
   method: "transfer" | "cash" | null;
+  cashAccountId?: string;
   proofNumber: string;
   actorName: string;
   reason: string;
@@ -49,6 +50,10 @@ export type Source = {
 
 export type Review = {
   cashAccountId?: string;
+  accountImpacts?: {
+    id: string; account: string; kind: "bank" | "cash"; currencyMinorUnit: number;
+    before: MinorAmount; after: MinorAmount; alreadyCounted?: boolean;
+  }[];
   availableBefore: MinorAmount;
   availableAfter: MinorAmount;
   sourceRemainingBefore?: MinorAmount;
@@ -68,12 +73,40 @@ export type Review = {
 
 // Changes restore the old application before applying the replacement, possibly
 // on an invoice issued with different currency precision. Never round the split.
-export function validReview(review: Review, source: Source, amount: number, targetId: string, original?: Use) {
+export function validReview(review: Review, source: Source, amount: number, targetId: string, original?: Use,
+  refund?: { cashAccountId?: string; method?: string }, restoringDraft = false) {
   const previous = BigInt(original?.amount ?? 0);
   const next = BigInt(amount);
   if (!review?.reviewVersion) return false;
   if (review.cashAccountId !== undefined && (original?.kind !== "refund" ||
     typeof review.cashAccountId !== "string" || !/^[a-z0-9_-]+$/i.test(review.cashAccountId))) return false;
+  if (original?.kind === "refund") {
+    const prior = original.cashAccountId;
+    const selected = refund?.cashAccountId;
+    // Older drafts only retained the source account in the server preview.
+    const legacy = restoringDraft && !prior && !selected && !review.accountImpacts;
+    if (!legacy) {
+      if (review.cashAccountId !== selected || (amount && prior && !selected)) return false;
+      const expected = new Set([prior, selected].filter(Boolean));
+      const impacts = review.accountImpacts ?? [];
+      if (!Array.isArray(impacts) || impacts.length !== expected.size) return false;
+      for (const row of impacts) {
+        const unit = row.currencyMinorUnit;
+        if (!row.id || !expected.delete(row.id) || typeof row.account !== "string" || !row.account.trim() ||
+          !["cash", "bank"].includes(row.kind) || !Number.isInteger(unit) || unit < source.currencyMinorUnit || unit > 9 ||
+          ![row.before, row.after].every(value => typeof value === "string" ? /^-?\d+$/.test(value) : Number.isSafeInteger(value))) return false;
+        if (row.id === selected && (selected !== prior || refund?.method !== original.method) &&
+          row.kind !== (refund?.method === "cash" ? "cash" : "bank")) return false;
+        if (row.alreadyCounted !== undefined && typeof row.alreadyCounted !== "boolean") return false;
+        if (row.alreadyCounted) {
+          if (row.kind !== "cash" || BigInt(row.after) !== BigInt(row.before)) return false;
+          continue;
+        }
+        const delta = (row.id === prior ? previous : BigInt(0)) - (row.id === selected ? next : BigInt(0));
+        if (BigInt(row.after) - BigInt(row.before) !== reportUnits(String(delta), source.currencyMinorUnit, unit)) return false;
+      }
+    }
+  } else if (review.accountImpacts !== undefined) return false;
   const dueBefore = BigInt(review.sourceRemainingBefore ?? 0);
   const dueAfter = BigInt(review.sourceRemainingAfter ?? 0);
   if (dueAfter < BigInt(0) || dueAfter > dueBefore || (dueAfter > BigInt(0) && next > BigInt(0)) ||

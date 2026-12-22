@@ -8,9 +8,10 @@ type Account = { id: string; account: string; kind: "bank" | "cash"; currencyCod
 type Props = {
   direction: "incoming" | "outgoing"; currencyCode: string; date: string;
   value: string; onChange: (id: string) => void; disabled: boolean;
+  required?: boolean; onSelectedKind?: (kind: Account["kind"] | undefined) => void;
 };
 
-export function CashAccountPicker({ direction, currencyCode, date, value, onChange, disabled }: Props) {
+export function CashAccountPicker({ direction, currencyCode, date, value, onChange, disabled, required, onSelectedKind }: Props) {
   const english = useLocale() === "en";
   const [accounts, setAccounts] = useState<Account[]>([]);
   useEffect(() => {
@@ -28,15 +29,16 @@ export function CashAccountPicker({ direction, currencyCode, date, value, onChan
   }, [currencyCode]);
 
   const options = accounts.filter(account => account.currencyCode === currencyCode);
-  if (!options.length && !value) return null;
   const selected = options.find(account => account.id === value);
+  useEffect(() => { onSelectedKind?.(selected?.kind); }, [onSelectedKind, selected?.kind]);
+  if (!options.length && !value) return null;
   const tooEarly = (account: Account) => !!date && date < account.date;
   return <label className="grid min-w-0 grid-cols-1 gap-2 text-sm font-medium">
     <span>{direction === "incoming" ? (english ? "Deposit to" : "Rekening penerima")
       : (english ? "Pay from" : "Rekening sumber")}</span>
     <select className="min-h-11 w-full min-w-0 truncate rounded-md border bg-background px-3 font-normal"
       value={value} onChange={event => onChange(event.target.value)} disabled={disabled}>
-      <option value="">{english ? "Unassigned" : "Belum ditentukan"}</option>
+      {!required && <option value="">{english ? "Unassigned" : "Belum ditentukan"}</option>}
       {value && !selected && <option value={value} disabled>{english ? "Previously selected account" : "Rekening yang dipilih sebelumnya"}</option>}
       {options.map(account => <option key={account.id} value={account.id} disabled={tooEarly(account)}>
         {account.kind === "bank" ? "Bank" : english ? "Cash" : "Kas"} · {account.account}

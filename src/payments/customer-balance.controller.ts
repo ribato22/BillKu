@@ -26,6 +26,8 @@ class BalanceDto implements BalanceInput {
 
 class ChangeDto implements ChangeInput {
   @IsUUID('4') requestId!: string;
+  @Transform(({ obj }) => obj.cashAccountId)
+  @ValidateIf((_, value) => value !== undefined) @IsString() @IsNotEmpty() @MaxLength(128) cashAccountId?: string;
   @IsIn(['cancel', 'correct']) action!: 'cancel' | 'correct';
   @Transform(({ obj }) => typeof obj.reason === 'string' ? obj.reason.trim() : obj.reason)
   @IsString() @IsNotEmpty() @MaxLength(500) reason!: string;

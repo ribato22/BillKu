@@ -8,7 +8,7 @@ import { AuditService } from '../audit/audit.service';
 describe('recurring invoice ownership', () => {
   const businessId = 'example-business';
   const scope = {
-    businessId, customer: { businessId },
+    businessId, customer: { businessId, deletedAt: null },
     items: { every: { OR: [{ productId: null }, { product: { is: { businessId } } }] } },
   };
   const template = { id: 'template', customerId: 'customer', items: [] };

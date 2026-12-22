@@ -50,7 +50,9 @@ async function snapshot(response: Response): Promise<Snapshot> {
   return data;
 }
 
-export function CustomerLinks({ customer, onClose }: { customer: { id: string; name: string }; onClose: () => void }) {
+export function CustomerLinks({ customer, archived = false, onClose }: {
+  customer: { id: string; name: string }; archived?: boolean; onClose: () => void;
+}) {
   const t = useTranslations("customerLinks"), common = useTranslations("common");
   const dates = new Intl.DateTimeFormat(useLocale(), {
     dateStyle: "medium", timeStyle: "short", timeZone: "Asia/Jakarta", hour12: false,
@@ -218,7 +220,7 @@ export function CustomerLinks({ customer, onClose }: { customer: { id: string; n
               onClick={apply}>{busy ? common("loading") : t("submit." + change.action)}</Button>
           </div>
         </> : <>
-          <p className="text-muted-foreground">{data.links.length ? t("hint") : t("empty")}</p>
+          <p className="text-muted-foreground">{data.links.length ? t(archived ? "revokeOnly" : "hint") : t("empty")}</p>
           <ul className="space-y-3">
             {data.links.map(link => {
               const state = statusOf(link, now);
@@ -238,9 +240,9 @@ export function CustomerLinks({ customer, onClose }: { customer: { id: string; n
                   {link.kind === "quotation" && !link.canRotate && <p>{t("archived")}</p>}
                 </div>
                 <div className="grid grid-cols-2 gap-2">
-                  {publicAddress(link, now) && <Button className="h-11" variant="outline" onClick={() => void copy(link)}>{t("copy")}</Button>}
-                  {state === "active" && <Button className="h-11" variant="outline" onClick={() => begin({ action: "expire", link })}>{t("expire")}</Button>}
-                  {link.canRotate && <Button className="h-11" variant="outline" onClick={() => begin({ action: "rotate", link })}>{t("rotate")}</Button>}
+                  {!archived && publicAddress(link, now) && <Button className="h-11" variant="outline" onClick={() => void copy(link)}>{t("copy")}</Button>}
+                  {!archived && state === "active" && <Button className="h-11" variant="outline" onClick={() => begin({ action: "expire", link })}>{t("expire")}</Button>}
+                  {!archived && link.canRotate && <Button className="h-11" variant="outline" onClick={() => begin({ action: "rotate", link })}>{t("rotate")}</Button>}
                   {state !== "revoked" && <Button className="h-11 text-destructive" variant="ghost" onClick={() => begin({ action: "revoke", link })}>{t("revoke")}</Button>}
                 </div>
               </li>;

@@ -29,7 +29,7 @@ export async function reminderPlan(db: Prisma.TransactionClient, businessId: str
   if (!schedules.length) return { tasks, summary };
   const since = jakartaDateRange(today - lookback).gte;
   const invoices = await db.invoice.findMany({
-    where: { id: invoiceId, businessId, customer: { businessId }, status: { in: ['sent', 'partial'] },
+    where: { id: invoiceId, businessId, customer: { businessId, deletedAt: null }, status: { in: ['sent', 'partial'] },
       paymentLinks: { none: pendingCount.where },
       dueDate: {
         gte: jakartaDateRange(today - lookback - schedules[0].triggerDays).gte,

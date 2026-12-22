@@ -6,7 +6,7 @@ import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { HistoricalCosts } from "@/components/historical-costs";
 import { authService } from "@/lib/auth";
-import { formatMoney } from "@/lib/money";
+import { formatMoney, type MinorAmount } from "@/lib/money";
 
 interface InvoiceMargin {
   status: "draft" | "historical" | "incomplete" | "complete" | "out_of_range";
@@ -20,6 +20,12 @@ interface InvoiceMargin {
   returnCount?: number;
   manualCreditAmount?: number;
   historicalCostCount?: number;
+  deliveryCost?: {
+    issued: MinorAmount;
+    actual: MinorAmount;
+    difference: MinorAmount;
+    unverifiedCount: number;
+  };
 }
 
 export function InvoiceMarginCard({ invoiceId }: { invoiceId: string }) {
@@ -44,12 +50,13 @@ export function InvoiceMarginCard({ invoiceId }: { invoiceId: string }) {
   }, [invoiceId, attempt]);
 
   if (margin?.status === "draft") return null;
-  const money = (value: number | null) => value === null || !margin
+  const money = (value: MinorAmount | null) => value === null || !margin
     ? t("unavailable")
     : formatMoney(value, margin.currencyCode, margin.currencyMinorUnit);
   const credit = margin?.manualCreditAmount;
+  const delivery = margin?.deliveryCost;
   const title = credit ? (margin?.returnCount ? "creditReturnTitle" : "creditTitle") :
-    margin?.returnCount ? "returnTitle" : "title";
+    margin?.returnCount ? "returnTitle" : delivery ? "deliveryTitle" : "title";
 
   return <section aria-labelledby="invoice-margin-title" className="print:hidden">
     <Card className="gap-4 p-4 sm:p-6">
@@ -76,6 +83,27 @@ export function InvoiceMarginCard({ invoiceId }: { invoiceId: string }) {
             </span>}
           </dd></div>
         </dl>
+        {delivery && <div className="space-y-2 border-t pt-3 text-sm wrap-anywhere">
+          {BigInt(delivery.difference) !== BigInt(0) && <>
+            <h3 className="font-medium">{t(delivery.unverifiedCount ? "verifiedDeliveryCost" : "deliveryCost")}</h3>
+            <dl className="grid gap-2 tabular-nums sm:grid-cols-3 sm:gap-3">
+              <div className="flex flex-wrap justify-between gap-x-2 sm:block">
+                <dt className="text-muted-foreground">{t("atIssue")}</dt>
+                <dd className="font-medium">{money(delivery.issued)}</dd>
+              </div>
+              <div className="flex flex-wrap justify-between gap-x-2 sm:block">
+                <dt className="text-muted-foreground">{t("atDelivery")}</dt>
+                <dd className="font-medium">{money(delivery.actual)}</dd>
+              </div>
+              <div className="flex flex-wrap justify-between gap-x-2 sm:block">
+                <dt className="text-muted-foreground">{t("costDifference")}</dt>
+                <dd className="font-semibold">{BigInt(delivery.difference) > 0 ? "+" : ""}{money(delivery.difference)}</dd>
+              </div>
+            </dl>
+            <p className="text-muted-foreground">{t("deliveryBasis")}</p>
+          </>}
+          {delivery.unverifiedCount > 0 && <p>{t("unverifiedDelivery", { count: delivery.unverifiedCount })}</p>}
+        </div>}
         {margin.status === "historical" && <p className="text-sm text-muted-foreground">{t("historical")}</p>}
         {margin.status === "out_of_range" && <p className="text-sm text-muted-foreground">{t("outOfRange")}</p>}
         {margin.status === "incomplete" && <p className="text-sm text-muted-foreground">{t("incomplete", { count: margin.missingCostCount })}</p>}

@@ -111,6 +111,174 @@ describe('customer statements over HTTP', () => {
     return '/statements/public/' + result.data.publicId;
   }
 
+  function schedule(customerId: string, description: string, isActive = true) {
+    return db.recurringInvoice.create({ data: {
+      businessId, customerId, nextDueDate: date, frequency: 'monthly', isActive,
+      items: { create: { description, unitPrice: 100_000 } },
+    } });
+  }
+
+  function archiveActions(id: string) {
+    const path = '/customers/' + id;
+    async function preview() {
+      const response = await request(path + '/archive-preview', 'GET', owner);
+      expect(response.status).toBe(200);
+      const { data } = await response.json();
+      expect(data.version).toEqual(expect.any(String));
+      return data;
+    }
+    const archive = (expectedVersion: string, revokeLinks: boolean, token = owner) =>
+      request(path + '/archive', 'POST', token, { expectedVersion, revokeLinks });
+    const restore = (expectedVersion: string, resumeIds: string[], token = owner) =>
+      request(path + '/restore', 'POST', token, { expectedVersion, resumeIds });
+    return { path, preview, archive, restore };
+  }
+
+  it('restricts archived search, preview, archive and restore to the owner and the current business', async () => {
+    const account = await customer('ArchiveSearch Alice');
+    await customer('ArchiveSearch Bob');
+    const foreign = await customer('ArchiveSearch Other', otherBusinessId);
+    await db.customer.update({ where: { id: foreign.id }, data: { deletedAt: date } });
+    const { path, preview, archive, restore } = archiveActions(account.id);
+    const list = '/customers?page=1&pageSize=20&search=ArchiveSearch';
+    const archived = list + '&archived=true';
+    const initial = await preview();
+    for (const token of [staff, admin, otherOwner]) {
+      const denied = token === otherOwner ? 404 : 403;
+      expect((await request(path + '/archive-preview', 'GET', token)).status).toBe(denied);
+      expect((await archive(initial.version, true, token)).status).toBe(denied);
+      if (token !== otherOwner) expect((await request(archived, 'GET', token)).status).toBe(403);
+    }
+    expect(await (await archive(initial.version, true)).json()).toEqual({ data: { success: true } });
+    expect((await request(path, 'GET', owner)).status).toBe(404);
+    expect(await (await request(list, 'GET', staff)).json()).toMatchObject({
+      data: [{ name: 'ArchiveSearch Bob' }], meta: { page: 1, pageSize: 20, total: 1 },
+    });
+    expect(await (await request(archived, 'GET', owner)).json()).toMatchObject({
+      data: [{ id: account.id }], meta: { page: 1, pageSize: 20, total: 1 },
+    });
+    expect(await (await request(archived, 'GET', otherOwner)).json()).toMatchObject({ data: [{ id: foreign.id }] });
+    const paused = await preview();
+    for (const token of [staff, admin, otherOwner]) {
+      expect((await restore(paused.version, [], token)).status).toBe(token === otherOwner ? 404 : 403);
+    }
+    expect(await (await restore(paused.version, [])).json()).toEqual({ data: { success: true } });
+    expect(await (await request(archived, 'GET', owner)).json()).toMatchObject({ data: [], meta: { total: 0 } });
+  });
+
+  it('rejects stale archive previews after a balance, schedule or link changes without partial writes', async () => {
+    const account = await customer('Archive conflict');
+    const invoice = await issue(account.id, 'ARCH-STALE', 100_000n, 'IDR', 'partial');
+    const payment = await db.payment.create({ data: {
+      invoiceId: invoice.id, amount: 20_000, method: 'cash', currencyCode: 'IDR', date,
+    } });
+    const recurring = await schedule(account.id, 'Bulanan');
+    const statement = await publish(account.id);
+    const { preview, archive } = archiveActions(account.id);
+    const beforePayment = await preview();
+    await db.payment.update({ where: { id: payment.id }, data: { amount: 30_000 } });
+    expect((await archive(beforePayment.version, true)).status).toBe(409);
+    const beforeSchedule = await preview();
+    await db.recurringInvoice.update({ where: { id: recurring.id }, data: { nextDueDate: new Date('2027-01-02') } });
+    expect((await archive(beforeSchedule.version, true)).status).toBe(409);
+    const beforeLink = await preview();
+    const { load } = access(account.id);
+    const link = (await load()).links.find(row => row.kind === 'invoice')!;
+    await load({ action: 'rotate', expectedVersion: link.version });
+    expect((await archive(beforeLink.version, true)).status).toBe(409);
+    expect((await request(statement)).status).toBe(200);
+    expect(await preview()).toMatchObject({ archived: false, schedules: [{ id: recurring.id, isActive: true }] });
+    expect((await load()).links.every(row => row.state === 'active')).toBe(true);
+  });
+
+  it('keeps invoice history and balances, closes access and resumes only selected previously active schedules', async () => {
+    const account = await customer('Archive balances');
+    const partial = await issue(account.id, 'ARCH-PARTIAL', 100_000n, 'IDR', 'partial');
+    const paid = await issue(account.id, 'ARCH-CREDIT', 50_000n, 'IDR', 'paid');
+    await issue(account.id, 'ARCH-USD', 1275n, 'USD');
+    const foreign = await issue(account.id, 'ARCH-FOREIGN', 40_000n, 'IDR', 'sent', otherBusinessId);
+    await db.payment.createMany({ data: [
+      { invoiceId: partial.id, amount: 30_000, method: 'cash', currencyCode: 'IDR', date },
+      { invoiceId: paid.id, amount: 65_000, method: 'transfer', currencyCode: 'IDR', date },
+    ] });
+    const selected = await schedule(account.id, 'Paket utama');
+    const skipped = await schedule(account.id, 'Tambahan');
+    const paused = await schedule(account.id, 'Sudah berhenti', false);
+    const outside = await schedule((await customer('Unrelated schedule')).id, 'Lain');
+    const { preview, archive, restore } = archiveActions(account.id);
+    const balances = [
+      { currencyCode: 'IDR', currencyMinorUnit: 0, receivable: 70_000, credit: 15_000 },
+      { currencyCode: 'USD', currencyMinorUnit: 2, receivable: 1275, credit: 0 },
+    ];
+    expect(await preview()).toMatchObject({ name: account.name, archived: false, statementActive: false, activeLinks: 5, balances });
+    const statement = await publish(account.id);
+    const current = await preview();
+    expect(current.statementActive).toBe(true);
+    expect(await (await archive(current.version, true)).json()).toEqual({ data: { success: true } });
+    expect((await request(statement)).status).toBe(404);
+    expect(await db.customerStatementLink.findUnique({ where: { customerId: account.id } })).toBeNull();
+    const review = await preview();
+    expect(review).toMatchObject({ archived: true, statementActive: false, activeLinks: 0, balances });
+    expect(review.schedules).toHaveLength(3);
+    expect(review.schedules).toEqual(expect.arrayContaining([selected, skipped, paused].map(row => expect.objectContaining({
+      id: row.id, frequency: 'monthly', nextDueDate: '2026-12-02', label: expect.any(String), isActive: false, resumable: row.isActive,
+    }))));
+    for (const invalid of [paused, outside]) {
+      expect([400, 409]).toContain((await restore(review.version, [selected.id, invalid.id])).status);
+      expect((await preview()).archived).toBe(true);
+    }
+    expect(await (await restore(review.version, [selected.id])).json()).toEqual({ data: { success: true } });
+    expect(await preview()).toMatchObject({ archived: false, balances, statementActive: false, activeLinks: 0 });
+    expect((await request(statement)).status).toBe(404);
+    const links = (await access(account.id).load()).links;
+    expect(links).toHaveLength(5);
+    expect(links.every(row => row.state === 'revoked' && row.path === null)).toBe(true);
+    expect(await db.invoice.findUnique({ where: { id: foreign.id } })).toMatchObject({ accessRevokedAt: null });
+    expect(await db.invoice.findUnique({ where: { id: partial.id }, include: { payments: true } }))
+      .toMatchObject({ status: 'partial', total: 100_000n, payments: [{ amount: 30_000n }] });
+    for (const row of [selected, skipped, paused, outside]) {
+      expect(await db.recurringInvoice.findUnique({ where: { id: row.id } }))
+        .toMatchObject({ isActive: row === selected || row === outside, nextDueDate: date });
+    }
+  });
+
+  it('always removes the statement, allows revocation alone on an archived customer and guards stale restores', async () => {
+    const account = await customer('Archive links');
+    const invoice = await issue(account.id, 'ARCH-LINKS', 75_000n);
+    const statement = await publish(account.id);
+    const { preview, archive, restore } = archiveActions(account.id);
+    expect(await (await archive((await preview()).version, false)).json()).toEqual({ data: { success: true } });
+    expect((await request(statement)).status).toBe(404);
+    const review = await preview();
+    expect(review).toMatchObject({ archived: true, statementActive: false, activeLinks: 1 });
+    const { path, load } = access(account.id);
+    const [link] = (await load()).links;
+    expect(link).toMatchObject({ kind: 'invoice', path: '/i/' + invoice.publicId, state: 'active', canRotate: false });
+    for (const action of ['rotate', 'expire']) {
+      const body = { action, expectedVersion: link.version, ...(action === 'expire' && { expiresAt: null }) };
+      expect([403, 409]).toContain((await request(path, 'POST', owner, body)).status);
+    }
+    const revoked = await load({ action: 'revoke', expectedVersion: link.version });
+    expect(revoked.links).toMatchObject([{ state: 'revoked', path: null }]);
+    expect((await restore(review.version, [])).status).toBe(409);
+    expect(await (await restore((await preview()).version, [])).json()).toEqual({ data: { success: true } });
+    expect((await load()).links).toMatchObject([{ state: 'revoked', path: null }]);
+    expect((await request(statement)).status).toBe(404);
+  });
+
+  it('applies revoke and pause to the legacy delete endpoint without deleting invoices', async () => {
+    const account = await customer('Archive legacy');
+    const invoice = await issue(account.id, 'ARCH-DELETE', 45_000n);
+    const recurring = await schedule(account.id, 'Bulanan');
+    const { path, preview } = archiveActions(account.id);
+    expect(await (await request(path, 'DELETE', owner)).json()).toEqual({ data: { success: true } });
+    expect(await db.invoice.findUnique({ where: { id: invoice.id } })).toMatchObject({
+      status: 'sent', total: 45_000n, accessRevokedAt: expect.any(Date),
+    });
+    expect(await preview()).toMatchObject({ archived: true, activeLinks: 0,
+      schedules: [{ id: recurring.id, isActive: false, resumable: true }] });
+  });
+
   it('creates one link on explicit owner request and closes it on revocation or deletion', async () => {
     const account = await customer('Subscriber');
     const path = '/customers/' + account.id + '/statement-link';

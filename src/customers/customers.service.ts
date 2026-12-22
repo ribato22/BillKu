@@ -1,6 +1,7 @@
 import { Injectable, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { CreateCustomerDto, UpdateCustomerDto } from './dto';
+import { archivePreview, changeArchive, ArchiveCustomerDto, RestoreCustomerDto } from './customer-archive';
 
 @Injectable()
 export class CustomersService {
@@ -11,14 +12,14 @@ export class CustomersService {
    */
   async findAll(
     businessId: string,
-    options: { page?: number; pageSize?: number; search?: string } = {},
+    options: { page?: number; pageSize?: number; search?: string; archived?: boolean } = {},
   ) {
     const { page = 1, pageSize = 20, search } = options;
     const skip = (page - 1) * pageSize;
 
     const where = {
       businessId,
-      deletedAt: null,
+      deletedAt: options.archived ? { not: null } : null,
       ...(search
         ? {
             OR: [
@@ -105,22 +106,11 @@ export class CustomersService {
     });
   }
 
-  /**
-   * Soft delete a customer
-   */
-  async remove(businessId: string, id: string) {
-    const existing = await this.prisma.customer.findFirst({
-      where: { id, businessId, deletedAt: null },
-    });
+  preview(businessId: string, id: string) {
+    return this.prisma.$transaction(tx => archivePreview(tx, businessId, id));
+  }
 
-    if (!existing) {
-      throw new NotFoundException('Customer not found');
-    }
-
-    const [, removed] = await this.prisma.$transaction([
-      this.prisma.customerStatementLink.deleteMany({ where: { customerId: id, customer: { businessId } } }),
-      this.prisma.customer.update({ where: { id, businessId }, data: { deletedAt: new Date() } }),
-    ]);
-    return removed;
+  archive(businessId: string, userId: string, id: string, input?: ArchiveCustomerDto | RestoreCustomerDto) {
+    return this.prisma.$transaction(tx => changeArchive(tx, businessId, userId, id, input));
   }
 }

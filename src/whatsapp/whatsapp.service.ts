@@ -138,7 +138,7 @@ export class WhatsAppService {
     now = new Date(),
   ) {
     const invoice = await db.invoice.findFirst({
-      where: { id: invoiceId, businessId, customer: { businessId } },
+      where: { id: invoiceId, businessId, customer: { businessId, deletedAt: null } },
       include: { customer: true, business: true, currency: true, ...invoiceBalanceRelations,
         paymentLinks: { where: { pendingPayment: { processedAt: null } }, select: { id: true }, take: 1 } },
     });

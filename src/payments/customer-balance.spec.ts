@@ -248,7 +248,7 @@ describe('customer overpayment settlement over HTTP', () => {
   });
 
   describe('correcting and cancelling an existing balance use', () => {
-    async function saved(input: ReturnType<typeof apply> | ReturnType<typeof refund>) {
+    async function saved(input: ReturnType<typeof apply> | (ReturnType<typeof refund> & { cashAccountId?: string })) {
       const response = await post({ ...await reviewed(input), ...(input.kind === 'refund' && { confirmed: true }) });
       expect(response.status).toBe(201);
       return response.data;
@@ -300,6 +300,85 @@ describe('customer overpayment settlement over HTTP', () => {
       expect((await summary(source)).data.overpaid).toBe(400000);
       expect(await db.customerBalanceUse.count({ where: { businessId } })).toBe(0);
       expect(await db.auditLog.count({ where: { businessId, resource: 'customer-balance' } })).toBe(3);
+    });
+
+    const fund = (account: string, kind: 'bank' | 'cash', amount: number) =>
+      db.openingBalance.create({ data: { account, accountKey: account, businessId, kind, amount, date: paidAt,
+        currencyCode: 'IDR', currencyMinorUnit: 0 } });
+    const payCash = (cashAccountId: string, amount = 100000) => ({
+      requestId: randomUUID(), action: 'correct', method: 'cash', cashAccountId, amount, reason: 'Koreksi sumber refund',
+    });
+
+    it('moves the full refund between bank and cash, verifies both balances and replays only the reviewed source', async () => {
+      const bank = await fund('utama', 'bank', 500000);
+      const cash = await fund('tunai', 'cash', 120000);
+      const { id } = await saved({ ...refund(100000), cashAccountId: bank.id });
+      const correction = payCash(cash.id);
+      const { preview, body } = await checked(id, correction);
+      expect(preview).toMatchObject({ availableBefore: 300000, availableAfter: 300000, cashAccountId: cash.id,
+        accountImpacts: expect.arrayContaining([
+          expect.objectContaining({ id: bank.id, account: 'utama', kind: 'bank', currencyMinorUnit: 0, before: 400000, after: 500000 }),
+          expect.objectContaining({ id: cash.id, account: 'tunai', kind: 'cash', currencyMinorUnit: 0, before: 120000, after: 20000 }),
+        ]),
+      });
+      const other = await fund('lain', 'cash', 120000);
+      expect((await call(change(id), { ...body, cashAccountId: other.id })).status).toBe(409);
+      const updated = await call(change(id), body);
+      expect(updated.status).toBe(201);
+      expect(await call(change(id), body)).toEqual(updated);
+      expect((await call(change(id), { ...body, cashAccountId: other.id })).status).toBe(409);
+      expect((await call(lookup(correction.requestId) + '&useId=' + id)).data).toMatchObject({ status: 'saved', result: updated.data });
+      expect(await db.customerBalanceUse.findMany({ where: { businessId } })).toMatchObject([
+        { id: updated.data.replacement.id, method: 'cash', cashAccountId: cash.id, amount: 100000n },
+      ]);
+      expect((await summary(source)).data.overpaid).toBe(300000);
+      await checkCash(100000);
+    });
+
+    it('keeps a newer physical count when correcting an earlier refund to bank', async () => {
+      const cash = await fund('laci', 'cash', 180000);
+      const bank = await fund('bank', 'bank', 120000);
+      const { id } = await saved({ ...refund(100000), method: 'cash', cashAccountId: cash.id });
+      await db.cashCount.create({ data: { accountId: cash.id, businessId, requestId: randomUUID(), payloadHash: 'count',
+        action: 'count', currencyCode: 'IDR', currencyMinorUnit: 0, originalBook: 80000, originalExpected: 80000,
+        before: 80000, after: 80000, delta: 0, physicalDelta: 0, reason: 'Telah dihitung', actorName: 'A' } });
+      const { preview, body } = await checked(id, { ...payCash(bank.id), method: 'transfer' });
+      expect(preview.accountImpacts).toContainEqual(expect.objectContaining({
+        id: cash.id, before: 80000, after: 80000, alreadyCounted: true,
+      }));
+      expect((await call(change(id), body)).status).toBe(201);
+    });
+
+    it('guards cash account changes even when the refund amount stays constant or decreases', async () => {
+      const first = await fund('satu', 'cash', 110000);
+      const second = await fund('dua', 'cash', 70000);
+      const { id } = await saved({ ...refund(100000), method: 'cash', cashAccountId: first.id });
+      for (const amount of [100000, 90000]) {
+        const move = await checked(id, payCash(second.id, amount));
+        expect((await call(change(id), move.body)).status).toBe(409);
+      }
+      expect(await db.customerBalanceUse.findUnique({ where: { id } })).toMatchObject({ cashAccountId: first.id, amount: 100000n });
+      const exact = await checked(id, payCash(second.id, 70000));
+      expect((await call(change(id), exact.body)).status).toBe(201);
+      await checkCash(70000);
+    });
+
+    it('rejects a changed cash balance, active drawer or period lock after reviewing a refund correction', async () => {
+      const bank = await fund('bank', 'bank', 300000);
+      const cash = await fund('kas', 'cash', 200000);
+      const { id } = await saved({ ...refund(100000), cashAccountId: bank.id });
+      const changeAccount = () => checked(id, payCash(cash.id));
+      const stale = await changeAccount();
+      await db.openingBalance.update({ where: { id: cash.id }, data: { amount: 190000 } });
+      expect((await call(change(id), stale.body)).status).toBe(409);
+      const blocked = await changeAccount();
+      const shift = await db.pOSSession.create({ data: { businessId, drawerAccountId: cash.id, cashierId: 'kasir', cashierName: 'A' } });
+      expect((await call(change(id), blocked.body)).status).toBe(409);
+      await db.pOSSession.update({ where: { id: shift.id }, data: { closedAt: new Date(), closingCash: 190000 } });
+      const locked = await changeAccount();
+      await db.business.update({ where: { id: businessId }, data: { closedThrough: '2025-02' } });
+      expect((await call(change(id), locked.body)).status).toBe(409);
+      expect(await db.customerBalanceUse.findUnique({ where: { id } })).toMatchObject({ method: 'transfer', cashAccountId: bank.id });
     });
 
     it('guards cash refunds and increases against drawer funds without blocking retries or reversal', async () => {
