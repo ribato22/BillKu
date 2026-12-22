@@ -8,6 +8,7 @@ import { requireUnmatched } from '../payments/bank-record-lock';
 import { assertOutsideDrawer, assertRegisterAccount } from '../payments/cash-account';
 import { documentAmount } from '../payments/payment-receipt';
 import { readShift } from './shift';
+import { counterCash } from './drawer-balance';
 
 type Tx = Prisma.TransactionClient;
 export type DrawerChange = {
@@ -96,11 +97,14 @@ async function previewChange(tx: Tx, row: POSDrawerMovement, edit: ReturnType<ty
 
   const expected = BigInt(view.expectedCash) + (kind === 'in' ? 1n : -1n) * (BigInt(after?.amount ?? 0) - row.amount);
   if (expected < 0n) throw new ConflictException('Perubahan membuat saldo laci negatif. Periksa mutasi lainnya.');
+  const { counterBalances, versions } = await counterCash(tx, businessId, { code: currencyCode, minorUnit: currencyMinorUnit },
+    kind, before, after, true, createdAt);
   const preview = { id, action: edit ? 'correct' : 'cancel', before, after,
+    ...(counterBalances.length && { counterBalances }),
     expectedBefore: view.expectedCash, expectedAfter: documentAmount(expected), differenceBefore: view.difference,
     differenceAfter: view.closingCash === null ? null : documentAmount(BigInt(view.closingCash) - expected) };
   const reviewVersion = digest([businessId, sessionId, closure, revision, createdAt, kind, currencyCode, currencyMinorUnit,
-    drawerAccountId, view.shiftVersion, view.closedAt, row.expenseId, row.transferId, preview]);
+    drawerAccountId, view.shiftVersion, view.closedAt, row.expenseId, row.transferId, preview, ...versions]);
   return { result: { ...preview, reviewVersion }, drawerAccountId };
 }
 

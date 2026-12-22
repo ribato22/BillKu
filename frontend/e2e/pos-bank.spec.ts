@@ -127,20 +127,27 @@ test("a QRIS and card payout survives a lost reply, charges one fee and unlinks 
   for (const value of ["150.000", "1.000", "149.000"]) await expect(dialog).toContainText(value);
   expect(await dialog.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
   const path = "**/" + bank + "/" + entry.id + "/pos";
-  let original: unknown;
+  const posts: string[] = [];
+  page.on("request", r => {
+    if (r.method() === "POST" && r.url().includes("/" + entry.id + "/pos")) posts.push(r.url().split(entry.id)[1]);
+  });
   await page.route(path, async route => {
-    original = route.request().postDataJSON();
     const saved = await route.fetch();
     expect(saved.ok()).toBe(true);
     await saved.dispose();
     await route.abort("connectionreset");
   }, { times: 1 });
   await button("Konfirmasi pencairan").click();
-  const retry = button("Kirim ulang");
-  await expect(retry).toBeVisible();
-  const replay = page.waitForRequest(path);
-  await retry.click();
-  expect((await replay).postDataJSON()).toEqual(original);
+  const check = page.getByRole("button", { name: "Periksa pencairan", exact: true });
+  await expect(check).toBeVisible();
+  await page.goto("/dashboard");
+  const center = page.getByRole("region", { name: "Perlu diperiksa", exact: true });
+  await center.getByRole("button", { name: "Periksa semua" }).click();
+  await expect(center).toContainText("Sudah tersimpan");
+  await center.getByRole("link", { name: /Pencairan kasir/ }).click();
+  await check.click();
+  await expect(check).toHaveCount(0);
+  expect(posts).toEqual(["/pos", "/pos/status", "/pos/status"]);
   const unlink = row.getByRole("button", { name: "Lepas pencairan" });
   await expect(unlink).toBeVisible();
   expect(await api("expenses")).toMatchObject([{ amount: "1000", cashAccountId: accountId }]);
@@ -167,7 +174,18 @@ test("a QRIS and card payout survives a lost reply, charges one fee and unlinks 
   await expect(button("Konfirmasi pelepasan")).toBeDisabled();
   const reason = "Pencairan untuk kelompok struk lain";
   await dialog.getByLabel("Alasan pelepasan").fill(reason);
+  await page.route(path + "/unlink", async route => {
+    const saved = await route.fetch();
+    expect(saved.ok()).toBe(true);
+    await saved.dispose();
+    await route.fulfill({ status: 502, body: "Bad Gateway" });
+  }, { times: 1 });
   await button("Konfirmasi pelepasan").click();
+  await expect(check).toBeVisible();
+  await page.reload();
+  await check.click();
+  await expect(check).toHaveCount(0);
+  expect(posts.slice(3)).toEqual(["/pos/unlink", "/pos/unlink/status"]);
   await expect(row.getByRole("button", { name: "Tautkan struk kasir" })).toBeVisible();
   expect(await api("expenses")).toEqual([]);
   expect(await book()).toMatchObject({ cash: 150000, difference: 0, accounts: [{
@@ -178,4 +196,69 @@ test("a QRIS and card payout survives a lost reply, charges one fee and unlinks 
   await expect(dialog.getByRole("heading", { name: "Pencairan kasir ditautkan" })).toHaveCount(1);
   await expect(dialog.getByRole("heading", { name: "Tautan pencairan kasir dilepas" })).toHaveCount(1);
   for (const value of [first.receiptNumber, second.receiptNumber, "1.000", reason]) await expect(dialog).toContainText(value);
+});
+
+test("only a verified missing payout can be retried, preserving the exact QRIS request across reload", async ({ page, baseURL }) => {
+  const { api, sell, upload, open, dialog, button, choose } = await setup(page, baseURL!);
+  const receipt = await sell("qris", 1);
+  const entry = await upload("MISSING-QR", 49000);
+  const row = await open("MISSING-QR");
+  await row.getByRole("button", { name: "Tautkan struk kasir" }).click();
+  await button("QRIS massal").click();
+  await choose(receipt.receiptNumber);
+  await dialog.getByLabel("Biaya pencairan").fill("1000");
+  await button("Tinjau pencairan").click();
+  const path = "**/" + bank + "/" + entry.id + "/pos";
+  const posts: string[] = [];
+  await page.route(path, async route => {
+    posts.push(route.request().postData()!);
+    if (posts.length === 1) await route.abort("connectionreset");
+    else await route.continue();
+  });
+  await button("Konfirmasi pencairan").click();
+  const check = page.getByRole("button", { name: "Periksa pencairan", exact: true });
+  const retry = page.getByRole("button", { name: "Kirim ulang", exact: true });
+  await expect(check).toBeVisible();
+  await page.reload();
+  await page.route(path + "/status", route => route.fulfill({ json: { data: { status: "other" } } }), { times: 1 });
+  await check.click();
+  await expect(page.getByText(/Status pencairan belum dapat diperiksa/)).toBeVisible();
+  await expect(retry).toHaveCount(0);
+  await check.click();
+  await expect(retry).toBeVisible();
+  expect(posts).toHaveLength(1);
+  await retry.click();
+  await expect(row.getByRole("button", { name: "Lepas pencairan" })).toBeVisible();
+  expect(posts).toHaveLength(2);
+  expect(posts[1]).toBe(posts[0]);
+  expect(JSON.parse(posts[1])).toMatchObject({ fee: 1000, qrisBatch: true });
+  expect(await api("expenses")).toMatchObject([{ amount: "1000" }]);
+});
+
+test("a competing match prevents retry and requires acknowledgement before forgetting the local request", async ({ page, baseURL }) => {
+  const { api, sell, upload, open, button, choose } = await setup(page, baseURL!);
+  const receipt = await sell("transfer", 1);
+  const entry = await upload("CHANGED-POS", 50000);
+  const row = await open("CHANGED-POS");
+  await row.getByRole("button", { name: "Tautkan struk kasir" }).click();
+  await choose(receipt.receiptNumber);
+  await button("Tinjau pencairan").click();
+  const path = bank + "/" + entry.id + "/pos";
+  let request: object = {};
+  await page.route("**/" + path, async route => {
+    request = route.request().postDataJSON();
+    await route.abort("connectionreset");
+  }, { times: 1 });
+  await button("Konfirmasi pencairan").click();
+  const check = page.getByRole("button", { name: "Periksa pencairan", exact: true });
+  await expect(check).toBeVisible();
+  await api(path, { ...request, requestId: randomUUID() });
+  await page.reload();
+  await check.click();
+  await expect(page.getByText(/Mutasi atau pencairan sudah berubah/)).toBeVisible();
+  await expect(page.getByRole("button", { name: "Kirim ulang", exact: true })).toHaveCount(0);
+  await page.getByRole("button", { name: "Tutup pemeriksaan" }).click();
+  await expect(check).toHaveCount(0);
+  await expect(row.getByRole("button", { name: "Lepas pencairan" })).toBeVisible();
+  expect(await api("expenses")).toEqual([]);
 });

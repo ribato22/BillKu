@@ -66,6 +66,51 @@ describe('Bank deposits from register sales', () => {
       currencyCode: 'IDR', currencyMinorUnit: 0, paymentMethod: 'qris', items: '[]', reason: 'Retur', createdAt: date, ...extra } });
   const range = { from: '2025-01-04', to: '2025-02-04' };
 
+  it('checks a lost link and unlink without posting a fee or resurrecting a superseded settlement', async () => {
+    const ticket = await sale();
+    const row = await deposit(99300);
+    const body = await confirmation(row, [ticket.id], 700);
+    const status = () => bank.status(user, row.id, body);
+    expect(await status()).toEqual({ status: 'missing' });
+    expect(await expenses()).toHaveLength(0);
+    const other = await shop();
+    expect(await bank.status(other, row.id, body)).toEqual({ status: 'deleted' });
+    await expect(bank.status({ ...other, businessId }, row.id, body)).rejects.toMatchObject({ status: 403 });
+    const saved = await bank.match(user, row.id, body);
+    expect(await status()).toEqual({ status: 'saved' });
+    for (const patch of [{ fee: 699 }, { transactionIds: [randomUUID()] }, { requestId: randomUUID() }]) {
+      expect(await bank.status(user, row.id, { ...body, ...patch })).toEqual({ status: 'changed' });
+    }
+    expect(await bank.match(user, row.id, body)).toEqual(saved);
+    const info = await bank.detail(user, row.id);
+    const unlink = { expectedVersion: saved.version, reason: 'Keliru', reviewVersion: info.reviewVersion, requestId: randomUUID() };
+    expect(await bank.status(user, row.id, unlink)).toEqual({ status: 'missing' });
+    expect(await expenses()).toHaveLength(1);
+    await bank.unlink(user, row.id, unlink);
+    expect(await bank.status(user, row.id, unlink)).toEqual({ status: 'saved' });
+    expect(await bank.status(user, row.id, { ...unlink, reason: 'Berbeda' })).toEqual({ status: 'changed' });
+    expect(await status()).toEqual({ status: 'changed' });
+    expect(await expenses()).toHaveLength(0);
+    expect(await db.auditLog.count({ where: { businessId, resourceId: row.id } })).toBe(2);
+  });
+
+  it('blocks retries for a changed preview or closed month and still confirms an earlier saved request', async () => {
+    const ticket = await sale();
+    const row = await deposit();
+    const competing = await deposit();
+    const body = await confirmation(row, [ticket.id]);
+    const other = await confirmation(competing, [ticket.id]);
+    const third = await deposit();
+    const untouched = await confirmation(third, [(await sale()).id]);
+    await bank.match(user, row.id, body);
+    expect(await bank.status(user, competing.id, other)).toEqual({ status: 'changed' });
+    await db.business.update({ where: { id: businessId }, data: { closedThrough: '2025-02' } });
+    expect(await bank.status(user, row.id, body)).toEqual({ status: 'saved' });
+    expect(await bank.status(user, third.id, untouched)).toEqual({ status: 'changed' });
+    await db.bankStatementEntry.delete({ where: { id: third.id } });
+    expect(await bank.status(user, third.id, untouched)).toEqual({ status: 'deleted' });
+  });
+
   it('scopes the owner queue, keeps currency precision across pages and excludes released or claimed items', async () => {
     const one = await sale(90000, { cashAccountId: accountId });
     const two = await sale(1000001, { currencyMinorUnit: 2 });

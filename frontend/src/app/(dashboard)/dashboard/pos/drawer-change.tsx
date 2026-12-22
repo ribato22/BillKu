@@ -8,11 +8,20 @@ import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/compone
 import { Input } from "@/components/ui/input";
 import { authService } from "@/lib/auth";
 import { generateId } from "@/lib/id";
-import { changeAttempt, changePath, postOrCheck, type ChangePreview, type Movement, type MovementTerms } from "./drawer-recovery";
+import { changeAttempt, changePath, drawerRejection, postOrCheck, type ChangePreview, type CounterBalances, type Movement, type MovementTerms } from "./drawer-recovery";
 import { minor, money, shiftTime, type Shift, type Translate } from "./types";
 
 function terms(shift: Shift, item: MovementTerms) {
   return [money(shift, item.amount), item.counterName, item.description].filter(Boolean).join(" · ");
+}
+
+export function CashBalances({ balances, shift, t }: { balances?: CounterBalances; shift: Shift; t: Translate }) {
+  return balances?.map(account => <div className="bk-perforation space-y-1 pt-2" key={account.id}>
+    <p className="font-medium">{t("Saldo kas", "Cash balance")} · {account.account}</p>
+    <p className="flex flex-wrap items-center gap-1">
+      <span className="bk-amount">{money(shift, account.before)}</span> → <span className="bk-amount">{money(shift, account.after)}</span>
+    </p>
+  </div>);
 }
 
 export function ChangeHistory({ shift, row, t }: { shift: Shift; row: Movement; t: Translate }) {
@@ -75,11 +84,11 @@ export function DrawerChange({ edit, heading, scope, changeKey, accounts, shift,
           method: "POST", body: JSON.stringify(body), signal: AbortSignal.timeout(20000),
         });
         const result = await res.json();
-        if (!res.ok && typeof result.message === "string") {
-          setError(t(result.message, "Check the movement, drawer balance and linked accounts."));
+        if (!res.ok) {
+          setError(drawerRejection(result, shift, t));
           return;
         }
-        if (!res.ok || result.data?.id !== row.id || result.data.action !== action ||
+        if (result.data?.id !== row.id || result.data.action !== action ||
             !/^[a-f0-9]{64}$/.test(result.data.reviewVersion)) throw Error("Invalid preview");
         setReview(result.data);
         return;
@@ -122,8 +131,9 @@ export function DrawerChange({ edit, heading, scope, changeKey, accounts, shift,
             <p className="bk-amount">{money(shift, review.differenceBefore)} → {money(shift, review.differenceAfter)}</p>
           </>}
         </div>}
+        <CashBalances balances={review?.counterBalances} shift={shift} t={t} />
       </div>
-      {!review && !cancelling && <fieldset disabled={busy} className="min-w-0 space-y-3">
+      {!review && !cancelling && <fieldset disabled={busy} className="min-w-0 space-y-3" onChange={() => setError("")}>
         {!expense && <label className="grid grid-cols-1 gap-1">
           {row.kind === "in" ? t("Rekening asal", "From account") : t("Rekening tujuan", "To account")}
           <select className="min-h-11 w-full min-w-0 truncate rounded-md border bg-card px-2 text-base"
